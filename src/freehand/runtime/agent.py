@@ -1424,6 +1424,8 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        if not self._compacting:
+            self.observe("usage")
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)

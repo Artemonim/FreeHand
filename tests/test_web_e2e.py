@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from browser_ui import review_screenshots
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from freehand import server, session
 from freehand.runtime import providers, wsclient
@@ -485,10 +486,16 @@ def test_sse_last_event_id_replays_missed_events_without_full_reload(tmp_path, i
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         session.set_trust(tmp_path, True)
+        session.save_setting("context_window", 10_000)
         c = hub.create(tmp_path)
         c.emit({"type": "text", "delta": "part-1"})
         seq1 = c.seq
         c.emit({"type": "text", "delta": "part-2"})
+        c.agent.account({"usage": {"input_tokens": 1_100, "cost_usd": 0.23}})
+        c.emit({"type": "idle", "state": c.state()})
+        c.busy = True
+        c.emit({"type": "user", "text": "Continue", "n": 1})
+        c.agent.account({"usage": {"input_tokens": 2_700, "cost_usd": 0.34}})
         c.emit({"type": "text", "delta": "part-3"})
 
         req = urllib.request.Request(
@@ -501,10 +508,15 @@ def test_sse_last_event_id_replays_missed_events_without_full_reload(tmp_path, i
                 line = raw.decode("utf-8", "replace").strip()
                 if line.startswith("data:"):
                     got.append(json.loads(line[5:].strip()))
-                    if len(got) >= 3:
+                    if len(got) >= 5:
                         break
         assert got[0]["type"] == "hello" and got[0]["resumed"] is True
-        assert [e["delta"] for e in got[1:]] == ["part-2", "part-3"]
+        assert [e["type"] for e in got[1:]] == ["text", "idle", "user", "text"]
+        assert [e["delta"] for e in got[1:] if e["type"] == "text"] == ["part-2", "part-3"]
+        hello_state, idle_state = got[0]["state"], got[2]["state"]
+        assert hello_state["busy"] is True and idle_state["busy"] is False
+        for state in (hello_state, idle_state):
+            assert (state["context_tokens"], state["context_share"], state["cost"]) == (2_700, 0.27, "$0.57")
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -707,6 +719,70 @@ def _serve_page(tmp_path, srv, chrome_page):
     chrome_page.navigate(server.address(httpd, hub))
     chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
     return httpd
+
+
+def test_web_e2e_composer_usage_follows_the_active_session(tmp_path, isolated_home, chrome_page):
+    second_request = threading.Event()
+    finish_turn = threading.Event()
+
+    def finish(_body):
+        second_request.set()
+        assert finish_turn.wait(30)
+        return {"content": "Checked."}
+
+    srv = FakeChat([{"tool_calls": [("bash", {"command": "echo ready"})]}, finish],
+                   usage={"prompt_tokens": 2_300, "completion_tokens": 50, "cost": 0.37})
+    project = tmp_path / "project"
+    project.mkdir()
+    session.set_default_provider(providers.CHAT, {
+        "api_base": srv.url, "auth": "none", "model": "metered-test", "context_window": 10_000,
+    })
+    httpd = _serve_page(project, srv, chrome_page)
+    hub = httpd.RequestHandlerClass.hub
+    selector = "#composer + #hint :is(#session-context, #session-cost)"
+    values = f"Array.from(document.querySelectorAll({selector!r}), node => node.textContent).join(' ')"
+    try:
+        active = hub.create(project)
+        cfg = active.agent.cfg
+        assert cfg["provider"] == providers.CHAT and cfg["api_base"] == srv.url and cfg["auth"] == "none"
+        chrome_page.eval(f"location.hash = {active.dir.name!r}")
+        chrome_page.wait_for(f"view.session === {active.dir.name!r} && view.stream?.readyState === EventSource.OPEN "
+                             f"&& {values} === '— —'")
+
+        _type(chrome_page, "Check the project.")
+        _press(chrome_page, "Enter", 13)
+        assert second_request.wait(15), "the fake provider did not receive the follow-up request"
+        chrome_page.wait_for(f"{values} === '23% $0.37' && document.querySelector('#send').matches('.stop')")
+        assert chrome_page.eval("""(() => {
+            const shortcuts = document.getElementById('composer-shortcuts');
+            const usage = document.getElementById('session-usage');
+            return shortcuts.checkVisibility() && usage.checkVisibility()
+                && usage.getBoundingClientRect().left >= shortcuts.getBoundingClientRect().right;
+        })()""")
+
+        chrome_page.set_viewport(390, 844)
+        assert chrome_page.eval("""(() => {
+            const meters = [...document.querySelectorAll('#session-usage :is(#session-context, #session-cost)')];
+            return meters.length === 2 && meters.every(meter => {
+                const rect = meter.parentElement.getBoundingClientRect();
+                return meter.checkVisibility({visibilityProperty: true, opacityProperty: true})
+                    && rect.left >= 0 && rect.right <= innerWidth
+                    && rect.top >= 0 && rect.bottom <= innerHeight;
+            });
+        })()""")
+
+        finish_turn.set()
+        chrome_page.wait_for(f"{values} === '23% $0.74' && !document.querySelector('#send').matches('.stop')")
+        empty = hub.create(project)
+        chrome_page.eval(f"location.hash = {empty.dir.name!r}")
+        chrome_page.wait_for(f"{values} === '— —'")
+        chrome_page.eval(f"location.hash = {active.dir.name!r}")
+        chrome_page.wait_for(f"{values} === '23% $0.74'")
+    finally:
+        finish_turn.set()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
 
 
 def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_path, isolated_home, chrome_page):

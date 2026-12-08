@@ -262,6 +262,7 @@
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
+    "Session cost": "会话费用",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
     "Resize sessions sidebar": "调整侧栏宽度", "Resize details panel": "调整侧边面板宽度",

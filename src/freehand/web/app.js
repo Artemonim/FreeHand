@@ -1482,6 +1482,13 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "usage") {
+    if (!view.replaying && view.state) {
+      view.state = { ...view.state, ...ev.usage };
+      drawUsage();
+    }
+    return;
+  }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -2482,8 +2489,8 @@ function setState(state) {
   drawModel();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
-  if (!state) { setChanges(null); hint(); return; }
-  hint();
+  if (!state) setChanges(null);
+  drawUsage();
 }
 
 // The tab's title: the session's, after a mark while a session works (● ) or one finished unseen (✓ ).
@@ -2659,7 +2666,19 @@ function hint() {
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+  $("composer-shortcuts").textContent = left;
+}
+
+function drawUsage() {
+  const state = view.state;
+  $("session-usage").hidden = !state;
+  if (!state) return;
+  const context = $("session-context");
+  const used = state.context_tokens;
+  context.textContent = state.context_share != null ? `${Math.round(state.context_share * 100)}%`
+    : used ? tokens(used) : "—";
+  context.title = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}` : "";
+  $("session-cost").textContent = state.cost || "—";
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
