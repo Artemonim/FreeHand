@@ -42,7 +42,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell",
-                 "context_window", "max_output_tokens", "model_options", "service_tier")
+                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -170,8 +170,12 @@ def read_settings() -> dict[str, Any]:
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
     from freehand.runtime.compaction import validate
+    from freehand.runtime.subagent import validate_config
     try:
         validate(data.get("compaction"))
+        # * Check types only. Unknown nested keys stay in the file for later writers.
+        if "subagent" in data:
+            validate_config(data["subagent"])
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -840,6 +844,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
            f"{cfg.get('model')} · started {s.get('created')}", ""]
     fence = "````"
     open_console = False
+    open_subagent = False
     from freehand import export
     known = export._known_calls(d)
     try:
@@ -855,6 +860,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
             out += [fence, ""]
             open_console = False
+        if open_subagent and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
+            out += export.subagent_markdown_pending(stopped=kind == "interrupt")
+            open_subagent = False
         if kind == "user" and not ev.get("context_only"):
             text = export.user_text(str(ev.get("text", "")))
             out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
@@ -871,6 +879,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
+            elif ev.get("tool") == "subagent":
+                out += export.subagent_markdown_call(args)
+                open_subagent = True
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "tool_result" and ev.get("tool") == "bash":
@@ -887,6 +898,16 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
             out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
             open_console = False
+        elif kind == "tool_result" and ev.get("tool") == "subagent":
+            if open_console:
+                out += [fence, ""]
+                open_console = False
+            payload = ev.get("result")
+            if payload is None:
+                out += export.subagent_markdown_pending(stopped=False)
+            else:
+                out += export.subagent_markdown_result(payload)
+            open_subagent = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from freehand.ui import viewed_note
             out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
@@ -899,6 +920,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += ["> ⏹ interrupted", ""]
     if open_console:
         out += [fence, ""]
+    if open_subagent:
+        out += export.subagent_markdown_pending(stopped=False)
     m = meta
     if m:
         cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0

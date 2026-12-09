@@ -88,8 +88,8 @@ def _known_calls(d: Path) -> dict[str, Any]:
 
 
 def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
-    changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, finish, edit, interrupt,
+    refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
         if e["kind"] != "rewind":
@@ -175,6 +175,302 @@ def bash_output(entry: dict[str, Any]) -> str:
     return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
 
 
+# * Child text stays plain. Exit code 0 does not turn a violation, timeout, or cancellation into success.
+_PATH_KEYS = ("created", "modified", "deleted", "unreadable")
+_STATUS_WORD = {"timed_out": "timed out"}
+_DISPLAY_CONTROLS = re.compile(
+    r"\x1b\[[0-9;:<>=?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _display(value: Any) -> str:
+    """Plain text for a model-controlled or child-controlled value."""
+    if not isinstance(value, str):
+        return ""
+    return _DISPLAY_CONTROLS.sub("", value)
+
+
+def _one_line(value: Any) -> str:
+    return " ".join(_display(value).split())
+
+
+def _number(value: float) -> str:
+    text = f"{value:.3f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _empty_integrity() -> dict[str, Any]:
+    return {"status": "", "counts": {}, "paths": {}, "truncated": False, "incomplete": False}
+
+
+def _integrity(value: Any) -> dict[str, Any]:
+    raw = value if isinstance(value, dict) else {}
+    counts_in = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
+    counts = {}
+    for key in _PATH_KEYS:
+        count = counts_in.get(key)
+        if type(count) is int and count > 0:
+            counts[key] = count
+    paths = {}
+    for key in _PATH_KEYS:
+        items = raw.get(key)
+        if not isinstance(items, list):
+            continue
+        shown = [_display(item) for item in items if isinstance(item, str) and _display(item)]
+        if shown:
+            paths[key] = shown
+    status = _one_line(raw.get("status"))
+    return {"status": status, "counts": counts, "paths": paths, "truncated": raw.get("truncated") is True,
+            "incomplete": raw.get("incomplete") is True}
+
+
+def _subagent_payload(result: Any) -> tuple[dict[str, Any] | None, str]:
+    """The result object, or plain fallback text when the value is not that object."""
+    if result is None or result == "":
+        return None, ""
+    if isinstance(result, str):
+        try:
+            parsed = json.loads(result)
+        except ValueError:
+            return None, _display(result)
+        if not isinstance(parsed, dict):
+            return None, _display(result)
+        result = parsed
+    if not isinstance(result, dict):
+        return None, ""
+    # * A journal envelope carries the object under result. A result object has status itself.
+    envelope = result.get("kind") == "tool_result" or (
+        result.get("tool") == "subagent" and "result" in result and "status" not in result)
+    if envelope:
+        inner = result.get("result")
+        if isinstance(inner, dict):
+            return inner, ""
+        if isinstance(inner, str):
+            try:
+                parsed = json.loads(inner)
+            except ValueError:
+                return None, _display(inner)
+            return (parsed, "") if isinstance(parsed, dict) else (None, _display(inner))
+        return None, ""
+    if isinstance(result.get("status"), str):
+        return result, ""
+    return None, ""
+
+
+def _status_line(status: str, underlying: str, exit_code: int | None, duration: float | None) -> str:
+    parts = [_STATUS_WORD.get(status, status or "error")]
+    if underlying:
+        parts.append(_STATUS_WORD.get(underlying, underlying))
+    if exit_code is not None and (status != "ok" or exit_code != 0):
+        parts.append(f"exit {exit_code}")
+    if duration is not None:
+        parts.append(f"{_number(duration)}s")
+    return " · ".join(parts)
+
+
+def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str, Any]:
+    """Display fields for one subagent call.
+
+    Args:
+        args: Tool arguments. A non-dict is an empty call.
+        result: A journal envelope, a result object, a JSON string, or None.
+        stopped: True when replay ended before a result was journaled.
+
+    Returns:
+        Plain display fields and a JSON card. The card omits the prompt, which stays on the call arguments.
+    """
+    call = args if isinstance(args, dict) else {}
+    payload, fallback = _subagent_payload(result)
+    done = not (result is None or result == "")
+    requested = _one_line(call.get("model"))
+    mode = _one_line((payload or {}).get("mode")) or _one_line(call.get("mode")) or "read_only"
+    actual = _one_line((payload or {}).get("model"))
+    route = _one_line((payload or {}).get("route")) or requested
+    provider = _one_line((payload or {}).get("provider"))
+    cwd = _one_line((payload or {}).get("cwd")) or _one_line(call.get("cwd"))
+    resume_id = _one_line((payload or {}).get("resume_id")) or _one_line(call.get("resume_id"))
+    description = _one_line(call.get("description"))
+    prompt = _display(call.get("prompt"))
+    status, underlying, summary, reason = "", "", "", ""
+    exit_code: int | None = None
+    duration: float | None = None
+    artifact = metadata = ""
+    integrity = _empty_integrity()
+    if payload is not None:
+        raw_status = payload.get("status")
+        status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else "error"
+        raw_underlying = payload.get("underlying_status")
+        if isinstance(raw_underlying, str) and raw_underlying.strip() and raw_underlying.strip() != status:
+            underlying = raw_underlying.strip()
+        summary = _display(payload.get("summary"))
+        reason = _display(payload.get("reason"))
+        if reason == summary:
+            reason = ""
+        if type(payload.get("exit_code")) is int:
+            exit_code = payload.get("exit_code")
+        if type(payload.get("duration_s")) in (int, float):
+            duration = float(payload.get("duration_s"))
+        artifact = _display(payload.get("artifact")).strip()
+        metadata = _display(payload.get("metadata")).strip()
+        integrity = _integrity(payload.get("integrity"))
+    elif done:
+        status = "error"
+        summary = fallback
+    ok = status == "ok"
+    if done:
+        status_line = _status_line(status, underlying, exit_code, duration)
+        badge = actual or route or requested or "Unknown model"
+        badge_pending = not (actual or route or requested)
+    else:
+        status_line = "stopped" if stopped else "no result"
+        badge = requested or "Pending model"
+        badge_pending = not requested
+    card = {
+        "mode": mode, "model": actual, "route": route, "provider": provider, "requested_model": requested,
+        "badge_model": badge, "badge_pending": badge_pending, "cwd": cwd, "resume_id": resume_id, "status": status,
+        "status_line": status_line, "ok": ok, "done": done, "underlying_status": underlying, "exit_code": exit_code,
+        "duration_s": duration, "summary": summary, "reason": reason, "artifact": artifact, "metadata": metadata,
+        "integrity": integrity,
+    }
+    return {**card, "description": description, "prompt": prompt, "card": card}
+
+
+def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
+    """Result fields other than the summary. Empty fields are left out."""
+    rows: list[str] = []
+
+    def add(label: str, value: str) -> None:
+        if value:
+            rows.append(f"{label}: {value}")
+
+    add("route", view["route"])
+    add("provider", view["provider"])
+    add("model", view["model"])
+    add("mode", view["mode"])
+    add("cwd", view["cwd"])
+    add("resume_id", view["resume_id"])
+    if view["exit_code"] is not None:
+        add("exit_code", str(view["exit_code"]))
+    if view["duration_s"] is not None:
+        add("duration_s", f"{_number(view['duration_s'])}s")
+    integrity = view["integrity"]
+    bits: list[str] = []
+    if integrity["status"]:
+        bits.append(integrity["status"])
+    for key in _PATH_KEYS:
+        count = integrity["counts"].get(key)
+        if count:
+            bits.append(f"{count} {key}")
+    if bits:
+        add("integrity", " · ".join(bits))
+    for key in _PATH_KEYS:
+        paths = integrity["paths"].get(key) or []
+        if paths:
+            rows.append(f"{key}:")
+            rows.extend(f"  {path}" for path in paths)
+    if integrity["incomplete"]:
+        rows.append("integrity_incomplete: true")
+    if integrity["truncated"]:
+        rows.append("integrity_paths: truncated")
+    add("artifact", view["artifact"])
+    add("metadata", view["metadata"])
+    add("underlying_status", view["underlying_status"])
+    if view["reason"]:
+        rows.append("reason:")
+        rows.extend(view["reason"].splitlines() or [""])
+    return rows
+
+
+def subagent_detail_lines(view: dict[str, Any], *, prompt: bool, summary_limit: int | None) -> list[str]:
+    """The summary, then paths and other fields, then the raw prompt when requested.
+
+    A summary window never drops the field block that follows it.
+    """
+    lines: list[str] = []
+    summary = view["summary"].splitlines()
+    if summary_limit is not None and len(summary) > summary_limit:
+        head = summary_limit // 2
+        tail = summary_limit - head - 1
+        hidden = len(summary) - head - tail
+        summary = summary[:head] + [f"… +{hidden} lines"] + summary[-tail:]
+    lines.extend(summary)
+    meta = subagent_meta_lines(view)
+    if lines and meta:
+        lines.append("")
+    lines.extend(meta)
+    if prompt and view["prompt"]:
+        if lines:
+            lines.append("")
+        lines.append("Prompt:")
+        lines.extend(view["prompt"].splitlines() or [""])
+    return lines
+
+
+def _fenced(text: str) -> list[str]:
+    """A text fence long enough that a backtick run inside *text* does not close it."""
+    size = 3
+    while "`" * size in text:
+        size += 1
+    bar = "`" * size
+    return [f"{bar}text", text, bar]
+
+
+def subagent_markdown_call(args: Any) -> list[str]:
+    """The call as fenced plain text, with the prompt in its own fence."""
+    view = subagent_view(args, None)
+    rows = [f"description: {view['description']}", f"mode: {view['mode']}",
+            "model: " + (view["requested_model"] or "Pending model")]
+    if view["cwd"]:
+        rows.append(f"cwd: {view['cwd']}")
+    if view["resume_id"]:
+        rows.append(f"resume_id: {view['resume_id']}")
+    lines = ["### Subagent", "", *_fenced("\n".join(rows)), ""]
+    if view["prompt"]:
+        lines += ["Prompt:", "", *_fenced(view["prompt"]), ""]
+    return lines
+
+
+def subagent_markdown_pending(*, stopped: bool) -> list[str]:
+    return ["", "Status: stopped" if stopped else "Status: no result", ""]
+
+
+def subagent_markdown_result(result: Any) -> list[str]:
+    """The result as fenced plain text so child Markdown and HTML are not rendered."""
+    view = subagent_view({}, result)
+    # * The status line keeps timeout, cancellation, and violation distinct from exit code alone.
+    lines = [f"status: {view['status_line']}", *subagent_detail_lines(view, prompt=False, summary_limit=None)]
+    return ["", "Result:", "", *_fenced("\n".join(lines)), ""]
+
+
+def subagent_html(entry: dict[str, Any]) -> str:
+    """One subagent call. Dynamic text is escaped once and is not passed through Markdown."""
+    view = subagent_view(entry.get("args"), entry.get("result"), stopped=bool(entry.get("stopped")))
+    title = view["description"] or "Subagent"
+    kind = "bad" if not view["ok"] else ""
+    if view["status"] == "violation":
+        kind = (kind + " violation").strip()
+    elif view["status"] == "timed_out":
+        kind = (kind + " timed").strip()
+    parts: list[str] = []
+    if view["summary"]:
+        parts.append(f'<pre class="out">{html.escape(view["summary"])}</pre>')
+    meta = "\n".join(subagent_meta_lines(view))
+    if meta:
+        parts.append(f'<pre class="out">{html.escape(meta)}</pre>')
+    if view["prompt"]:
+        parts.append('<details class="prompt"><summary>Prompt</summary>'
+                     f'<pre class="out">{html.escape(view["prompt"])}</pre></details>')
+    pending = " pending" if view["badge_pending"] else ""
+    summary = ('<span class="dot">●</span><span class="name">Subagent</span>'
+               f'<span class="arg sub">{html.escape(title)}</span>'
+               f'<span class="badge mode">{html.escape(view["mode"])}</span>'
+               f'<span class="badge model{pending}">{html.escape(view["badge_model"])}</span>'
+               f'<span class="side">{html.escape(view["status_line"])}</span>')
+    classes = " ".join(part for part in ("tool", "subagent", kind) if part)
+    open_ = " open" if not view["ok"] else ""
+    return (f'<details class="{classes}"{open_}><summary>{summary}</summary>'
+            f'<div class="body">{"".join(parts)}</div></details>')
+
+
 def stored_images(d: Path) -> list[Path]:
     folder = d / "images"
     return sorted(folder.iterdir()) if folder.is_dir() else []
@@ -226,8 +522,16 @@ details.tool > summary { cursor:pointer; padding:8px 12px; list-style:none; disp
 details.tool > summary::-webkit-details-marker { display:none; }
 details.tool[open] > summary { border-bottom:1px solid var(--line); }
 .dot { color:var(--ok); } .bad .dot { color:var(--err); }
+.bad.violation .dot, .bad.timed .dot { color:#c48a12; }
 .name { font-weight:600; } .arg { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; } .side { color:var(--dim); font-size:12px; white-space:nowrap; }
+details.tool.subagent > summary { flex-wrap:wrap; }
+details.tool[open] .arg.sub { white-space:pre-wrap; text-overflow:clip; overflow:visible; }
+.badge { flex:none; border:1px solid var(--line); border-radius:999px; padding:0 6px; font-size:11px;
+  color:var(--dim); }
+.badge.pending { font-style:italic; }
+details.prompt { margin-top:8px; }
+details.prompt > summary { cursor:pointer; color:var(--dim); font-size:12px; }
 details.tool .body { padding:4px 12px 12px; }
 pre.out { margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
 .diff { font-family:ui-monospace,Menlo,monospace; font-size:13px; line-height:1.45; overflow-x:auto; margin-top:8px; }
@@ -334,6 +638,8 @@ def export_html(d: Path) -> str:
             ok = r.get("ok", True) is not False
             out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", _img(path) if ok else "")
                        + "</div>")
+        elif k == "subagent":
+            out.append('<div class="entry">' + subagent_html(e) + "</div>")
         elif k == "finish":
             cut = '<p class="note">… the rest of this reply was not kept in the log</p>' if e.get("partial") else ""
             out.append(f'<div class="entry done reply">{_md(e["summary"])}{cut}</div>')

@@ -575,7 +575,8 @@ class Renderer:
         self.phase_t0 = 0.0
         self.tool: tuple[str, dict[str, Any]] | None = None
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
-        self.last_output: tuple[Any, str] | None = None
+        # * expand_last reads both shapes: a command's header and text, or a subagent block plus its opened form.
+        self.last_output: tuple[Any, Any] | tuple[Any, Any, Any] | None = None
         self.group: Commands | None = None      # the shell commands under way (live)
         self.live_blocks = False             # the console can draw a printed block again (the full screen)
         self.expanded = False                # ctrl+o on the full screen: every command with its whole output
@@ -600,6 +601,10 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
+        if self.tool and self.tool[0] == "subagent":
+            view = export.subagent_view(self.tool[1] if isinstance(self.tool[1], dict) else {}, None)
+            head = f"Subagent · {view['mode']} · {view['badge_model']}"
+            return f"{head} · {view['description']}" if view["description"] else head
         if self.tool and self.tool[0] == "bash":
             return "Running"
         if self.retrying:
@@ -940,6 +945,12 @@ class Renderer:
     def header_parts(self, name: str, args: dict[str, Any], room: int) -> list[tuple[str, str]]:
         """A tool call as (style, text) pieces that fit in *room* cells: $ and the command (its first line, cut
         where the room ends), or the tool's name and arguments."""
+        if name == "subagent":
+            view = export.subagent_view(args if isinstance(args, dict) else {}, None)
+            title = view["description"] or "Subagent"
+            notes = [("dim", f" · {view['mode']}"), ("dim", f" · {view['badge_model']}")]
+            room -= sum(len(text) for _, text in notes)
+            return [("bold", tui.fit(title, max(room, 12))), *notes]
         if name in COMMAND_TOOLS:
             lines = str(args.get("command", "")).strip().splitlines() or [""]
             notes = []
@@ -973,6 +984,9 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        if name == "subagent":
+            self._begin_subagent(args)
+            return
         if self.live and name in COMMAND_TOOLS:
             g = self.group
             if g is None:
@@ -992,10 +1006,68 @@ class Renderer:
         if name in COMMAND_TOOLS:
             self.spinner.start("running")
 
-    def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
+    def _begin_subagent(self, args: Any) -> None:
+        """A subagent call is not a shell command. Live, the activity line holds the pending state.
+
+        Headless lines are never redrawn. A running title printed here would stay beside the finished
+        call, so the spinner alone is the pending state and the call is printed once, with its result.
+        """
+        if self.live:
+            # * One separator belongs to this call. The result must not print that rule again.
+            self._subagent_gap_drew = self.printed
+            self.gap("tool")
+            return
+        self._subagent_gap_drew = False
+        self.spinner.start("running")
+
+    def _show_subagent(self, args: Any, result: Any) -> None:
+        stopped = result == STOPPED
+        view = export.subagent_view(args if isinstance(args, dict) else {}, None if stopped or result == "" else result,
+                                    stopped=stopped)
+        if self.live and self.last_kind == "tool" and getattr(self, "_subagent_gap_drew", False):
+            # * Begin already closed the command group and printed the separator.
+            self.end_group()
+            self.in_reply = False
+        else:
+            self.gap("tool")
+        self._subagent_gap_drew = False
+
+        def build() -> Text:
+            # * ctrl+o redraws this block, so the prompt follows the expanded flag at draw time.
+            show = (not self.live) or self.expanded
+            return self._subagent_block(view, prompt=show, summary_limit=None if show else 24)
+
+        block = Deferred(build)
+        self.c.print(block)
+        full = "\n".join(export.subagent_detail_lines(view, prompt=True, summary_limit=None))
+        opened = Deferred(lambda: self._subagent_block(view, prompt=True, summary_limit=None))
+        self.last_output = (block, full, opened)
+
+    def _subagent_block(self, view: dict[str, Any], *, prompt: bool, summary_limit: int | None) -> Text:
+        """The call and, once it has a result, the summary and paths. Long lines wrap instead of being clipped."""
+        title = Text(view["description"] or "Subagent", style="bold")
+        title.append(f"  {view['mode']}", style="dim")
+        title.append(f"  {view['badge_model']}", style="dim")
+        shown = view["status_line"]
+        if shown:
+            title.append(f"  {shown}", style="dim" if view["ok"] else "err")
+        body = Text()
+        body.append_text(title)
+        lines = export.subagent_detail_lines(view, prompt=prompt, summary_limit=summary_limit)
+        if lines:
+            body.append("\n")
+            body.append("\n".join(lines), style="dim")
+        lead = Text(BRANCH, style="rule")
+        rest = Text(INDENT, style="rule")
+        return gutter(self.c, lead, body, rest)
+
+    def tool_end(self, name: str, args: dict[str, Any], result: Any) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
+        if name == "subagent":
+            self._show_subagent(args, result)
+            return
         if name in COMMAND_TOOLS and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
@@ -1122,9 +1194,12 @@ class Renderer:
     def expand_last(self) -> None:
         if not self.last_output:
             return
-        head, text = self.last_output
+        head, text, *extra = self.last_output
         self.close_line()
         self.gap("expand")
+        if extra:
+            self.c.print(extra[0])
+            return
         self.c.print(head)
         self.c.print(Deferred(lambda: self.elbow(text.rstrip("\n").splitlines() or [""])), no_wrap=True, crop=False)
 
@@ -1183,6 +1258,16 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+        elif k == "subagent":
+            args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+            if set(args) <= {"_truncated"}:
+                args = {}
+            self.tool_start("subagent", args)
+            result = entry.get("result")
+            if result is None:
+                self.tool_end("subagent", args, STOPPED if entry.get("stopped") else "")
+            else:
+                self.tool_end("subagent", args, result)
         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)

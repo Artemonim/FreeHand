@@ -1,0 +1,106 @@
+# Delegating to subagents
+
+This fork offers an optional `subagent` tool. It is off by default, chooses no model on its own, and does not
+change the tools available to an existing session unless enabled in its configuration. The model chooses whether
+to delegate. The runtime remains standard-library-only and importable on Python 3.9.
+
+## Configure routes
+
+Set `subagent` in `~/.freehand/config.json` for new sessions. To enable it in an existing session, edit that
+session's `config.json` while it is idle. Each key in `models` selects exactly one AgentRelay provider and model.
+Replace `PATH_TO_INVOKE_AGENT_PS1` with the path to your copy, or omit `relay_script` and set
+`FREEHAND_AGENTRELAY_SCRIPT`. Use model IDs available on your provider.
+
+```json
+{
+  "subagent": {
+    "enabled": true,
+    "relay_script": "PATH_TO_INVOKE_AGENT_PS1",
+    "default_model": "gemini-review",
+    "models": {
+      "cursor-code": { "provider": "Cursor", "model": "composer-2.5" },
+      "gemini-review": {
+        "provider": "Freehand",
+        "model": "google/gemini-4-neon",
+        "provider_args": [
+          "--provider", "openai-chat",
+          "--api-base", "https://openrouter.ai/api/v1",
+          "--api-key-env", "OPENROUTER_API_KEY"
+        ]
+      },
+      "deepseek-fast": { "provider": "Dsh", "model": "deepseek-official/deepseek-v4-flash", "timeout_s": 300 },
+      "pi-review": {
+        "provider": "Pi",
+        "model": "openrouter/google/gemini-4-neon",
+        "provider_args": ["--no-extensions", "--no-mcp"],
+        "mode_args": {
+          "read_only": ["--tools", "read,grep,find,ls"],
+          "no_tools": ["--no-tools"]
+        }
+      }
+    }
+  }
+}
+```
+
+`backend` defaults to `agentrelay`. `shell` selects a PowerShell executable or command; otherwise Freehand looks
+for `pwsh` (`FREEHAND_AGENTRELAY_SHELL` can override the default). The default timeout is `default_timeout_s: 600`.
+Each route can set `reasoning` (default `high`), `timeout_s`, `provider_args`, and arguments appended per mode
+in `mode_args`. Provider arguments are string lists; use environment variables and provider sign-in for
+credentials. The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
+not the status, metadata, or artifact on disk.
+
+`freehand --no-subagent` disables delegation for that process; `freehand --no-tools` disables all model tools.
+`FREEHAND_DISABLE_SUBAGENT=1` also blocks the tool. `max_depth` defaults to `1`; the tool is hidden at that
+depth or higher. Freehand always disables subagent calls in its own delegated children, even with a higher
+configured limit.
+
+## Calls and artifacts
+
+A call supplies `description` and `prompt`, plus the route key `model` if there is no `default_model`.
+`mode` defaults to `read_only`. `cwd` defaults to the parent session's working directory; relative paths
+start there. `timeout_s` overrides the route or configured timeout. Set `require_status` to ask AgentRelay to
+require the child to end with `STATUS: complete`.
+
+An eligible successful call returns a `resume_id` that is local to the parent session. Pass it with the same
+route and working directory to continue the child's conversation. If a default route is configured, omitting
+`model` on resume keeps the saved route. Access mode is selected afresh on each call.
+
+Freehand records the dispatched prompt, tool result and process logs under `<session>/subagents/<call_id>/`.
+The result includes the status, model and mode, a summary, and paths to the full answer and `meta.json`.
+When AgentRelay exposes the raw provider logs, Freehand also copies them here. The terminal, Web/Desktop
+activity, and exports show the call and its result without requiring the raw logs.
+
+## Trust boundary
+
+Enable the tool only with a trusted AgentRelay script, provider executables and route configuration. The
+model can choose an existing working directory; this capability does not sandbox provider processes or
+restrict them to that directory. Use provider tool restrictions where available.
+
+- `read_only` is the default. It gives the child a read-only instruction, applies configured provider
+  arguments for the mode and audits the working directory before and after the call.
+- `no_tools` asks the child not to use tools and runs the same audit. For Freehand it also disables
+  model tools at the runtime level. For other providers, configure native tool restrictions if supported.
+- `read_write` allows the child to change files.
+
+The audit reports observed changes, including in non-Git directories. It does not undo changes or detect
+writes outside `cwd`, transient changes restored before the second snapshot, or changes behind links that
+are not followed. It checks metadata in `.venv`, `node_modules`, the Git object store, and Windows cloud
+placeholders instead of hashing them. It excludes the call's own artifact directory. An incomplete audit
+is not proof of an unchanged directory. A violation includes affected paths, with the full list in `meta.json`.
+
+Delegated Freehand processes, including continuations, cannot use the `subagent` tool. The effective
+limits are per invocation; they do not modify the child's saved settings.
+
+## AgentRelay compatibility
+
+Install PowerShell 7 (`pwsh`) and AgentRelay separately. Freehand uses its foreground entry point, passes
+provider arguments as a PowerShell string array, and sends the task in a UTF-8 prompt file. Freehand does
+not modify AgentRelay or its provider configuration. The launcher supports Windows and POSIX process
+cleanup; the installed AgentRelay script and selected provider must also support the host OS.
+
+AgentRelay versions that reject `--no-subagent` and `--no-tools` for Freehand before provider launch can
+still delegate to this fork. Freehand retries that argument-validation failure once without the unsupported
+flags, retaining the equivalent environment restrictions. Make this fork the Freehand executable resolved
+by AgentRelay (or set `AGENT_FREEHAND_EXE` to its executable). Configuration switches such as
+`--command-shell` apply to a new Freehand session; resumed sessions retain their saved connection and shell.

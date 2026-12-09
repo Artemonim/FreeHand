@@ -520,6 +520,26 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step pre:empty { display: none; }
 .step.shell::before { border-color: var(--ink); }
 .step .shared { font-size: 12px; color: var(--faint); }
+.step.subagent > summary { flex-wrap: wrap; align-items: center; }
+.step .badge { flex: none; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 11px/1.7 var(--sans); padding: 0 7px; border-radius: 999px; border: 1px solid var(--hair);
+  color: var(--muted); background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.step .badge.pending { color: var(--faint); font-style: italic; }
+.step.subagent .subagent-meta { display: grid; gap: 2px; margin: 2px 0 6px; font-size: 12px; color: var(--faint);
+  max-height: min(240px, 40vh); overflow: auto; }
+.step.subagent .subagent-meta div { display: flex; gap: 8px; min-width: 0; }
+.step.subagent .subagent-meta .k { flex: none; }
+.step.subagent .subagent-meta .v { min-width: 0; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.step.subagent details.prompt { margin: 2px 0 8px; }
+.step.subagent details.prompt > summary { cursor: pointer; list-style: none; display: flex; gap: 6px;
+  align-items: center; font-size: 12px; color: var(--muted); padding: 2px 0; }
+.step.subagent details.prompt > summary::-webkit-details-marker { display: none; }
+.step.subagent details.prompt > summary::before { content: "›"; color: var(--faint);
+  transition: transform var(--swift) var(--ease); }
+.step.subagent details.prompt[open] > summary::before { transform: rotate(90deg); }
+.step.violation .status, .step.timed .status { color: var(--amber); }
+.step.violation::before { border-color: var(--amber); background: var(--amber); }
+.step.timed::before { border-color: var(--amber); }
 
 /* where the model edited its own context: a rule across the conversation, with the logo's colours at its ends.
    What is above it, the model no longer has in full */

@@ -46,6 +46,9 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
+For the fork's optional `subagent` tool, see [Delegating to subagents](subagents.md) for routes, access modes,
+and artifacts. It is off by default.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

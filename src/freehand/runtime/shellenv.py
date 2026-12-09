@@ -14,6 +14,11 @@ from typing import Any, Mapping
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
             "FREEHAND_HOME", "FREEHAND_SESSION"}
 DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
+# * Names shared with the subagent tool. A descendant shell keeps them so nested Freehand stays bounded.
+ENV_DISABLE_SUBAGENT = "FREEHAND_DISABLE_SUBAGENT"
+ENV_SUBAGENT_DEPTH = "FREEHAND_SUBAGENT_DEPTH"
+ENV_DISABLE_TOOLS = "FREEHAND_DISABLE_TOOLS"
+GUARD_ENV = (ENV_DISABLE_SUBAGENT, ENV_SUBAGENT_DEPTH, ENV_DISABLE_TOOLS)
 
 
 def _windows_git_roots(env: Mapping[str, str]) -> list[Path]:
@@ -153,4 +158,9 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     for k, v in (env_policy.get("set") or {}).items():
         if isinstance(k, str) and v is not None:
             out[k] = str(v)
+    # * The policy keeps secrets out of command output. It does not drop recursion guards; a command can
+    # * still unset them itself, and that is not a sandbox.
+    for key in GUARD_ENV:
+        if key in env and env[key] != "":
+            out[key] = env[key]
     return out

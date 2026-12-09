@@ -76,6 +76,18 @@ def clip(text: str, limit: int = OUTPUT_MAX) -> str:
     return text[: limit // 2] + f"\n… {len(text) - limit:,} characters …\n" + text[-limit // 2:]
 
 
+def _subagent_history(entry: dict[str, Any]) -> dict[str, Any]:
+    """One subagent call for the web history. The prompt stays on args; the card carries the result fields."""
+    args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+    if set(args) <= {"_truncated"}:
+        args = {}
+    view = export.subagent_view(args, entry.get("result"), stopped=bool(entry.get("stopped")))
+    envelope = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+    return {"type": "tool", "name": "subagent", "args": args, "done": view["done"], "ok": view["ok"],
+            "status": view["status_line"], "output": view["summary"], "subagent": view["card"],
+            "at": envelope.get("ts")}
+
+
 def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
     if data.get("viewed"):
         return {"type": "context_edit", "viewed": True, "note": ui.viewed_note(data["viewed"])}
@@ -128,6 +140,8 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+        elif k == "subagent":
+            out.append(_subagent_history(e))
         elif k in ("bash", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
@@ -437,10 +451,17 @@ class Controller:
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
-            output, ok, status = str(data["result"]), True, ""
-            if data["name"] in COMMAND_TOOLS:
-                output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            if data.get("name") == "subagent":
+                # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
+                view = export.subagent_view(data.get("args"), data.get("result"))
+                self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
+                           "status": view["status_line"], "subagent": view["card"]})
+            else:
+                output, ok, status = str(data["result"]), True, ""
+                if data["name"] in COMMAND_TOOLS:
+                    output, ok, status = ui.bash_parts(output)
+                self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
+                           "status": status})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):

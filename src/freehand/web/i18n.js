@@ -232,6 +232,16 @@
     "No title": "无标题",
     "(no title)": "（无标题）",
   };
+  // * Static subagent card labels. Descriptions, aliases, model ids, and results are never keys here.
+  Object.assign(zh, {
+    "Subagent": "子代理", "Prompt": "提示", "Pending model": "模型待定", "Unknown model": "未知模型",
+    "read_only": "只读", "no_tools": "无工具", "read_write": "可写", "Route": "路由", "Provider": "服务商",
+    "Directory": "目录", "Resume id": "续接标识", "Exit code": "退出码", "Duration": "耗时", "Integrity": "完整性",
+    "Artifact": "结果文件", "Metadata": "元数据", "Reason": "原因", "Underlying status": "原始状态",
+    "Created paths": "新建的路径", "Modified paths": "修改的路径", "Deleted paths": "删除的路径",
+    "Unreadable paths": "不可读的路径", "Integrity audit incomplete": "完整性检查未完成",
+    "More paths were not included": "其余路径未列入",
+  });
   // strings with a number or a name in them
   const patterns = [
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
@@ -524,14 +534,15 @@
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest,#log .step [data-chrome]";
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (node.parentElement?.closest(excluded)) continue;
+        // * Labels marked data-chrome stay translatable inside a step. Descriptions and results do not.
+        if (node.parentElement?.closest(excluded) && !node.parentElement?.closest("[data-chrome]")) continue;
         let source = originals.get(node) || node.nodeValue;
         if (node.nodeValue !== source && node.nodeValue !== translate(source)) source = node.nodeValue;
         const translated = translate(source);
@@ -541,7 +552,7 @@
         if (node.nodeValue !== value) node.nodeValue = value;
       }
       for (const node of root.querySelectorAll("[placeholder],[aria-label],[title]")) {
-        if (node.closest(excluded)) continue;
+        if (node.closest(excluded) && !node.closest("[data-chrome]")) continue;
         for (const key of ["placeholder", "aria-label", "title"]) {
           const originalKey = "data-i18n-" + key;
           const now = node.getAttribute(key);

@@ -872,7 +872,198 @@ function liveLabel() {
   return view.state?.stopping ? "Stopping…" : liveDescription() || "Working";
 }
 
+// * Subagent is not a shell command. The prompt stays out of the title, and model text is never translated.
+const SUBAGENT_MODES = new Set(["read_only", "no_tools", "read_write"]);
+
+function plainText(value) {
+  return typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : "";
+}
+
+function subagentFields(args, data) {
+  const call = args && typeof args === "object" ? args : {};
+  const card = data && data.subagent && typeof data.subagent === "object" ? data.subagent : null;
+  const requested = plainText(call.model).trim();
+  const fields = {
+    description: plainText(call.description).replace(/\s+/g, " ").trim(),
+    prompt: typeof call.prompt === "string" ? plainText(call.prompt) : "",
+    mode: plainText(call.mode).trim() || "read_only",
+    badge_model: requested || "Pending model",
+    badge_pending: !requested,
+    cwd: plainText(call.cwd).trim(),
+    resume_id: plainText(call.resume_id).trim(),
+    model: "", route: "", provider: "", status: "", status_line: "",
+    ok: false, done: false, summary: "", reason: "", artifact: "", metadata: "",
+    underlying_status: "", exit_code: null, duration_s: null, integrity: {},
+  };
+  if (data && data.status === "stopped" && !card) {
+    fields.status = "stopped";
+    fields.status_line = "stopped";
+  } else if (data && data.done === false && !card) {
+    fields.status_line = plainText(data.status) || "no result";
+  }
+  if (!card) return fields;
+  const integrity = card.integrity && typeof card.integrity === "object" ? card.integrity : {};
+  fields.mode = plainText(card.mode).trim() || fields.mode;
+  fields.badge_model = plainText(card.badge_model).trim() || fields.badge_model;
+  fields.badge_pending = card.badge_pending === true;
+  fields.model = plainText(card.model).trim();
+  fields.route = plainText(card.route).trim();
+  fields.provider = plainText(card.provider).trim();
+  fields.cwd = plainText(card.cwd).trim() || fields.cwd;
+  fields.resume_id = plainText(card.resume_id).trim() || fields.resume_id;
+  fields.status = plainText(card.status).trim();
+  fields.status_line = plainText(card.status_line).trim() || plainText(data && data.status);
+  fields.ok = card.ok === true;
+  fields.done = card.done === true;
+  fields.summary = plainText(card.summary) || plainText(data && data.output);
+  fields.reason = plainText(card.reason);
+  fields.artifact = plainText(card.artifact).trim();
+  fields.metadata = plainText(card.metadata).trim();
+  fields.underlying_status = plainText(card.underlying_status).trim();
+  fields.exit_code = Number.isInteger(card.exit_code) ? card.exit_code : null;
+  fields.duration_s = typeof card.duration_s === "number" && Number.isFinite(card.duration_s)
+    ? card.duration_s : null;
+  fields.integrity = integrity;
+  return fields;
+}
+
+function chromeLabel(text) {
+  const node = el("span", "k", text);
+  node.setAttribute("data-chrome", "");
+  return node;
+}
+
+function setChromeText(node, text, chrome) {
+  if (chrome) node.setAttribute("data-chrome", "");
+  else node.removeAttribute("data-chrome");
+  node.textContent = text;
+}
+
+function formatSeconds(value) {
+  const text = value.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
+  return `${text || "0"}s`;
+}
+
+function subagentPaths(integrity, key) {
+  const paths = integrity.paths;
+  const list = paths && typeof paths === "object" ? paths[key] : null;
+  return Array.isArray(list) ? list.filter((item) => typeof item === "string" && item) : [];
+}
+
+function paintSubagent(tool, fields, running) {
+  setChromeText(tool.cmd, fields.description || "Subagent", !fields.description);
+  setChromeText(tool.model, fields.badge_model, fields.badge_pending);
+  tool.model.classList.toggle("pending", fields.badge_pending);
+  if (!fields.badge_pending && fields.badge_model) tool.model.title = fields.badge_model;
+  else tool.model.removeAttribute("title");
+  const knownMode = SUBAGENT_MODES.has(fields.mode);
+  setChromeText(tool.mode, fields.mode || "read_only", knownMode);
+  if (!knownMode && fields.mode) tool.mode.title = fields.mode;
+  else tool.mode.removeAttribute("title");
+  tool.status.textContent = running ? "running" : (fields.status_line || fields.status || "");
+  tool.output.textContent = running ? "" : fields.summary;
+  const meta = tool.meta;
+  meta.replaceChildren();
+  const add = (label, value) => {
+    if (!value) return;
+    const row = el("div");
+    const val = el("span", "v");
+    val.textContent = value;
+    row.append(chromeLabel(label), val);
+    meta.append(row);
+  };
+  if (fields.route && fields.route !== fields.badge_model) add("Route", fields.route);
+  if (fields.model && fields.model !== fields.badge_model) add("Model", fields.model);
+  add("Provider", fields.provider);
+  add("Directory", fields.cwd);
+  add("Resume id", fields.resume_id);
+  if (!running && fields.exit_code !== null) add("Exit code", String(fields.exit_code));
+  if (!running && fields.duration_s !== null) add("Duration", formatSeconds(fields.duration_s));
+  const integrity = fields.integrity || {};
+  const counts = integrity.counts && typeof integrity.counts === "object" ? integrity.counts : {};
+  const bits = [];
+  if (typeof integrity.status === "string" && integrity.status) bits.push(integrity.status);
+  for (const key of ["created", "modified", "deleted", "unreadable"]) {
+    if (Number.isInteger(counts[key]) && counts[key] > 0) bits.push(`${counts[key]} ${key}`);
+  }
+  add("Integrity", bits.join(" · "));
+  const labels = { created: "Created paths", modified: "Modified paths", deleted: "Deleted paths",
+    unreadable: "Unreadable paths" };
+  for (const key of Object.keys(labels)) {
+    const paths = subagentPaths(integrity, key);
+    if (paths.length) add(labels[key], paths.join("\n"));
+  }
+  if (integrity.incomplete === true) {
+    const row = el("div");
+    row.append(chromeLabel("Integrity audit incomplete"));
+    meta.append(row);
+  }
+  if (integrity.truncated === true) {
+    const row = el("div");
+    row.append(chromeLabel("More paths were not included"));
+    meta.append(row);
+  }
+  add("Artifact", fields.artifact);
+  add("Metadata", fields.metadata);
+  add("Underlying status", fields.underlying_status);
+  add("Reason", fields.reason);
+  const status = fields.status;
+  tool.box.classList.toggle("failed", !running && ["error", "violation", "timed_out"].includes(status));
+  tool.box.classList.toggle("violation", !running && status === "violation");
+  tool.box.classList.toggle("timed", !running && status === "timed_out");
+  tool.box.classList.toggle("stopped", !running && (status === "cancelled" || status === "stopped"
+    || fields.status_line === "stopped"));
+  if (!running && fields.ok === false) tool.box.open = true;
+}
+
+function addSubagent(args) {
+  const fields = subagentFields(args, null);
+  const box = step("tool", "running subagent");
+  const run = box.parentNode;
+  if (!run.classList.contains("cmds")) {
+    run.classList.add("cmds");
+    run.open = true;
+  }
+  const summary = el("summary");
+  const cmd = el("span", "cmd description");
+  const model = el("span", "badge model");
+  const mode = el("span", "badge mode");
+  const status = el("span", "status", "running");
+  summary.append(cmd, model, mode, status);
+  box.append(summary);
+  box.dataset.description = "subagent";
+  const meta = el("div", "subagent-meta");
+  const output = el("pre", "tool-output");
+  output.tabIndex = 0;
+  output.setAttribute("aria-label", "Subagent result");
+  box.append(meta, output);
+  let prompt = null;
+  if (fields.prompt) {
+    prompt = el("details", "prompt");
+    const head = el("summary");
+    head.append(chromeLabel("Prompt"));
+    const pre = el("pre", "tool-output");
+    pre.textContent = fields.prompt;
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", "Subagent prompt");
+    prompt.append(head, pre);
+    box.append(prompt);
+  }
+  box.open = false;
+  const tool = { box, output, meta, cmd, model, mode, status, args: args && typeof args === "object" ? args : {},
+    command: "", subagent: true, started: Date.now(), live: "" };
+  paintSubagent(tool, fields, true);
+  return tool;
+}
+
+function finishSubagent(tool, data) {
+  tool.box.classList.remove("running");
+  const fields = subagentFields(tool.args, data);
+  paintSubagent(tool, fields, false);
+}
+
 function addTool(name, args) {
+  if (name === "subagent") return addSubagent(args);
   const box = step("tool", "running");
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
@@ -907,6 +1098,10 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
+  if (tool.subagent) {
+    finishSubagent(tool, data || {});
+    return;
+  }
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);

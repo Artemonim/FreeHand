@@ -56,6 +56,7 @@ _create_process = _api("CreateProcessW", wt.BOOL, wt.LPCWSTR, wt.LPWSTR, ct.c_vo
 _terminate_job = _api("TerminateJobObject", wt.BOOL, wt.HANDLE, wt.UINT)
 _set_job = _api("SetInformationJobObject", wt.BOOL, wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD)
 _query_job = _api("QueryInformationJobObject", wt.BOOL, wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.c_void_p)
+_assign_job = _api("AssignProcessToJobObject", wt.BOOL, wt.HANDLE, wt.HANDLE)
 
 class _JobLimits(ct.Structure):
     _fields_ = [
@@ -234,3 +235,27 @@ def _start(argv: list[str], cwd: str, env: Mapping[str, str], *, streams: tuple[
             _delete(attributes)
         for handle in inherited:
             _winapi.CloseHandle(handle)
+
+
+def attach_to_kill_job(proc: subprocess.Popen, label: str = "subagent") -> WindowsBashProcess:
+    """Attach the exact process from Popen while its startup barrier holds."""
+    job = _create_job(None, None)
+    _check(job, f"Could not create {label} job")
+    process = None
+    try:
+        limits = _ExtendedJobLimits()
+        limits.basic.flags = _KILL_ON_JOB_CLOSE
+        _check(_set_job(job, _EXTENDED_LIMITS, ct.byref(limits), ct.sizeof(limits)), f"Could not limit {label} job")
+        # * The original Popen handle still refers to this process even if the PID is reused.
+        current = _winapi.GetCurrentProcess()
+        process = _winapi.DuplicateHandle(current, int(proc._handle), current, 0, False,
+                                           _winapi.DUPLICATE_SAME_ACCESS)
+        _check(_assign_job(job, process), f"Could not attach {label} process {proc.pid} to its job")
+        return WindowsBashProcess(proc.args, process, job, label)
+    except BaseException:
+        try:
+            if process is not None:
+                _winapi.CloseHandle(process)
+        finally:
+            _winapi.CloseHandle(job)
+        raise

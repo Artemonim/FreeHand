@@ -41,9 +41,11 @@ from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
+    from .shellenv import ENV_DISABLE_TOOLS
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    from shellenv import ENV_DISABLE_TOOLS
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -306,8 +308,16 @@ class Responses:
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
+        tools = []
+        for spec in agent.tools:
+            if spec.get("name") == "subagent":
+                # * Strict mode would require every property and drop the optional ones.
+                tools.append({**spec, "strict": False})
+            else:
+                tools.append(spec)
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")),
+            "instructions": agent.prompt, "input": items, "tools": tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
@@ -967,6 +977,10 @@ class Chat:
             body[key] = int(cfg["max_output_tokens"])
         body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
+        if os.environ.get(ENV_DISABLE_TOOLS) == "1":
+            # * Strict chat gateways reject an explicit empty tools array. Drop the keys after request_extra.
+            for key in ("tools", "tool_choice", "functions", "function_call"):
+                body.pop(key, None)
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
@@ -1453,6 +1467,10 @@ class Anthropic:
             params["output_config"] = {"effort": effort}
         if not cfg.get("parallel_tool_calls", True):
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+        if os.environ.get(ENV_DISABLE_TOOLS) == "1":
+            # * Omitted tools mean no new calls, including when parallel calls are already off. History stays as it is.
+            params.pop("tools", None)
+            params.pop("tool_choice", None)
         return params
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:

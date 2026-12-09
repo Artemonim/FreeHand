@@ -650,8 +650,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
     kind = (_saved_command_shell(d) if d is not None else
             overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
-    if problem := _command_shell_problem(kind):
-        return _headless_error(problem, as_json=as_json)
+    # * Tools are off for --no-tools and for an inherited no-tools child, so shell discovery is not required.
+    if os.environ.get(shellenv.ENV_DISABLE_TOOLS) != "1":
+        if problem := _command_shell_problem(kind):
+            return _headless_error(problem, as_json=as_json)
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
@@ -1304,6 +1306,10 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--no-subagent", action="store_true",
+                        help="do not offer or run the subagent tool in this process")
+    parser.add_argument("--no-tools", action="store_true",
+                        help="do not offer or run tools in this process, including subagent")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1418,6 +1424,24 @@ def main(argv: list[str] | None = None) -> int:
     args.first = first
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    flags = []
+    if args.no_tools:
+        flags.append(shellenv.ENV_DISABLE_TOOLS)
+    if args.no_tools or args.no_subagent:
+        flags.append(shellenv.ENV_DISABLE_SUBAGENT)
+    previous = {key: os.environ.get(key) for key in flags}
+    os.environ.update(dict.fromkeys(flags, "1"))
+    try:
+        return _run_cli(args, windows)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _run_cli(args: argparse.Namespace, windows: bool) -> int:
     if windows:
         if args.command is None and args.task is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
             return _headless_error('Start a native Windows interactive session in a terminal, or use '

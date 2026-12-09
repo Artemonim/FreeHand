@@ -55,6 +55,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import shellenv as _shellenv
     from . import winshell as _winshell
     from . import calltrace as _trace
+    from . import subagent as _subagent
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
@@ -66,6 +67,7 @@ except ImportError:                    # run as a script (container mode): its o
     import shellenv as _shellenv  # noqa: E402
     import winshell as _winshell  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import subagent as _subagent  # noqa: E402
 
 if os.name == "nt":
     if __package__:
@@ -227,6 +229,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "send_reasoning": "auto",
     "request_extra": None,
     "accounts": None,
+    "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -273,6 +276,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
+        "subagent": "optional AgentRelay delegation (enabled false). routes, timeouts and depth; unknown keys kept",
     },
 }
 
@@ -386,6 +390,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 
 REQUIRED_ARGS = {name: ("command",) for name in COMMAND_TOOLS}
+REQUIRED_ARGS["subagent"] = ("description", "prompt")
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -393,13 +398,20 @@ UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|N
                       r"not the same number of function calls and responses", re.I)
 
 
-def invalid_arguments(name: str | None, args: Any) -> str | None:
+def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: bool = True) -> str | None:
     """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
     if not isinstance(args, dict):
         return f"{name}: arguments must be a JSON object; nothing was run"
     missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
     if missing:
+        if name == "subagent":
+            return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
+    if name == "subagent":
+        try:
+            _subagent.validate_arguments(args, model_required=subagent_model_required)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
     t = args.get("timeout_s") if name in COMMAND_TOOLS else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return f"{name}: timeout_s must be a number of seconds; nothing was run"
@@ -794,7 +806,12 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user, self.command_shell)
+        if _subagent.tools_disabled():
+            return []
+        specs = tool_specs(self.user, self.command_shell)
+        if _subagent.available(self):
+            specs.append(_subagent.tool_spec(self))
+        return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -936,11 +953,15 @@ class Agent:
                 raise ValueError("unknown command_shell")
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            if "subagent" in data:
+                _subagent.validate_config(data["subagent"])
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        # * Fill defaults without dropping route metadata the user stored beside the known keys.
+        cfg["subagent"] = _subagent.merge_config(data["subagent"] if "subagent" in data else None)
         self.cfg = cfg
 
     def load_prompt(self) -> None:
@@ -954,8 +975,12 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
-        if self.command_tool != "bash":
+        if _subagent.tools_disabled():
+            self.prompt = self.prompt.replace("Tool: bash.", "Tools are disabled for this process.", 1)
+        elif self.command_tool != "bash":
             self.prompt = self.prompt.replace("Tool: bash.", f"Tool: {self.command_tool}.", 1)
+        if _subagent.available(self):
+            self.prompt += _subagent.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1537,6 +1562,8 @@ class Agent:
             os.killpg(proc.pid, signal.SIGKILL)
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        if _subagent.tools_disabled():
+            return f"{self.command_tool}: tools are disabled for this process; nothing was run"
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -1907,25 +1934,43 @@ class Agent:
                 except json.JSONDecodeError as exc:
                     args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
+                    needs_model = _subagent.model_required(self) if name == "subagent" else True
+                    result = call.get("invalid") or invalid_arguments(
+                        name, args, subagent_model_required=needs_model)
                 m["tool_calls"] += 1
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == self.command_tool and result is None else None)
+                pending_stop: BaseException | None = None
                 if result is None:
                     try:
-                        if name == self.command_tool:
+                        if _subagent.tools_disabled() and name != "subagent":
+                            result = f"{name}: tools are disabled for this process; nothing was run"
+                        elif name == self.command_tool:
                             result = self.tool_bash(args, k)
+                        elif name == "subagent":
+                            result = _subagent.run(self, args, str(call.get("call_id") or k), Cancelled)
                         else:
                             result = f"unknown tool {name}"
+                    except _subagent.Interrupted as exc:
+                        result, pending_stop = exc.result, exc.stop
                     except Cancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
+                if name == "subagent":
+                    result, structured = _subagent.pair_result(result)
+                    self.journal("tool_result", tool="subagent", result=structured)
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
+                if pending_stop is not None:
+                    self.load_transcript_if_edited(when="mid-turn")
+                    self.flush_notes()
+                    self.save_transcript()
+                    self.save_meta()
+                    raise pending_stop
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):

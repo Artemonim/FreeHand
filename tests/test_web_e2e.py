@@ -10,6 +10,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1239,6 +1240,83 @@ def test_web_e2e_the_opening_animation_ends_as_the_sidebar_logo_and_plays_once_p
         assert chrome_page.eval("!document.getElementById('splash')")
         assert not chrome_page.exceptions
     finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_web_e2e_subagent_card_collapses_and_survives_reload(tmp_path, isolated_home, chrome_page, monkeypatch):
+    """A real relay result must render live, stay collapsible, and reconstruct from the journal after a page reload."""
+    from test_subagent import PWSH, relay_config, write_relay_stub
+    from freehand import control
+    if PWSH is None:
+        pytest.skip("PowerShell 7 (pwsh) is not installed")
+
+    project = tmp_path / "project"
+    project.mkdir()
+    trace_dir = tmp_path / "relay-traces"
+    trace_dir.mkdir()
+    script = write_relay_stub(tmp_path / "relay[1] scripts")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_TRACE", str(trace_dir))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold")
+    listener = socket.socket()
+    listener.settimeout(20)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    monkeypatch.setenv("FREEHAND_TEST_READY_PORT", str(listener.getsockname()[1]))
+    session.save_setting("model", "fake")
+    session.save_setting("auth", "none")
+    session.save_setting("subagent", relay_config(script, {"route": {"provider": "Pi", "model": "pi/model"}}))
+    srv = FakeResponses([
+        [call("subagent", 1, description="Browser delegation", prompt="Browser prompt", model="route",
+              mode="read_only")],
+        [say("parent finished")],
+    ])
+    connection = None
+    httpd = _serve_page(project, srv, chrome_page)
+    selector = "[data-kind=tool][data-description=subagent]"
+    try:
+        _type(chrome_page, "delegate to the offline relay")
+        _press(chrome_page, "Enter", 13)
+        connection, _ = listener.accept()
+        ready = json.loads(connection.makefile("rb").readline())
+        assert ready["pid"] > 0
+        chrome_page.wait_for(f"Boolean(document.querySelector('{selector}.running'))")
+        connection.sendall(b"release\n")
+        connection.close()
+        connection = None
+        chrome_page.wait_for("view.state && !view.state.busy && "
+                             f"Boolean(document.querySelector('{selector}:not(.running)'))", timeout=20)
+
+        sid = chrome_page.eval("view.session")
+        hub = httpd.RequestHandlerClass.hub
+        cards = [entry for entry in control.history(hub.controllers[sid].dir) if entry.get("name") == "subagent"]
+        assert len(cards) == 1 and cards[0]["ok"] is True
+        card = cards[0]["subagent"]
+        assert card["status"] == "ok" and Path(card["artifact"]).is_file() and Path(card["metadata"]).is_file()
+        box = f"document.querySelector('{selector}')"
+        assert chrome_page.eval(f"{box}.open") is False
+        assert chrome_page.eval(f"{box}.querySelector('.tool-output').textContent") == card["summary"]
+        chrome_page.eval(f"{box}.querySelector('summary').click()")
+        assert chrome_page.eval(f"{box}.open") is True
+        assert chrome_page.eval(f"{box}.querySelector('details.prompt pre').textContent") == "Browser prompt"
+        chrome_page.eval(f"{box}.querySelector('summary').click()")
+        assert chrome_page.eval(f"{box}.open") is False
+
+        chrome_page.eval("window.__beforeReload = 1; location.reload()")
+        chrome_page.wait_for(f"!window.__beforeReload && typeof view !== 'undefined' && view.session === {sid!r} && "
+                             f"Boolean(document.querySelector('{selector}:not(.running)'))", timeout=20)
+        assert chrome_page.eval(f"{box}.open") is False
+        assert chrome_page.eval(f"{box}.querySelector('.tool-output').textContent") == card["summary"]
+        trace = json.loads(next(trace_dir.glob("trace-*.json")).read_text(encoding="utf-8"))
+        assert trace["provider"] == "Pi" and trace["model"] == "pi/model" and trace["new"] is True
+        assert trace["cwd"] == str(project.resolve())
+        assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
+        assert not chrome_page.console_errors, f"Console errors: {chrome_page.console_errors}"
+    finally:
+        if connection is not None:
+            connection.close()
+        listener.close()
         httpd.shutdown()
         httpd.server_close()
         srv.close()
