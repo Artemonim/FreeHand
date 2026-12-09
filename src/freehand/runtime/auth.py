@@ -33,6 +33,13 @@ else:
     import filelock
     import privatefile
 
+try:
+    from .. import __version__ as _version
+except (ImportError, ValueError):  # copied into a container, where the package around it is absent
+    _version = ""
+# Some gateways refuse urllib's own "Python-urllib/3.x" (Cloudflare answers 403, error 1010).
+USER_AGENT = f"freehand/{_version}" if _version else "freehand"
+
 AGENT_NAME = "Freehand"
 DYNAMIC_CLIENT_ID = "dynamic_agent_client"
 RESOURCE = "https://api.openai.com/v1"
@@ -90,14 +97,15 @@ def error_code(body: str) -> str | None:
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST", headers={
-        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+        "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
     return json.loads(raw) if raw.strip() else {}
 
 
 def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:

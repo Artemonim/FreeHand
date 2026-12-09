@@ -6,12 +6,74 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-08
+
+### Added
+- `freehand acp` runs Freehand inside an editor or another client that speaks the Agent Client Protocol v1 (#67).
+  It streams replies and tool output, cancels a running turn, loads earlier sessions, and gives each session the
+  MCP servers its client supplies. It uses the same sign-in, settings and sessions as the terminal and browser
+  interfaces; see `docs/acp.md`.
+- The browser's image preview steps through the images shown together: the images of one reply, the attachments
+  of one message, or the images waiting in the composer. Use the arrows at the sides or the Left and Right keys;
+  a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
+- On a touch screen, swiping left or right in the image preview steps to the next or previous image. A zoomed
+  image still pans under one finger.
+
+### Security
+- `freehand web` no longer keeps its token in a cookie (#286). Cookies are shared by every port of a host, so any
+  other server on `127.0.0.1` (a dev server, Jupyter) received the token and could use it to run commands as you.
+  The page now keeps the token in its own storage and sends it in a header; images, PDF previews and the event
+  stream use a short-lived, read-only ticket instead.
+- `freehand doctor` shows `***` in place of the user name and password of a proxy address (#271). It printed
+  `HTTPS_PROXY` and the other proxy variables as they were set, so the credentials ended up in output that is
+  often pasted into an issue.
+
 ### Fixed
+- In the desktop app, a session with MCP servers is told a command that reaches them. The command it was given
+  ended in `-m freehand`, which the app's own program refuses (#315).
+- `freehand models`, `freehand models --sync` and signing in work behind gateways that refuse urllib's default
+  `User-Agent` (#364): those requests, and the reasoning check of `freehand check`, now identify themselves as
+  Freehand the way model requests already did. Before, the model list could fail with HTTP 403 (Cloudflare error
+  1010) on an endpoint that chatted fine.
+- The desktop app quits when its window is closed after a notice card has been shown (#317). The hidden notice
+  window used to keep the app running with nothing on screen, so starting Freehand again did nothing until the
+  leftover process was ended by hand.
+- Math in the browser interface covers much more of what models write (#376). Short formulas such as `$f(x)$`,
+  `$O(n)$`, `$-x$` and `$0$` are set as math; `|` and `\|` inside table math no longer split the cell or turn a
+  norm into an absolute value; display math works inside list items, before punctuation and as a bare
+  `\begin{equation}`. `\left|` is no longer drawn as a double bar, `\\[6pt]`, `\sqrt[a[0]]{x}`, `\mathbb{1}`
+  and `$...$` inside `\text{}` no longer print stray source, and `aligned` right-aligns its left column. Newly set:
+  `\lvert`/`\lVert`, `f'^2`, `\tag`, `\not`, `\boxed`, `\xrightarrow`, `\cfrac`, `dcases`, `multline`,
+  `eqnarray`, `array` rules, a wide `\widehat`/`\overline`/`\overrightarrow` and the common arrows and relations
+  that were missing.
+- A session on an Anthropic-compatible endpoint (DeepSeek and others) no longer fails with HTTP 400 on every
+  request after the model runs several commands in one step. The results of parallel tool calls now go out in
+  one message, and a session already stuck this way continues once you upgrade (#298).
+- A second Freehand process on a session another process is running leaves the session files untouched instead of
+  writing an empty transcript; a failed start no longer saves state it never loaded (#287).
 - Undo and rewind no longer overwrite changes you made after the agent's turn. They take back only the lines the
   agent changed and keep yours, also when you edited a file between two of the turns being rewound (#197). Where you
   changed the same lines, nothing is restored until you choose **Revert anyway**, and **Put them back** (the next
   `/undo` in the terminal) restores your version afterwards. The terminal now records each turn's end as the browser
   does, so it gets the same protection.
+- The Linux desktop app (AppImage) finds the system CA file on distributions that keep it outside `/usr/lib/ssl`,
+  such as Arch-based Omarchy, so ChatGPT sign-in no longer fails with `CERTIFICATE_VERIFY_FAILED`. Certificate
+  checks stay on, and `SSL_CERT_FILE` or `SSL_CERT_DIR` still take precedence (#277).
+- `freehand login copilot`, `/login` and the browser's GitHub Copilot sign-in could never finish: GitHub accepted the
+  device code and Freehand then reported a keychain problem. Freehand runs the Copilot runtime with its system
+  keychain turned off, so sign-in now asks first whether the GitHub sign-in may be kept in a file under
+  `$FREEHAND_HOME/copilot-sdk` (`--allow-plaintext` answers in advance), and the documentation no longer says the
+  keychain is used. A device code that expires before it is authorized is now reported as such (#344).
+- The browser interface previews, opens and downloads files a reply mentions when they are in another registered
+  worktree of the session's repository (#227).
+- A skill whose `SKILL.md` sets `disable-model-invocation: true` is no longer listed to the model; it remains a
+  slash command (#190).
+- A context overflow that a server reports as HTTP 500 or as an error inside the stream (Apple's `fm serve`, for
+  one) ends the turn once as a full context instead of being retried (#205).
+- `mistral-medium-3.5` at Mistral's API accepts the reasoning efforts the service supports, `none` and `high`, and
+  refuses the others before a session starts (#266).
+- DeepSeek v4 models hosted by Mistral no longer fail on a `thinking` field that Mistral rejects; they use
+  Mistral's `reasoning_effort` (#267).
 
 ## [0.1.3] - 2026-12-06
 

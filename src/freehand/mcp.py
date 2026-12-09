@@ -478,7 +478,9 @@ class PersistentClient:
                 return
             except (OSError, McpError, ValueError):
                 self.sock.unlink(missing_ok=True)
-        subprocess.Popen([sys.executable, "-m", "freehand", "mcp", "_daemon", self.name],
+        # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
+        prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
+        subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
         deadline = time.time() + min(15.0, self.timeout)

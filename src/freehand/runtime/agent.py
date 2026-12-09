@@ -77,7 +77,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -743,6 +743,7 @@ class Agent:
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
+        self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -1689,6 +1690,7 @@ class Agent:
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
         resumed = self.load_state()
+        self.state_loaded = True
         self.load_config()
         previous = getattr(self, "provider", None)
         if hasattr(previous, "close"):
@@ -1942,17 +1944,22 @@ def main() -> int:
         return agent.run()
     except SystemExit:
         raise
+    except SessionBusy as exc:
+        # Another process owns the session. Its files are current; this process loaded nothing to save.
+        agent.log(f"not started: {exc}")
+        return 2
     except BaseException:  # noqa: BLE001
         tb = traceback.format_exc()
         agent.log("crash:\n" + tb)
         agent.meta["status"] = "error"
         agent.meta["crashes"] += 1
         agent.meta["finish_summary"] = "harness process crashed; see .state/last_error.txt"
-        try:
-            agent.save_transcript(good=False)
-            agent.save_meta()
-        except Exception:  # noqa: BLE001
-            pass
+        if agent.state_loaded:
+            try:
+                agent.save_transcript(good=False)
+                agent.save_meta()
+            except Exception:  # noqa: BLE001
+                pass
         (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
         return 1
 

@@ -1070,17 +1070,19 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, comma
 
 def own_command(command_shell: str = "bash") -> str:
     """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory)."""
+    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
+    bundled CLI is the program itself, not a Python that takes `-m`."""
     import shlex
     import shutil
     import sys
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
+    module = "" if getattr(sys, "frozen", False) else " -m freehand"
     if command_shell in {"pwsh", "powershell"}:
         from freehand.runtime.winshell import quote_powershell
 
-        return f"& {quote_powershell(sys.executable)} -m freehand"
+        return f"& {quote_powershell(sys.executable)}{module}"
     if command_shell == "cmd":
-        return f'"{sys.executable}" -m freehand'
-    return f"{shlex.quote(sys.executable)} -m freehand"
+        return f'"{sys.executable}"{module}'
+    return f"{shlex.quote(sys.executable)}{module}"

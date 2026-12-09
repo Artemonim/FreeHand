@@ -2579,7 +2579,14 @@ class Interactive:
             return not missing
         if pick == 4:
             import argparse
-            cli.login_copilot(argparse.Namespace(no_browser=False, default=True))
+            from freehand.runtime import copilot
+            # The question `freehand login copilot` asks, put before any device code is shown.
+            if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
+                                                                 ("Cancel", "nothing is saved")],
+                           filterable=False, subtitle=copilot.storage_notice()) == 0:
+                cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
+            else:
+                self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
         elif pick == 0:
             self.login_chatgpt()
         elif pick in (1, 2):

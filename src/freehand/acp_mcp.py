@@ -170,7 +170,9 @@ class Slot:
         self.replies: queue.Queue = queue.Queue(maxsize=1)
 
     def _start(self) -> tuple[Any, Any, Any]:
-        argv = [sys.executable, "-m", "freehand.acp_mcp"]
+        # a frozen desktop CLI has no -m: its entry point (desktop/bundle_entry.py) runs the worker
+        argv = ([sys.executable, "__acp_mcp__"] if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "freehand.acp_mcp"])
         if os.name == "nt":
             from freehand.runtime import winprocess
             with contextlib.ExitStack() as server, contextlib.ExitStack() as client:
@@ -373,8 +375,12 @@ def worker() -> None:
             sys.stdout.flush()
 
 
-if __name__ == "__main__":
+def main() -> None:
     try:
         worker()
     except Exception:
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
