@@ -27,7 +27,7 @@ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "clau
                   providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
-                     "max_output_chars")
+                     "max_output_chars", "max_parallel", "audit")
 SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "provider_args", "mode_args")
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -959,26 +959,10 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
            f"Freehand session `{d.name}` · {s.get('cwd')} · {cfg.get('provider', 'openai-responses')} "
            f"{cfg.get('model')} · started {s.get('created')}", ""]
     fence = "````"
-    open_console = False
-    open_subagent = False
     from freehand import export
     known = export._known_calls(d)
-    try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for raw in lines:
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
+    for ev, result in export.paired_journal(d):
         kind = ev.get("kind")
-        if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
-            out += [fence, ""]
-            open_console = False
-        if open_subagent and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
-            out += export.subagent_markdown_pending(stopped=kind == "interrupt")
-            open_subagent = False
         if kind == "user" and not ev.get("context_only"):
             text = export.user_text(str(ev.get("text", "")))
             out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
@@ -990,40 +974,18 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
                 out += [f"{fence}console", f"$ {args.get('command', '')}"]
-                open_console = True
+                if result is None:
+                    out += [fence, ""]
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             elif ev.get("tool") == "subagent":
                 out += export.subagent_markdown_call(args)
-                open_subagent = True
+                if result is None:
+                    out += export.subagent_markdown_pending(stopped=bool(ev.get("stopped")))
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
-        elif kind == "tool_result" and ev.get("tool") == "bash":
-            if not open_console:
-                out += [f"{fence}console"]
-            text = ""
-            try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-            except (OSError, ValueError):
-                pass
-            body = text.rstrip("\n").splitlines()
-            if len(body) > max_output_lines:
-                body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
-            status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
-            open_console = False
-        elif kind == "tool_result" and ev.get("tool") == "subagent":
-            if open_console:
-                out += [fence, ""]
-                open_console = False
-            payload = ev.get("result")
-            if payload is None:
-                out += export.subagent_markdown_pending(stopped=False)
-            else:
-                out += export.subagent_markdown_result(payload)
-            open_subagent = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from freehand.ui import viewed_note
             out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
@@ -1034,10 +996,22 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += [f"> ↺ {who} the context: {note}", ""]
         elif kind == "interrupt":
             out += ["> ⏹ interrupted", ""]
-    if open_console:
-        out += [fence, ""]
-    if open_subagent:
-        out += export.subagent_markdown_pending(stopped=False)
+        if kind == "tool_result":
+            result = ev
+        if result and result.get("tool") == "bash":
+            if kind == "tool_result":
+                out += [f"{fence}console"]
+            body = export.bash_output({"args": {}, "result": result}).rstrip("\n").splitlines()
+            if len(body) > max_output_lines:
+                half = max_output_lines // 2
+                body = [*body[:half], f"… {len(body) - max_output_lines} lines …", *body[-half:]]
+            status = "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"
+            tail = "[stopped]" if result.get("cancelled") else f"[{status}, {result.get('duration_s')}s]"
+            out += [*body, tail, fence, ""]
+        elif result and result.get("tool") == "subagent":
+            payload = result.get("result")
+            out += (export.subagent_markdown_pending(stopped=False) if payload is None
+                    else export.subagent_markdown_result(payload))
     m = meta
     if m:
         cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0

@@ -84,7 +84,7 @@ const activityGlyph = () => {
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
-  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
+  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null, tools: new Map(),
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
@@ -865,7 +865,8 @@ function toolDescription(args) {
 }
 
 function liveDescription() {
-  return toolDescription(view.tool?.args) || view.workDescription;
+  const tool = [...view.tools.values()].at(-1) || view.tool;
+  return toolDescription(tool?.args) || view.workDescription;
 }
 
 function liveLabel() {
@@ -983,10 +984,16 @@ function paintSubagent(tool, fields, running) {
   const counts = integrity.counts && typeof integrity.counts === "object" ? integrity.counts : {};
   const bits = [];
   if (typeof integrity.status === "string" && integrity.status) bits.push(integrity.status);
+  if (integrity.strategy) bits.push(integrity.strategy);
+  if (integrity.head_changed === true) bits.push("HEAD changed");
   for (const key of ["created", "modified", "deleted", "unreadable"]) {
     if (Number.isInteger(counts[key]) && counts[key] > 0) bits.push(`${counts[key]} ${key}`);
   }
   add("Integrity", bits.join(" · "));
+  add("Audit reason", integrity.reason);
+  if (integrity.concurrent_read_write_in_same_cwd === true) {
+    meta.append(el("div", "", "The same directory was shared with a read_write call."));
+  }
   const labels = { created: "Created paths", modified: "Modified paths", deleted: "Deleted paths",
     unreadable: "Unreadable paths" };
   for (const key of Object.keys(labels)) {
@@ -1107,7 +1114,7 @@ function endTool(tool, data) {
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   tool.status.textContent = data.status || "";
-  tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
+  tool.output.textContent = data.output || (stopped ? tool.live : data.done === false ? "" : "(no output)");
   tool.box.open = data.ok === false;
 }
 
@@ -1332,6 +1339,9 @@ function tick() {
   const boxes = log.querySelectorAll(".turn.live > summary > .took");
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
+  for (const tool of view.tools.values()) {
+    tool.status.textContent = `running · ${duration((Date.now() - tool.started) / 1000)}`;
+  }
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
   tickKeepAlive();
 }
@@ -1980,36 +1990,45 @@ function showEvent(ev) {
         closePaced(view.text);
       }
       break;
-    case "tool_start":
+    case "tool_start": {
       view.callNodes = new Set();
       closeBlocks();
-      view.tool = addTool(ev.name, ev.args);
+      const tool = addTool(ev.name, ev.args);
+      if (ev.call_id) view.tools.set(ev.call_id, tool);
+      else view.tool = tool;
       // Fast commands finish before the next status tick; keep their purpose through the following model call.
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
       // The model edits its context with a command like any other, and the edit is only known once the command
       // has ended. A command that names the transcript is the best sign of one under way; if it was only a look,
       // the line goes away again.
-      if (/transcript\.json/.test(view.tool.command)) {
+      if (/transcript\.json/.test(tool.command)) {
         endGroup();
         view.editing = add(contextLine("The model is editing its context", "", "live"));
       }
       break;
-    case "tool_output":
-      if (view.tool) {
-        const output = view.tool.output;
+    }
+    case "tool_output": {
+      const tool = ev.call_id ? view.tools.get(ev.call_id) : view.tool;
+      if (tool) {
+        const output = tool.output;
         const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
-        view.tool.live = (view.tool.live + ev.delta).slice(-6000);
-        output.textContent = view.tool.live;
+        tool.live = (tool.live + ev.delta).slice(-6000);
+        output.textContent = tool.live;
         if (follow) output.scrollTop = output.scrollHeight;
       }
       break;
-    case "tool_end":
-      if (view.tool) endTool(view.tool, ev);
-      view.tool = null;
-      working("thinking");
+    }
+    case "tool_end": {
+      const tool = ev.call_id ? view.tools.get(ev.call_id) : view.tool;
+      if (tool) endTool(tool, ev);
+      if (ev.call_id) view.tools.delete(ev.call_id);
+      else view.tool = null;
+      const active = [...view.tools.values()].at(-1) || view.tool;
+      working(active ? toolDescription(active.args) || "working" : "thinking");
       if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
       break;
+    }
     case "tool":
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
@@ -2105,6 +2124,8 @@ function showEvent(ev) {
           : "Stopped mid-reply: the model does not keep this part, and it is gone on a reload."));
       }
       if (view.tool) { endTool(view.tool, { ok: false, status: "stopped", output: view.tool.live }); view.tool = null; }
+      for (const tool of view.tools.values()) endTool(tool, { ok: false, status: "stopped", output: tool.live });
+      view.tools.clear();
       endGroup();
       const good = ev.status === "replied" || ev.status === "done";
       if (!Array.isArray(view.state?.queued_messages)) {
@@ -2196,6 +2217,7 @@ function drawHistory(history, busy = false) {
   view.retry = null;
   view.callNodes = new Set();
   view.text = view.tool = view.group = view.editing = null;
+  view.tools.clear();
   view.workDescription = "";
   view.paced = new Set();
   view.waiting = [];
@@ -2207,12 +2229,17 @@ function drawHistory(history, busy = false) {
   setWorking(false);
   log.replaceChildren();
   if (!history.length) { log.append(welcome()); toBottom(); return; }
-  const last = history[history.length - 1];
-  const running = busy && last.type === "tool" && !last.done;     // opened mid-turn: this command is still going
   view.replaying = true;
-  for (const ev of running ? history.slice(0, -1) : history) show(ev);
+  for (const ev of history) {
+    if (busy && ev.type === "tool" && ev.active) {
+      show({ ...ev, type: "tool_start" });
+      const tool = ev.call_id ? view.tools.get(ev.call_id) : view.tool;
+      if (ev.started_at) tool.started = ev.started_at * 1000;
+    } else {
+      show(ev);
+    }
+  }
   closeBlocks();
-  if (running) view.tool = addTool(last.name, last.args);
   if (!busy) { endGroup(); foldTurn(); }
   view.replaying = false;
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
@@ -5893,6 +5920,9 @@ function renderSubagentSettings(pane, config, options, save) {
   const settings = el("form");
   advanced(panel).append(settings);
   const length = { maxLength: 1024 }, required = { required: true, min: 1 };
+  const audit = select([["auto", "Automatic"], ["git", "Git only"], ["off", "Off"]]);
+  audit.name = "audit";
+  audit.value = config.audit;
   const settingsFields = [
     input(settings, "AgentRelay script", "relay_script", config.relay_script, length),
     input(settings, "PowerShell executable", "shell", config.shell, length),
@@ -5901,6 +5931,8 @@ function renderSubagentSettings(pane, config, options, save) {
       { ...required, max: 86400 }),
     input(settings, "Maximum output characters", "max_output_chars", config.max_output_chars,
       { ...required, max: 1000000 }),
+    input(settings, "Maximum parallel subagents", "max_parallel", config.max_parallel, { ...required, max: 16 }),
+    field(settings, "Workspace audit", audit),
   ];
   let settingsChanges = changes(settingsFields);
   actions(settings, "Save settings");

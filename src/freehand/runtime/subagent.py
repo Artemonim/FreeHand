@@ -7,6 +7,7 @@ An integrity audit reports what it could see in the working directory. It is not
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import math
@@ -22,8 +23,9 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack
+from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
     from . import atomicfile as _atomicfile
@@ -40,6 +42,22 @@ if os.name == "nt":
 
 PROVIDERS = ("Freehand", "Cursor", "Dsh", "Codex", "Claude", "Kimi", "Pi")
 MODES = ("read_only", "no_tools", "read_write")
+EXECUTIONS = ("sequential", "parallel")
+AUDIT_MODES = ("auto", "git", "off")
+AUDIT_MAX_ENTRIES = 50_000
+AUDIT_MAX_HASH_FILE_BYTES = 1024 * 1024
+AUDIT_MAX_HASH_TOTAL_BYTES = 32 * 1024 * 1024
+AUDIT_MAX_SECONDS = 10.0
+_AUDIT_WORKERS = threading.BoundedSemaphore(4)
+_AUDIT_POLL_SECONDS = 0.02
+_AUDIT_TIMEOUT = "workspace audit exceeded its time budget"
+_GIT_MAX_HASH_FILE_BYTES = 8 * 1024 * 1024
+_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_GIT_STDERR_LINE_BYTES = 8192
+_GIT_EMPTY_TREE = {
+    40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+}
 LEGACY_SNAPSHOT = "subagent_legacy_snapshot"
 AUDITED = ("read_only", "no_tools")
 ENV_ENVELOPE = "FREEHAND_SUBAGENT_ENVELOPE"
@@ -52,8 +70,15 @@ _FLAG_REJECTION = "Invoke-Agent: Unsupported or relay-managed Freehand argument:
 _LEGACY_REJECTION_LINES = frozenset(_FLAG_REJECTION + flag for flag in _FREEHAND_BLOCKED)
 _WINDOWS_POWERSHELL = {"powershell", "powershell.exe"}
 _PS7_REQUIRED = "AgentRelay requires PowerShell 7 (pwsh), not Windows PowerShell 5.1."
-_BULKY = {".venv", "node_modules"}
+_BULKY = {".venv", "node_modules", ".git", ".ci_cache", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+          "__pycache__", ".cache", "target", "dist", "build"}
+_CATALOG_NAME = "sessions.json"
+_CATALOG_TEMP = re.compile(rf"\.{re.escape(_CATALOG_NAME)}\.[0-9a-f]{{32}}\.tmp")
+_CATALOG_LOCK = threading.Lock()
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_DIRECTORY = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+# * A name surrogate can redirect a path to another filesystem object.
+_NAME_SURROGATE = 0x20000000
 # * Set on cloud placeholders. Opening the file recalls it, so the audit keeps directory metadata only.
 _RECALL = (getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_OPEN", 0x40000)
            | getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS", 0x400000))
@@ -67,8 +92,10 @@ AUDIT_LIMITATIONS = (
     "does not see changes restored before the second snapshot",
     "does not follow symlinks or directory junctions",
     "records placeholder and other non-link reparse files by tag and ctime without opening them",
-    "compares file identity, size, mode, mtime and ctime under .venv and node_modules instead of file contents",
-    "compares Git object directory and immediate entry metadata without walking their contents",
+    "Git checks tracked and non-ignored files; ignored caches and artifacts are not scanned",
+    "the filesystem fallback compares metadata only for cache/build directories and large files",
+    "Stop and time limits bound the turn's wait; a blocked OS filesystem operation can outlive the audit",
+    "a blocked operation keeps its audit worker slot until it exits; audits are incomplete when all slots are busy",
 )
 DEFAULT_SUBAGENT: dict[str, Any] = {
     "enabled": False,
@@ -77,6 +104,8 @@ DEFAULT_SUBAGENT: dict[str, Any] = {
     "shell": None,
     "default_timeout_s": 600,
     "max_depth": 1,
+    "max_parallel": 16,
+    "audit": "auto",
     "max_output_chars": 20000,
     "default_model": None,
     "models": {},
@@ -86,14 +115,19 @@ PROMPT_NOTE = (
     "You can delegate a self-contained task with the subagent tool. Delegation is optional.\n"
     "description and prompt are required. model is a configured route alias: pass it on a new call "
     "unless a default route is configured. With a default, omit model on resume to keep the saved route.\n"
-    "mode is read_only when omitted, no_tools, or read_write. read_only and no_tools are audited in "
-    "the working directory afterward. A change there is a violation even when the child exits 0. "
+    "mode is read_only when omitted, no_tools, or read_write. The configured audit compares the working "
+    "directory before and after delegation. Git audit checks tracked and non-ignored files. "
+    "Changes in a restricted call can be a violation even when the child exits 0. "
     "The audit is not a sandbox: it misses writes outside that directory, changes restored before the "
     "check finishes, and targets behind links it does not follow. An incomplete audit is not an "
     "unchanged directory.\n"
+    "execution defaults to sequential. Consecutive valid subagent calls with execution=parallel in one turn "
+    "run concurrently. Use parallel for independent tasks (read_only/no_tools or different working "
+    "directories), and sequential for dependent steps or edits to the same directory.\n"
     "cwd defaults to this session's working directory. resume_id continues a successful call from this "
-    "session when the route, provider, model and directory still match. timeout_s is a positive number "
-    "of seconds. The result is a JSON object with status, route, and paths to the full output and metadata.\n"
+    "session when the route, provider, model and directory still match. Omit timeout_s to use the route timeout "
+    "or default_timeout_s; pass it only when an explicit time limit is needed. "
+    "The result is a JSON object with status, route, and paths to the full output and metadata.\n"
 )
 _BOOTSTRAP = "\n".join((
     "$ErrorActionPreference = 'Stop'",
@@ -220,6 +254,10 @@ def validate_config(value: Any) -> None:
         _int_between(value["default_timeout_s"], "subagent.default_timeout_s", 1, 86400)
     if "max_depth" in value:
         _int_between(value["max_depth"], "subagent.max_depth", 1, 32)
+    if "max_parallel" in value:
+        _int_between(value["max_parallel"], "subagent.max_parallel", 1, 16)
+    if "audit" in value and value["audit"] not in AUDIT_MODES:
+        raise ValueError("subagent.audit must be auto, git, or off")
     if "max_output_chars" in value:
         _int_between(value["max_output_chars"], "subagent.max_output_chars", 1, 1_000_000)
     models = value.get("models", {})
@@ -318,8 +356,8 @@ def tool_spec(agent: Any) -> dict[str, Any]:
         "name": "subagent",
         "description": (
             "Delegate a self-contained task to a configured AgentRelay route. "
-            "The result is a JSON object. read_only is used when mode is omitted and audits the "
-            "working directory; a change is a violation. This is not a sandbox."
+            "The result is a JSON object. read_only is used when mode is omitted. The configured audit "
+            "can report workspace changes as a violation in restricted modes. This is not a sandbox."
         ),
         "parameters": {
             "type": "object",
@@ -341,7 +379,16 @@ def tool_spec(agent: Any) -> dict[str, Any]:
                     "enum": list(MODES),
                     "description": (
                         "read_only, no_tools, or read_write. Omit for read_only. "
-                        "read_only and no_tools audit the working directory."
+                        "read_only and no_tools use the configured workspace audit."
+                    ),
+                },
+                "execution": {
+                    "type": "string",
+                    "enum": list(EXECUTIONS),
+                    "description": (
+                        "Omit for sequential execution. Consecutive valid parallel subagent calls in one turn "
+                        "run concurrently. Use parallel for independent reviews or disjoint working directories, "
+                        "and sequential for dependent steps or edits to the same directory."
                     ),
                 },
                 "cwd": {
@@ -360,7 +407,10 @@ def tool_spec(agent: Any) -> dict[str, Any]:
                 },
                 "timeout_s": {
                     "type": "integer",
-                    "description": "Positive seconds. Omit for the route timeout or the configured default.",
+                    "description": (
+                        "Positive seconds. Omit to use the route timeout or default_timeout_s. "
+                        "Pass only when an explicit time limit is needed."
+                    ),
                 },
                 "require_status": {
                     "type": "boolean",
@@ -449,8 +499,13 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
     # * Nonblocking open protects the scan when a regular file is replaced with a FIFO between stat and open.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     fingerprint = _fingerprint(info)
+    cooperate()
+    if os.name == "nt" and _windows_reparse(path) is not None:
+        raise OSError("file became a reparse point before hashing")
+    cooperate()
     descriptor = os.open(path, flags)
     try:
+        cooperate()
         if _fingerprint(os.fstat(descriptor)) != fingerprint:
             raise OSError("file changed before hashing")
         digest = hashlib.sha256()
@@ -458,90 +513,533 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
         while remaining:
             cooperate()
             chunk = os.read(descriptor, min(remaining, 1024 * 1024))
+            cooperate()
             if not chunk:
                 raise OSError("file shrank while hashing")
             digest.update(chunk)
             remaining -= len(chunk)
+        cooperate()
+        if os.name == "nt" and _windows_reparse(path) is not None:
+            raise OSError("file became a reparse point while hashing")
+        cooperate()
         latest = path.lstat()
+        cooperate()
         if _is_link(latest) or _fingerprint(latest) != fingerprint or _fingerprint(os.fstat(descriptor)) != fingerprint:
             raise OSError("file changed while hashing")
+        cooperate()
         return digest.hexdigest()
     finally:
         os.close(descriptor)
 
 
-def _git_objects(path: Path) -> bool:
-    return path.name == "objects" and path.parent.name == ".git"
+class _AuditLimit(Exception):
+    pass
 
 
-def _scan(root: Path, exclude: Path, cooperate: Callable[[], None]) -> dict[str, Any]:
-    """Snapshot regular files and link targets while bounding the work done on bulky trees."""
-    records: dict[str, tuple[Any, ...]] = {}
-    unreadable: set[str] = set()
-    hashed = metadata = 0
-    stack = [(root, False, False)]
+class _Snapshot:
+    def __init__(self, cooperate: Callable[[], None], deadline: float = math.inf) -> None:
+        self.cooperate = cooperate
+        self.deadline = deadline
+        self.entries = self.hash_bytes = self.hashed = self.metadata = 0
+        self.unreadable: set[str] = set()
+        self.records: dict[str, tuple[Any, ...]] = {}
+        self.strategy = "none"
+        self.git: str | None = None
+        self.head: str | None = None
+        self.head_paths: dict[str, str] = {}
+        self.git_root: Path | None = None
+        self.missing_root = False
+        self.incomplete = False
+        self.reason = ""
+
+    def check(self) -> None:
+        self.cooperate()
+        if time.monotonic() >= self.deadline:
+            raise _AuditLimit(_AUDIT_TIMEOUT)
+
+    def count(self) -> None:
+        self.check()
+        self.entries += 1
+        if self.entries > AUDIT_MAX_ENTRIES:
+            raise _AuditLimit("workspace audit exceeded its entry budget")
+
+    def fingerprint(self, path: Path, info: os.stat_result, limit: int) -> tuple[Any, ...]:
+        self.check()
+        fingerprint = _fingerprint(info)
+        if _is_link(info):
+            target = os.readlink(path)
+            self.check()
+            if _fingerprint(path.lstat()) != fingerprint:
+                raise OSError("link changed while reading")
+            return ("link", target, *fingerprint)
+        if stat.S_ISREG(info.st_mode) and not _metadata_reparse(info) and info.st_size <= limit:
+            if self.strategy == "git" or self.hash_bytes + info.st_size <= AUDIT_MAX_HASH_TOTAL_BYTES:
+                self.hash_bytes += info.st_size
+                digest = _hash_file(path, info, self.check)
+                self.hashed += 1
+                return ("file", fingerprint, digest)
+        self.metadata += 1
+        if stat.S_ISREG(info.st_mode) and not _metadata_reparse(info):
+            return ("file", fingerprint, None)
+        return ("meta", _reparse_tag(info), *fingerprint)
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(str(path))
+
+
+def _excluded(path: Path, exclude: set[Path]) -> bool:
+    # * Atomic replacement can expose the catalog's temporary file without hiding neighboring workspace files.
+    return path in exclude or bool(_CATALOG_TEMP.fullmatch(path.name) and path.with_name(_CATALOG_NAME) in exclude)
+
+
+def _scan_metadata(root: Path, exclude: set[Path], snap: _Snapshot) -> None:
+    stack = [root]
     while stack:
-        directory, bulk, git_objects = stack.pop()
-        cooperate()
+        snap.check()
+        directory = stack.pop()
         try:
-            directory_info = directory.lstat()
-            if _is_link(directory_info) or not stat.S_ISDIR(directory_info.st_mode):
-                raise OSError("directory replaced during scan")
-            if directory == root:
-                records[str(root)] = ("dir", directory_info.st_dev, directory_info.st_ino, directory_info.st_mode)
+            identity, directory_info = _directory_info(directory, snap)
             with os.scandir(directory) as iterator:
+                snap.check()
                 for entry in iterator:
-                    cooperate()
+                    snap.count()
                     path = Path(entry.path)
-                    if _same_dir(str(path), str(exclude)):
+                    if _excluded(path, exclude):
                         continue
-                    name = str(path)
                     try:
-                        # * Listing metadata classifies the entry. lstat() would open a cloud placeholder.
                         listed = _entry_stat(entry)
-                        if _metadata_reparse(listed):
-                            records[name] = ("reparse", _reparse_tag(listed), *_fingerprint(listed))
-                            metadata += 1
-                        else:
-                            info = path.lstat()
-                            if _is_link(info):
-                                # * lstat does not follow a symlink or junction, so this does not read the target.
-                                target = os.readlink(path)
-                                if _fingerprint(path.lstat()) != _fingerprint(info):
-                                    raise OSError("link changed while reading")
-                                records[name] = ("link", target, *_fingerprint(info))
-                            elif git_objects:
-                                records[name] = ("git-objects", *_fingerprint(info))
-                                metadata += 1
-                            elif stat.S_ISDIR(info.st_mode):
-                                if _git_objects(path):
-                                    records[name] = ("git-objects", *_fingerprint(info))
-                                    metadata += 1
-                                    stack.append((path, True, True))
-                                else:
-                                    records[name] = ("dir", info.st_dev, info.st_ino, info.st_mode)
-                                    stack.append((path, bulk or entry.name in _BULKY, False))
-                            elif not stat.S_ISREG(info.st_mode):
-                                records[name] = ("special", *_fingerprint(info))
-                            elif bulk:
-                                records[name] = ("meta", *_fingerprint(info))
-                                metadata += 1
+                        snap.check()
+                        flags = getattr(listed, "st_file_attributes", 0)
+                        if stat.S_ISDIR(listed.st_mode) and not _is_link(listed) and flags & (_REPARSE | _RECALL):
+                            snap.records[str(path)] = ("dir-reparse", _reparse_tag(listed), *_fingerprint(listed))
+                            snap.metadata += 1
+                            continue
+                        info = listed if _metadata_reparse(listed) else path.lstat()
+                        snap.check()
+                        if not _is_link(info) and stat.S_ISDIR(info.st_mode):
+                            if entry.name.lower() in _BULKY:
+                                snap.records[str(path)] = ("dir-meta", *_fingerprint(info))
+                                snap.metadata += 1
                             else:
-                                records[name] = ("file", _hash_file(path, info, cooperate), *_fingerprint(info))
-                                hashed += 1
+                                stack.append(path)
+                                snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
+                        else:
+                            snap.records[str(path)] = snap.fingerprint(path, info, AUDIT_MAX_HASH_FILE_BYTES)
                     except OSError:
-                        unreadable.add(name)
-            if _fingerprint(directory.lstat()) != _fingerprint(directory_info):
+                        snap.unreadable.add(str(path))
+                    snap.check()
+            snap.check()
+            if _directory_info(directory, snap)[1] != directory_info:
                 raise OSError("directory changed during scan")
-        except FileNotFoundError:
-            # * ENOENT on the working directory is removal, not an unreadable tree. Permission stays opaque.
             if directory == root:
-                return {"records": {}, "unreadable": set(), "hashed": 0, "metadata": 0, "missing_root": True}
-            unreadable.add(str(directory))
+                snap.records[str(root)] = identity
         except OSError:
-            unreadable.add(str(directory))
-    return {"records": records, "unreadable": unreadable, "hashed": hashed, "metadata": metadata,
-            "missing_root": False}
+            snap.unreadable.add(str(directory))
+
+
+if os.name == "nt":
+    class _FileAttributes(ctypes.Structure):
+        _fields_ = [
+            ("flags", wintypes.DWORD), ("created", wintypes.FILETIME), ("accessed", wintypes.FILETIME),
+            ("written", wintypes.FILETIME), ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD),
+        ]
+
+    class _FindData(ctypes.Structure):
+        _fields_ = [
+            ("attrs", _FileAttributes), ("tag", wintypes.DWORD), ("reserved", wintypes.DWORD),
+            ("name", wintypes.WCHAR * 260), ("alternate_name", wintypes.WCHAR * 14),
+        ]
+
+    _file_api = ctypes.WinDLL("kernel32", use_last_error=True)
+    _get_file_attributes = _file_api.GetFileAttributesExW
+    _get_file_attributes.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_FileAttributes))
+    _get_file_attributes.restype = wintypes.BOOL
+    _find_first_file = _file_api.FindFirstFileW
+    _find_first_file.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_FindData))
+    _find_first_file.restype = wintypes.HANDLE
+    _find_close = _file_api.FindClose
+    _find_close.argtypes = (wintypes.HANDLE,)
+    _find_close.restype = wintypes.BOOL
+    _INVALID_FIND_HANDLE = ctypes.c_void_p(-1).value
+
+
+def _windows_path(path: Path) -> str:
+    name = str(path)
+    if not name.startswith("\\\\?\\"):
+        name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+    return name
+
+
+def _windows_attributes(path: Path) -> _FileAttributes:
+    # * A targeted attributes lookup avoids opening placeholders or enumerating ignored siblings.
+    attrs = _FileAttributes()
+    if not _get_file_attributes(_windows_path(path), 0, ctypes.byref(attrs)):
+        error = ctypes.get_last_error()
+        if error in (2, 3):
+            raise FileNotFoundError(str(path))
+        raise ctypes.WinError(error)
+    return attrs
+
+
+def _windows_reparse(path: Path) -> tuple[int, ...] | None:
+    attrs = _windows_attributes(path)
+    if attrs.flags & (_REPARSE | _RECALL):
+        return (attrs.flags, attrs.size_high, attrs.size_low, attrs.created.dwHighDateTime,
+                attrs.created.dwLowDateTime, attrs.written.dwHighDateTime, attrs.written.dwLowDateTime)
+    return None
+
+
+def _directory_info(path: Path, snap: _Snapshot) -> tuple[tuple[Any, ...], tuple[int, ...]]:
+    snap.check()
+    if os.name == "nt" and path.parent != path:
+        attrs = _windows_attributes(path)
+        if attrs.flags & _RECALL:
+            raise OSError("directory is an opaque recall placeholder")
+        if attrs.flags & _REPARSE:
+            # * FindFirstFileW reports the tag without opening the target. Drive and UNC anchors use lstat.
+            snap.check()
+            found = _FindData()
+            handle = _find_first_file(_windows_path(path), ctypes.byref(found))
+            if handle == _INVALID_FIND_HANDLE:
+                error = ctypes.get_last_error()
+                if error in (2, 3):
+                    raise FileNotFoundError(str(path))
+                raise ctypes.WinError(error)
+            if not _find_close(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attrs = found.attrs
+            if not attrs.flags & _DIRECTORY or attrs.flags & _RECALL:
+                raise OSError("directory is unavailable without recall")
+            if attrs.flags & _REPARSE:
+                if not found.tag or found.tag & _NAME_SURROGATE:
+                    raise OSError("directory is a link or has an unknown reparse tag")
+                identity = (attrs.flags, found.tag, attrs.created.dwHighDateTime, attrs.created.dwLowDateTime)
+                return ("dir-reparse", *identity), (*identity, attrs.written.dwHighDateTime,
+                                                    attrs.written.dwLowDateTime)
+    snap.check()
+    info = path.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise OSError("audit path is a link or non-directory")
+    return ("dir", info.st_dev, info.st_ino, info.st_mode), _fingerprint(info)
+
+
+def _git_file(root: Path, path: Path, snap: _Snapshot) -> tuple[Any, ...] | None:
+    try:
+        parent = root
+        for part in path.relative_to(root).parts[:-1]:
+            parent /= part
+            _directory_info(parent, snap)
+        if os.name == "nt":
+            snap.check()
+            reparse = _windows_reparse(path)
+            snap.check()
+            if reparse is not None:
+                snap.metadata += 1
+                return ("reparse", *reparse)
+        snap.check()
+        return snap.fingerprint(path, path.lstat(), _GIT_MAX_HASH_FILE_BYTES)
+    except FileNotFoundError:
+        return None
+
+
+def _git(root: Path, snap: _Snapshot, *args: str) -> tuple[int, bytes, bool]:
+    snap.check()
+    assert snap.git is not None
+    env = {key: val for key, val in os.environ.items() if key.upper() not in {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+    }}
+    env["LC_ALL"] = "C"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    # * Older Git can attempt a fetch for missing objects even during a tree diff.
+    env["GIT_ALLOW_PROTOCOL"] = ""
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(
+        [snap.git, "-C", str(root), "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", *args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **options,
+    )
+    job = None
+    output = b""
+    read_errors: list[Exception] = []
+    outside_worktree = unreadable = False
+
+    def read_stdout() -> None:
+        nonlocal output
+        try:
+            output = proc.stdout.read(_GIT_MAX_OUTPUT_BYTES + 1)
+        except OSError as exc:
+            read_errors.append(exc)
+
+    def read_stderr() -> None:
+        nonlocal outside_worktree, unreadable
+        try:
+            while True:
+                snap.check()
+                line = proc.stderr.readline(_GIT_STDERR_LINE_BYTES).lower()
+                if not line:
+                    return
+                outside_worktree |= line.startswith((b"fatal: not a git repository",
+                                                     b"fatal: this operation must be run in a work tree"))
+                unreadable |= line.startswith((b"warning: could not open directory ", b"warning: unable to access ",
+                                               b"warning: cannot access ", b"warning: could not read "))
+                unreadable |= (line.startswith((b"warning: ", b"error: "))
+                               and line.rstrip().endswith((b": permission denied", b": access is denied")))
+        except (OSError, _AuditLimit) as exc:
+            read_errors.append(exc)
+
+    readers = [threading.Thread(target=read, daemon=True) for read in (read_stdout, read_stderr)]
+    try:
+        if os.name == "nt":
+            job = _attach_live_job(proc)
+        snap.check()
+        with ExitStack() as stack:
+            exited = _exit_check(proc, stack)
+            for reader in readers:
+                reader.start()
+            while True:
+                reading = any(reader.is_alive() for reader in readers)
+                snap.check()
+                if read_errors:
+                    raise read_errors[0]
+                if len(output) > _GIT_MAX_OUTPUT_BYTES:
+                    raise _AuditLimit("Git status exceeded the audit output budget")
+                if not reading:
+                    break
+                for reader in readers:
+                    reader.join(timeout=0.01)
+            while not exited():
+                snap.check()
+                time.sleep(0.01)
+            snap.check()
+    finally:
+        problem = _reap(proc, job, {})
+        # * Keep the scan's slot until both pipe readers exit, even if process cleanup stalls.
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join()
+        proc.stdout.close()
+        proc.stderr.close()
+        if problem:
+            snap.reason = f"Git audit cleanup failed: {problem}"
+    if snap.reason:
+        raise OSError(snap.reason)
+    if unreadable:
+        raise OSError("Git could not access workspace paths during the audit")
+    return proc.returncode, output, outside_worktree
+
+
+def _git_root(root: Path, snap: _Snapshot) -> Path | None:
+    # * Windows executable lookup otherwise checks the process cwd before the configured PATH.
+    executable = "git.exe" if os.name == "nt" else "git"
+    for directory in os.get_exec_path():
+        snap.check()
+        candidate = Path(directory.strip('"')) / executable
+        if candidate.is_absolute() and candidate.is_file():
+            snap.check()
+            if os.access(candidate, os.X_OK):
+                snap.git = str(candidate)
+                break
+    if snap.git is None:
+        return None
+    rc, output, outside_worktree = _git(root, snap, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
+    if rc and outside_worktree:
+        return None
+    inside, _, top = output.removesuffix(b"\n").partition(b"\n")
+    if os.name == "nt":
+        top = top.removesuffix(b"\r")
+    if rc or inside.rstrip(b"\r") != b"true" or not top:
+        raise OSError("Git could not identify the workspace")
+    snap.check()
+    git_root = Path(os.fsdecode(top)).resolve(strict=True)
+    if not root.is_relative_to(git_root):
+        raise OSError("Git worktree does not contain the audited directory")
+    return git_root
+
+
+def _git_fields(output: bytes, snap: _Snapshot) -> Iterator[bytes]:
+    start = 0
+    while start < len(output):
+        snap.count()
+        end = output.find(b"\0", start)
+        if end < 0:
+            raise OSError("truncated Git audit output")
+        yield output[start:end]
+        start = end + 1
+
+
+def _git_path(base: Path, root: Path, field: bytes, exclude: set[Path]) -> Path | None:
+    path = base / os.fsdecode(field)
+    if not field or ".." in path.parts or not path.is_relative_to(root):
+        return None
+    if _excluded(path, exclude) or any(p in exclude for p in path.parents):
+        return None
+    return path
+
+
+def _scan_git(root: Path, top: Path, exclude: set[Path], snap: _Snapshot, previous_head: str | None) -> None:
+    rc, head, _ = _git(root, snap, "rev-parse", "--verify", "--quiet", "HEAD")
+    if rc == 1 and not head:
+        snap.head = ""
+    elif rc == 0 and re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head.strip()):
+        snap.head = head.strip().decode("ascii")
+    else:
+        raise OSError("Git could not read HEAD")
+    pathspec = [".", *(f":(exclude,literal){p.relative_to(root).as_posix()}"
+                       for p in sorted(exclude) if p.is_relative_to(root))]
+    rc, output, _ = _git(root, snap, "status", "--porcelain=v1", "-z", "-uall", "--", *pathspec)
+    if rc:
+        raise OSError("Git status failed")
+    rows: dict[Path, bytes] = {}
+    fields = _git_fields(output, snap)
+    staged = False
+    for field in fields:
+        if len(field) < 4 or field[2:3] != b" ":
+            raise OSError("invalid Git status output")
+        xy = field[:2]
+        path = _git_path(top, root, field[3:], exclude)
+        staged |= xy[:1] not in (b" ", b"?")
+        if b"R" in xy or b"C" in xy:
+            filename = next(fields, b"")
+            if not filename:
+                raise OSError("truncated Git rename")
+            source = _git_path(top, root, filename, exclude)
+            if source is not None and b"R" in xy:
+                rows.setdefault(source, b" D")
+        if path is not None:
+            rows[path] = xy
+    index: dict[Path, bytes] = {}
+    if staged:
+        # * XY alone does not change when a child stages new contents for an already staged file.
+        rc, cached, _ = _git(root, snap, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev",
+                             "--no-ext-diff", "--no-relative", "--", *pathspec)
+        if rc:
+            raise OSError("Git could not read staged changes")
+        fields = _git_fields(cached, snap)
+        for field in fields:
+            filename = next(fields, b"")
+            if not field.startswith(b":") or not filename:
+                raise OSError("invalid Git index diff")
+            path = _git_path(top, root, filename, exclude)
+            if path is not None:
+                index[path] = field
+    for path, xy in rows.items():
+        snap.check()
+        try:
+            fingerprint = _git_file(root, path, snap)
+            if fingerprint is None and b"D" not in xy:
+                raise OSError("dirty file disappeared during the audit")
+            snap.records[str(path)] = (xy, fingerprint, index.get(path))
+        except OSError:
+            snap.unreadable.add(str(path))
+    if previous_head is not None and snap.head != previous_head:
+        # * Git recognizes its empty tree without storing an object. This also covers multiple new commits.
+        empty_tree = _GIT_EMPTY_TREE[len(previous_head or snap.head)]
+        rc, committed, _ = _git(root, snap, "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
+                                "--no-relative", previous_head or empty_tree, snap.head or empty_tree, "--", *pathspec)
+        if rc:
+            raise OSError("Git could not compare the previous and current HEAD")
+        fields = _git_fields(committed, snap)
+        for code in fields:
+            filename = next(fields, b"")
+            if not filename:
+                raise OSError("truncated Git HEAD diff")
+            path = _git_path(top, root, filename, exclude)
+            if path is not None:
+                snap.head_paths[str(path)] = {b"A": "created", b"D": "deleted"}.get(code, "modified")
+
+
+def _scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate: Callable[[], None],
+          before: _Snapshot | None, *, deadline: float) -> _Snapshot:
+    snap = _Snapshot(cooperate, deadline)
+    try:
+        snap.check()
+        try:
+            _directory_info(root, snap)
+        except FileNotFoundError:
+            snap.missing_root = True
+            snap.strategy = before.strategy if before else "metadata"
+            return snap
+        snap.check()
+        if before is None or before.strategy == "git":
+            snap.strategy = "git"
+            top = _git_root(root, snap)
+            if top is not None:
+                snap.git_root = top
+                previous_head = before.head if before is not None and before.git_root == top else None
+                _scan_git(root, top, exclude, snap, previous_head)
+                snap.check()
+                return snap
+            if before is not None:
+                raise OSError("the Git worktree became unavailable")
+        if mode == "auto" and restricted:
+            snap.strategy = "metadata"
+            _scan_metadata(root, exclude, snap)
+        else:
+            snap.strategy = "none"
+            snap.reason = "no available Git worktree"
+        snap.check()
+    except (OSError, RuntimeError, ValueError, _AuditLimit) as exc:
+        snap.incomplete = True
+        if snap.strategy == "none":
+            snap.strategy = before.strategy if before else "git"
+        if not snap.reason:
+            snap.reason = str(exc)
+    return snap
+
+
+def _supervised_scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate: Callable[[], None],
+                     before: _Snapshot | None = None) -> _Snapshot:
+    """Keep the turn responsive while a read-only OS operation is in flight."""
+    deadline = time.monotonic() + AUDIT_MAX_SECONDS
+    stop = threading.Event()
+    done = threading.Event()
+    result = None
+
+    def check_stop() -> None:
+        if stop.is_set():
+            raise _AuditLimit("workspace audit stopped")
+
+    def incomplete(reason: str) -> _Snapshot:
+        snap = _Snapshot(check_stop, deadline)
+        snap.strategy = before.strategy if before is not None else "none"
+        snap.incomplete, snap.reason = True, reason
+        return snap
+
+    def collect() -> None:
+        nonlocal result
+        try:
+            # * A stuck scan retains a slot, so repeated turns cannot accumulate blocked filesystem readers.
+            if not _AUDIT_WORKERS.acquire(blocking=False):
+                result = incomplete("all workspace audit workers are busy")
+                return
+            try:
+                result = _scan(root, exclude, mode, restricted, check_stop, before, deadline=deadline)
+            finally:
+                _AUDIT_WORKERS.release()
+        except Exception as exc:
+            result = incomplete(f"workspace audit worker failed: {exc}")
+        finally:
+            done.set()
+
+    cooperate()
+    try:
+        try:
+            threading.Thread(target=collect, name="freehand-workspace-audit", daemon=True).start()
+        except RuntimeError as exc:
+            return incomplete(f"workspace audit worker could not start: {exc}")
+        while True:
+            cooperate()
+            finished = done.is_set()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return incomplete(_AUDIT_TIMEOUT)
+            if finished:
+                return result if result is not None else incomplete("workspace audit stopped without a snapshot")
+            done.wait(min(remaining, _AUDIT_POLL_SECONDS))
+    finally:
+        # * Only the turn copies completed evidence into the shared audit group.
+        stop.set()
 
 
 def _visible(path: str, opaque: set[str]) -> bool:
@@ -550,40 +1048,84 @@ def _visible(path: str, opaque: set[str]) -> bool:
     return path not in opaque and all(str(parent) not in opaque for parent in Path(path).parents)
 
 
-def _diff(before: dict[str, Any] | None, after: dict[str, Any] | None, cleanup_error: str) -> dict[str, Any]:
+def _record_changed(left: tuple[Any, ...] | None, right: tuple[Any, ...] | None) -> bool:
+    if left and right and left[0] == right[0] == "file":
+        return left[1] != right[1] or bool(left[2] and right[2] and left[2] != right[2])
+    return left != right
+
+
+def _git_change(left: tuple[Any, ...] | None, right: tuple[Any, ...] | None) -> str | None:
+    if left is None:
+        xy, fingerprint, _ = right
+        if fingerprint is None and b"D" in xy:
+            return "deleted"
+        return "created" if xy in (b"??", b" R") or xy[:1] in (b"A", b"R", b"C") else "modified"
+    if right is None:
+        return "deleted" if left[0] == b"??" else "modified"
+    old_xy, old_file, old_index = left
+    new_xy, new_file, new_index = right
+    if new_file is None and old_file is not None and b"D" in new_xy:
+        return "deleted"
+    if old_xy != new_xy or old_index != new_index or _record_changed(old_file, new_file):
+        return "modified"
+    return None
+
+
+def _diff(before: _Snapshot | None, after: _Snapshot | None, cleanup_error: str, audit_error: str) -> dict[str, Any]:
     changes: dict[str, Any] = dict(created=[], modified=[], deleted=[], unreadable=[])
-    if before is None or after is None:
-        status = "incomplete" if before is not None or cleanup_error else "skipped"
-        return dict(changes, status=status, incomplete=status == "incomplete")
-    if after.get("missing_root"):
-        # * The relay removed or moved the whole directory. Entries seen before are known deletions.
-        changes["deleted"] = [path for path in sorted(before["records"]) if _visible(path, before["unreadable"])]
-        changes["unreadable"] = sorted(before["unreadable"])
-        incomplete = bool(changes["unreadable"] or cleanup_error)
-        changed = bool(changes["deleted"])
-        return dict(changes, status="changed" if changed else "incomplete" if incomplete else "clean",
-                    incomplete=incomplete, hashed=before["hashed"] + after.get("hashed", 0),
-                    metadata=before["metadata"] + after.get("metadata", 0))
-    left, right = before["records"], after["records"]
-    for path in sorted(left.keys() | right.keys()):
-        if path not in left and _visible(path, before["unreadable"]):
-            changes["created"].append(path)
-        elif path not in right and _visible(path, after["unreadable"]):
-            changes["deleted"].append(path)
-        elif path in left and path in right and left[path] != right[path]:
-            changes["modified"].append(path)
-    changes["unreadable"] = sorted(before["unreadable"] | after["unreadable"])
-    incomplete = bool(changes["unreadable"] or cleanup_error)
-    changed = any(changes[key] for key in ("created", "modified", "deleted"))
-    return dict(changes, status="changed" if changed else "incomplete" if incomplete else "clean",
-                incomplete=incomplete, hashed=before["hashed"] + after["hashed"],
-                metadata=before["metadata"] + after["metadata"])
+    strategy = before.strategy if before else "none"
+    if strategy == "none" and not audit_error and not (before and before.incomplete):
+        return dict(changes, strategy=strategy, status="skipped", incomplete=False,
+                    reason=before.reason if before else "")
+    snapshots = [snap for snap in (before, after) if snap is not None]
+    opaque = set().union(*(snap.unreadable for snap in snapshots))
+    changes["unreadable"] = sorted(opaque)
+    reasons = dict.fromkeys(filter(None, (audit_error, cleanup_error, *(snap.reason for snap in snapshots))))
+    incomplete = bool(reasons or opaque or after is None or any(snap.incomplete for snap in snapshots))
+    head_changed = False
+    root_changed = False
+    if before is not None and after is not None:
+        left, right = before.records, after.records
+        root_changed = after.missing_root and not before.missing_root
+        if strategy == "git" and before.git_root is not None and after.git_root is not None:
+            root_changed |= before.git_root != after.git_root
+            head_changed = before.head is not None and after.head is not None and before.head != after.head
+        for path in sorted(left.keys() | right.keys() | after.head_paths.keys()):
+            if path in after.head_paths:
+                changes[after.head_paths[path]].append(path)
+                continue
+            if not _visible(path, opaque):
+                continue
+            if (path not in left and before.reason) or (path not in right and after.reason):
+                continue
+            if root_changed and after.missing_root:
+                kind = "deleted"
+            elif strategy == "git":
+                kind = _git_change(left.get(path), right.get(path))
+            elif path not in left:
+                kind = "created"
+            elif path not in right:
+                kind = "deleted"
+            else:
+                kind = "modified" if _record_changed(left[path], right[path]) else None
+            if kind:
+                changes[kind].append(path)
+    # * Git accepts filenames with arbitrary bytes on POSIX. Reports still need to be valid UTF-8.
+    for key, paths in changes.items():
+        changes[key] = [path.encode("utf-8", errors="backslashreplace").decode("utf-8") for path in paths]
+    changed = head_changed or root_changed or any(changes[key] for key in ("created", "modified", "deleted"))
+    return dict(changes, strategy=strategy, status="changed" if changed else "incomplete" if incomplete else "clean",
+                reason=", ".join(reasons) or ("workspace paths could not be read" if opaque else ""),
+                incomplete=incomplete, hashed=sum(snap.hashed for snap in snapshots),
+                metadata=sum(snap.metadata for snap in snapshots), head_changed=head_changed, root_changed=root_changed)
 
 
 def _preview_integrity(full: dict[str, Any]) -> dict[str, Any]:
     counts = {key: len(full.get(key, [])) for key in ("created", "modified", "deleted", "unreadable")}
     shown = {key: full[key][:20] for key, count in counts.items() if count}
-    return dict(shown, status=full["status"], counts=counts, incomplete=full["incomplete"],
+    details = {key: full[key] for key in ("strategy", "reason", "head_changed", "root_changed",
+                                         "concurrent_read_write_in_same_cwd") if full.get(key)}
+    return dict(shown, **details, status=full["status"], counts=counts, incomplete=full["incomplete"],
                 truncated=any(count > 20 for count in counts.values()))
 
 
@@ -594,8 +1136,9 @@ class _Call:
     def __init__(self) -> None:
         self.t0 = time.monotonic()
         self.call_dir: Path | None = None
-        self.before: dict[str, Any] | None = None
-        self.after: dict[str, Any] | None = None
+        self.audit_mode = "auto"
+        self.audit: _AuditGroup | None = None
+        self.status = "error"
         self.attempts: list[dict[str, Any]] = []
         self.report: dict[str, Any] | None = None
         self.reason = ""
@@ -618,6 +1161,10 @@ class _Call:
         self.provider_args: list[str] = []
         self.shell = ""
         self.relay_script = ""
+
+    @property
+    def released(self) -> bool:
+        return any(attempt.get("released") for attempt in self.attempts)
 
     @property
     def exit_code(self) -> int | None:
@@ -657,7 +1204,7 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def _catalog_path(agent: Any) -> Path:
-    return Path(agent.h).resolve() / "subagents" / "sessions.json"
+    return Path(agent.h).resolve() / "subagents" / _CATALOG_NAME
 
 
 def _load_catalog(path: Path) -> dict[str, Any]:
@@ -1106,7 +1653,7 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                     "output_file": str(state.call_dir / "report.json"), "require_status": state.require_status,
                     "provider_args": args, "resume": state.relay_session or "",
                 }, handle)
-            agent._set_abort(wake.set)
+            agent._add_abort(wake.set)
             agent._check_cancel()
             if time.monotonic() >= deadline:
                 attempt["timed_out"] = True
@@ -1146,7 +1693,7 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                         # * Ended after reap so a pid file written as the process dies still counts.
                         attempt["ended_ns"] = time.time_ns()
     finally:
-        agent._set_abort(None)
+        agent._remove_abort(wake.set)
         try:
             if owned_envelope:
                 envelope.unlink(missing_ok=True)
@@ -1255,11 +1802,12 @@ def _remember(agent: Any, state: _Call) -> str | None:
     opaque = uuid.uuid4().hex
     path = _catalog_path(agent)
     try:
-        data = _load_catalog(path)
-        if opaque in data:
-            raise ValueError("resume id already exists")
-        data[opaque] = binding
-        _write_json(path, data)
+        with _CATALOG_LOCK:
+            data = _load_catalog(path)
+            if opaque in data:
+                raise ValueError("resume id already exists")
+            data[opaque] = binding
+            _write_json(path, data)
     except (OSError, ValueError) as exc:
         state.catalog_error = str(exc)[:500]
         return None
@@ -1268,23 +1816,30 @@ def _remember(agent: Any, state: _Call) -> str | None:
 
 def _drop_binding(agent: Any, opaque: str) -> None:
     path = _catalog_path(agent)
-    data = _load_catalog(path)
-    if opaque not in data:
-        return
-    del data[opaque]
-    _write_json(path, data)
+    with _CATALOG_LOCK:
+        data = _load_catalog(path)
+        if opaque not in data:
+            return
+        del data[opaque]
+        _write_json(path, data)
 
 
 def _compose(agent: Any, state: _Call, status: str) -> str:
     """Persist complete artifacts and apply the character budget only to model-facing answer text."""
-    full = _diff(state.before, state.after, state.cleanup_error) if state.mode in AUDITED else {
-        "status": "skipped", "incomplete": False,
-    }
+    audit = state.audit
+    full = _diff(audit.before if audit else None, audit.after if audit else None,
+                 state.cleanup_error, audit.error if audit else "")
     underlying = status
-    if full["status"] == "changed":
+    mixed = audit is not None and audit.mixed
+    if mixed:
+        full["concurrent_read_write_in_same_cwd"] = True
+    observing = state.mode == "read_write" or mixed
+    if full["status"] == "changed" and observing:
+        full["status"] = "observed"
+    elif full["status"] == "changed":
         status = "violation"
         state.reason = ("working directory changed" + (f" ({state.reason})" if state.reason else ""))
-    elif full["status"] == "incomplete" and status == "ok":
+    elif full["status"] == "incomplete" and status == "ok" and state.mode in AUDITED:
         status = "error"
         state.reason = "integrity audit incomplete"
     report = state.report or {}
@@ -1425,6 +1980,8 @@ def validate_arguments(args: dict[str, Any], *, model_required: bool) -> None:
         _plain(args.get("model"), "model", 128)
     if args.get("mode", "read_only") not in MODES:
         raise ValueError("mode must be read_only, no_tools, or read_write")
+    if args.get("execution", "sequential") not in EXECUTIONS:
+        raise ValueError("execution must be sequential or parallel")
     if "require_status" in args and type(args["require_status"]) is not bool:
         raise ValueError("require_status must be a boolean")
     if "timeout_s" in args:
@@ -1443,7 +2000,8 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
     saved = None
     resume_id = args.get("resume_id")
     if resume_id is not None:
-        saved = _load_catalog(_catalog_path(agent)).get(resume_id)
+        with _CATALOG_LOCK:
+            saved = _load_catalog(_catalog_path(agent)).get(resume_id)
         if not isinstance(saved, dict):
             raise ValueError(f"unknown resume id {resume_id!r}")
         for key in ("route", "provider", "model", "relay_session_id"):
@@ -1469,42 +2027,143 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
     state.provider_args = _route_args(entry, state.mode)
 
 
-def run(agent: Any, args: dict[str, Any], call_id: str, cancelled: type[Exception]) -> str:
-    """Run a delegation and carry its recorded result through the parent stop path."""
-    state = _Call()
-    stop: BaseException | None = None
-    status = "error"
+def prepare(agent: Any, args: dict[str, Any], state: _Call | None = None) -> _Call:
+    """Resolve a request without publishing artifacts or starting its child."""
+    state = state if state is not None else _Call()
     cfg = configuration(agent)
     if cfg is not None:
         state.limit = cfg["max_output_chars"]
-    if cfg is None or not available(agent):
+        state.audit_mode = cfg["audit"]
+    if cfg is None or not _enabled(cfg):
         state.reason = "subagent is unavailable for this session"
-        return _compose(agent, state, status)
+        return state
     try:
         if not isinstance(args, dict):
             raise ValueError("arguments must be a JSON object")
         _parse_request(agent, cfg, args, state)
-        _wait_gate(agent)
-        state.call_dir = _ensure_dir(agent, call_id)
-        if state.mode in AUDITED:
-            state.before = _scan(Path(state.cwd), state.call_dir, agent._check_cancel)
-        status = _run_child(agent, state)
-    except (KeyboardInterrupt, cancelled) as exc:
-        stop, status, state.reason = exc, "cancelled", "cancelled"
     except Exception as exc:
         state.reason = str(exc)
-    if state.before is not None and any(attempt.get("released") for attempt in state.attempts):
-        try:
-            state.after = _scan(Path(state.cwd), state.call_dir, lambda: None)
-        except KeyboardInterrupt as exc:
-            stop, status, state.reason = exc, "cancelled", "cancelled"
-            state.after = _scan(Path(state.cwd), state.call_dir, lambda: None)
-    if stop is None:
-        try:
+    return state
+
+
+class _AuditGroup:
+    def __init__(self, state: _Call) -> None:
+        self.root = Path(state.cwd)
+        self.states: list[_Call] = []
+        self.before: _Snapshot | None = None
+        self.after: _Snapshot | None = None
+        self.error = ""
+
+    @property
+    def mixed(self) -> bool:
+        return any(s.mode in AUDITED for s in self.states) and any(s.mode == "read_write" for s in self.states)
+
+
+def begin(agent: Any, calls: list[tuple[str, _Call]]) -> set[Path]:
+    _wait_gate(agent)
+    exclude = {Path(agent.log_dir).resolve() / "journal.jsonl", _catalog_path(agent)}
+    for call_id, state in calls:
+        if not state.reason:
             agent._check_cancel()
-        except cancelled as exc:
-            stop, status, state.reason = exc, "cancelled", "cancelled"
-    result = _compose(agent, state, status)
+            try:
+                state.call_dir = _ensure_dir(agent, call_id)
+                exclude.add(state.call_dir)
+            except OSError as exc:
+                state.reason = str(exc)
+    groups: dict[str, _AuditGroup] = {}
+    for _, state in calls:
+        if state.call_dir is not None:
+            key = _path_key(Path(state.cwd))
+            if key not in groups:
+                groups[key] = _AuditGroup(state)
+            state.audit = groups[key]
+            state.audit.states.append(state)
+    return exclude
+
+
+def audit_before(agent: Any, states: list[_Call], exclude: set[Path]) -> None:
+    for audit in dict.fromkeys(state.audit for state in states if state.audit is not None):
+        mode = audit.states[0].audit_mode
+        restricted = any(state.mode in AUDITED for state in audit.states)
+        if mode == "off":
+            audit.before = _Snapshot(agent._check_cancel)
+            audit.before.reason = "workspace audit is disabled"
+            continue
+        # * Keep this reason if Stop interrupts snapshot collection before it can return evidence.
+        audit.error = "workspace audit interrupted before completing the initial snapshot"
+        audit.before = _supervised_scan(audit.root, exclude, mode, restricted, agent._check_cancel)
+        audit.error = ""
+
+
+def audit_after(agent: Any, states: list[_Call], exclude: set[Path]) -> None:
+    for audit in dict.fromkeys(state.audit for state in states if state.audit is not None):
+        if audit.before is None or audit.before.strategy == "none":
+            continue
+        if not any(state.released for state in audit.states):
+            if not audit.before.reason:
+                audit.before = None
+            continue
+        audit.error = "workspace audit interrupted before completing the final snapshot"
+        agent._check_cancel()
+        audit.after = _supervised_scan(audit.root, exclude, audit.states[0].audit_mode,
+                                       any(s.mode in AUDITED for s in audit.states), agent._check_cancel, audit.before)
+        audit.error = ""
+
+
+def abandon_audit(states: list[_Call]) -> None:
+    for audit in dict.fromkeys(state.audit for state in states if state.audit is not None):
+        if audit.before is None or audit.before.strategy == "none" or audit.after is not None:
+            continue
+        if any(state.released for state in audit.states):
+            audit.error = "workspace audit interrupted before completing the final snapshot"
+        elif not audit.before.reason:
+            audit.before = None
+
+
+def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseException | None:
+    if state.reason:
+        return None
+    try:
+        agent._check_cancel()
+        state.status = _run_child(agent, state)
+    except (KeyboardInterrupt, cancelled) as exc:
+        mark_cancelled(state)
+        return exc
+    except Exception as exc:
+        state.reason = str(exc)
+    return None
+
+
+def mark_cancelled(state: _Call) -> None:
+    state.status, state.reason = "cancelled", "cancelled"
+
+
+def compose(agent: Any, state: _Call) -> str:
+    return _compose(agent, state, state.status)
+
+
+def run(agent: Any, args: dict[str, Any], call_id: str, cancelled: type[Exception],
+        *, prepared: _Call | None = None) -> str:
+    """Run a delegation and carry its recorded result through the parent stop path."""
+    state = prepared if prepared is not None else _Call()
+    stop = None
+    try:
+        if prepared is None:
+            prepare(agent, args, state)
+        if not state.reason:
+            exclude = begin(agent, [(call_id, state)])
+            audit_before(agent, [state], exclude)
+            stop = execute(agent, state, cancelled)
+            if stop is None:
+                audit_after(agent, [state], exclude)
+                agent._check_cancel()
+    except (KeyboardInterrupt, cancelled) as exc:
+        stop = stop or exc
+    if stop is not None:
+        abandon_audit([state])
+        if state.status != "ok" or state.mode != "read_write":
+            mark_cancelled(state)
+    result = compose(agent, state)
     if stop is not None:
         raise Interrupted(result, stop) from stop
     return result

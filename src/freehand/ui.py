@@ -574,6 +574,7 @@ class Renderer:
         self.phase: str | None = None        # thinking | writing | tool, for the live activity line
         self.phase_t0 = 0.0
         self.tool: tuple[str, dict[str, Any]] | None = None
+        self._active_tools: dict[str, tuple[str, dict[str, Any], float]] = {}
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
         # * expand_last reads both shapes: a command's header and text, or a subagent block plus its opened form.
         self.last_output: tuple[Any, Any] | tuple[Any, Any, Any] | None = None
@@ -840,8 +841,17 @@ class Renderer:
             self.settle()
             self.tool_file, self._tail = data.get("output"), (None, [])
             self.tool_start(data["name"], data["args"])
+            if data.get("call_id"):
+                self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
-            self.tool_end(data["name"], data["args"], str(data["result"]))
+            self._active_tools.pop(data.get("call_id"), None)
+            result = STOPPED if data.get("cancelled") and data["name"] in COMMAND_TOOLS else str(data["result"])
+            self.tool_end(data["name"], data["args"], result)
+            if self._active_tools:
+                name, args, started = next(reversed(self._active_tools.values()))
+                self.tool, self.phase, self.phase_t0 = (name, args), "tool", started
+                if not self.live:
+                    self.spinner.start("running")
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -934,6 +944,7 @@ class Renderer:
         self.c.print(self.threaded(Text(text, style=style_)))
 
     def interrupted(self) -> None:
+        self._active_tools.clear()
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
             self.group.calls[-1]["result"] = STOPPED      # its run reads "Ran …", not "Running …", from here on
         self.settle(finished=False)
@@ -3331,9 +3342,11 @@ class JsonEvents:
         elif kind == "model_call":
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       "call_id": data.get("call_id")})
         elif kind == "tool_end":
-            self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
+            self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"]),
+                       "call_id": data.get("call_id")})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):

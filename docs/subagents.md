@@ -7,7 +7,8 @@ The runtime remains standard-library-only and importable on Python 3.9.
 
 In Web or Desktop, open **Settings → Subagents** to enable the tool and add, edit, or delete routes. Set a
 default route or require the model to name one on every call. **Advanced** exposes the relay and shell paths,
-depth and output limits, and timeouts. Enter provider and mode arguments as JSON arrays of strings.
+depth and output limits, timeouts, the parallel limit, and the workspace audit strategy. Enter provider and
+mode arguments as JSON arrays of strings.
 
 The tab saves the `subagent` section of `~/.freehand/config.json` (or `$FREEHAND_HOME/config.json`). You can
 edit it by hand. Each key in `models` selects an AgentRelay provider and model. Replace
@@ -54,6 +55,8 @@ in `mode_args`. The model sees aliases in name order, the default marker, and ea
 (a non-empty single line of up to 512 characters). Use environment variables and provider sign-in for credentials.
 The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
 not the status, metadata, or artifact on disk.
+`max_parallel` allows 1–16 concurrent delegations and defaults to `16`. It applies only to calls that opt
+into parallel execution. `audit` defaults to `"auto"`; see the workspace audit modes below.
 
 Application-managed sessions inherit home settings when their own `config.json` has no `subagent` section.
 To override them, add a `subagent` section to the session file. Use `"subagent": null` to disable delegation
@@ -78,8 +81,15 @@ configured limit.
 
 A call supplies `description` and `prompt`, plus the route key `model` if there is no `default_model`.
 `mode` defaults to `read_only`. `cwd` defaults to the parent session's working directory; relative paths
-start there. `timeout_s` overrides the route or configured timeout. Set `require_status` to ask AgentRelay to
-require the child to end with `STATUS: complete`.
+start there. Omit `timeout_s` to use the route's `timeout_s` or `default_timeout_s`. Pass it only
+to impose a call-specific time limit. Set `require_status` to ask AgentRelay to require the child to end with
+`STATUS: complete`.
+
+`execution: "sequential"` is the default. Consecutive valid calls with `execution: "parallel"` in one model
+turn run together, up to `max_parallel`. Sequential calls, invalid calls, and other tools separate those
+groups. The transcript keeps tool results in the original call order. Use parallel execution for independent
+reviews or disjoint working directories, and sequential execution for dependent steps or edits to the same
+directory.
 
 An eligible successful call returns a `resume_id` that is local to the parent session. Pass it with the same
 route and working directory to continue the child's conversation. If a default route is configured, omitting
@@ -97,17 +107,40 @@ model can choose an existing working directory; this capability does not sandbox
 restrict them to that directory. Use provider tool restrictions where available.
 
 - `read_only` is the default. It gives the child a read-only instruction, applies configured provider
-  arguments for the mode and audits the working directory before and after the call. The instruction asks
+  arguments for the mode and can audit the working directory before and after the call. The instruction asks
   the child to use `git --no-optional-locks` for read-only commands such as `status` and `diff`.
 - `no_tools` asks the child not to use tools and runs the same audit. For Freehand it also disables
   model tools at the runtime level. For other providers, configure native tool restrictions if supported.
-- `read_write` allows the child to change files.
+- `read_write` allows changes. If Git auditing is available, changes are reported as observations, not
+  violations.
 
-The audit reports observed changes, including in non-Git directories. It does not undo changes or detect
-writes outside `cwd`, transient changes restored before the second snapshot, or changes behind links that
-are not followed. It checks metadata in `.venv`, `node_modules`, the Git object store, and Windows cloud
-placeholders instead of hashing them. It excludes the call's own artifact directory. An incomplete audit
-is not proof of an unchanged directory. A violation includes affected paths, with the full list in `meta.json`.
+### Workspace audit
+
+- `"auto"` uses a Git worktree audit if Git is available. Outside a worktree or without Git it uses a bounded
+  filesystem audit for `read_only` and `no_tools`.
+- `"git"` uses only the Git worktree audit. Without an available Git worktree, the result records
+  `integrity.status: "skipped"` and `integrity.strategy: "none"`.
+- `"off"` disables pre- and post-auditing. The result records `integrity.status: "skipped"`.
+
+The Git audit compares `HEAD`, scoped status entries, and fingerprints of dirty files. It also hashes small
+dirty files (up to 8 MiB each) to detect further edits that don't change their status. Git checks tracked and
+non-ignored files; ignored caches and artifacts are not scanned. The filesystem fallback visits at most
+50,000 entries per snapshot. It uses metadata for files over 1 MiB, entries after the 32 MiB hash budget,
+common cache and build trees, and Windows cloud placeholders.
+
+Stop or the 10-second snapshot deadline returns an incomplete audit without waiting for a stalled filesystem
+operation. The OS may keep that operation alive. It occupies one of four scan slots until it returns, so a
+stalled filesystem cannot cause a growing backlog of scan threads. If every slot is busy, the next audit
+reports `incomplete`. A call cancelled in the queue without launching its child has no audit to complete.
+
+Calls in a parallel group that share a `cwd` share snapshots; a change is evidence about the directory, not
+about which child made it. If `read_write` overlaps a restricted call in the same directory, the report marks
+the overlap so it does not treat the shared changes as a violation by the restricted call.
+
+The audit excludes the calls' artifact directories and the parent session's journal and resume catalog. It
+does not undo changes or detect writes outside `cwd`, transient changes restored before the second snapshot,
+or changes behind links that are not followed. An incomplete audit is not proof of an unchanged directory.
+A violation includes affected paths, with the full list in `meta.json`.
 
 Delegated Freehand processes, including continuations, cannot use the `subagent` tool. The effective
 limits are per invocation; they do not modify the child's saved settings.

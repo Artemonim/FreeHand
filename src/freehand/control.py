@@ -85,7 +85,14 @@ def _subagent_history(entry: dict[str, Any]) -> dict[str, Any]:
     envelope = entry.get("result") if isinstance(entry.get("result"), dict) else {}
     return {"type": "tool", "name": "subagent", "args": args, "done": view["done"], "ok": view["ok"],
             "status": view["status_line"], "output": view["summary"], "subagent": view["card"],
-            "at": envelope.get("ts")}
+            "at": envelope.get("ts"), **_tool_history_state(entry)}
+
+
+def _tool_history_state(entry: dict[str, Any]) -> dict[str, Any]:
+    state = {"active": True} if entry.get("active") else {}
+    if entry.get("call_id"):
+        state.update(call_id=entry["call_id"], started_at=entry.get("ts"))
+    return state
 
 
 def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
@@ -146,8 +153,10 @@ def history(d: Path) -> list[dict[str, Any]]:
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
-                     "at": r.get("ts")}
-            if k == "bash" and r:
+                     "at": r.get("ts"), **_tool_history_state(e)}
+            if r.get("cancelled"):
+                entry.update(ok=False, status="stopped", output=clip(export.bash_output(e).rstrip("\n")))
+            elif k == "bash" and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
@@ -234,6 +243,7 @@ class Controller:
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
+        self._active_tools: dict[str, dict[str, Any]] = {}
         self.transport_notice: dict[str, Any] | None = None
         self.seq = 0
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
@@ -275,7 +285,15 @@ class Controller:
             elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
                           "transport_fallback"):
                 self.retry = None
-            self.doing = doing(event, self.doing)
+            call_id = event.get("call_id") or event.get("name")
+            if kind == "tool_start":
+                self._active_tools[call_id] = doing(event, self.doing)
+            elif kind == "tool_end":
+                self._active_tools.pop(call_id, None)
+            elif kind in ("turn_end", "idle", "interrupt", "model_call"):
+                self._active_tools.clear()
+            self.doing = (next(reversed(self._active_tools.values())) if self._active_tools
+                          else doing(event, self.doing))
             if kind == "transport_fallback":
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
@@ -504,9 +522,10 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       "call_id": data.get("call_id")})
             if data["name"] in COMMAND_TOOLS:
-                self.follow_output()
+                self.follow_output(data.get("call_id"))
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
@@ -514,13 +533,15 @@ class Controller:
                 # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
                 view = export.subagent_view(data.get("args"), data.get("result"))
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
-                           "status": view["status_line"], "subagent": view["card"]})
+                           "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id")})
             else:
                 output, ok, status = str(data["result"]), True, ""
-                if data["name"] in COMMAND_TOOLS:
+                if data.get("cancelled"):
+                    output, ok, status = "", False, "stopped"
+                elif data["name"] in COMMAND_TOOLS:
                     output, ok, status = ui.bash_parts(output)
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
-                           "status": status})
+                           "status": status, "call_id": data.get("call_id")})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -542,7 +563,7 @@ class Controller:
             self._said = ""
             self.emit({"type": kind, **data})
 
-    def follow_output(self) -> None:
+    def follow_output(self, call_id: str | None = None) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
         as it comes; that file is read here, so the runtime does not have to know anybody is watching."""
         out_dir = self.agent.out_dir
@@ -578,7 +599,7 @@ class Controller:
                         text = ""
                     if text and not done:
                         sent += len(text)
-                        self.emit({"type": "tool_output", "delta": text})
+                        self.emit({"type": "tool_output", "delta": text, "call_id": call_id})
                 if done:
                     return
 

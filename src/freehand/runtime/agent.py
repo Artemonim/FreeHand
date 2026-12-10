@@ -42,6 +42,8 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -433,6 +435,20 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     return None
 
 
+@dataclass
+class _ToolCall:
+    number: int
+    provider_id: Any
+    name: str | None
+    args: Any
+    error: str | None
+    prepared: _subagent._Call | None = None
+
+    @property
+    def call_id(self) -> str:
+        return str(self.provider_id or self.number)
+
+
 IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
 
 
@@ -786,10 +802,14 @@ class Agent:
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
+        self._cancel_lock = threading.Lock()
+        self._journal_lock = threading.Lock()
+        # Provider id for the shell call running on this thread. Workers never see it, and direct calls do not set it.
+        self._shell_call = threading.local()
         self._proc: subprocess.Popen | _winprocess.WindowsBashProcess | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
-        self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
+        self._network_abort: Callable[[], None] | None = None
+        self._aborts: set[Callable[[], None]] = set()
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
@@ -860,30 +880,45 @@ class Agent:
 
     def _set_abort(self, fn: Callable[[], None] | None) -> None:
         with self._cancel_lock:
-            self._abort = fn
+            self._network_abort = fn
             cancelled = self._cancel.is_set()
         if fn is not None and cancelled:
-            try:
-                fn()
-            except Exception:  # noqa: BLE001
-                pass
+            self._notify_abort(fn)
+
+    def _add_abort(self, fn: Callable[[], None]) -> None:
+        with self._cancel_lock:
+            self._aborts.add(fn)
+            cancelled = self._cancel.is_set()
+        if cancelled:
+            self._notify_abort(fn)
+
+    def _remove_abort(self, fn: Callable[[], None]) -> None:
+        with self._cancel_lock:
+            self._aborts.discard(fn)
+
+    @staticmethod
+    def _notify_abort(fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
 
     def cancel(self) -> None:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
+            proc, resp, network_abort = self._proc, self._resp, self._network_abort
+            aborts = tuple(self._aborts)
+        for abort in aborts:
+            self._notify_abort(abort)
         self.keepalive.invalidate()
         if proc is not None:
             try:
                 self._stop_bash(proc)
             except (ProcessLookupError, PermissionError):
                 pass
-        if abort is not None:
-            try:
-                abort()
-            except Exception:  # noqa: BLE001
-                pass
+        if network_abort is not None:
+            self._notify_abort(network_abort)
         elif resp is not None:
             try:
                 resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)   # unblocks a read that is waiting on the network
@@ -960,9 +995,10 @@ class Agent:
         self.observe("stream", event=kind, data=data)
 
     def journal(self, kind: str, **fields: Any) -> None:
-        rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with self._journal_lock:
+            rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
+            with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1731,8 +1767,16 @@ class Agent:
             os.killpg(proc.pid, signal.SIGKILL)
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        # Provider id is published on this thread. A direct call keeps the numeric fallback and skips tool_error.
+        call_id = getattr(self._shell_call, "id", None)
+
+        def reject(message: str) -> str:
+            if call_id is not None:
+                self.journal("tool_error", tool=self.command_tool, error=message[:3000], call_id=call_id)
+            return message
+
         if _subagent.tools_disabled():
-            return f"{self.command_tool}: tools are disabled for this process; nothing was run"
+            return reject(f"{self.command_tool}: tools are disabled for this process; nothing was run")
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -1743,10 +1787,11 @@ class Agent:
         try:
             timeout = int(float(raw_timeout))
         except (TypeError, ValueError):
-            return (f"{tool_name}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
-                    "the command was not run")
+            return reject(f"{tool_name}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                          "the command was not run")
         if timeout < 1 or timeout > 86400:
-            return f"{tool_name}: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            return reject(f"{tool_name}: timeout_s must be between 1 and 86400 seconds, got {timeout}; "
+                          "the command was not run")
         windows = os.name == "nt"
         cwd = self.cfg.get("workdir") or (os.getcwd() if windows else "/app")
         Path(cwd).mkdir(parents=True, exist_ok=True)
@@ -1756,7 +1801,7 @@ class Agent:
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
-                return f"{tool_name}: blocked by hook: {blocked}"
+                return reject(f"{tool_name}: blocked by hook: {blocked}")
         t1 = now()
         with contextlib.ExitStack() as shell_args, open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
@@ -1844,7 +1889,7 @@ class Agent:
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool=tool_name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile))
+                     chars=len(text), output=str(outfile), call_id=call_id or str(k))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
@@ -1961,6 +2006,213 @@ class Agent:
         self._cancel.clear()
         self.save_transcript()
         self.save_meta()
+
+    def _read_tool_call(self, number: int, call: dict[str, Any]) -> _ToolCall:
+        name = call.get("name")
+        try:
+            args = json.loads(call.get("arguments") or "{}")
+        except json.JSONDecodeError as exc:
+            args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
+        else:
+            needs_model = _subagent.model_required(self) if name == "subagent" else True
+            error = call.get("invalid") or invalid_arguments(name, args, subagent_model_required=needs_model)
+        return _ToolCall(number, call.get("call_id"), name, args, error)
+
+    def _parallel_subagent(self, call: _ToolCall) -> bool:
+        if call.name != "subagent" or call.error or call.args.get("execution") != "parallel":
+            return False
+        self._check_cancel()
+        call.prepared = _subagent.prepare(self, call.args)
+        return not call.prepared.reason
+
+    def _tool_start(self, call: _ToolCall) -> None:
+        self.meta["tool_calls"] += 1
+        self.journal("tool_call", tool=call.name, args=json.dumps(call.args, ensure_ascii=False), call_id=call.call_id)
+        output = str(self.out_path(call.number)) if call.name == self.command_tool and call.error is None else None
+        args = call.args if isinstance(call.args, dict) else {}
+        self.observe("tool_start", name=call.name, args=args, output=output, call_id=call.call_id)
+
+    def _tool_end(self, call: _ToolCall, result: str, *, cancelled: bool = False,
+                  append_result: bool = True) -> str:
+        if call.name == "subagent":
+            result, structured = _subagent.pair_result(result)
+            self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
+        if append_result:
+            self.items.append(self.provider.tool_result(call.provider_id, result))
+        args = call.args if isinstance(call.args, dict) else {}
+        self.observe("tool_end", name=call.name, args=args, result=result, call_id=call.call_id,
+                     cancelled=cancelled)
+        return result
+
+    def _run_tool(self, call: _ToolCall) -> BaseException | None:
+        self._tool_start(call)
+        result = error = call.error
+        stop = None
+        if result is None:
+            warming = None
+            try:
+                if _subagent.tools_disabled() and call.name != "subagent":
+                    result = error = f"{call.name}: tools are disabled for this process; nothing was run"
+                elif call.name == self.command_tool:
+                    warming = self.keepalive.start_tools()
+                    try:
+                        self._shell_call.id = call.call_id
+                        result = self.tool_bash(call.args, call.number)
+                    finally:
+                        self._shell_call.id = None
+                elif call.name == "subagent":
+                    warming = self.keepalive.start_tools()
+                    result = _subagent.run(self, call.args, call.call_id, Cancelled, prepared=call.prepared)
+                else:
+                    result = error = f"unknown tool {call.name}"
+            except _subagent.Interrupted as exc:
+                result, stop = exc.result, exc.stop
+            except (Cancelled, KeyboardInterrupt):
+                # A shell stop stays an open call. A synthetic result would replay as finished and hide crash repair.
+                raise
+            except Exception as exc:  # noqa: BLE001
+                result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+            finally:
+                self.keepalive.stop_tools(warming)
+        if error is not None and call.name != "subagent":
+            self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
+        self._tool_end(call, result, cancelled=stop is not None)
+        return stop
+
+    def _run_subagent_children(self, states: list[_subagent._Call], workers: int,
+                               on_done: Callable[[int], None]) -> tuple[list[int], BaseException | None]:
+        finished: list[int] = []
+        pending = {}
+        stop = None
+        stopped_queue = False
+
+        def execute(state: _subagent._Call) -> tuple[int, BaseException | None]:
+            interrupted = _subagent.execute(self, state, Cancelled)
+            return time.monotonic_ns(), interrupted
+
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            try:
+                for i, state in enumerate(states):
+                    self._check_cancel()
+                    pending[pool.submit(execute, state)] = i
+            except (Cancelled, KeyboardInterrupt) as exc:
+                stop = exc
+            while pending:
+                try:
+                    if stop is None:
+                        self._check_cancel()
+                    elif not stopped_queue:
+                        # * Only queued futures can be cancelled here. Running children reap in their own threads.
+                        if not self._cancel.is_set():
+                            self.cancel()
+                        for future in tuple(pending):
+                            if future.cancel():
+                                pending.pop(future)
+                        stopped_queue = True
+                    done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                    for future in sorted(done, key=lambda f: f.result()[0]):
+                        _, interrupted = future.result()
+                        index = pending.pop(future)
+                        finished.append(index)
+                        stop = stop or interrupted
+                        if stop is None:
+                            on_done(index)
+                except (Cancelled, KeyboardInterrupt) as exc:
+                    stop = stop or exc
+        finally:
+            if stop is not None and not self._cancel.is_set():
+                self.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+        return finished, stop
+
+    def _run_subagent_wave(self, wave: list[_ToolCall], workers: int) -> BaseException | None:
+        for call in wave:
+            self._tool_start(call)
+        prepared = [(call.call_id, call.prepared) for call in wave if call.prepared is not None]
+        assert len(prepared) == len(wave)
+        states = [state for _, state in prepared]
+        results: dict[int, str] = {}
+        remaining: dict[_subagent._AuditGroup, int] = {}
+        completed: dict[_subagent._AuditGroup, list[int]] = {}
+        order: list[int] = []
+        stop = None
+        started_workers = False
+
+        def publish(index: int) -> None:
+            state = states[index]
+            results[index] = self._tool_end(wave[index], _subagent.compose(self, state),
+                                            cancelled=state.status == "cancelled", append_result=False)
+
+        def on_done(index: int) -> None:
+            audit = states[index].audit
+            if audit is None or (audit.before and audit.before.strategy == "none"):
+                publish(index)
+                return
+            completed.setdefault(audit, []).append(index)
+            remaining[audit] -= 1
+            if remaining[audit] == 0:
+                _subagent.audit_after(self, audit.states, exclude)
+                for i in completed[audit]:
+                    publish(i)
+
+        warming = self.keepalive.start_tools()
+        try:
+            try:
+                exclude = _subagent.begin(self, prepared)
+                remaining = {state.audit: len(state.audit.states) for state in states if state.audit is not None}
+                _subagent.audit_before(self, states, exclude)
+                started_workers = True
+                order, stop = self._run_subagent_children(states, workers, on_done)
+                self._check_cancel()
+            except (Cancelled, KeyboardInterrupt) as exc:
+                stop = stop or exc
+                if not self._cancel.is_set():
+                    self.cancel()
+        finally:
+            self.keepalive.stop_tools(warming)
+        unfinished = [i for i in range(len(wave)) if i not in results]
+        if unfinished:
+            _subagent.abandon_audit([states[i] for i in unfinished])
+            for i in unfinished:
+                state = states[i]
+                if i not in order or (state.audit and state.audit.error and state.mode in _subagent.AUDITED):
+                    _subagent.mark_cancelled(state)
+                if started_workers and state.status == "cancelled" and not state.released:
+                    state.audit = None
+                publish(i)
+        # * Live ends can arrive in completion order. Provider tool results follow the request order.
+        for i, call in enumerate(wave):
+            self.items.append(self.provider.tool_result(call.provider_id, results[i]))
+        return stop
+
+    def _run_tools(self, calls: list[dict[str, Any]]) -> None:
+        cursor = 0
+        barrier = -1
+        while cursor < len(calls):
+            self._check_cancel()
+            first = self._read_tool_call(cursor + 1, calls[cursor])
+            cursor += 1
+            wave = [first]
+            if first.number - 1 != barrier and self._parallel_subagent(first):
+                while cursor < len(calls):
+                    next_call = self._read_tool_call(cursor + 1, calls[cursor])
+                    if not self._parallel_subagent(next_call):
+                        barrier = cursor
+                        break
+                    wave.append(next_call)
+                    cursor += 1
+            if len(wave) == 1:
+                stop = self._run_tool(first)
+            else:
+                config = _subagent.configuration(self)
+                stop = self._run_subagent_wave(wave, min(len(wave), config["max_parallel"]))
+            if stop is not None:
+                self.load_transcript_if_edited(when="mid-turn")
+                self.flush_notes()
+                self.save_transcript()
+                self.save_meta()
+                raise stop
 
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
@@ -2113,56 +2365,7 @@ class Agent:
                 self.journal("input_transformations", entries=resp["input_transformations"])
             if calls or resp.get("status") != "incomplete":
                 self._retain_keepalive(resp, "tools" if calls else "idle")
-            for k, call in enumerate(calls, 1):
-                self._check_cancel()
-                name = call.get("name")
-                try:
-                    args = json.loads(call.get("arguments") or "{}")
-                except json.JSONDecodeError as exc:
-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
-                else:
-                    needs_model = _subagent.model_required(self) if name == "subagent" else True
-                    result = call.get("invalid") or invalid_arguments(
-                        name, args, subagent_model_required=needs_model)
-                m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == self.command_tool and result is None else None)
-                pending_stop: BaseException | None = None
-                if result is None:
-                    warming = None
-                    try:
-                        if _subagent.tools_disabled() and name != "subagent":
-                            result = f"{name}: tools are disabled for this process; nothing was run"
-                        elif name == self.command_tool:
-                            warming = self.keepalive.start_tools()
-                            result = self.tool_bash(args, k)
-                        elif name == "subagent":
-                            warming = self.keepalive.start_tools()
-                            result = _subagent.run(self, args, str(call.get("call_id") or k), Cancelled)
-                        else:
-                            result = f"unknown tool {name}"
-                    except _subagent.Interrupted as exc:
-                        result, pending_stop = exc.result, exc.stop
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                    finally:
-                        self.keepalive.stop_tools(warming)
-                if name == "subagent":
-                    result, structured = _subagent.pair_result(result)
-                    self.journal("tool_result", tool="subagent", result=structured)
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
-                if pending_stop is not None:
-                    self.load_transcript_if_edited(when="mid-turn")
-                    self.flush_notes()
-                    self.save_transcript()
-                    self.save_meta()
-                    raise pending_stop
+            self._run_tools(calls)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):

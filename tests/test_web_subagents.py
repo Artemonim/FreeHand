@@ -69,6 +69,11 @@ def wait_default_route(page, value):
                   f"return !select.disabled && !panel.disabled && select.value === {json.dumps(value)};}})()")
 
 
+def subagent_card(description):
+    return ("(() => {const cards = [...document.querySelectorAll('[data-kind=tool][data-description=subagent]')]; "
+            f"return cards.find(card => card.querySelector('.cmd')?.textContent === {json.dumps(description)});}})()")
+
+
 def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, chrome_page):
     """A settings draft must survive validation and every saved route/default edit must survive a real reload."""
     sid = wb.create(client)
@@ -125,6 +130,8 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
         "max_depth": "3",
         "default_timeout_s": "456",
         "max_output_chars": "7890",
+        "max_parallel": "4",
+        "audit": "git",
     }
     chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings').open = true")
     for name, value in section_values.items():
@@ -135,6 +142,24 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     saved = session.read_settings()["subagent"]
     assert saved["relay_script"] == section_values["relay_script"] and saved["shell"] == section_values["shell"]
     assert saved["max_depth"] == 3 and saved["max_output_chars"] == 7890
+    assert saved["max_parallel"] == 4 and type(saved["max_parallel"]) is int and saved["audit"] == "git"
+
+    form = "document.querySelector('.subagent-settings > details.more-settings > form')"
+    for invalid in ("0", "17"):
+        fill_section(chrome_page, "max_parallel", invalid)
+        assert chrome_page.eval(f"{form}.checkValidity()") is False
+        chrome_page.eval(f"{form}.requestSubmit()")
+        assert session.read_settings()["subagent"]["max_parallel"] == 4
+    fill_section(chrome_page, "max_parallel", "4")
+    chrome_page.eval("document.getElementById('toasts').replaceChildren()")
+    chrome_page.eval(f"(() => {{const select = {form}.elements.namedItem('audit'); "
+                     "select.add(new Option('Invalid fixture', 'invalid')); select.value = 'invalid';})()")
+    chrome_page.eval(f"{form}.requestSubmit()")
+    chrome_page.wait_for("Boolean(document.querySelector('#toasts .toast')) && "
+                         f"!{form}.closest('.subagent-settings').disabled")
+    assert session.read_settings()["subagent"]["audit"] == "git"
+    assert chrome_page.eval(f"{form}.elements.namedItem('audit').value") == "invalid"
+    fill_section(chrome_page, "audit", "git")
 
     settings_tab(chrome_page, "mcp")
     settings_tab(chrome_page, "subagents")
@@ -178,6 +203,10 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default route\"]').value") == "renamed"
     assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
                             ".elements.namedItem('max_depth').value") == "3"
+    assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
+                            ".elements.namedItem('max_parallel').value") == "4"
+    assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
+                            ".elements.namedItem('audit').value") == "git"
     click_route_button(chrome_page, "renamed", "Edit")
     chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
     open_route_advanced(chrome_page)
@@ -196,3 +225,116 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     wait_default_route(chrome_page, "")
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
     assert not chrome_page.exceptions
+
+
+def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_page, monkeypatch, tmp_path):
+    """Real relay completion order and mid-wave reload must preserve each card's identity and working state."""
+    import pytest
+    from fakes import FakeResponses, call, say
+    from freehand import control
+    from test_subagent import PWSH, _HoldGate, relay_config, traces, write_relay_stub
+    from types import SimpleNamespace
+
+    if PWSH is None:
+        pytest.skip("PowerShell 7 (pwsh) is not installed")
+    trace_dir = tmp_path / "browser-relay-traces"
+    trace_dir.mkdir()
+    script = write_relay_stub(tmp_path / "browser-relay scripts")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_TRACE", str(trace_dir))
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    srv = FakeResponses([
+        [call("subagent", 1, description="Browser one", prompt="browser one", model="route",
+              execution="parallel"),
+         call("subagent", 2, description="Browser two", prompt="browser two", model="route",
+              execution="parallel")],
+        [say("parallel finished")],
+        [call("subagent", 3, description="Observed writer", prompt="observed writer", model="route",
+              mode="read_write")],
+        [say("writer finished")],
+    ])
+    sid = None
+    try:
+        session.save_setting("model", "fake")
+        session.save_setting("auth", "none")
+        session.save_setting("api_base", srv.url)
+        session.save_setting("subagent", relay_config(script, models))
+        project = client.hub.cwd
+        first_cwd, second_cwd = project / "first", project / "second"
+        first_cwd.mkdir()
+        second_cwd.mkdir()
+        srv.script[0][0]["arguments"] = json.dumps({"description": "Browser one", "prompt": "browser one",
+                                                   "model": "route", "execution": "parallel",
+                                                   "cwd": str(first_cwd)})
+        srv.script[0][1]["arguments"] = json.dumps({"description": "Browser two", "prompt": "browser two",
+                                                   "model": "route", "execution": "parallel",
+                                                   "cwd": str(second_cwd)})
+        sid = wb.create(client)
+        controller = client.hub.controller(sid)
+        seen = []
+        client.events(sid, seen)
+        start(chrome_page, client, sid)
+        e2e._type(chrome_page, "run two children")
+        e2e._press(chrome_page, "Enter", 13)
+        [gate.next(), gate.next()]
+        attempts = {trace["pid"]: trace for trace in traces(SimpleNamespace(script=script, traces=trace_dir))}
+        by_prompt = {trace["prompt"].rsplit("\n", 2)[-2]: pid for pid, trace in attempts.items()}
+        assert set(by_prompt) == {"browser one", "browser two"}
+        one, two = subagent_card("Browser one"), subagent_card("Browser two")
+        selector = "[data-kind=tool][data-description=subagent]"
+        chrome_page.wait_for(f"Boolean({one}) && Boolean({two}) && "
+                             f"document.querySelectorAll('{selector}.running').length === 2")
+        gate.release(by_prompt["browser two"])
+        wait_until(lambda: any(event.get("type") == "tool_end" and event.get("call_id") == "call_subagent_2"
+                               for event in seen), what="the second browser child to finish first")
+        chrome_page.wait_for(f"!{two}.classList.contains('running') && {one}.classList.contains('running')")
+        assert chrome_page.eval(f"{two}.querySelector('.tool-output').textContent") == "offline answer"
+        assert chrome_page.eval(f"{one}.querySelector('.tool-output').textContent") == ""
+        assert controller.doing["kind"] == "tool" and controller.doing["label"] == "Browser one"
+        assert chrome_page.eval("document.querySelector('.turn.live > summary .shimmer').textContent") == "Browser one"
+        assert not any(event.get("type") == "tool_end" and event.get("call_id") == "call_subagent_1"
+                       for event in seen)
+
+        chrome_page.call("Page.reload")
+        chrome_page.wait_for(f"document.readyState === 'complete' && view.session === {json.dumps(sid)} "
+                             f"&& view.state?.busy && Boolean({one}) && Boolean({two}) && "
+                             f"{one}.classList.contains('running') && !{two}.classList.contains('running')",
+                             timeout=20)
+        assert chrome_page.eval("document.querySelector('.turn.live > summary .shimmer').textContent") == "Browser one"
+        history = {entry["call_id"]: entry for entry in control.history(controller.dir) if entry.get("call_id")}
+        assert history["call_subagent_1"]["active"] is True
+        assert history["call_subagent_2"]["done"] is True
+        gate.release(by_prompt["browser one"])
+        chrome_page.wait_for("view.state && !view.state.busy && "
+                             f"!{one}.classList.contains('running') && !{two}.classList.contains('running')",
+                             timeout=20)
+        ends = [event["call_id"] for event in seen if event.get("type") == "tool_end"]
+        assert ends == ["call_subagent_2", "call_subagent_1"]
+        assert gate.max_active == 2
+
+        writable = project / "writable"
+        writable.mkdir()
+        wb.git(writable, "init", "-q")
+        (writable / "tracked.txt").write_text("tracked", encoding="utf-8")
+        wb.git(writable, "add", "tracked.txt")
+        wb.git(writable, "commit", "-m", "initial")
+        srv.script[2][0]["arguments"] = json.dumps({"description": "Observed writer", "prompt": "observed writer",
+                                                   "model": "route", "mode": "read_write", "cwd": str(writable)})
+        monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "create")
+        e2e._type(chrome_page, "run the writer")
+        e2e._press(chrome_page, "Enter", 13)
+        writer = subagent_card("Observed writer")
+        chrome_page.wait_for(f"Boolean({writer}) && !view.state.busy && !{writer}.classList.contains('running')",
+                             timeout=20)
+        card = next(entry for entry in control.history(controller.dir)
+                    if entry.get("args", {}).get("description") == "Observed writer")
+        assert card["ok"] is True and card["subagent"]["integrity"]["status"] == "observed"
+        assert chrome_page.eval(f"{writer}.classList.contains('failed')") is False
+        assert chrome_page.eval(f"{writer}.classList.contains('violation')") is False
+        assert "observed" in chrome_page.eval(f"{writer}.querySelector('.subagent-meta').textContent")
+        assert not chrome_page.exceptions, chrome_page.exceptions
+    finally:
+        if sid is not None and client.hub.controller(sid).busy:
+            client.hub.controller(sid).agent.cancel()
+        gate.close()
+        srv.close()

@@ -7,8 +7,9 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function browser(render = false) {
   const requests = [], streams = [], shown = [];
+  // Same tool-card map the page creates in app.js. Extracted show/drawHistory call it before any event.
   const view = { session: null, cwd: "/work", images: [], files: [], commands: [], unfolded: new Set(), state: null,
-                 stream: null, overview: null };
+                 stream: null, overview: null, text: null, tool: null, tools: new Map() };
   let visible = [], hash = "";
   const input = { value: "", focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion

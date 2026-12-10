@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import io
 import json
 import os
+import queue
+import shlex
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,6 +66,12 @@ function Write-JsonFile {
     [IO.File]::WriteAllText($Path, $json, $utf8)
 }
 
+function Invoke-TestGit {
+    param([string[]]$GitArgs)
+    & git -C $Cwd --no-optional-locks @GitArgs
+    if ($LASTEXITCODE -ne 0) { throw "fixture Git command failed: $GitArgs" }
+}
+
 $remaining = @()
 if ($null -ne $UnexpectedArguments) { $remaining = [string[]]$UnexpectedArguments }
 $trace = [ordered]@{
@@ -98,7 +109,11 @@ if ($scenario -in @('legacy', 'legacy-create')) {
     }
 }
 
-if ($scenario -in @('create', 'legacy-create')) {
+if ($scenario -eq 'mixed-access') {
+    if ($trace.prompt -match '(?m)^writer$') {
+        [IO.File]::WriteAllText((Join-Path $Cwd 'created.txt'), 'created', $utf8)
+    }
+} elseif ($scenario -in @('create', 'legacy-create')) {
     [IO.File]::WriteAllText((Join-Path $Cwd 'created.txt'), 'created', $utf8)
 } elseif ($scenario -eq 'modify') {
     $target = Join-Path $Cwd 'existing.txt'
@@ -109,14 +124,40 @@ if ($scenario -in @('create', 'legacy-create')) {
     (Get-Item -LiteralPath $target).LastWriteTimeUtc = $mtime
 } elseif ($scenario -eq 'delete') {
     Remove-Item -LiteralPath (Join-Path $Cwd 'existing.txt') -Force
+} elseif ($scenario -eq 'dirty-same-size') {
+    [IO.File]::WriteAllText((Join-Path $Cwd 'dirty.txt'), 'ccccc', $utf8)
+} elseif ($scenario -eq 'stage-dirty') {
+    Invoke-TestGit -GitArgs @('add', '--', 'dirty.txt')
+} elseif ($scenario -eq 'unstage-staged') {
+    Invoke-TestGit -GitArgs @('restore', '--staged', '--', 'staged.txt')
+} elseif ($scenario -eq 'restage-staged') {
+    [IO.File]::WriteAllText((Join-Path $Cwd 'staged.txt'), 'stage-two', $utf8)
+    Invoke-TestGit -GitArgs @('add', '--', 'staged.txt')
+} elseif ($scenario -eq 'first-commit') {
+    Invoke-TestGit -GitArgs @('add', '--', 'committed.txt')
+    Invoke-TestGit -GitArgs @('commit', '-m', 'first fixture commit')
+} elseif ($scenario -eq 'commit-empty') {
+    Invoke-TestGit -GitArgs @('commit', '--allow-empty', '-m', 'empty fixture commit')
+} elseif ($scenario -eq 'commit-modify') {
+    [IO.File]::WriteAllText((Join-Path $Cwd 'committed.txt'), 'changed', $utf8)
+    Invoke-TestGit -GitArgs @('add', '--', 'committed.txt')
+    Invoke-TestGit -GitArgs @('commit', '-m', 'modified fixture commit')
+} elseif ($scenario -eq 'orphan') {
+    Invoke-TestGit -GitArgs @('checkout', '--orphan', 'fixture-orphan')
+} elseif ($scenario -eq 'scope-ignored') {
+    [IO.File]::WriteAllText((Join-Path $Cwd 'ignored/data.bin'), 'changed', $utf8)
+    [IO.File]::WriteAllText((Join-Path $Cwd '../outside.txt'), 'changed', $utf8)
+} elseif ($scenario -eq 'scope-special') {
+    [IO.File]::WriteAllText((Join-Path $Cwd 'special ''quote'' Ω.txt'), 'created', $utf8)
 } elseif ($scenario -in @('long-write', 'mutate-hang')) {
     $name = if ($scenario -eq 'long-write') { 'delegated.txt' } else { 'cancelled.txt' }
     [IO.File]::WriteAllText((Join-Path $Cwd $name), 'written', $utf8)
 }
 
-if ($scenario -in @('hang', 'mutate-hang', 'hold')) {
+$hold = $scenario -in @('hold', 'mixed-access')
+if ($scenario -in @('hang', 'mutate-hang') -or $hold) {
     $grandchildId = 0
-    if ($scenario -ne 'hold') {
+    if (-not $hold) {
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = $env:FREEHAND_TEST_PYTHON
         $start.UseShellExecute = $false
@@ -131,7 +172,7 @@ if ($scenario -in @('hang', 'mutate-hang', 'hold')) {
     $client.Connect('127.0.0.1', [int]$env:FREEHAND_TEST_READY_PORT)
     $bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $ready -Compress) + "`n")
     $client.GetStream().Write($bytes, 0, $bytes.Length)
-    if ($scenario -eq 'hold') {
+    if ($hold) {
         $null = $client.GetStream().ReadByte()
         $client.Dispose()
     } else {
@@ -391,6 +432,8 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
     assert schema["required"] == expected_required
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["mode"]["enum"]) == {"read_only", "read_write", "no_tools"}
+    assert schema["properties"]["execution"]["type"] == "string"
+    assert schema["properties"]["execution"]["enum"] == ["sequential", "parallel"]
     assert not contains_key(schema, "default")
 
     route_help = schema["properties"]["model"]["description"]
@@ -484,7 +527,7 @@ def test_agent_dispatches_one_to_one_routes_and_exact_typed_provider_args(tmp_pa
         "pi": {"provider": "Pi", "model": "pi/model", "reasoning": "low",
                "provider_args": ["--flag", "", "two words"],
                "mode_args": {"read_only": ["--tools", "read,grep"]}},
-        "freehand": {"provider": "Freehand", "model": "fh/model", "reasoning": "xhigh",
+        "freehand": {"provider": "Freehand", "model": "fh/model", "reasoning": "xhigh", "timeout_s": 41,
                      "provider_args": ["--provider", "openai-chat"]},
     }
     srv = FakeResponses([
@@ -505,6 +548,7 @@ def test_agent_dispatches_one_to_one_routes_and_exact_typed_provider_args(tmp_pa
     assert first["provider_args"] == ["--flag", "", "two words", "--tools", "read,grep"]
     assert first["new"] is True and first["json"] is True and first["keep_run"] is True
     assert first["require_status"] is True and first["unexpected_args"] == []
+    assert first["timeout_s"] == "30" and second_trace["timeout_s"] == "41"
     assert first["cwd"] == str(Path(agent.cfg["workdir"]).resolve())
     assert "\npi task\n" in first["prompt"]
     assert second_trace["provider"] == "Freehand" and second_trace["model"] == "fh/model"
@@ -800,7 +844,9 @@ def test_read_only_before_after_scan_in_git_and_plain_directories(tmp_path, rela
         assert result["status"] == "ok" and result["integrity"]["status"] == "clean"
         assert result["integrity"]["counts"] == {"created": 0, "modified": 0, "deleted": 0, "unreadable": 0}
         metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
-        assert metadata["integrity"]["metadata"] > 0
+        integrity = metadata["integrity"]
+        assert integrity["strategy"] == ("git" if git_repo else "metadata")
+        assert integrity["hashed"] > 0 if git_repo else integrity["metadata"] > 0
     else:
         key = {"create": "created", "modify": "modified", "delete": "deleted"}[scenario]
         assert result["status"] == "violation" and result["underlying_status"] == "ok"
@@ -964,6 +1010,7 @@ def test_invalid_cwd_and_arguments_are_rejected_before_launch(tmp_path, relay):
         {"description": "", "prompt": "stop", "model": "route"},
         {"description": "Blank", "prompt": " ", "model": "route"},
         {"description": "Mode", "prompt": "stop", "model": "route", "mode": "invalid"},
+        {"description": "Execution", "prompt": "stop", "model": "route", "execution": "invalid"},
         {"description": "Timeout", "prompt": "stop", "model": "route", "timeout_s": 0},
         {"description": "Boolean", "prompt": "stop", "model": "route", "timeout_s": True},
         {"description": "Status", "prompt": "stop", "model": "route", "require_status": "yes"},
@@ -1036,7 +1083,7 @@ def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monke
 
 @pytest.mark.parametrize("mutates", [False, True])
 def test_agent_cancel_records_a_paired_result_and_terminates_the_tree(tmp_path, relay, monkeypatch, mutates):
-    """UI cancellation must reap the process tree and journal cancellation, or a violation if the child changed cwd."""
+    """UI cancellation must reap the process tree and journal cancellation with an incomplete audit."""
     listener = socket.socket()
     listener.settimeout(20)
     listener.bind(("127.0.0.1", 0))
@@ -1076,10 +1123,8 @@ def test_agent_cancel_records_a_paired_result_and_terminates_the_tree(tmp_path, 
     results = [event for event in journal if event.get("kind") == "tool_result" and event.get("tool") == "subagent"]
     assert len(calls) == len(results) == 1
     result = results[0]["result"]
-    assert result["status"] == ("violation" if mutates else "cancelled")
-    if mutates:
-        created = str((Path(agent.cfg["workdir"]) / "cancelled.txt").resolve())
-        assert result["underlying_status"] == "cancelled" and created in result["integrity"]["created"]
+    assert result["status"] == "cancelled"
+    assert result["integrity"]["status"] == "incomplete" and result["integrity"]["incomplete"]
     outputs = [json.loads(item["output"]) for item in transcript(agent.h) if item.get("type") == "function_call_output"]
     assert outputs[-1]["status"] == result["status"]
 
@@ -1160,3 +1205,1003 @@ def test_subagent_events_flow_through_control_renderers_and_safe_exports(tmp_pat
     assert any(token.type == "fence" and "````" in token.content for token in tokens)
     assert any(token.type == "inline" and token.content == "after the interruption" for token in tokens)
     assert tokens[-2].type == "inline" and "1" in tokens[-2].content.split()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows file-attribute boundary")
+@pytest.mark.parametrize("git_parent", [False, True], ids=["metadata-root", "git-parent"])
+def test_cloud_reparse_directories_remain_auditable(tmp_path, relay, monkeypatch, git_parent):
+    """A non-link reparse attribute on a directory must not turn a clean delegation into an audit error."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    cloud = work
+    if git_parent:
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        cloud = work / "cloud"
+        cloud.mkdir()
+        (cloud / "dirty.txt").write_text("untracked", encoding="utf-8")
+    else:
+        (work / "ordinary.txt").write_text("ordinary", encoding="utf-8")
+    real_attributes = subagent._get_file_attributes
+    extended = "\\\\?\\UNC\\" + str(cloud)[2:] if str(cloud).startswith("\\\\") else "\\\\?\\" + str(cloud)
+
+    def cloud_attributes(name, level, data):
+        found = real_attributes(name, level, data)
+        if found and name in (str(cloud), extended):
+            ctypes.cast(data, ctypes.POINTER(subagent._FileAttributes)).contents.flags |= subagent._REPARSE
+        return found
+
+    monkeypatch.setattr(subagent, "_get_file_attributes", cloud_attributes)
+    result = invoke(agent, {"description": "Cloud directory", "prompt": "clean", "model": "route"})
+    assert result["status"] == "ok", result
+    assert result["integrity"]["status"] == "clean" and result["integrity"]["incomplete"] is False
+
+
+@pytest.mark.parametrize("benign", [True, False], ids=["benign-warning", "permission-error"])
+def test_git_stderr_does_not_corrupt_stdout_and_unreadable_input_fails_closed(
+        tmp_path, relay, monkeypatch, benign):
+    """Successful Git stdout must remain parseable across a warning, without hiding permission failures."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    (work / "tracked.txt").write_text("content", encoding="utf-8")
+    real_popen = subprocess.Popen
+    warning = ("warning: fixture benign diagnostic" if benign else
+               "warning: unable to access 'tracked.txt': Permission denied")
+    trace = tmp_path / "git-wrapper.jsonl"
+    monkeypatch.setenv("FREEHAND_TEST_GIT_WRAPPER_TRACE", str(trace))
+    wrapper = "\n".join((
+        "import json, os, subprocess, sys",
+        "sys.stderr.write(sys.argv[1] + '\\n')",
+        "rc = subprocess.call(sys.argv[2:])",
+        "with open(os.environ['FREEHAND_TEST_GIT_WRAPPER_TRACE'], 'a', encoding='utf-8') as log:",
+        "    log.write(json.dumps({'command': sys.argv[2:], 'returncode': rc}) + '\\n')",
+        "sys.exit(rc)",
+    ))
+
+    def git_with_stderr(command, *args, **kwargs):
+        if isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
+            command = [sys.executable, "-c", wrapper, warning, *command]
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.subprocess, "Popen", git_with_stderr)
+    result = invoke(agent, {"description": "Git streams", "prompt": "clean", "model": "route"})
+    if benign:
+        assert result["status"] == "ok", result
+        assert result["integrity"]["status"] == "clean" and result["integrity"]["incomplete"] is False
+    else:
+        assert result["status"] == "error" and result["underlying_status"] == "ok"
+        assert result["integrity"]["status"] == "incomplete" and result["integrity"]["incomplete"] is True
+    records = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert any("--show-toplevel" in record["command"] and record["returncode"] == 0 for record in records)
+    if benign:
+        assert any("status" in record["command"] and record["returncode"] == 0 for record in records)
+    for record in records:
+        assert Path(record["command"][0]).name.lower() in ("git", "git.exe")
+        assert record["returncode"] == (1 if "--verify" in record["command"] else 0)
+
+
+def test_midturn_history_does_not_revive_a_failed_call(tmp_path):
+    """A journaled tool error is complete even when a different call remains active in the same turn."""
+    agent = make_agent(tmp_path)
+    agent.journal("model_call", model="fake")
+    agent.journal("tool_call", tool="bash", args=json.dumps({"command": "true", "timeout_s": "bad"}),
+                  call_id="call_bash_invalid")
+    agent.journal("tool_error", tool="bash", error="invalid timeout", call_id="call_bash_invalid")
+    agent.journal("tool_call", tool="subagent",
+                  args=json.dumps({"description": "Still running", "prompt": "wait", "model": "route"}),
+                  call_id="call_subagent_running")
+    cards = {entry["call_id"]: entry for entry in control.history(agent.h) if entry.get("call_id")}
+    assert not cards["call_bash_invalid"].get("active")
+    assert cards["call_subagent_running"]["active"] is True
+    assert cards["call_subagent_running"]["done"] is False
+
+
+def test_sibling_binding_does_not_violate_an_enclosing_audit(tmp_path, relay, monkeypatch):
+    """Publishing another call's resume binding must not dirty a read-only cwd that contains agent.h."""
+    listener = socket.socket()
+    listener.settimeout(20)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    monkeypatch.setenv("FREEHAND_TEST_READY_PORT", str(listener.getsockname()[1]))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    container = tmp_path / "container"
+    sibling = container / "sibling"
+    srv = FakeResponses([
+        [call("subagent", 1, description="Publish", prompt="publish binding", model="route",
+              cwd=str(sibling), execution="parallel"),
+         call("subagent", 2, description="Audit", prompt="audit sibling", model="route",
+              cwd=str(container), execution="parallel")],
+        [say("finished")],
+    ])
+    pool = ThreadPoolExecutor(max_workers=1)
+    connections = {}
+    try:
+        sibling.mkdir(parents=True)
+        agent = make_agent(container, relay_config(relay.script, models), url=srv.url)
+        running = pool.submit(agent.submit, "delegate")
+        try:
+            for _ in range(2):
+                connection, _ = listener.accept()
+                ready = json.loads(connection.makefile("rb").readline())
+                connections[ready["pid"]] = connection
+            attempts = {trace["pid"]: trace for trace in traces(relay)}
+            first = next(pid for pid, trace in attempts.items() if trace["prompt"].endswith("publish binding\n"))
+            second = next(pid for pid, trace in attempts.items() if trace["prompt"].endswith("audit sibling\n"))
+            connections[first].sendall(b"release\n")
+            connections[first].close()
+            del connections[first]
+            catalog = agent.h / "subagents" / "sessions.json"
+
+            def catalog_ready():
+                try:
+                    data = json.loads(catalog.read_text(encoding="utf-8"))
+                except (FileNotFoundError, PermissionError):
+                    return False
+                return len(data) == 1
+
+            wait_until(catalog_ready, what="the first sibling's persisted binding")
+            connections[second].sendall(b"release\n")
+            connections[second].close()
+            del connections[second]
+            assert running.result(timeout=20) == ("replied", "finished")
+        finally:
+            for connection in connections.values():
+                connection.close()
+            if not running.done():
+                agent.cancel()
+    finally:
+        pool.shutdown(wait=True)
+        listener.close()
+        srv.close()
+    outputs = [json.loads(item["output"]) for item in transcript(agent.h)
+               if item.get("type") == "function_call_output"]
+    assert [item["status"] for item in outputs] == ["ok", "ok"], outputs
+    assert outputs[1]["integrity"]["status"] == "clean", outputs[1]
+
+
+class _HoldGate:
+    """Loopback relay boundary that holds each child and measures simultaneous ready children."""
+
+    def __init__(self, monkeypatch):
+        self.listener = socket.socket()
+        self.listener.settimeout(20)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        monkeypatch.setenv("FREEHAND_TEST_READY_PORT", str(self.listener.getsockname()[1]))
+        monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold")
+        self.ready = queue.Queue()
+        self.max_active = 0
+        self.active = 0
+        self.lock = threading.Lock()
+        self.by_pid = {}
+        self.connections = set()
+        self.closed = False
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                connection, _ = self.listener.accept()
+            except (OSError, socket.timeout):
+                return
+            with self.lock:
+                self.connections.add(connection)
+            try:
+                connection.settimeout(20)
+                ready = json.loads(connection.makefile("rb").readline())
+                with self.lock:
+                    pid = ready["pid"]
+                    self.by_pid[pid] = connection
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                self.ready.put(ready)
+            except (OSError, ValueError, socket.timeout):
+                with self.lock:
+                    self.connections.discard(connection)
+                connection.close()
+                return
+
+    def next(self):
+        return self.ready.get(timeout=20)
+
+    def release(self, pid):
+        with self.lock:
+            connection = self.by_pid.pop(pid)
+            self.connections.discard(connection)
+            self.active -= 1
+        connection.sendall(b"release\n")
+        connection.close()
+
+    def close(self):
+        self.closed = True
+        with self.lock:
+            connections = list(self.connections)
+            self.connections.clear()
+            self.by_pid.clear()
+            self.active = 0
+        for connection in connections:
+            connection.close()
+        self.listener.close()
+        self.thread.join(timeout=2)
+
+
+def test_subagent_parallel_and_audit_config_bounds_and_legacy_defaults(isolated_home):
+    """The 16-agent ceiling, typed values, and old config defaults must survive the real settings writer."""
+    isolated_home.mkdir()
+    session.settings_path().write_text(json.dumps({"subagent": {"enabled": False}}), encoding="utf-8")
+    normalized = session.subagent_settings(session.read_settings()["subagent"])
+    assert normalized["max_parallel"] == 16 and normalized["audit"] == "auto"
+    for maximum in (1, 16):
+        saved = session.save_subagent_settings({"action": "update", "values": {"max_parallel": maximum}})
+        assert saved["max_parallel"] == maximum and type(saved["max_parallel"]) is int
+    for audit in ("auto", "git", "off"):
+        saved = session.save_subagent_settings({"action": "update", "values": {"audit": audit}})
+        assert saved["audit"] == audit
+    for key, values in {
+        "max_parallel": (0, 17, True, "4", None),
+        "audit": ("invalid", None, True),
+    }.items():
+        for value in values:
+            before = session.settings_path().read_bytes()
+            with pytest.raises(ValueError):
+                session.save_subagent_settings({"action": "update", "values": {key: value}})
+            assert session.settings_path().read_bytes() == before
+
+
+@pytest.mark.parametrize("execution", [None, "sequential", "parallel"], ids=["default", "sequential", "parallel"])
+def test_execution_overlap_completion_order_and_transcript_order(tmp_path, relay, monkeypatch, execution):
+    """Sequential calls hand off strictly; parallel calls overlap and may finish in inverted order."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    args = {"model": "route", "mode": "read_only"}
+    first = {"description": "First", "prompt": "first", **args}
+    second = {"description": "Second", "prompt": "second", **args}
+    if execution is not None:
+        first["execution"] = second["execution"] = execution
+    srv = FakeResponses([
+        [call("subagent", 1, **first), call("subagent", 2, **second)],
+        [say("finished")],
+    ])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    events = []
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models, audit="off"), url=srv.url)
+        agent.observer = lambda kind, data: events.append((kind, data))
+        running = pool.submit(agent.submit, "delegate")
+        if execution == "parallel":
+            one, two = gate.next(), gate.next()
+            attempts = {trace["pid"]: trace for trace in traces(relay)}
+            by_prompt = {trace["prompt"].rsplit("\n", 2)[-2]: pid for pid, trace in attempts.items()}
+            assert set(by_prompt) == {"first", "second"}
+            gate.release(by_prompt["second"])
+            wait_until(lambda: any(kind == "tool_end" and data.get("call_id") == "call_subagent_2"
+                                   for kind, data in events), what="the second child to finish first")
+            assert not any(kind == "tool_end" and data.get("call_id") == "call_subagent_1"
+                           for kind, data in events)
+            gate.release(by_prompt["first"])
+        else:
+            one = gate.next()
+            trace = next(trace for trace in traces(relay) if trace["pid"] == one["pid"])
+            assert trace["prompt"].endswith("first\n")
+            gate.release(one["pid"])
+            two = gate.next()
+            trace = next(trace for trace in traces(relay) if trace["pid"] == two["pid"])
+            assert trace["prompt"].endswith("second\n")
+            gate.release(two["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+        assert gate.max_active == (2 if execution == "parallel" else 1)
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+    outputs = [(item["call_id"], json.loads(item["output"])) for item in transcript(agent.h)
+               if item.get("type") == "function_call_output"]
+    assert [call_id for call_id, _ in outputs] == ["call_subagent_1", "call_subagent_2"]
+    assert [result["status"] for _, result in outputs] == ["ok", "ok"]
+    journal = [json.loads(line) for line in (agent.h / "log" / "journal.jsonl").read_text().splitlines()]
+    starts = [event["call_id"] for event in journal if event.get("kind") == "tool_call"]
+    assert starts == ["call_subagent_1", "call_subagent_2"]
+
+
+def test_parallel_cap_queues_work_and_preserves_result_order(tmp_path, relay, monkeypatch):
+    """Four ready children with a two-worker cap must never have more than two in the relay at once."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    srv = FakeResponses([
+        [call("subagent", number, description=f"Task {number}", prompt=f"task {number}", model="route",
+              execution="parallel") for number in range(1, 5)],
+        [say("finished")],
+    ])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models, max_parallel=2, audit="off"), url=srv.url)
+        running = pool.submit(agent.submit, "delegate")
+        first, second = gate.next(), gate.next()
+        gate.release(first["pid"])
+        third = gate.next()
+        gate.release(second["pid"])
+        fourth = gate.next()
+        gate.release(third["pid"])
+        gate.release(fourth["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+        assert gate.max_active == 2
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+    outputs = [item for item in transcript(agent.h) if item.get("type") == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == [f"call_subagent_{number}" for number in range(1, 5)]
+    assert [json.loads(item["output"])["status"] for item in outputs] == ["ok"] * 4
+    assert {trace["prompt"].rsplit("\n", 2)[-2] for trace in traces(relay)} == {
+        f"task {number}" for number in range(1, 5)}
+
+
+@pytest.mark.parametrize("barrier", ["bash", "sequential", "invalid"])
+def test_parallel_waves_respect_strict_tool_barriers(tmp_path, relay, monkeypatch, barrier):
+    """A shell command, sequential child, or invalid call must separate independent parallel waves."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    marker = tmp_path / "bash-barrier"
+    reports = [tmp_path / "session" / "subagents" / f"call_subagent_{number}" / "report.json"
+               for number in (1, 2)]
+    common = {"model": "route", "execution": "parallel"}
+    calls = [call("subagent", 1, description="Before one", prompt="before one", **common),
+             call("subagent", 2, description="Before two", prompt="before two", **common)]
+    if barrier == "bash":
+        command = " && ".join([f"test -f {shlex.quote(path.as_posix())}" for path in reports]
+                              + [f"printf complete > {shlex.quote(marker.as_posix())}"])
+        calls.append(call("bash", 3, command=command))
+    elif barrier == "sequential":
+        calls.append(call("subagent", 3, description="Barrier", prompt="barrier", model="route",
+                          execution="sequential"))
+    else:
+        calls.append(call("subagent", 3, description="Invalid", prompt="invalid", model="route",
+                          execution="invalid"))
+    calls += [call("subagent", 4, description="After one", prompt="after one", **common),
+              call("subagent", 5, description="After two", prompt="after two", **common)]
+    srv = FakeResponses([calls, [say("finished")]])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    events = []
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models, audit="off"), url=srv.url)
+        agent.observer = lambda kind, data: events.append((kind, data))
+        running = pool.submit(agent.submit, "delegate")
+        before = [gate.next(), gate.next()]
+        for ready in before:
+            gate.release(ready["pid"])
+        if barrier == "sequential":
+            middle = gate.next()
+            trace = next(trace for trace in traces(relay) if trace["pid"] == middle["pid"])
+            assert trace["prompt"].endswith("barrier\n")
+            assert all(path.is_file() for path in reports)
+            gate.release(middle["pid"])
+        after = [gate.next(), gate.next()]
+        if barrier == "bash":
+            assert marker.is_file()
+        for ready in after:
+            gate.release(ready["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+    outputs = [item for item in transcript(agent.h) if item.get("type") == "function_call_output"]
+    expected_ids = [item["call_id"] for item in calls]
+    assert [item["call_id"] for item in outputs] == expected_ids
+    if barrier == "invalid":
+        assert json.loads(outputs[2]["output"])["status"] == "error"
+    assert all(not trace["prompt"].endswith("invalid\n") for trace in traces(relay))
+    ends = [data.get("call_id") for kind, data in events if kind == "tool_end"]
+    barrier_id = "call_bash_3" if barrier == "bash" else "call_subagent_3"
+    assert max(ends.index("call_subagent_1"), ends.index("call_subagent_2")) < ends.index(barrier_id)
+    assert ends.index(barrier_id) < min(ends.index("call_subagent_4"), ends.index("call_subagent_5"))
+
+
+def test_parallel_bindings_both_persist_and_resume(tmp_path, relay, monkeypatch):
+    """Two completions must leave two valid catalog bindings that independently resume their relay sessions."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    config = relay_config(relay.script, models, default_model="route", audit="off")
+    srv = FakeResponses([
+        [call("subagent", 1, description="One", prompt="new one", execution="parallel"),
+         call("subagent", 2, description="Two", prompt="new two", execution="parallel")],
+        [say("finished")],
+    ])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    try:
+        agent = make_agent(tmp_path, config, url=srv.url)
+        running = pool.submit(agent.submit, "delegate")
+        for ready in (gate.next(), gate.next()):
+            gate.release(ready["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        srv.close()
+        pool.shutdown(wait=True)
+    outputs = [json.loads(item["output"]) for item in transcript(agent.h)
+               if item.get("type") == "function_call_output"]
+    identifiers = [result["resume_id"] for result in outputs]
+    assert len(set(identifiers)) == 2 and all(identifiers)
+    catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+    assert set(catalog) == set(identifiers)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    for index, resume_id in enumerate(identifiers, 1):
+        result = invoke(agent, {"description": f"Resume {index}", "prompt": f"resume {index}",
+                                "resume_id": resume_id}, f"resume-{index}")
+        assert result["status"] == "ok" and result["resume_id"] == resume_id
+        trace = next(trace for trace in traces(relay) if trace["prompt"].endswith(f"resume {index}\n"))
+        assert trace["resume"] == catalog[resume_id]["relay_session_id"]
+
+
+def git_fixture(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def init_git_repo(cwd: Path) -> None:
+    git_fixture(cwd, "init", "-q")
+    git_fixture(cwd, "config", "user.name", "Test")
+    git_fixture(cwd, "config", "user.email", "test@example.invalid")
+    git_fixture(cwd, "config", "commit.gpgsign", "false")
+
+
+def tool_outputs(agent: Agent) -> list[dict]:
+    return [json.loads(item["output"]) for item in transcript(agent.h)
+            if item.get("type") == "function_call_output" and item["call_id"].startswith("call_subagent_")]
+
+
+def test_parallel_cancel_reaps_active_children_and_pairs_queued_work(tmp_path, relay, monkeypatch):
+    """Cancelling a capped wave must stop active trees, suppress queued launch, and preserve all result pairs."""
+    listener = socket.socket()
+    listener.settimeout(20)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    monkeypatch.setenv("FREEHAND_TEST_READY_PORT", str(listener.getsockname()[1]))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hang")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    srv = FakeResponses([[
+        call("subagent", number, description=f"Task {number}", prompt=f"task {number}", model="route",
+             execution="parallel") for number in range(1, 4)
+    ]])
+    handles = []
+    pids = []
+    try:
+        config = relay_config(relay.script, models, max_parallel=2)
+        agent = make_agent(tmp_path, config, url=srv.url)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(agent.submit, "delegate")
+            try:
+                ready = [ready_message(listener), ready_message(listener)]
+                pids = [pid for message in ready for pid in (message["pid"], message["grandchild_pid"])]
+                handles = open_process_handles(pids)
+                agent.cancel()
+                with pytest.raises(Cancelled):
+                    running.result(timeout=20)
+            finally:
+                if not running.done():
+                    agent.cancel()
+        assert_processes_stopped(pids, handles)
+    finally:
+        listener.close()
+        srv.close()
+        if os.name == "nt":
+            import _winapi
+            for handle in handles:
+                _winapi.CloseHandle(handle)
+    attempts = traces(relay)
+    assert len(attempts) == 2 and all(not trace["prompt"].endswith("task 3\n") for trace in attempts)
+    journal = [json.loads(line) for line in (agent.h / "log" / "journal.jsonl").read_text().splitlines()]
+    calls = [event for event in journal if event.get("kind") == "tool_call"]
+    results = [event for event in journal if event.get("kind") == "tool_result"]
+    assert [event["call_id"] for event in calls] == [f"call_subagent_{number}" for number in range(1, 4)]
+    assert len(results) == 3
+    assert all(result["result"]["status"] == "cancelled" for result in results)
+    outputs = tool_outputs(agent)
+    assert [result["status"] for result in outputs] == ["cancelled"] * 3
+    assert all(result["integrity"]["status"] == "incomplete" for result in outputs[:2])
+    assert outputs[2]["integrity"]["status"] == "skipped"
+
+
+def test_same_cwd_wave_uses_one_shared_git_snapshot_pair(tmp_path, relay, monkeypatch):
+    """Equivalent cwd spellings in one wave must produce one before/after Git status pair, not two pairs."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    srv = FakeResponses([[call("subagent", 1, description="One", prompt="one", model="route",
+                               execution="parallel"),
+                          call("subagent", 2, description="Two", prompt="two", model="route",
+                               execution="parallel")], [say("finished")]])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    commands = []
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models), url=srv.url)
+        work = Path(agent.cfg["workdir"])
+        (work / "tracked.txt").write_text("tracked", encoding="utf-8")
+        (work / "nested").mkdir()
+        init_git_repo(work)
+        git_fixture(work, "add", "tracked.txt")
+        git_fixture(work, "commit", "-m", "initial")
+        for item in srv.script[0]:
+            args = json.loads(item["arguments"])
+            args["cwd"] = str(work if args["prompt"] == "one" else work / "nested" / "..")
+            item["arguments"] = json.dumps(args)
+        real_popen = subprocess.Popen
+
+        def observe_git(command, *args, **kwargs):
+            if isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
+                commands.append(command)
+            return real_popen(command, *args, **kwargs)
+
+        monkeypatch.setattr(subagent.subprocess, "Popen", observe_git)
+        running = pool.submit(agent.submit, "delegate")
+        for ready in (gate.next(), gate.next()):
+            gate.release(ready["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+    assert [result["status"] for result in tool_outputs(agent)] == ["ok", "ok"]
+    status = [command for command in commands if "status" in command]
+    roots = [command for command in commands if "--show-toplevel" in command]
+    assert len(status) == len(roots) == 2
+    assert all("--no-optional-locks" in command for command in commands)
+
+
+def test_mixed_access_same_cwd_is_observed_not_misattributed(tmp_path, relay, monkeypatch):
+    """A parallel read_write mutation must not become a violation for its read_only sibling."""
+    gate = _HoldGate(monkeypatch)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "mixed-access")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    srv = FakeResponses([
+        [call("subagent", 1, description="Restricted", prompt="restricted", model="route", mode="read_only",
+              execution="parallel"),
+         call("subagent", 2, description="Writer", prompt="writer", model="route", mode="read_write",
+              execution="parallel")],
+        [say("finished")],
+    ])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models), url=srv.url)
+        work = Path(agent.cfg["workdir"])
+        init_git_repo(work)
+        (work / "tracked.txt").write_text("tracked", encoding="utf-8")
+        git_fixture(work, "add", "tracked.txt")
+        git_fixture(work, "commit", "-m", "initial")
+        running = pool.submit(agent.submit, "delegate")
+        children = [gate.next(), gate.next()]
+        for child in children:
+            gate.release(child["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+    assert gate.max_active == 2
+    outputs = tool_outputs(agent)
+    created = str((work / "created.txt").resolve())
+    assert [result["status"] for result in outputs] == ["ok", "ok"]
+    for result in outputs:
+        assert result["integrity"]["status"] == "observed"
+        assert result["integrity"]["concurrent_read_write_in_same_cwd"] is True
+        assert created in result["integrity"]["created"]
+
+
+@pytest.mark.parametrize("scenario,target", [
+    ("dirty-same-size", "dirty.txt"),
+    ("stage-dirty", "dirty.txt"),
+    ("unstage-staged", "staged.txt"),
+    ("restage-staged", "staged.txt"),
+])
+def test_git_audit_detects_dirty_content_and_index_transitions(tmp_path, relay, monkeypatch, scenario, target):
+    """Already-dirty content and staged-state transitions must remain visible even when porcelain XY is unchanged."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    init_git_repo(work)
+    dirty, staged = work / "dirty.txt", work / "staged.txt"
+    dirty.write_text("aaaaa", encoding="utf-8")
+    staged.write_text("aaaaa", encoding="utf-8")
+    git_fixture(work, "add", "dirty.txt", "staged.txt")
+    git_fixture(work, "commit", "-m", "initial")
+    if scenario in ("dirty-same-size", "stage-dirty"):
+        dirty.write_text("bbbbb", encoding="utf-8")
+    else:
+        staged.write_text("stage-one", encoding="utf-8")
+        git_fixture(work, "add", "staged.txt")
+    result = invoke(agent, {"description": "Dirty audit", "prompt": "mutate", "model": "route"})
+    assert result["status"] == "violation" and result["underlying_status"] == "ok"
+    assert str((work / target).resolve()) in result["integrity"]["modified"]
+    full = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["hashed"] >= 2 and full["strategy"] == "git"
+
+
+def test_git_dirty_hash_budget_is_separate_and_large_dirty_files_use_metadata(tmp_path, relay, monkeypatch):
+    """The non-Git total hash cap must not truncate Git dirty hashing; oversized Git files still avoid content reads."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "dirty-same-size")
+    monkeypatch.setattr(subagent, "AUDIT_MAX_HASH_TOTAL_BYTES", 1)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    init_git_repo(work)
+    dirty = work / "dirty.txt"
+    dirty.write_text("aaaaa", encoding="utf-8")
+    git_fixture(work, "add", "dirty.txt")
+    git_fixture(work, "commit", "-m", "initial")
+    dirty.write_text("bbbbb", encoding="utf-8")
+    result = invoke(agent, {"description": "Small cap", "prompt": "edit", "model": "route"})
+    assert result["status"] == "violation"
+    full = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["hashed"] == 2
+
+    large = work / "large.bin"
+    with large.open("wb") as stream:
+        stream.truncate(subagent._GIT_MAX_HASH_FILE_BYTES + 1)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    real_open = os.open
+    large_opens = []
+
+    def observe_large(file, flags, *args, **kwargs):
+        path = Path(os.fsdecode(os.fspath(file)))
+        if path == large:
+            large_opens.append(path)
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.os, "open", observe_large)
+    clean = invoke(agent, {"description": "Large dirty", "prompt": "none", "model": "route"})
+    assert clean["status"] == "ok" and clean["integrity"]["status"] == "clean"
+    assert large_opens == []
+    full = json.loads(Path(clean["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["metadata"] >= 2
+
+
+@pytest.mark.parametrize("scenario", ["first-commit", "commit-empty", "commit-modify", "orphan"])
+def test_git_audit_detects_head_transitions(tmp_path, relay, monkeypatch, scenario):
+    """First, empty, modifying, and orphan transitions must all expose HEAD changes and their path semantics."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    init_git_repo(work)
+    tracked = work / "committed.txt"
+    tracked.write_text("original", encoding="utf-8")
+    if scenario != "first-commit":
+        git_fixture(work, "add", "committed.txt")
+        git_fixture(work, "commit", "-m", "initial")
+    result = invoke(agent, {"description": "HEAD audit", "prompt": "transition", "model": "route"})
+    assert result["status"] == "violation" and result["underlying_status"] == "ok"
+    assert result["integrity"]["head_changed"] is True
+    path = str(tracked.resolve())
+    if scenario == "first-commit":
+        assert path in result["integrity"]["created"]
+    elif scenario == "commit-modify":
+        assert path in result["integrity"]["modified"]
+    elif scenario == "orphan":
+        assert path in result["integrity"]["deleted"]
+
+
+@pytest.mark.parametrize("mutation", ["ignored", "special"])
+def test_git_audit_scope_special_paths_and_ignored_io(tmp_path, relay, monkeypatch, mutation):
+    """Ignored content and sibling writes stay out of scope, while a quoted Unicode path inside cwd is detected."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", f"scope-{mutation}")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    scope, ignored = work / "scope", work / "scope" / "ignored"
+    ignored.mkdir(parents=True)
+    (scope / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    (scope / "tracked.txt").write_text("tracked", encoding="utf-8")
+    (work / "outside.txt").write_text("original", encoding="utf-8")
+    with (ignored / "data.bin").open("wb") as stream:
+        stream.truncate(subagent._GIT_MAX_HASH_FILE_BYTES + 1)
+    init_git_repo(work)
+    git_fixture(work, "add", ".")
+    git_fixture(work, "commit", "-m", "initial")
+    real_open = os.open
+    ignored_opens = []
+
+    def reject_ignored_open(file, flags, *args, **kwargs):
+        path = Path(os.fsdecode(os.fspath(file)))
+        if path.is_relative_to(ignored):
+            ignored_opens.append(path)
+            raise OSError("ignored content must not be opened")
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.os, "open", reject_ignored_open)
+    result = invoke(agent, {"description": "Scoped audit", "prompt": "mutate", "model": "route", "cwd": str(scope)})
+    assert ignored_opens == []
+    if mutation == "ignored":
+        assert result["status"] == "ok" and result["integrity"]["status"] == "clean"
+    else:
+        special = scope / "special 'quote' Ω.txt"
+        assert result["status"] == "violation"
+        assert str(special.resolve()) in result["integrity"]["created"]
+
+
+@pytest.mark.parametrize("audit", ["auto", "git"])
+@pytest.mark.parametrize("scenario", ["create", "modify", "delete"])
+def test_read_write_git_changes_are_observations_not_violations(tmp_path, relay, monkeypatch, audit, scenario):
+    """A writable child must report its real Git changes without changing its successful status."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models, audit=audit))
+    work = Path(agent.cfg["workdir"])
+    init_git_repo(work)
+    (work / "existing.txt").write_bytes(b"original")
+    git_fixture(work, "add", "existing.txt")
+    git_fixture(work, "commit", "-m", "initial")
+    result = invoke(agent, {"description": "Writable", "prompt": "mutate", "model": "route", "mode": "read_write"})
+    assert result["status"] == "ok" and result["integrity"]["status"] == "observed"
+    key = {"create": "created", "modify": "modified", "delete": "deleted"}[scenario]
+    target = work / ("created.txt" if scenario == "create" else "existing.txt")
+    assert str(target.resolve()) in result["integrity"][key]
+
+
+def test_audit_off_performs_no_external_workspace_audit_io(tmp_path, relay, monkeypatch):
+    """Disabled auditing must permit a mutation without opening, walking, or running Git against the workspace."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "create")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models, audit="off"))
+    work = Path(agent.cfg["workdir"])
+    opened, walked, git_commands = [], [], []
+    real_open, real_scandir, real_popen = os.open, os.scandir, subprocess.Popen
+
+    def observe_open(file, flags, *args, **kwargs):
+        path = Path(os.fsdecode(os.fspath(file)))
+        if path.is_relative_to(work):
+            opened.append(path)
+        return real_open(file, flags, *args, **kwargs)
+
+    def observe_scandir(path=None):
+        if path is not None and Path(path).is_relative_to(work):
+            walked.append(Path(path))
+        return real_scandir(path)
+
+    def observe_git(command, *args, **kwargs):
+        if isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
+            git_commands.append(command)
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.os, "open", observe_open)
+    monkeypatch.setattr(subagent.os, "scandir", observe_scandir)
+    monkeypatch.setattr(subagent.subprocess, "Popen", observe_git)
+    result = invoke(agent, {"description": "No audit", "prompt": "create", "model": "route"})
+    assert result["status"] == "ok" and result["integrity"]["status"] == "skipped"
+    assert result["integrity"]["incomplete"] is False and (work / "created.txt").is_file()
+    assert opened == [] and walked == [] and git_commands == []
+
+
+def test_git_only_and_git_directory_without_worktree_skip_honestly(tmp_path, relay, monkeypatch):
+    """No usable worktree means a skipped audit, not a metadata fallback under audit=git or inside .git."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models, audit="git"))
+    work = Path(agent.cfg["workdir"])
+    commands = []
+    real_popen = subprocess.Popen
+
+    def observe_git(command, *args, **kwargs):
+        if isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
+            commands.append(command)
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.subprocess, "Popen", observe_git)
+    plain = invoke(agent, {"description": "No repository", "prompt": "plain", "model": "route"})
+    assert plain["status"] == "ok" and plain["integrity"]["status"] == "skipped"
+    assert plain["integrity"]["strategy"] == "none" and plain["integrity"]["incomplete"] is False
+    assert not any("status" in command for command in commands)
+
+    init_git_repo(work)
+    agent.cfg["subagent"]["audit"] = "auto"
+    inside = invoke(agent, {"description": "Git internals", "prompt": "inside", "model": "route",
+                            "mode": "read_write", "cwd": str(work / ".git")})
+    assert inside["status"] == "ok" and inside["integrity"]["status"] == "skipped"
+    assert inside["integrity"]["strategy"] == "none"
+
+
+def test_non_git_hash_budgets_and_bulky_trees_use_metadata(tmp_path, relay, monkeypatch):
+    """Oversized, over-budget, and cache files must stay clean without their contents crossing os.open."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    monkeypatch.setattr(subagent, "AUDIT_MAX_HASH_FILE_BYTES", 16)
+    monkeypatch.setattr(subagent, "AUDIT_MAX_HASH_TOTAL_BYTES", 16)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    small = {work / "a.txt", work / "b.txt"}
+    for path in small:
+        path.write_bytes(b"a" * 16)
+    large = work / "large.txt"
+    large.write_bytes(b"Z" * 32)
+    bulky = []
+    for folder in (".pytest_cache", "__pycache__", "target", "dist", "build", ".cache"):
+        path = work / folder / "artifact.bin"
+        path.parent.mkdir()
+        path.write_bytes(b"x" * 16)
+        bulky.append(path)
+    real_open = os.open
+    opened = []
+
+    def observe_open(file, flags, *args, **kwargs):
+        path = Path(os.fsdecode(os.fspath(file)))
+        if path.is_relative_to(work):
+            opened.append(path)
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(subagent.os, "open", observe_open)
+    result = invoke(agent, {"description": "Bounded audit", "prompt": "none", "model": "route"})
+    assert result["status"] == "ok" and result["integrity"]["status"] == "clean"
+    assert len(set(opened) & small) == 1
+    assert large not in opened and not set(opened).intersection(bulky)
+    full = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["hashed"] == 2 and full["metadata"] > 0
+
+
+def test_non_git_entry_budget_returns_an_honest_incomplete_error(tmp_path, relay, monkeypatch):
+    """Exhausting the entry budget must not relabel a partially scanned directory as clean."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    monkeypatch.setattr(subagent, "AUDIT_MAX_ENTRIES", 1)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    (work / "one.txt").write_text("one", encoding="utf-8")
+    (work / "two.txt").write_text("two", encoding="utf-8")
+    result = invoke(agent, {"description": "Entry budget", "prompt": "none", "model": "route"})
+    assert result["status"] == "error" and result["underlying_status"] == "ok"
+    assert result["integrity"]["status"] == "incomplete" and result["integrity"]["incomplete"] is True
+
+
+@pytest.mark.parametrize("action", ["cancel", "timeout"])
+def test_post_scan_stops_while_an_os_read_is_pending(tmp_path, relay, monkeypatch, action):
+    """Stop and the time budget must bound only the final audit even though its real OS read remains blocked."""
+    gate = _HoldGate(monkeypatch)
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    target = work / "existing.txt"
+    target.write_text("content", encoding="utf-8")
+    identity = (target.stat().st_dev, target.stat().st_ino)
+    if action == "timeout":
+        monkeypatch.setattr(subagent, "AUDIT_MAX_SECONDS", 0.2)
+    block_reads, release_read, read_started, read_finished = (threading.Event() for _ in range(4))
+    real_read, real_scandir = os.read, os.scandir
+    scans = []
+
+    def blocking_read(descriptor, count):
+        info = os.fstat(descriptor)
+        if block_reads.is_set() and (info.st_dev, info.st_ino) == identity:
+            read_started.set()
+            release_read.wait()
+            data = real_read(descriptor, count)
+            read_finished.set()
+            return data
+        return real_read(descriptor, count)
+
+    def observe_scandir(path=None):
+        if path is not None and Path(path) == work:
+            scans.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(subagent.os, "read", blocking_read)
+    monkeypatch.setattr(subagent.os, "scandir", observe_scandir)
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(invoke, agent, {"description": "Post-scan", "prompt": "finish", "model": "route"}, "post")
+    try:
+        ready = gate.next()
+        block_reads.set()
+        gate.release(ready["pid"])
+        assert read_started.wait(10)
+        audited_started = time.monotonic()
+        if action == "cancel":
+            agent.cancel()
+            with pytest.raises(subagent.Interrupted) as caught:
+                running.result(timeout=5)
+            result = json.loads(caught.value.result)
+            assert result["status"] == "cancelled"
+        else:
+            result = running.result(timeout=5)
+            assert result["status"] == "error" and result["underlying_status"] == "ok"
+        assert time.monotonic() - audited_started < 5
+        assert result["integrity"]["status"] == "incomplete" and result["integrity"]["incomplete"] is True
+        assert not read_finished.is_set()
+        assert len(scans) == 2
+    finally:
+        if not running.done():
+            agent.cancel()
+        release_read.set()
+        if read_started.is_set():
+            assert read_finished.wait(5)
+        gate.close()
+        pool.shutdown(wait=True)
+
+
+def test_out_of_order_call_ids_correlate_control_tui_and_both_exports(tmp_path):
+    """Completion order must not cross results between cards, terminal blocks, HTML, or Markdown."""
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    controller = control.Controller(h, tmp_path / "work")
+    events = []
+    controller.listeners.append(events.append)
+    args = {name: {"description": name, "prompt": f"{name} prompt", "model": "route"} for name in ("First", "Second")}
+    payloads = {}
+    for name in args:
+        payloads[name] = {"status": "ok", "mode": "read_only", "route": "route", "provider": "Pi",
+                          "model": "pi/model", "cwd": str(tmp_path / "work"), "exit_code": 0,
+                          "duration_s": 0.1, "summary": f"{name.lower()} unique result",
+                          "integrity": {"status": "clean", "incomplete": False}}
+    try:
+        for name, call_id in (("First", "c1"), ("Second", "c2")):
+            controller.observe("tool_start", {"name": "subagent", "args": args[name], "call_id": call_id})
+            controller.agent.journal("tool_call", tool="subagent", args=json.dumps(args[name]), call_id=call_id)
+        controller.observe("tool_end", {"name": "subagent", "args": args["Second"],
+                                       "result": json.dumps(payloads["Second"]), "call_id": "c2"})
+        controller.agent.journal("tool_result", tool="subagent", result=payloads["Second"], call_id="c2")
+        assert controller.doing["kind"] == "tool" and controller.doing["label"] == "First"
+        mid = {entry["call_id"]: entry for entry in control.history(h) if entry.get("call_id")}
+        assert mid["c1"]["active"] is True and mid["c1"]["done"] is False
+        assert mid["c2"]["done"] is True and not mid["c2"].get("active")
+        assert mid["c2"]["subagent"]["summary"] == "second unique result"
+        controller.observe("tool_end", {"name": "subagent", "args": args["First"],
+                                       "result": json.dumps(payloads["First"]), "call_id": "c1"})
+        controller.agent.journal("tool_result", tool="subagent", result=payloads["First"], call_id="c1")
+        assert controller.doing["kind"] == "thinking"
+    finally:
+        controller.closed = True
+        controller.suggestions.cancel()
+    ends = [event for event in events if event.get("type") == "tool_end"]
+    assert [event["call_id"] for event in ends] == ["c2", "c1"]
+    assert all(event["call_id"] for event in events if event["type"] in ("tool_start", "tool_end"))
+
+    final = [entry for entry in control.history(h) if entry.get("name") == "subagent"]
+    assert [entry["subagent"]["summary"] for entry in final] == ["first unique result", "second unique result"]
+    assert all(entry["done"] and not entry.get("active") for entry in final)
+    timeline = [entry for entry in export.timeline(h) if entry.get("kind") == "subagent"]
+    assert [entry["args"]["description"] for entry in timeline] == ["First", "Second"]
+    assert [entry["result"]["result"]["summary"] for entry in timeline] == [
+        "first unique result", "second unique result"]
+
+    cards = export.export_html(h).split('<details class="tool subagent')[1:]
+    assert len(cards) == 2
+    for card, name in zip(cards, ("First", "Second")):
+        assert f'<span class="arg sub">{name}</span>' in card
+        assert f'<pre class="out">{name.lower()} unique result</pre>' in card
+    tokens = MarkdownIt().parse(session.export_markdown(h))
+    for name in ("First", "Second"):
+        start = next(index for index, token in enumerate(tokens)
+                     if token.type == "fence" and f"description: {name}" in token.content)
+        result = next(token for token in tokens[start + 1:]
+                      if token.type == "fence" and token.content.startswith("status: ok"))
+        assert f"{name.lower()} unique result" in result.content
+
+    for live in (False, True):
+        output = io.StringIO()
+        renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120), live=live, draw_spinner=False)
+        for name, call_id in (("First", "c1"), ("Second", "c2")):
+            renderer("tool_start", {"name": "subagent", "args": args[name], "call_id": call_id})
+        renderer("tool_end", {"name": "subagent", "args": args["Second"],
+                              "result": json.dumps(payloads["Second"]), "call_id": "c2"})
+        assert renderer.phase == "tool"
+        renderer("tool_end", {"name": "subagent", "args": args["First"],
+                              "result": json.dumps(payloads["First"]), "call_id": "c1"})
+        assert "First" in output.getvalue() and "Second" in output.getvalue()

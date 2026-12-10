@@ -101,15 +101,61 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     yield from out
 
 
-def _timeline(d: Path) -> Iterator[dict[str, Any]]:
-    pending: dict[str, Any] | None = None
-    known = _known_calls(d)
+def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Attach results at the call's journal position, including when a later call finishes first."""
+    batch: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    pending: dict[tuple[Any, Any], int] = {}
+    legacy = None
+
+    def flush(*, stopped: bool = False, active: bool = False) -> Iterator[tuple[dict, dict | None]]:
+        for i in pending.values():
+            batch[i][0].update(stopped=stopped, active=active)
+        if legacy is not None:
+            batch[legacy][0].update(stopped=stopped, active=active)
+        yield from batch
+        batch.clear()
+        pending.clear()
+
     for ev in journal(d):
         kind = ev.get("kind")
-        if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
-            pending["stopped"] = kind == "interrupt"
-            yield pending
-            pending = None
+        call_id = ev.get("call_id")
+        key = (ev.get("turn"), call_id) if isinstance(call_id, str) and call_id else None
+        boundary = kind in ("user", "interrupt", "assistant", "rewind", "model_call", "transcript_edit", "turn_end")
+        if boundary and not (kind == "user" and ev.get("queued") and pending):
+            yield from flush(stopped=kind == "interrupt")
+            legacy = None
+        if kind == "tool_call":
+            legacy = None
+            if key is not None:
+                if key in pending:
+                    yield from flush()
+                pending[key] = len(batch)
+            else:
+                legacy = len(batch)
+            batch.append((ev, None))
+        elif kind == "tool_result" or (kind == "tool_error" and ev.get("tool") != "subagent"):
+            i = pending.get(key) if key is not None else legacy
+            if i is not None and batch[i][0].get("tool") == ev.get("tool"):
+                if kind == "tool_result":
+                    call, _ = batch[i]
+                    batch[i] = (call, ev)
+                if key is not None:
+                    pending.pop(key)
+                else:
+                    legacy = None
+            else:
+                batch.append((ev, None))
+        else:
+            batch.append((ev, None))
+        if not pending and legacy is None:
+            yield from flush()
+    yield from flush(active=True)
+
+
+def _timeline(d: Path) -> Iterator[dict[str, Any]]:
+    known = _known_calls(d)
+    for ev, result in paired_journal(d):
+        kind = ev.get("kind")
         if kind == "user":
             text = str(ev.get("text", ""))
             if ev.get("context_only"):
@@ -123,20 +169,17 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
         elif kind == "tool_call":
-            if pending:
-                yield pending
             args = _args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
-                pending = None
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
             else:
-                pending = {"kind": str(ev.get("tool")), "args": args, "result": None}
-        elif kind == "tool_result":
-            if pending and pending["kind"] == ev.get("tool"):
-                pending["result"] = ev
-                yield pending
-                pending = None
+                entry = {"kind": str(ev.get("tool")), "args": args, "result": result, "ts": ev.get("ts"),
+                         "stopped": bool(ev.get("stopped") or (result or {}).get("cancelled")),
+                         "active": bool(ev.get("active"))}
+                if ev.get("call_id"):
+                    entry["call_id"] = ev["call_id"]
+                yield entry
         elif kind == "transcript_edit":
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
@@ -159,8 +202,6 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "ts": ev.get("ts")}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
-    if pending:
-        yield pending
 
 
 def bash_output(entry: dict[str, Any]) -> str:
@@ -219,8 +260,11 @@ def _integrity(value: Any) -> dict[str, Any]:
         if shown:
             paths[key] = shown
     status = _one_line(raw.get("status"))
+    details = {key: _one_line(raw.get(key)) for key in ("strategy", "reason") if raw.get(key)}
+    details.update({key: True for key in ("head_changed", "concurrent_read_write_in_same_cwd")
+                    if raw.get(key) is True})
     return {"status": status, "counts": counts, "paths": paths, "truncated": raw.get("truncated") is True,
-            "incomplete": raw.get("incomplete") is True}
+            "incomplete": raw.get("incomplete") is True, **details}
 
 
 def _subagent_payload(result: Any) -> tuple[dict[str, Any] | None, str]:
@@ -356,12 +400,19 @@ def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
     bits: list[str] = []
     if integrity["status"]:
         bits.append(integrity["status"])
+    if integrity.get("strategy"):
+        bits.append(integrity["strategy"])
+    if integrity.get("head_changed"):
+        bits.append("HEAD changed")
     for key in _PATH_KEYS:
         count = integrity["counts"].get(key)
         if count:
             bits.append(f"{count} {key}")
     if bits:
         add("integrity", " · ".join(bits))
+    add("audit_reason", integrity.get("reason", ""))
+    if integrity.get("concurrent_read_write_in_same_cwd"):
+        rows.append("The same directory was shared with a read_write call.")
     for key in _PATH_KEYS:
         paths = integrity["paths"].get(key) or []
         if paths:
@@ -612,6 +663,8 @@ def export_html(d: Path) -> str:
             ok = r.get("exit_code") == 0 and not r.get("killed")
             side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
+            if r.get("cancelled"):
+                side = "interrupted"
             lines = bash_output(e).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
