@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Freehand runtime: one ReAct loop; the model decides everything else, including what stays in its context.
 
-A run lives in a session directory, $FREEHAND_SESSION (default /freehand). Only transcript edits are adopted at run
-time:
+A run lives in a session directory, $FREEHAND_SESSION (default /freehand):
 
   prompt.md         system prompt; loaded once at startup
-  config.json       runtime settings; loaded once at startup (each key documented in the file)
+  config.json       runtime settings; loaded at startup, with subagent settings refreshed between user turns
   task.md           the task statement (first user message)
   transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
                     transcript before the next call (reverted, with the error shown, if the API rejects it)
@@ -747,6 +746,8 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=not local_windows, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._subagent_loaded = False
+        self._base_prompt = ""
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
@@ -941,10 +942,10 @@ class Agent:
     def load_config(self) -> None:
         p = self.h / "config.json"
         try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
-            raw = write_json(p, DEFAULT_CONFIG)
-        try:
+            try:
+                raw = p.read_bytes()
+            except FileNotFoundError:
+                raw = write_json(p, DEFAULT_CONFIG)
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
@@ -953,16 +954,66 @@ class Agent:
                 raise ValueError("unknown command_shell")
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
-            if "subagent" in data:
-                _subagent.validate_config(data["subagent"])
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, UnicodeError, RecursionError):
+            self.notes.append("[harness] config.json could not be read; the previous settings stay in effect.")
+            return
+        except ValueError as exc:
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
-        cfg = dict(DEFAULT_CONFIG)
-        cfg.update(data)
-        # * Fill defaults without dropping route metadata the user stored beside the known keys.
-        cfg["subagent"] = _subagent.merge_config(data["subagent"] if "subagent" in data else None)
-        self.cfg = cfg
+        try:
+            local = _subagent.merge_config(data.get("subagent"))
+        except ValueError:
+            self._subagent_config_note("session")
+            return
+        try:
+            effective = self._effective_subagent(data, local)
+        except (OSError, ValueError, RecursionError):
+            self._subagent_config_note("home")
+            effective = self.cfg["subagent"] if self._subagent_loaded else local
+        self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective}
+        self._subagent_loaded = True
+
+    def _effective_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+        source = session.get("subagent_source")
+        raw = session.get("subagent")
+        if source == "session" or ("subagent" in session and (source == "settings" or raw is None)):
+            return local
+        home = _auth.home()
+        if self.h.parent.resolve() != (home / "sessions").resolve() or not (self.h / "session.json").is_file():
+            return local
+        settings = read_json(home / "config.json", {})
+        if not isinstance(settings, dict):
+            raise ValueError("config.json must be a JSON object")
+        if isinstance(raw, dict):
+            # * Only matching stored objects establish that a legacy section was copied from home settings.
+            snapshot = settings.get(_subagent.LEGACY_SNAPSHOT)
+            if not isinstance(snapshot, str) or snapshot != _subagent.snapshot_digest(raw):
+                return local
+        return _subagent.merge_config(settings.get("subagent"))
+
+    def _subagent_config_note(self, source: str) -> None:
+        self.notes.append(f"[harness] Subagent settings in the {source} config.json could not be read or validated. "
+                          "The previous settings stay in effect.")
+
+    def _refresh_subagent(self) -> None:
+        try:
+            data = read_json(self.h / "config.json", None)
+            if not isinstance(data, dict):
+                raise ValueError("config.json must be a JSON object")
+            local = _subagent.merge_config(data.get("subagent"))
+        except (OSError, ValueError, RecursionError):
+            self._subagent_config_note("session")
+            return
+        try:
+            effective = self._effective_subagent(data, local)
+        except (OSError, ValueError, RecursionError):
+            self._subagent_config_note("home")
+            return
+        if effective != self.cfg["subagent"]:
+            was_available = _subagent.available(self)
+            self.cfg["subagent"] = effective
+            if was_available != _subagent.available(self):
+                self._apply_prompt_notes()
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -973,8 +1024,12 @@ class Agent:
             p.write_bytes(raw)
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+        self._base_prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+                             .replace("{image_part}", self.provider.image_part))
+        self._apply_prompt_notes()
+
+    def _apply_prompt_notes(self) -> None:
+        self.prompt = self._base_prompt
         if _subagent.tools_disabled():
             self.prompt = self.prompt.replace("Tool: bash.", "Tools are disabled for this process.", 1)
         elif self.command_tool != "bash":
@@ -1764,6 +1819,7 @@ class Agent:
                 self.reset_cancel()
             self._check_cancel()
             self.sync()
+            self._refresh_subagent()
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
             self.repair_tool_pairs()
             self.flush_notes()

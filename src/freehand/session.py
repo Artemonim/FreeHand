@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import atomicfile, auth, filelock, providers, shellenv
+from freehand.runtime import atomicfile, auth, filelock, providers, shellenv, subagent
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -25,6 +25,9 @@ DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
                   providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
+SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
+                     "max_output_chars")
+SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "provider_args", "mode_args")
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
 # terminal interface and headless runs keep prompt.md as the paper gives it.
@@ -170,12 +173,11 @@ def read_settings() -> dict[str, Any]:
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
     from freehand.runtime.compaction import validate
-    from freehand.runtime.subagent import validate_config
     try:
         validate(data.get("compaction"))
         # * Check types only. Unknown nested keys stay in the file for later writers.
         if "subagent" in data:
-            validate_config(data["subagent"])
+            subagent.validate_config(data["subagent"])
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -235,6 +237,65 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 def write_settings(data: dict[str, Any]) -> None:
     """Through a temporary file, so that an interrupted write leaves the old settings."""
     _atomic_write_json(settings_path(), data)
+
+
+def subagent_settings(raw: Any) -> dict[str, Any]:
+    """Expose only settings that the page can edit, including its normalized defaults."""
+    config = subagent.merge_config(raw)
+    return {**{key: config[key] for key in (*SUBAGENT_SETTINGS, "backend")},
+            "models": {alias: {key: route[key] for key in SUBAGENT_ROUTE_FIELDS if key in route}
+                       for alias, route in sorted(config["models"].items())}}
+
+
+def save_subagent_settings(request: dict[str, Any]) -> dict[str, Any]:
+    """Apply one settings or route edit to the latest file under the settings lock."""
+    action = request.get("action")
+    with _settings_lock():
+        settings = read_settings()
+        raw = settings.get("subagent")
+        config = dict(raw or {})
+        previous = subagent.merge_config(raw)
+        if action == "update":
+            values = request.get("values")
+            if not isinstance(values, dict) or not values or values.keys() - SUBAGENT_SETTINGS:
+                raise SettingsError("Supply an object of editable subagent settings.")
+            config.update(values)
+        elif action in ("add", "edit", "delete"):
+            _edit_subagent_routes(config, action, request)
+        else:
+            raise SettingsError("The subagent action must be update, add, edit, or delete.")
+        merged = subagent.merge_config(config)
+        if merged != previous:
+            # * Reserve the initial baseline even if there is no stored object for a legacy copy to match.
+            if subagent.LEGACY_SNAPSHOT not in settings:
+                settings[subagent.LEGACY_SNAPSHOT] = subagent.snapshot_digest(raw) if isinstance(raw, dict) else None
+            settings["subagent"] = config
+            write_settings(settings)
+        return subagent_settings(merged)
+
+
+def _edit_subagent_routes(config: dict[str, Any], action: str, request: dict[str, Any]) -> None:
+    alias = request.get("alias")
+    if not isinstance(alias, str) or not alias:
+        raise SettingsError("A subagent route alias must be supplied.")
+    models = dict(config.get("models") or {})
+    original = request.get("previous_alias") if action == "edit" else alias
+    if action != "add" and (not isinstance(original, str) or original not in models):
+        raise SettingsError("The subagent route no longer exists.")
+    if action == "delete":
+        del models[alias]
+        if config.get("default_model") == alias:
+            config["default_model"] = None
+    else:
+        if alias in models and (action == "add" or alias != original):
+            raise SettingsError("A subagent route with that alias already exists.")
+        route = request.get("route")
+        if not isinstance(route, dict) or route.keys() - SUBAGENT_ROUTE_FIELDS:
+            raise SettingsError("Supply an object of editable subagent route fields.")
+        models[alias] = {**models.pop(original, {}), **route}
+        if action == "edit" and config.get("default_model") == original:
+            config["default_model"] = alias
+    config["models"] = models
 
 
 CONNECTION_SETTINGS = ("provider", "gateway", "reasoning_effort", *PROVIDER_SETTINGS)
@@ -578,6 +639,11 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if "subagent" in (overrides or {}):
+        config["subagent_source"] = "session"
+    else:
+        config["subagent_source"] = "settings"
+        config.pop("subagent", None)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is

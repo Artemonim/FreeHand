@@ -20,6 +20,8 @@ from rich.console import Console
 
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
 from fakes import FakeResponses, call, make_session, say, transcript
+from repl_driver import wait_until
+from test_server import Client
 from freehand import cli, control, export, session, ui
 from freehand.runtime import providers, shellenv, subagent
 from freehand.runtime.agent import Agent, Cancelled
@@ -233,6 +235,12 @@ def contains_key(value, key: str) -> bool:
     return False
 
 
+def route_help_line(text: str, alias: str) -> str:
+    matches = [line for line in text.splitlines() if alias in line]
+    assert len(matches) == 1
+    return matches[0]
+
+
 def test_default_off_rejects_a_hallucinated_call_without_creating_artifacts(tmp_path):
     """A model-emitted name alone must not enable delegation or create a subagent artifact directory."""
     srv = FakeResponses([
@@ -348,8 +356,18 @@ def provider_schema_case(kind: str, tmp_path: Path, monkeypatch, config: dict):
 
 @pytest.mark.parametrize("kind", ["responses", "chat", "anthropic"])
 def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkeypatch, kind):
-    """Provider-specific wire conversion must not make optional fields strict or lose the schema at the API boundary."""
-    config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
+    """Provider conversion must retain route help without exposing relay arguments or changing field requirements."""
+    config = {
+        "enabled": True,
+        "default_model": "alpha" if kind == "responses" else None,
+        "relay_script": "C:/fixture-private/relay.ps1",
+        "models": {
+            "zeta": {"provider": "Pi", "model": "pi/model", "description": "Investigate a repository",
+                     "timeout_s": 42, "provider_args": ["--fh-private-route-flag", "FH_ROUTE_ARGUMENT_VALUE"],
+                     "mode_args": {"read_only": ["--fh-read-only-flag"]}, "future_route_option": "kept"},
+            "alpha": {"provider": "Cursor", "model": "cursor/model", "description": "Review a change"},
+        },
+    }
     srv, agent = provider_schema_case(kind, tmp_path, monkeypatch, config)
     try:
         assert agent.run() == 0
@@ -369,14 +387,30 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
         spec = next(tool for tool in body["tools"] if tool["name"] == "subagent")
         schema = spec["parameters"]
         assert spec["strict"] is False
-    assert schema["required"] == ["description", "prompt", "model"]
+    expected_required = ["description", "prompt"] if kind == "responses" else ["description", "prompt", "model"]
+    assert schema["required"] == expected_required
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["mode"]["enum"]) == {"read_only", "read_write", "no_tools"}
     assert not contains_key(schema, "default")
 
-    agent.cfg["subagent"]["default_model"] = "route"
-    optional = next(tool for tool in agent.tools if tool["name"] == "subagent")
-    assert optional["parameters"]["required"] == ["description", "prompt"]
+    route_help = schema["properties"]["model"]["description"]
+    alpha_line = route_help_line(route_help, "alpha")
+    zeta_line = route_help_line(route_help, "zeta")
+    route_lines = route_help.splitlines()
+    assert route_lines.index(alpha_line) < route_lines.index(zeta_line)
+    assert "Review a change" in alpha_line and "Investigate a repository" in zeta_line
+    assert ("default" in alpha_line.casefold()) is (kind == "responses")
+    assert "default" not in zeta_line.casefold()
+    wire = json.dumps(spec)
+    assert "FH_ROUTE_ARGUMENT_VALUE" not in wire and "--fh-private-route-flag" not in wire
+    assert "--fh-read-only-flag" not in wire and config["relay_script"] not in wire
+
+    if kind != "responses":
+        agent.cfg["subagent"]["default_model"] = "alpha"
+        optional = next(tool for tool in agent.tools if tool["name"] == "subagent")
+        assert optional["parameters"]["required"] == ["description", "prompt"]
+        optional_help = optional["parameters"]["properties"]["model"]["description"]
+        assert "default" in route_help_line(optional_help, "alpha").casefold()
 
 
 def test_copilot_provider_forwards_subagent_to_the_external_sdk_boundary(tmp_path):
@@ -480,6 +514,78 @@ def test_agent_dispatches_one_to_one_routes_and_exact_typed_provider_args(tmp_pa
     assert not second_trace["envelope"]
 
 
+def test_settings_snapshot_is_stable_within_turn_and_refreshes_on_next_prompt(tmp_path, relay):
+    """A mid-turn Settings edit must not change wire bytes or dispatch until the next submitted user prompt."""
+    saved = []
+
+    def change_routes(_body):
+        operation = {"action": "edit", "alias": "replacement", "previous_alias": "original",
+                     "route": {"model": "replacement/model", "description": "Fresh route"}}
+        saved.append(web.request("/api/settings/subagent", operation))
+        return [call("subagent", 2, description="Second", prompt="second", model="original", mode="read_only")]
+
+    srv = FakeResponses([
+        [call("subagent", 1, description="First", prompt="first", model="original", mode="read_only")],
+        change_routes,
+        [say("first turn finished")],
+        [call("subagent", 3, description="Third", prompt="third", mode="read_only")],
+        [say("second turn finished")],
+        [say("third turn finished")],
+    ])
+    web = None
+    try:
+        config = relay_config(relay.script, {"original": {"provider": "Pi", "model": "original/model"}},
+                              default_model="original")
+        session.save_setting("api_base", srv.url)
+        session.save_setting("model", "fake")
+        session.save_setting("auth", "none")
+        session.save_setting("subagent", config)
+        web = Client(tmp_path / "project")
+        session.set_trust(web.hub.cwd, True)
+        status, made = web.request("/api/sessions", {})
+        assert status == 200
+        sid, seen = made["id"], []
+        web.events(sid, seen)
+
+        def submit(text):
+            offset = len(seen)
+            assert web.request(f"/api/sessions/{sid}/message", {"text": text}) == (200, {"result": "started"})
+            wait_until(lambda: any(e["type"] == "idle" for e in seen[offset:]), what=f"the turn for {text}")
+
+        submit("first user prompt")
+        assert len(saved) == 1 and saved[0][0] == 200
+        submit("second user prompt")
+        submit("unchanged settings prompt")
+    finally:
+        if web is not None:
+            web.close()
+        srv.close()
+
+    assert [e["status"] for e in seen if e["type"] == "turn_end"] == ["replied"] * 3
+    assert len(srv.requests) == 6
+
+    def wire_tools(index):
+        return json.dumps(srv.requests[index]["tools"], ensure_ascii=False, separators=(",", ":")).encode()
+
+    assert wire_tools(0) == wire_tools(1) == wire_tools(2)
+    assert wire_tools(3) == wire_tools(4) == wire_tools(5)
+    assert wire_tools(0) != wire_tools(3)
+    refreshed = next(tool for tool in srv.requests[3]["tools"] if tool["name"] == "subagent")
+    refreshed_help = refreshed["parameters"]["properties"]["model"]["description"]
+    replacement_line = route_help_line(refreshed_help, "replacement")
+    assert "Fresh route" in replacement_line and "default" in replacement_line.casefold()
+    assert "original" not in refreshed_help
+
+    attempts = traces(relay)
+    assert len(attempts) == 3
+    first = next(trace for trace in attempts if trace["prompt"].endswith("first\n"))
+    second = next(trace for trace in attempts if trace["prompt"].endswith("second\n"))
+    third = next(trace for trace in attempts if trace["prompt"].endswith("third\n"))
+    assert first["model"] == second["model"] == "original/model"
+    assert third["model"] == "replacement/model"
+    assert "git --no-optional-locks" in first["prompt"]
+
+
 def test_unknown_routes_and_missing_relay_fail_before_process_launch(tmp_path, relay, monkeypatch):
     """Configuration errors must be deterministic JSON errors, not a fallback provider or a delayed process failure."""
     models = {"route": {"provider": "Pi", "model": "pi/model"}}
@@ -515,7 +621,7 @@ def test_early_powershell_refusal_is_diagnosed_without_a_pipe_error(tmp_path, re
 
 
 def test_invalid_settings_are_rejected_and_agent_keeps_its_previous_config(tmp_path, isolated_home):
-    """Invalid route types must fail closed without silently replacing a running Agent's last valid configuration."""
+    """Invalid route fields must fail validation without replacing a running Agent's last valid configuration."""
     isolated_home.mkdir()
     (isolated_home / "config.json").write_text(json.dumps({"subagent": {"enabled": "yes"}}), encoding="utf-8")
     with pytest.raises(session.SettingsError):
@@ -523,6 +629,14 @@ def test_invalid_settings_are_rejected_and_agent_keeps_its_previous_config(tmp_p
 
     config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}},
               "future_option": {"preserved": True}}
+    for description in ("Review route", "🤖" * 512, None):
+        config["models"]["route"]["description"] = description
+        subagent.validate_config(config)
+    for description in (42, "", " ", " leading", "trailing ", "two\nlines", "bad\x00text", "x" * 513):
+        config["models"]["route"]["description"] = description
+        with pytest.raises(ValueError):
+            subagent.validate_config(config)
+    config["models"]["route"]["description"] = "Review route"
     agent = make_agent(tmp_path, config)
     assert agent.cfg["subagent"]["future_option"] == {"preserved": True}
     previous = copy.deepcopy(agent.cfg)
@@ -531,6 +645,80 @@ def test_invalid_settings_are_rejected_and_agent_keeps_its_previous_config(tmp_p
     (agent.h / "config.json").write_text(json.dumps(data), encoding="utf-8")
     agent.load_config()
     assert agent.cfg == previous
+
+
+@pytest.mark.parametrize("empty_home", [False, True], ids=["exact-copy", "empty-home"])
+def test_legacy_sessions_keep_explicit_overrides_and_follow_home_after_repeated_writes(tmp_path, empty_home):
+    """Legacy copies follow home writes, while explicit null and disabled local sections never inherit enablement."""
+    disabled = (False, None, {})
+    if empty_home:
+        raw_sections = {"null": None, "disabled": {"enabled": False, "models": {}}, "inherited": None}
+        expected = {"null": disabled, "disabled": disabled, "inherited": disabled}
+        session.write_settings({"future_root": {"keep": True}})
+    else:
+        baseline = {"enabled": True, "default_model": "baseline",
+                    "models": {"baseline": {"provider": "Pi", "model": "baseline/model"}}}
+        override = {"enabled": True, "default_model": "local",
+                    "models": {"local": {"provider": "Cursor", "model": "local/model"}}}
+        independent = subagent.merge_config({"enabled": True, "default_model": "independent",
+                                             "models": {"independent": {"provider": "Kimi", "model": "ind/model"}}})
+        raw_sections = {"copied": baseline, "override": override, "independent": independent, "null": None}
+        expected = {
+            "copied": (True, "baseline", {"baseline": "baseline/model"}),
+            "override": (True, "local", {"local": "local/model"}),
+            "independent": (True, "independent", {"independent": "ind/model"}),
+            "null": disabled,
+        }
+        session.write_settings({"subagent": baseline, "future_root": {"keep": True}})
+    directories = {}
+    for name, raw in raw_sections.items():
+        work = tmp_path / f"{name}-work"
+        work.mkdir()
+        if name == "inherited":
+            directory = session.create(work, interactive=True)
+        else:
+            directory = session.create(work, interactive=True, overrides={"subagent": copy.deepcopy(raw)})
+        path = directory / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config.pop("subagent_source", None)
+        if name == "inherited":
+            assert "subagent" not in config
+        else:
+            assert config["subagent"] == raw
+        path.write_text(json.dumps(config), encoding="utf-8")
+        directories[name] = directory
+
+    def route_state(name):
+        agent = Agent(directories[name])
+        agent.log_to_stderr = False
+        agent.start()
+        config = agent.cfg["subagent"]
+        return (config["enabled"], config["default_model"],
+                {alias: route["model"] for alias, route in config["models"].items()})
+
+    def assert_routes():
+        for name, state in expected.items():
+            assert route_state(name) == state
+
+    assert_routes()
+    if empty_home:
+        session.save_subagent_settings({"action": "add", "alias": "fresh",
+                                        "route": {"provider": "Pi", "model": "fresh/model"}})
+        expected["inherited"] = (False, None, {"fresh": "fresh/model"})
+        assert_routes()
+        session.save_subagent_settings({"action": "update", "values": {"enabled": True, "default_model": "fresh"}})
+        expected["inherited"] = (True, "fresh", {"fresh": "fresh/model"})
+        assert_routes()
+    else:
+        session.save_subagent_settings({"action": "edit", "alias": "fresh", "previous_alias": "baseline",
+                                        "route": {"model": "fresh/model"}})
+        expected["copied"] = (True, "fresh", {"fresh": "fresh/model"})
+        assert_routes()
+        session.save_subagent_settings({"action": "edit", "alias": "final", "previous_alias": "fresh",
+                                        "route": {"model": "final/model"}})
+        expected["copied"] = (True, "final", {"final": "final/model"})
+        assert_routes()
+    assert session.read_settings()["future_root"] == {"keep": True}
 
 
 @pytest.mark.parametrize("scenario", ["mismatch-provider", "mismatch-model", "mismatch-cwd", "mismatch-check"])
@@ -584,6 +772,7 @@ def test_non_freehand_no_tools_uses_only_its_configured_restrictions(tmp_path, r
     assert "--no-subagent" not in trace["provider_args"]
     assert trace["disable_tools"] is None and trace["disable_subagent"] == "1"
     assert "Mode: no_tools" in trace["prompt"]
+    assert "git --no-optional-locks" not in trace["prompt"]
 
 
 @pytest.mark.parametrize("git_repo", [False, True])
@@ -657,6 +846,7 @@ def test_read_write_artifacts_output_budget_and_resume(tmp_path, relay, monkeypa
     assert resumed["status"] == "ok" and resumed["resume_id"] == first["resume_id"]
     new_trace = next(trace for trace in traces(relay) if trace["prompt"].endswith("new task\n"))
     resume_trace = next(trace for trace in traces(relay) if trace["prompt"].endswith("continue task\n"))
+    assert "git --no-optional-locks" not in new_trace["prompt"]
     assert new_trace["new"] is True and not new_trace["resume"]
     assert resume_trace["new"] is False and resume_trace["resume"] == binding["relay_session_id"]
     assert resume_trace["provider"] == binding["provider"] and resume_trace["model"] == binding["model"]

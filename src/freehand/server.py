@@ -37,7 +37,7 @@ from typing import Any
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers, shellenv
+from freehand.runtime import auth, providers, shellenv, subagent
 from freehand.runtime.agent import plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -539,6 +539,8 @@ class Hub:
                 "connection_name": (s.get("connections", {}).get(s.get("active_connection")) or {}).get("name"),
                 "connection_credential": connections.credential(s),
                 "values": {k: s.get(k) for k in SETTINGS},
+                "subagent": session.subagent_settings(s.get("subagent")),
+                "subagent_options": {"providers": subagent.PROVIDERS, "efforts": ui.EFFORTS, "modes": subagent.MODES},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
@@ -1158,6 +1160,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
+        if parts == ["api", "settings", "subagent"]:
+            try:
+                return {"subagent": session.save_subagent_settings(data)}
+            except UnicodeError:
+                raise ApiError(400, "Subagent settings must contain valid Unicode text.") from None
+            except ValueError as exc:
+                message = str(exc).encode("utf-8", errors="backslashreplace").decode("utf-8")
+                raise ApiError(400, message) from None
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}

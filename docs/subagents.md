@@ -1,15 +1,18 @@
 # Delegating to subagents
 
-This fork offers an optional `subagent` tool. It is off by default, chooses no model on its own, and does not
-change the tools available to an existing session unless enabled in its configuration. The model chooses whether
-to delegate. The runtime remains standard-library-only and importable on Python 3.9.
+This fork offers an optional `subagent` tool, off by default. The model chooses whether to delegate.
+The runtime remains standard-library-only and importable on Python 3.9.
 
 ## Configure routes
 
-Set `subagent` in `~/.freehand/config.json` for new sessions. To enable it in an existing session, edit that
-session's `config.json` while it is idle. Each key in `models` selects exactly one AgentRelay provider and model.
-Replace `PATH_TO_INVOKE_AGENT_PS1` with the path to your copy, or omit `relay_script` and set
-`FREEHAND_AGENTRELAY_SCRIPT`. Use model IDs available on your provider.
+In Web or Desktop, open **Settings → Subagents** to enable the tool and add, edit, or delete routes. Set a
+default route or require the model to name one on every call. **Advanced** exposes the relay and shell paths,
+depth and output limits, and timeouts. Enter provider and mode arguments as JSON arrays of strings.
+
+The tab saves the `subagent` section of `~/.freehand/config.json` (or `$FREEHAND_HOME/config.json`). You can
+edit it by hand. Each key in `models` selects an AgentRelay provider and model. Replace
+`PATH_TO_INVOKE_AGENT_PS1` with the path to your copy, or omit `relay_script` and set `FREEHAND_AGENTRELAY_SCRIPT`.
+Use model IDs available on your provider.
 
 ```json
 {
@@ -22,6 +25,7 @@ Replace `PATH_TO_INVOKE_AGENT_PS1` with the path to your copy, or omit `relay_sc
       "gemini-review": {
         "provider": "Freehand",
         "model": "google/gemini-4-neon",
+        "description": "Review changes and report findings.",
         "provider_args": [
           "--provider", "openai-chat",
           "--api-base", "https://openrouter.ai/api/v1",
@@ -46,9 +50,24 @@ Replace `PATH_TO_INVOKE_AGENT_PS1` with the path to your copy, or omit `relay_sc
 `backend` defaults to `agentrelay`. `shell` selects a PowerShell executable or command; otherwise Freehand looks
 for `pwsh` (`FREEHAND_AGENTRELAY_SHELL` can override the default). The default timeout is `default_timeout_s: 600`.
 Each route can set `reasoning` (default `high`), `timeout_s`, `provider_args`, and arguments appended per mode
-in `mode_args`. Provider arguments are string lists; use environment variables and provider sign-in for
-credentials. The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
+in `mode_args`. The model sees aliases in name order, the default marker, and each optional `description`
+(a non-empty single line of up to 512 characters). Use environment variables and provider sign-in for credentials.
+The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
 not the status, metadata, or artifact on disk.
+
+Application-managed sessions inherit home settings when their own `config.json` has no `subagent` section.
+To override them, add a `subagent` section to the session file. Use `"subagent": null` to disable delegation
+for that session. Standalone runtime directories use their own config. When Settings first changes the home
+configuration, it records a fingerprint of the previous section if it was a JSON object. Older
+application-managed sessions with an exact copy of that object then follow home settings. An explicit
+`"subagent": null` keeps delegation disabled in legacy sessions too. If the original home section was absent
+or `null`, any legacy session with its own object keeps that local configuration, including an object with
+default values. To inherit, remove the local `subagent` section and any `"subagent_source": "session"` entry.
+To pin a legacy session to its own section, set `"subagent_source": "session"` in that session's file.
+
+The runtime applies changes when it starts or begins a user turn. A message steered or delivered into an active
+turn uses that turn's settings. If the relevant file is unreadable or invalid during a session, Freehand keeps
+the last valid settings and reports a configuration error.
 
 `freehand --no-subagent` disables delegation for that process; `freehand --no-tools` disables all model tools.
 `FREEHAND_DISABLE_SUBAGENT=1` also blocks the tool. `max_depth` defaults to `1`; the tool is hidden at that
@@ -78,7 +97,8 @@ model can choose an existing working directory; this capability does not sandbox
 restrict them to that directory. Use provider tool restrictions where available.
 
 - `read_only` is the default. It gives the child a read-only instruction, applies configured provider
-  arguments for the mode and audits the working directory before and after the call.
+  arguments for the mode and audits the working directory before and after the call. The instruction asks
+  the child to use `git --no-optional-locks` for read-only commands such as `status` and `diff`.
 - `no_tools` asks the child not to use tools and runs the same audit. For Freehand it also disables
   model tools at the runtime level. For other providers, configure native tool restrictions if supported.
 - `read_write` allows the child to change files.

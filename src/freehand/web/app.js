@@ -5581,7 +5581,8 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["subagents", "Subagents"],
+              ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
@@ -5592,6 +5593,7 @@ const SETTINGS_HEADS = {
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
+  subagents: ["Subagents", "Routes the model can delegate to. Changes apply on the next turn you start."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
   workspaces: ["Workspaces", "Folders Freehand made so a conversation could work apart from your checkout."],
@@ -5670,6 +5672,234 @@ function toggle(on, change, label) {
   return button;
 }
 
+function renderSubagentSettings(pane, config, options, save) {
+  const panel = el("fieldset", "subagent-settings");
+  pane.append(panel);
+  const button = (label, action, cls = "btn") => {
+    const control = el("button", cls, label);
+    control.type = "button";
+    control.addEventListener("click", action);
+    return control;
+  };
+  const select = (items) => {
+    const control = el("select");
+    for (const [value, label, cls] of items) {
+      const option = el("option", cls, label);
+      option.value = value;
+      control.append(option);
+    }
+    return control;
+  };
+  const field = (parent, label, control) => {
+    const row = el("label", "wb-field");
+    row.append(el("span", "", label), control);
+    parent.append(row);
+    return control;
+  };
+  const input = (parent, label, name, value, limits = {}) => {
+    const control = el("input");
+    control.type = limits.max ? "number" : "text";
+    control.name = name;
+    control.spellcheck = false;
+    Object.assign(control, limits);
+    control.value = value ?? "";
+    return field(parent, label, control);
+  };
+  const advanced = (parent) => {
+    const details = el("details", "more-settings");
+    const summary = el("summary", "", "Advanced");
+    summary.append(icon("chev"));
+    details.append(summary);
+    parent.append(details);
+    return details;
+  };
+  const changes = (controls) => {
+    const original = controls.map((control) => control.value);
+    return () => Object.fromEntries(controls.flatMap((control, index) => {
+      if (control.value === original[index]) return [];
+      const value = control.type === "number" ? control.valueAsNumber : control.value;
+      return [[control.name, control.value ? value : null]];
+    }));
+  };
+  const actions = (form, label, cancel) => {
+    const row = el("div", "settings-actions");
+    if (cancel) row.append(button("Cancel", cancel));
+    row.append(el("button", "btn ink", label));
+    form.append(row);
+  };
+  const persist = async (operation) => {
+    if (panel.disabled) return false;
+    const focus = document.activeElement;
+    panel.disabled = true;
+    try {
+      const next = await save(operation);
+      config = next.subagent;
+      if (panel.isConnected) drawRoutes();
+      return true;
+    } catch (err) {
+      toast(err.message);
+      return false;
+    } finally {
+      panel.disabled = false;
+      if (panel.contains(focus)) focus.focus();
+    }
+  };
+
+  const enabledLabel = "Enable subagent tool";
+  const enabled = toggle(config.enabled, (value) => {
+    enabled.setAttribute("aria-checked", String(config.enabled));
+    void persist({ action: "update", values: { enabled: value } });
+  }, enabledLabel);
+  const defaultRoute = select([]);
+  defaultRoute.setAttribute("aria-label", "Default route");
+  defaultRoute.addEventListener("change", () => {
+    const value = defaultRoute.value || null;
+    defaultRoute.value = config.default_model ?? "";
+    void persist({ action: "update", values: { default_model: value } });
+  });
+  panel.append(card(enabledLabel, "", enabled), card("Default route", "", defaultRoute));
+
+  const settings = el("form");
+  advanced(panel).append(settings);
+  const length = { maxLength: 1024 }, required = { required: true, min: 1 };
+  const settingsFields = [
+    input(settings, "AgentRelay script", "relay_script", config.relay_script, length),
+    input(settings, "PowerShell executable", "shell", config.shell, length),
+    input(settings, "Maximum depth", "max_depth", config.max_depth, { ...required, max: 32 }),
+    input(settings, "Default timeout (seconds)", "default_timeout_s", config.default_timeout_s,
+      { ...required, max: 86400 }),
+    input(settings, "Maximum output characters", "max_output_chars", config.max_output_chars,
+      { ...required, max: 1000000 }),
+  ];
+  let settingsChanges = changes(settingsFields);
+  actions(settings, "Save settings");
+  settings.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const values = settingsChanges();
+    if (Object.keys(values).length && await persist({ action: "update", values })) {
+      settingsChanges = changes(settingsFields);
+      toast("Subagent settings saved");
+    }
+  });
+
+  const header = el("div", "section-head subagent-route-head");
+  const list = el("div");
+  const editor = el("div");
+  let editing = null;
+  const add = button("Add route", () => editRoute(null));
+  header.append(el("h3", "", "Routes"), add);
+  panel.append(header, list, editor);
+
+  function closeEditor() {
+    editing = null;
+    editor.replaceChildren();
+    add.focus();
+  }
+
+  function editRoute(previous) {
+    if (editor.firstChild && editing === previous) {
+      editor.querySelector("[name=alias]").focus();
+      return;
+    }
+    editing = previous;
+    const current = previous === null ? {} : config.models[previous];
+    const form = el("form");
+    editor.replaceChildren(el("h3", "", previous === null ? "Add route" : "Edit route"), form);
+    const alias = input(form, "Alias (name visible to agent)", "alias", previous, { required: true, maxLength: 128 });
+    const provider = field(form, "Provider / Harness", select(options.providers.map((name) => [name, name, "raw"])));
+    provider.name = "provider";
+    if (current.provider) provider.value = current.provider;
+    const model = input(form, "Model", "model", current.model, { required: true, maxLength: 512 });
+    const effort = input(form, "Reasoning / Effort", "reasoning", current.reasoning, { maxLength: 32 });
+    const hints = el("datalist");
+    hints.id = "subagent-efforts";
+    hints.append(...options.efforts.map((value) => {
+      const option = el("option");
+      option.value = value;
+      return option;
+    }));
+    effort.setAttribute("list", hints.id);
+    effort.placeholder = "high";
+    form.append(hints);
+    const description = input(form, "Description (optional, shown to agent)", "description", current.description);
+    const details = advanced(form);
+    details.addEventListener("invalid", () => { details.open = true; }, true);
+    const timeout = input(details, "Route timeout (seconds)", "timeout_s", current.timeout_s, { min: 1, max: 86400 });
+    const argsField = (label, name, value) => {
+      const area = el("textarea", "subagent-argv");
+      area.name = name;
+      area.spellcheck = false;
+      area.placeholder = '["--flag", "value"]';
+      area.value = value == null ? "" : JSON.stringify(value);
+      return field(details, label, area);
+    };
+    const args = argsField("Provider arguments", "provider_args", current.provider_args);
+    const modes = options.modes.map((mode) => argsField(mode, mode, current.mode_args?.[mode]));
+    details.append(el("p", "lede", "Enter arguments as a JSON array of strings. Leave blank to clear."));
+    const routeChanges = changes([provider, model, effort, description, timeout]);
+    const argvChanges = changes([args, ...modes]);
+    actions(form, "Save route", closeEditor);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const route = routeChanges();
+      if (previous === null) Object.assign(route, { provider: provider.value, model: model.value });
+      const modeArgs = { ...current.mode_args };
+      for (const [name, text] of Object.entries(argvChanges())) {
+        let value = null;
+        if (text?.trim()) {
+          try { value = JSON.parse(text); } catch { value = null; }
+          if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+            toast("Enter arguments as a JSON array of strings.");
+            details.open = true;
+            form.elements.namedItem(name).focus();
+            return;
+          }
+        }
+        if (name === "provider_args") route.provider_args = value;
+        else {
+          if (value === null) delete modeArgs[name];
+          else modeArgs[name] = value;
+          route.mode_args = modeArgs;
+        }
+      }
+      const operation = { action: previous === null ? "add" : "edit", alias: alias.value,
+        previous_alias: previous, route };
+      if (await persist(operation)) closeEditor();
+    });
+    alias.focus();
+  }
+
+  function drawRoutes() {
+    const entries = Object.entries(config.models);
+    const choices = select([["", "None (require explicit model)"], ...entries.map(([alias]) => [alias, alias, "raw"])]);
+    defaultRoute.replaceChildren(...choices.children);
+    defaultRoute.value = config.default_model ?? "";
+    enabled.setAttribute("aria-checked", String(config.enabled));
+    list.replaceChildren();
+    for (const [alias, route] of entries) {
+      const controls = el("div", "subagent-route-actions");
+      const edit = button("Edit", () => editRoute(alias));
+      const remove = button("Delete", () => {
+        const cancel = button("Cancel", () => { controls.replaceChildren(edit, remove); remove.focus(); });
+        const confirm = button("Delete", async () => {
+          if (await persist({ action: "delete", alias })) {
+            if (editing === alias) closeEditor();
+            else add.focus();
+          }
+        }, "btn danger");
+        controls.replaceChildren(el("span", "ask", "Delete this route?"), cancel, confirm);
+        cancel.focus();
+      }, "btn danger");
+      controls.append(edit, remove);
+      const row = card(alias, `${route.provider} · ${route.model}`, controls);
+      row.querySelector(".what").classList.add("raw");
+      list.append(row);
+    }
+    if (!entries.length) list.append(el("div", "card empty", "No subagent routes yet."));
+  }
+  drawRoutes();
+}
+
 // *adding*: open Models on adding a connection, to that service ("pick" for the list of them)
 async function openSettings(tab = null, adding = null) {
   // the models page while there is none to talk to; the general one after
@@ -5736,6 +5966,13 @@ async function openSettings(tab = null, adding = null) {
     };
     let modelConnection = null;
     const panes = {
+      subagents() {
+        renderSubagentSettings(pane, data.subagent, data.subagent_options, async (operation) => {
+          const saved = await api("/api/settings/subagent", operation);
+          if (alive()) data.subagent = saved.subagent;
+          return saved;
+        });
+      },
       account() {
         const modelSettings = el("div", "settings-more model-settings");
         pane.append(modelSettings);

@@ -1406,6 +1406,11 @@ dialog.settings .seg button.glyph .i { display: block; width: 17px; height: 17px
   clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 18px; }
 .settings-actions .note { margin-right: auto; font-size: 13px; color: var(--muted); }
+dialog.settings .subagent-settings { min-width: 0; margin: 0; padding: 0; border: 0; }
+dialog.settings .subagent-route-head { margin: 28px 0 12px; }
+dialog.settings .subagent-route-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+dialog.settings .subagent-settings .subagent-argv { min-height: 64px; }
+dialog.settings .subagent-settings :disabled { opacity: .65; }
 dialog.settings details.more-settings { margin-top: 16px; border: 1px solid var(--set-line); border-radius: 16px;
   background: var(--set-card); overflow: hidden; }
 dialog.settings details.more-settings:has(+ details.more-settings) { border-bottom-left-radius: 0;
@@ -1448,6 +1453,8 @@ dialog.settings .keys-button.recording { box-shadow: var(--ring); background: va
 .about-hero span { display: block; font-size: 13px; color: var(--muted); }
 
 @media (max-width: 760px) {
+  dialog.settings .subagent-settings :is(.card, .wb-field) { flex-wrap: wrap; gap: 10px; }
+  dialog.settings .subagent-settings .what { min-width: 112px; }
   dialog.settings :is(.progress-scope, .suggestion-scope) { flex-direction: column; align-items: stretch; gap: 8px; }
   dialog.settings :is(.progress-scope, .suggestion-scope) select { width: 100%; max-width: none; min-width: 0; }
   dialog.settings { width: calc(100vw - 16px); height: calc(100dvh - 16px); border-radius: 14px; }

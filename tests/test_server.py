@@ -16,7 +16,8 @@ import pytest
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from repl_driver import wait_until
-from freehand import server, session
+from freehand import server, session, ui
+from freehand.runtime import subagent
 
 
 class Client:
@@ -562,6 +563,124 @@ def test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back(c
     status, shown = client.request("/api/logout", {"service": "openai"})
     assert not next(c for c in shown["credentials"] if c["id"] == "openai")["present"]
     assert client.request("/api/logout", {"service": "elsewhere"})[0] == 400
+
+
+def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(client):
+    """Settings must show editable normalized routes and the runtime's current provider, effort, and mode support."""
+    raw = {
+        "enabled": True,
+        "default_model": "zeta",
+        "max_depth": 4,
+        "models": {
+            "zeta": {"provider": "Pi", "model": "pi/model", "description": "Inspect", "timeout_s": 45,
+                     "provider_args": ["--flag", "two words"], "mode_args": {"read_only": ["--read"]},
+                     "future_route_option": {"keep": True}},
+            "alpha": {"provider": "Cursor", "model": "cursor/model"},
+        },
+        "future_section_option": {"keep": True},
+    }
+    session.write_settings({"subagent": raw, "web_theme": "dark"})
+    status, shown = client.request("/api/settings")
+    assert status == 200
+    assert list(shown["subagent"]["models"]) == ["alpha", "zeta"]
+    assert shown["subagent"] == {
+        "enabled": True,
+        "default_model": "zeta",
+        "relay_script": subagent.DEFAULT_SUBAGENT["relay_script"],
+        "shell": subagent.DEFAULT_SUBAGENT["shell"],
+        "max_depth": 4,
+        "default_timeout_s": subagent.DEFAULT_SUBAGENT["default_timeout_s"],
+        "max_output_chars": subagent.DEFAULT_SUBAGENT["max_output_chars"],
+        "backend": subagent.DEFAULT_SUBAGENT["backend"],
+        "models": {
+            "alpha": {"provider": "Cursor", "model": "cursor/model"},
+            "zeta": {"provider": "Pi", "model": "pi/model", "description": "Inspect", "timeout_s": 45,
+                     "provider_args": ["--flag", "two words"], "mode_args": {"read_only": ["--read"]}},
+        },
+    }
+    options = shown["subagent_options"]
+    assert options == {"providers": list(subagent.PROVIDERS), "efforts": list(ui.EFFORTS),
+                       "modes": list(subagent.MODES)}
+
+
+def test_subagent_settings_crud_preserves_siblings_unknown_fields_and_default_linkage(client):
+    """Route edits must retain unknown stored data and rename or clear the default together with its alias."""
+    raw = {
+        "enabled": False,
+        "default_model": "old",
+        "models": {
+            "old": {"provider": "Pi", "model": "old/model", "future_old_option": "keep"},
+            "keeper": {"provider": "Cursor", "model": "keeper/model", "future_route_option": {"keep": True}},
+        },
+        "future_section_option": {"keep": True},
+    }
+    session.write_settings({"subagent": raw, "web_theme": "dark", "future_root": {"keep": True}})
+    endpoint = "/api/settings/subagent"
+
+    status, response = client.request(endpoint, {"action": "update",
+                                                 "values": {"enabled": True, "default_timeout_s": 90}})
+    assert status == 200 and response["subagent"]["enabled"] is True
+    assert response["subagent"]["default_timeout_s"] == 90
+
+    status, response = client.request(endpoint, {
+        "action": "add", "alias": "aux",
+        "route": {"provider": "Kimi", "model": "aux/model", "description": "Auxiliary"},
+    })
+    assert status == 200 and list(response["subagent"]["models"]) == ["aux", "keeper", "old"]
+
+    status, response = client.request(endpoint, {
+        "action": "edit", "alias": "renamed", "previous_alias": "old",
+        "route": {"model": "new/model", "description": None, "provider_args": ["--flag", ""]},
+    })
+    assert status == 200 and response["subagent"]["default_model"] == "renamed"
+    assert response["subagent"]["models"]["renamed"]["description"] is None
+    saved = session.read_settings()
+    assert saved["subagent"]["models"]["renamed"]["future_old_option"] == "keep"
+    assert saved["subagent"]["models"]["keeper"]["future_route_option"] == {"keep": True}
+
+    status, response = client.request(endpoint, {"action": "delete", "alias": "renamed"})
+    assert status == 200 and response["subagent"]["default_model"] is None
+    assert list(response["subagent"]["models"]) == ["aux", "keeper"]
+    saved = session.read_settings()
+    assert saved["web_theme"] == "dark" and saved["future_root"] == {"keep": True}
+    assert saved["subagent"]["future_section_option"] == {"keep": True}
+    assert saved["subagent"]["models"]["keeper"]["future_route_option"] == {"keep": True}
+    assert saved["subagent"]["default_timeout_s"] == 90
+
+
+@pytest.mark.parametrize("payload", [
+    [],
+    {"action": "add", "alias": "new", "route": []},
+    {"action": "add", "alias": "new",
+     "route": {"provider": "Pi", "model": "new/model", "description": "two\nlines"}},
+    {"action": "update", "values": {"default_model": "missing"}},
+    {"action": "add", "alias": "route", "route": {"provider": "Pi", "model": "new/model"}},
+    {"action": "update", "values": {"max_depth": 0}},
+    {"action": "add", "alias": "new",
+     "route": {"provider": "Pi", "model": "new/model", "timeout_s": 86401}},
+    {"action": "update", "values": {"relay_script": "bad\x00path"}},
+], ids=["body", "route", "description", "default", "duplicate", "depth", "timeout", "runner"])
+def test_invalid_subagent_settings_return_400_without_touching_config_bytes(client, payload):
+    """Malformed requests and invalid values must not partially save a route, default, or legacy baseline."""
+    session.write_settings({"subagent": {"enabled": True, "default_model": "route",
+                                         "models": {"route": {"provider": "Pi", "model": "old/model"}}},
+                            "future_root": "keep"})
+    path = session.settings_path()
+    before = path.read_bytes()
+    status, response = client.request("/api/settings/subagent", payload)
+    assert status == 400 and response.get("error")
+    assert path.read_bytes() == before
+
+
+def test_malformed_stored_settings_are_not_overwritten_by_a_subagent_save(client):
+    """A save against broken stored JSON must fail rather than replace the user's file with a partial new section."""
+    path = session.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"subagent":')
+    before = path.read_bytes()
+    status, response = client.request("/api/settings/subagent", {"action": "update", "values": {"enabled": True}})
+    assert status == 400 and response.get("error")
+    assert path.read_bytes() == before
 
 
 def test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_moves_it(client, monkeypatch):

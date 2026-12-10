@@ -40,6 +40,7 @@ if os.name == "nt":
 
 PROVIDERS = ("Freehand", "Cursor", "Dsh", "Codex", "Claude", "Kimi", "Pi")
 MODES = ("read_only", "no_tools", "read_write")
+LEGACY_SNAPSHOT = "subagent_legacy_snapshot"
 AUDITED = ("read_only", "no_tools")
 ENV_ENVELOPE = "FREEHAND_SUBAGENT_ENVELOPE"
 ENV_RELAY = "FREEHAND_AGENTRELAY_SCRIPT"
@@ -236,6 +237,8 @@ def validate_config(value: Any) -> None:
         _plain(entry.get("model"), f"subagent.models.{alias}.model", 512)
         if "reasoning" in entry and entry["reasoning"] is not None:
             _plain(entry["reasoning"], f"subagent.models.{alias}.reasoning", 32)
+        if "description" in entry and entry["description"] is not None:
+            _plain(entry["description"], f"subagent.models.{alias}.description", 512)
         if "provider_args" in entry and entry["provider_args"] is not None:
             _string_list(entry["provider_args"], f"subagent.models.{alias}.provider_args")
         if "timeout_s" in entry and entry["timeout_s"] is not None:
@@ -260,6 +263,11 @@ def merge_config(raw: Any) -> dict[str, Any]:
     merged = {**DEFAULT_SUBAGENT, **(raw or {})}
     merged["models"] = dict(merged["models"] or {})
     return merged
+
+
+def snapshot_digest(raw: dict[str, Any]) -> str:
+    """Identify a stored legacy section without filling defaults or retaining its route arguments."""
+    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("ascii")).hexdigest()
 
 
 def configuration(agent: Any) -> dict[str, Any] | None:
@@ -292,10 +300,19 @@ def tool_spec(agent: Any) -> dict[str, Any]:
     if default:
         model_help = (
             "Route alias from subagent.models. Omit on a new call to use the configured default "
-            f"route {default}. Omit on resume to inherit the saved route."
+            "route. Omit on resume to inherit the saved route."
         )
     else:
         model_help = "Route alias from subagent.models. Required on each call when no default route is configured."
+    routes = []
+    for alias, route in sorted(cfg["models"].items()):
+        line = json.dumps(alias, ensure_ascii=False)
+        if alias == default:
+            line += " (default)"
+        if route.get("description"):
+            line += f": {route['description']}"
+        routes.append(line)
+    model_help += "\nConfigured routes:\n" + "\n".join(routes) if routes else "\nNo routes are configured."
     return {
         "type": "function",
         "name": "subagent",
@@ -789,7 +806,9 @@ def _contract(state: _Call) -> str:
     elif state.mode == "read_write":
         rule = "You may change files in the working directory when the task needs it."
     else:
-        rule = "Do not create, modify or delete files. Inspect and answer. The parent audits this directory."
+        rule = ("Do not create, modify or delete files. Inspect and answer. The parent audits this directory. "
+                "Use git --no-optional-locks for read-only Git commands such as status and diff so Git does not "
+                "take optional locks or refresh the index on disk.")
     lines = [
         "You are a delegated subagent.",
         f"Mode: {state.mode}",
