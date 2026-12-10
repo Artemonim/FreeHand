@@ -70,8 +70,9 @@ class FakeResponses:
     """Scripted Responses API: each entry is a list of output items (or a callable returning one) for one request.
     Streams server-sent events when the request asks for it, otherwise returns one JSON response."""
 
-    def __init__(self, script):
+    def __init__(self, script, usage=None):
         self.script = list(script)
+        self.usage = usage
         self.requests: list[dict] = []
         self.paths: list[str] = []
         self.headers: list[dict] = []
@@ -92,10 +93,17 @@ class FakeResponses:
                     output = [say("script exhausted")]
                 else:
                     output = srv.script[k](body) if callable(srv.script[k]) else srv.script[k]
-                output = [{"type": "reasoning", "id": f"rs{k}", "summary": [], "encrypted_content": f"enc{k}"}] + list(output)
+                if isinstance(output, tuple) and output and output[0] == "error":
+                    send_json(self, output[1], output[2])
+                    return
+                output = [{"type": "reasoning", "id": f"rs{k}", "summary": [],
+                           "encrypted_content": f"enc{k}"}] + list(output)
+                usage = srv.usage(body, k) if callable(srv.usage) else dict(srv.usage) if srv.usage is not None else {
+                    "input_tokens": 1000 + k, "input_tokens_details": {"cached_tokens": 900},
+                    "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20},
+                }
                 resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": output,
-                        "usage": {"input_tokens": 1000 + k, "input_tokens_details": {"cached_tokens": 900},
-                                  "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}}}
+                        "usage": usage}
                 if body.get("stream"):
                     send_sse(self, stream_events(resp))
                 else:

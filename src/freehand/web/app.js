@@ -1333,6 +1333,7 @@ function tick() {
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  tickKeepAlive();
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1799,6 +1800,13 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "keepalive") {
+    if (!view.replaying && view.state) {
+      view.state = { ...view.state, keepalive: ev.keepalive };
+      drawKeepAlive();
+    }
+    return;
+  }
   if (ev.type === "usage") {
     if (!view.replaying && view.state) {
       view.state = { ...view.state, ...ev.usage };
@@ -2808,6 +2816,7 @@ function setState(state) {
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) setChanges(null);
   drawUsage();
+  drawKeepAlive();
 }
 
 // The tab's title: the session's, after a mark while a session works (● ) or one finished unseen (✓ ).
@@ -2997,6 +3006,124 @@ function drawUsage() {
   context.title = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}` : "";
   $("session-cost").textContent = state.cost || "—";
 }
+
+const keepAliveMoney = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", maximumFractionDigits: 6,
+});
+const keepAliveReasons = {
+  output_cap_unsupported: "This route does not accept an output token cap.",
+  custom_request_unsupported: "This route uses request fields that Keep-Alive cannot safely replay.",
+  cache_miss: "Keep-Alive stopped after a cache miss.", cost_limit: "Keep-Alive reached its cost limit.",
+  duration_limit: "Keep-Alive reached its duration limit.", ping_limit: "Keep-Alive reached its ping limit.",
+  credential_changed: "Keep-Alive stopped because the API key changed or is unavailable.",
+  transport_error: "Keep-Alive request failed.", usage_unavailable: "The provider did not report token usage.",
+};
+let keepAliveAt = 0, keepAliveSnapshot = null, keepAlivePending = null;
+
+function keepAliveSpend(state) {
+  if (state.cost_usd == null) return state.pings ? "Unknown" : "$0.00";
+  return keepAliveMoney.format(state.cost_usd) + (state.unknown_pings ? " + ?" : "");
+}
+
+function tickKeepAlive() {
+  const box = $("keepalive-status");
+  const state = view.state?.keepalive;
+  if (!box || !state) return;
+  const left = (value) => Math.max(0, value - (Date.now() - keepAliveAt) / 1000);
+  const clock = box.querySelector(".keepalive-countdown");
+  if (clock) {
+    const time = clock.querySelector("time");
+    const label = state.auto_stop_in_s == null ? state.expires_in_s : state.auto_stop_in_s;
+    const value = duration(left(label));
+    if (time.textContent !== value) time.textContent = value;
+    const tooltip = `Expires in ${duration(left(state.expires_in_s))}`;
+    if (clock.title !== tooltip) clock.title = tooltip;
+  }
+  const warm = box.querySelector(".keepalive-start");
+  if (warm) warm.hidden = left(state.expires_in_s) <= 0;
+}
+
+function leaveKeepAlive() {
+  const turn = view.state?.keepalive?.turn;
+  if (!view.session || !turn || (!view.state.keepalive.active && keepAlivePending?.turn !== turn)) return;
+  const headers = { ...window.freehandAuthHeaders(), "Content-Type": "application/json" };
+  void fetch(at("keepalive"), { method: "POST", headers, keepalive: true,
+    body: JSON.stringify({ turn, action: "stop" }) }).catch(() => {});
+}
+
+function drawKeepAlive() {
+  const usage = $("session-usage");
+  let box = $("keepalive-status");
+  const state = view.state?.keepalive;
+  if (keepAliveSnapshot !== state) {
+    keepAliveSnapshot = state;
+    keepAliveAt = Date.now();
+  }
+  if (!state) { box?.remove(); return; }
+  if (!box) {
+    box = el("div", "keepalive-status");
+    box.id = "keepalive-status";
+    usage.prepend(box);
+  }
+  const working = atWork(view.state);
+  const idle = !working && state.mode === "idle" && state.turn;
+  const nodes = [];
+  const action = (label, operation) => {
+    const button = el("button", `keepalive-action keepalive-${operation}`, label);
+    button.type = "button";
+    button.disabled = keepAlivePending?.turn === state.turn;
+    button.addEventListener("click", async () => {
+      const id = view.session, turn = state.turn;
+      const receipt = { id, turn };
+      keepAlivePending = receipt;
+      button.disabled = true;
+      const path = at("keepalive");
+      try {
+        const result = await api(path, { turn, action: operation });
+        if (view.session !== id && operation === "start") void api(path, { turn, action: "stop" }).catch(() => {});
+        else if (view.session === id && view.state?.keepalive === state) {
+          view.state = { ...view.state, keepalive: result.keepalive };
+          drawKeepAlive();
+        }
+      } catch (error) {
+        if (view.session === id) notice(keepAliveReasons[error.code?.replace(/^keepalive_/, "")] || error.message);
+      } finally {
+        if (keepAlivePending === receipt) keepAlivePending = null;
+        if (view.session === id) {
+          const current = $("keepalive-status")?.querySelector("button");
+          if (current) current.disabled = keepAlivePending?.turn === view.state?.keepalive?.turn;
+        }
+      }
+    });
+    return button;
+  };
+  const toolWarming = working && state.mode === "tools" && state.active && (state.pings || state.in_flight);
+  if ((idle && state.active) || toolWarming) {
+    const badge = el("span", "keepalive-badge");
+    badge.append(el("span", "", idle ? "Warm" : "Tool cache warming"), " · ",
+      el("span", "", `${state.pings} pings`), " · ", el("span", "", keepAliveSpend(state)));
+    const countdown = el("span", "keepalive-countdown");
+    countdown.append(" · ", el("span", "", state.auto_stop_in_s == null ? "Expires in" : "Auto-stop in"), " ",
+      el("time", ""));
+    badge.append(countdown);
+    nodes.push(badge);
+    if (idle) nodes.push(action("Stop", "stop"));
+  } else if (idle && state.eligible) nodes.push(action("Keep warm", "start"));
+  else if ((idle || working && state.mode === "tools") && keepAliveReasons[state.reason]) {
+    nodes.push(el("span", "keepalive-detail", keepAliveReasons[state.reason]));
+  }
+  if (state.totals?.pings) {
+    const total = el("span", "keepalive-detail", `Keep-Alive ${keepAliveSpend(state.totals)}`);
+    const discount = state.totals.cache_discount_usd;
+    total.title = `${state.totals.pings} pings` + (discount == null ? ""
+      : ` · Estimated cache-read discount on pings ${keepAliveMoney.format(discount)}`);
+    nodes.push(total);
+  }
+  box.replaceChildren(...nodes);
+  tickKeepAlive();
+}
+
+window.addEventListener("pagehide", (event) => { if (!event.persisted) leaveKeepAlive(); });
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 // Projects past the first few dozen, and the sessions of a project past its first few dozen, are asked for when the
@@ -3720,6 +3847,7 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {
+  if (!loading) leaveKeepAlive();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
@@ -3761,6 +3889,7 @@ async function openSession(id, carry = false) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
+    leaveKeepAlive();
     closeDrawer();
     if (carry) {
       const from = draftKey();
@@ -5906,6 +6035,7 @@ function renderPromptCache(pane, alive) {
   const base = "/api/prompt-cache";
   const root = el("section", "prompt-cache");
   const profilesBox = el("div", "cache-profiles");
+  const keepAliveBox = el("div", "cache-keepalive-settings");
   const routesBox = el("div", "cache-routes");
   const estimateBox = el("div", "cache-estimate");
   const jobBox = el("div", "cache-job");
@@ -5982,6 +6112,61 @@ function renderPromptCache(pane, alive) {
     start.disabled = pending || running() || !estimated;
     stop.disabled = pending || job?.status !== "running";
     apply.disabled = pending || running() || !Object.keys(job?.profiles || {}).length;
+  }
+  function drawKeepAliveSettings(options) {
+    if (!options || keepAliveBox.firstChild) return;
+    const form = el("form", "cache-keepalive-form");
+    const autoLabel = "Auto keep-alive during long agent tool runs";
+    const toggle = el("button", "switch");
+    toggle.type = "button";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", autoLabel);
+    toggle.setAttribute("aria-checked", String(options.auto_tools));
+    toggle.addEventListener("click", () => {
+      toggle.setAttribute("aria-checked", String(toggle.getAttribute("aria-checked") !== "true"));
+    });
+    const auto = el("div", "cache-keepalive-auto");
+    auto.append(el("span", "", autoLabel), toggle);
+    const inputs = el("div", "cache-options");
+    const settings = {};
+    for (const [key, label, ratio, optional] of [
+      ["min_context_tokens", "Min context tokens"], ["ping_interval_ratio", "Ping interval ratio", true],
+      ["idle_cost_ratio", "Idle auto-stop limit (fraction of a cache miss)", true],
+      ["idle_max_duration_s", "Idle max duration (s, optional)", false, true], ["idle_max_pings", "Idle max pings"],
+    ]) {
+      const field = el("input");
+      field.type = "number";
+      field.min = ratio ? "0.000001" : "1";
+      field.max = ratio ? "0.8" : "2147483647";
+      field.step = ratio ? "any" : "1";
+      field.required = !optional;
+      field.value = options[key] ?? "";
+      const row = el("label");
+      row.append(el("span", "", label), field);
+      inputs.append(row);
+      settings[key] = field;
+    }
+    const save = el("button", "btn", "Save Keep-Alive settings");
+    save.type = "submit";
+    const feedback = el("span", "cache-keepalive-feedback");
+    feedback.setAttribute("role", "status");
+    const actions = el("div", "settings-actions cache-actions");
+    actions.append(save, feedback);
+    form.append(auto, inputs, actions);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      feedback.textContent = "";
+      const data = Object.fromEntries(Object.entries(settings).map(([key, field]) =>
+        [key, field.value === "" ? null : Number(field.value)]));
+      data.auto_tools = toggle.getAttribute("aria-checked") === "true";
+      try {
+        await api(`${base}/keepalive`, data);
+        if (active()) feedback.textContent = "Keep-Alive settings saved.";
+      } catch (error) { if (active()) feedback.textContent = error.message; }
+      finally { save.disabled = false; }
+    });
+    keepAliveBox.append(form);
   }
   function drawProfiles() {
     const { frame, body } = table(["Model route", "Effective TTL (s)", "Sliding", "Keep-Alive compatibility",
@@ -6115,6 +6300,7 @@ function renderPromptCache(pane, alive) {
       if (!active() || revision !== catalogRevision) return;
       groups = data.connections;
       profiles = data.profiles;
+      drawKeepAliveSettings(data.keepalive);
       const offered = new Set(groups.flatMap((group) => group.models.map((model) => model.id)));
       for (const id of picked) if (!offered.has(id)) picked.delete(id);
       for (const [key, field] of Object.entries(fields)) {
@@ -6245,8 +6431,8 @@ function renderPromptCache(pane, alive) {
     control.append(el("span", "", label), field);
     settings.append(control);
   }
-  root.append(el("h3", "", "Cache profiles"), profilesBox, el("h3", "", "TTL Probe"), routesBox, settings,
-    estimateBox, actions, errors, jobBox);
+  root.append(el("h3", "", "Keep-Alive"), keepAliveBox, el("h3", "", "Cache profiles"), profilesBox,
+    el("h3", "", "TTL Probe"), routesBox, settings, estimateBox, actions, errors, jobBox);
   pane.append(root);
   controls();
   void catalog();

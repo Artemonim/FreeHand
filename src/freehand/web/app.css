@@ -650,6 +650,14 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 #session-usage { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px; margin-inline-start: auto;
                  color: var(--muted); font-variant-numeric: tabular-nums; }
 #session-usage > span { white-space: nowrap; }
+.keepalive-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.keepalive-status:empty { display: none; }
+.keepalive-action { padding: 1px 7px; border: 1px solid var(--hair); border-radius: 6px;
+  background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.keepalive-action:disabled { opacity: .55; cursor: default; }
+.keepalive-action:not(:disabled):hover { background: var(--fill); color: var(--ink); }
+.keepalive-badge { color: var(--muted); font-variant-numeric: tabular-nums; }
+.keepalive-detail { color: var(--faint); }
 
 .menu { position: absolute; left: 24px; right: 24px; bottom: 100%; margin-bottom: 6px; background: var(--raised);
         border: 1px solid var(--hair); border-radius: 12px; box-shadow: var(--shadow); padding: 5px; z-index: 5;
@@ -1426,6 +1434,9 @@ dialog.settings .prompt-cache .lede { margin: 6px 0 0; }
 dialog.settings .cache-manual input { width: 8ch; min-width: 0; }
 .cache-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 12px; }
 .cache-options label { display: grid; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.cache-keepalive-form { display: grid; gap: 12px; }
+.cache-keepalive-auto { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cache-keepalive-feedback { align-self: center; color: var(--muted); font-size: 12.5px; }
 dialog.settings .cache-options :is(input, select) { min-width: 0; width: 100%; box-sizing: border-box; }
 .cache-routes { display: grid; gap: 6px; }
 .cache-route-group, .cache-job-model { padding: 10px 12px; border: 1px solid var(--hair); border-radius: 9px; }

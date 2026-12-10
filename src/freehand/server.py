@@ -671,6 +671,7 @@ class Hub:
             owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
             if any(t.process.poll() is None for t in owned):
                 raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+            c.agent.keepalive.invalidate()
             try:
                 session.trash(c.dir)
             except RuntimeError:
@@ -679,9 +680,8 @@ class Hub:
                 raise ApiError(404, "No such session.") from None
             for terminal in owned:
                 self.workbench.terminals.pop(terminal.id, None)
-            c.closed = True
+            c.close()
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.suggestions.cancel()
         with self.lock:
             self.controllers.pop(sid, None)
 
@@ -1076,10 +1076,11 @@ class Handler(BaseHTTPRequestHandler):
             pending: list[dict[str, Any]] = [
                 {"type": "hello", "state": state, "resumed": missed is not None, "seq": hello_seq},
             ]
-            # * Replayed conversation events must keep the usage advertised by hello.
-            usage = {key: state[key] for key in ("context_tokens", "context_window", "context_share", "cost")}
+            # * Replayed conversation events must keep the current usage and warming state advertised by hello.
+            keys = ("context_tokens", "context_window", "context_share", "cost", "keepalive")
+            usage = {key: state[key] for key in keys}
             for event in missed or ():
-                if event.get("type") == "usage":
+                if event.get("type") in ("usage", "keepalive"):
                     continue
                 if isinstance(event.get("state"), dict):
                     event = {**event, "state": {**event["state"], **usage}}
@@ -1172,8 +1173,18 @@ class Handler(BaseHTTPRequestHandler):
             operations = {"estimate": service.estimate, "start": service.start, "cancel": service.cancel,
                           "apply": service.apply, "manual": service.manual}
             action = operations.get(parts[2])
-            if action:
-                return cache_action(action, data)
+            if parts[2] == "keepalive":
+                result = {"keepalive": cache_action(session.save_keepalive_options, data)}
+            elif action:
+                result = cache_action(action, data)
+            else:
+                raise ApiError(404, "Not found.")
+            if parts[2] in ("keepalive", "apply", "manual"):
+                with hub.lock:
+                    controllers = list(hub.controllers.values())
+                for controller in controllers:
+                    controller.agent.keepalive.invalidate()
+            return result
         if parts == ["api", "settings", "subagent"]:
             try:
                 return {"subagent": session.save_subagent_settings(data)}
@@ -1288,6 +1299,15 @@ class Handler(BaseHTTPRequestHandler):
                 return {"state": c.state()}
             if action == "suggestion":
                 return c.suggest(str(data.get("turn") or ""), cancel=data.get("cancel") is True)
+            if action == "keepalive":
+                turn, operation = data.get("turn"), data.get("action")
+                if not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{32}", turn) or operation not in (
+                        "start", "stop") or data.keys() - {"turn", "action"}:
+                    raise ApiError(400, "Choose a completed turn and a Keep-Alive action.")
+                try:
+                    return c.keep_warm(turn, stop=operation == "stop")
+                except ValueError as exc:
+                    raise ApiError(409, "Keep-Alive is unavailable for this turn.", code=f"keepalive_{exc}") from None
             if action == "config":
                 c.configure(str(data.get("key")), data.get("value"))
                 return {"state": c.state()}
@@ -1320,8 +1340,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     def close_workbench() -> None:
         hub.cache_probe.close()
         for controller in list(hub.controllers.values()):
-            controller.closed = True
-            controller.suggestions.cancel()
+            controller.close()
         hub.workbench.close()
         hub.html_previews.close()
         close()

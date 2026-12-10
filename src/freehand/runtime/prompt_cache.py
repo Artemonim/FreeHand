@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -13,7 +15,38 @@ except ImportError:
     import providers
 
 TTL_FIELDS = ("manual_ttl_s", "measured_ttl_s", "min_ttl_s", "max_ttl_s", "keepalive_max_tokens")
-PROFILE_FIELDS = {*TTL_FIELDS, "sliding", "keepalive_effort", "avg_latency_s", "measured_at", "instances_summary"}
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+PROFILE_FIELDS = {*TTL_FIELDS, "sliding", "keepalive_effort", "keepalive_effort_level", "avg_latency_s", "measured_at",
+                  "instances_summary"}
+
+
+@dataclass(frozen=True)
+class KeepAliveOptions:
+    auto_tools: bool = True
+    min_context_tokens: int = 30_000
+    ping_interval_ratio: float = 0.8
+    idle_cost_ratio: float = 0.8
+    idle_max_duration_s: int | None = 1800
+    idle_max_pings: int = 6
+
+    def public(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def parse(cls, data: Any) -> KeepAliveOptions:
+        if not isinstance(data, dict) or data.keys() - cls.__dataclass_fields__.keys():
+            raise ValueError("prompt_cache.keepalive must be an object with known fields")
+        if "auto_tools" in data and type(data["auto_tools"]) is not bool:
+            raise ValueError("prompt_cache.keepalive.auto_tools must be boolean")
+        for key in ("min_context_tokens", "idle_max_duration_s", "idle_max_pings"):
+            if key not in data or (key == "idle_max_duration_s" and data[key] is None):
+                continue
+            if type(data[key]) is not int or not 0 < data[key] <= 2**31 - 1:
+                raise ValueError(f"prompt_cache.keepalive.{key} must be a positive integer")
+        for key in ("ping_interval_ratio", "idle_cost_ratio"):
+            if key in data and (amount(data[key]) is None or not 0 < data[key] <= 0.8):
+                raise ValueError(f"prompt_cache.keepalive.{key} must be greater than zero and at most 0.8")
+        return cls(**data)
 
 
 def amount(value: Any) -> float | None:
@@ -40,6 +73,8 @@ def validate_profile(profile: Any) -> None:
         raise ValueError("prompt_cache.sliding must be boolean or null")
     if profile.get("keepalive_effort") not in (None, "minimal", "none", "same"):
         raise ValueError("prompt_cache.keepalive_effort must be minimal, none, same or null")
+    if profile.get("keepalive_effort_level") not in (None, *EFFORT_LEVELS):
+        raise ValueError("prompt_cache.keepalive_effort_level must be a supported reasoning level or null")
     if profile.get("avg_latency_s") is not None and amount(profile["avg_latency_s"]) is None:
         raise ValueError("prompt_cache.avg_latency_s must be a finite non-negative number or null")
     measured_at = profile.get("measured_at")
@@ -61,8 +96,9 @@ def validate_profile(profile: Any) -> None:
 
 
 def profiles(block: Any) -> dict[str, dict[str, Any]]:
-    if not isinstance(block, dict) or block.keys() - {"profiles"}:
-        raise ValueError("prompt_cache must be an object containing profiles")
+    if not isinstance(block, dict) or block.keys() - {"profiles", "keepalive"}:
+        raise ValueError("prompt_cache must be an object containing profiles or keepalive options")
+    KeepAliveOptions.parse(block.get("keepalive", {}))
     values = block.get("profiles", {})
     if not isinstance(values, dict) or any(not valid_key(key) for key in values):
         raise ValueError("prompt_cache.profiles must be keyed by model or route")
@@ -101,6 +137,37 @@ def route_key(config: dict[str, Any]) -> str:
 
 def effective_ttl(profile: dict[str, Any]) -> int | None:
     return profile.get("manual_ttl_s") or profile.get("min_ttl_s") or profile.get("measured_ttl_s")
+
+
+def keepalive_effort(profile: dict[str, Any], config: dict[str, Any], catalog_path: Path | None) -> str:
+    category = profile.get("keepalive_effort") or "same"
+    if category != "minimal":
+        return category
+    measured = profile.get("keepalive_effort_level")
+    if measured in EFFORT_LEVELS:
+        return measured
+
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path is not None else {}
+    except (OSError, ValueError, RecursionError):
+        catalog = {}
+    tables = catalog.get("efforts") if isinstance(catalog, dict) else None
+    model, base = config["model"], config.get("api_base")
+    try:
+        # * Installed sessions use the same offline route lookup as the probe.
+        from .. import modelmetadata
+    except ImportError:
+        # * A copied runtime can still use exact host/model metadata from its local catalog.
+        host = urlsplit(str(base or "")).hostname
+        scoped = tables.get(host) if isinstance(tables, dict) else None
+        saved = scoped.get(model) if isinstance(scoped, dict) else None
+        levels = saved.split() if isinstance(saved, str) else None
+    else:
+        levels = modelmetadata.efforts([modelmetadata.clean_efforts(tables), modelmetadata.bundled_efforts()],
+                                        base, model)
+    if levels is None and providers.get(config.get("provider")).name == providers.ANTHROPIC:
+        return "low"
+    return next((level for level in levels or () if level in EFFORT_LEVELS), "same")
 
 
 def resolve_profile(block: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:

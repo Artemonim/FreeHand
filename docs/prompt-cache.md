@@ -25,3 +25,18 @@ prefix and output sizes, and the request limit for every instance. Missing
 prices are unknown, not zero. A probe that stops without a measured bound does
 not turn a configured search limit into a measured TTL. Applying results
 updates measured fields while preserving any manual override.
+
+## Keep-Alive
+
+Routes with a usable TTL profile can keep a sufficiently large prompt warm
+while a tool runs. This is automatic unless you turn it off under
+**Settings → Prompt Cache**. After a completed turn, use **Keep warm** to opt
+in for that turn only. Sending another message, changing the model or effort,
+rewinding, compacting, or closing the session ends idle warming.
+
+Pings reuse the provider's cached prefix but do not add to the conversation.
+The response is discarded and ping costs are reported separately from
+conversation usage. Idle warming stops at the configured cost limit (by
+default 80% of the estimated cost difference between a cache miss and a hit)
+or at a duration or ping-count limit, whichever comes first. If rates are
+unknown, the duration and ping-count limits still apply.

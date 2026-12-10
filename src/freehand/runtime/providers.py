@@ -345,6 +345,9 @@ class Responses:
             headers["session_id"] = str(uuid.UUID(agent.meta["session_id"]))
         url = str(cfg["api_base"]).rstrip("/") + "/responses"
         agent.sending(body, "input")
+        capture = getattr(agent, "capture_keepalive", None)
+        if capture is not None:
+            capture(body, url, headers)
         if self.steerable(agent):
             ws = _wsclient()
             try:
@@ -567,6 +570,17 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             super().connect()
             tracker.track(self.sock)
 
+    guard = getattr(tracker.agent, "before_dispatch", None)
+    if guard is not None:
+        # * Connect can block before the first write. Recheck ownership after it returns.
+        def guarded_send(conn: Any, data: Any) -> None:
+            if conn.sock is None:
+                conn.connect()
+            guard(not isinstance(data, bytes) or not data.startswith(b"CONNECT "))
+            http.client.HTTPConnection.send(conn, data)
+
+        _HTTPConn.send = _HTTPSConn.send = guarded_send
+
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:
             return self.do_open(_HTTPConn, req)
@@ -577,28 +591,34 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    if getattr(tracker.agent, "cache_probe", False):
-        class NoProbeRedirect(urllib.request.HTTPRedirectHandler):
+    if guard is not None or getattr(tracker.agent, "cache_probe", False):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
                 return None
 
-        return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), NoProbeRedirect())
+        return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), NoRedirect())
     return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
 
 
 class _TrackedNetStream:
     """Wraps an httpcore NetworkStream so raw and TLS-upgraded sockets are registered for cancel()."""
 
-    def __init__(self, inner: Any, track: Callable[[Any], Any]) -> None:
+    def __init__(self, inner: Any, track: Callable[[Any], Any], guard: Callable[[bool], None] | None) -> None:
         self._inner = inner
         self._track = track
+        self._guard = guard
         sock = getattr(inner, "_sock", None)
         if sock is None and hasattr(inner, "get_extra_info"):
             sock = inner.get_extra_info("socket")
         track(sock)
 
     def start_tls(self, *args: Any, **kwargs: Any) -> Any:
-        return _TrackedNetStream(self._inner.start_tls(*args, **kwargs), self._track)
+        return _TrackedNetStream(self._inner.start_tls(*args, **kwargs), self._track, self._guard)
+
+    def write(self, buffer: bytes, *args: Any, **kwargs: Any) -> Any:
+        if self._guard is not None:
+            self._guard(not buffer.startswith(b"CONNECT "))
+        return self._inner.write(buffer, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -613,6 +633,7 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
     if isinstance(mounts, dict):
         transports.extend(mounts.values())
     seen: set[int] = set()
+    guard = getattr(tracker.agent, "before_dispatch", None)
     for transport in transports:
         backend = getattr(getattr(transport, "_pool", None), "_network_backend", None)
         if backend is None or id(backend) in seen or not hasattr(backend, "connect_tcp"):
@@ -621,7 +642,7 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
         orig = backend.connect_tcp
 
         def connect_tcp(*args: Any, _orig: Any = orig, **kwargs: Any) -> Any:
-            return _TrackedNetStream(_orig(*args, **kwargs), tracker.track)
+            return _TrackedNetStream(_orig(*args, **kwargs), tracker.track, guard)
 
         backend.connect_tcp = connect_tcp
 
@@ -1067,6 +1088,9 @@ class Chat:
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
         body = self.body(agent)
         agent.sending(body, "messages")
+        capture = getattr(agent, "capture_keepalive", None)
+        if capture is not None:
+            capture(body, url, headers)
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
@@ -1075,9 +1099,14 @@ class Chat:
                 agent._no_stream_options = True
                 body = self.body(agent)
                 agent.sending(body, "messages")
+                if capture is not None:
+                    capture(body, url, headers)
                 out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
             else:
                 raise
+        return self.read_reply(out)
+
+    def read_reply(self, out: Any) -> dict[str, Any]:
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
@@ -1106,7 +1135,7 @@ class Chat:
                 "incomplete_details": {"reason": "length"} if choice.get("finish_reason") == "length" else None}
 
     @staticmethod
-    def usage(u: dict[str, Any]) -> dict[str, Any]:
+    def usage(u: dict[str, Any], *, reported: bool = False) -> dict[str, Any]:
         details = u.get("prompt_tokens_details") or {}
         cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
         written = int(details.get("cache_write_tokens") or 0)
@@ -1118,6 +1147,8 @@ class Chat:
                 (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
         }
         amount = usd_amount(u.get("cost"))
+        if amount is None and reported:
+            amount = usd_amount(u.get("cost_usd"))
         if amount is not None:
             out["cost_usd"] = amount
         return out
@@ -1130,6 +1161,7 @@ class Chat:
         done = False
         started_reasoning = False
         refused = False
+        side_usage = getattr(agent, "keepalive_usage", None)
         for _event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
                 done = True
@@ -1138,6 +1170,8 @@ class Chat:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            if side_usage is not None and isinstance(chunk.get("usage"), dict):
+                side_usage(self.usage(chunk["usage"], reported=True))
             if chunk.get("error"):
                 _raise_chat_top(chunk["error"], chunk.get("choices"))
             for choice in chunk.get("choices") or []:
@@ -1560,6 +1594,9 @@ class Anthropic:
         return params
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        return self.send_wire(agent, token)
+
+    def send_wire(self, agent: Any, token: str | None, wire: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             import anthropic
         except ImportError:
@@ -1569,14 +1606,23 @@ class Anthropic:
             raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
                                                              f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
         probing = getattr(agent, "cache_probe", False)
-        client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
+        base = str(agent.cfg.get("api_base") or self.api_base)
+        side_request = getattr(agent, "before_dispatch", None) is not None
+        client = anthropic_client(token, base,
                                   timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google",
-                                  **({"follow_redirects": False} if probing else {}))
-        params = self.params(agent)
-        points = self.cache_points(agent.request_ends, params["messages"])
-        agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
-        wire = {**params, "messages": mark_cache_points(params["messages"], points)} if points else params
+                                  **({"follow_redirects": False} if probing or side_request else {}))
+        message_count = None
         try:
+            if wire is None:
+                params = self.params(agent)
+                points = self.cache_points(agent.request_ends, params["messages"])
+                agent.sending(params, "messages", points)
+                wire = ({**params, "messages": mark_cache_points(params["messages"], points)}
+                        if points else params)
+                message_count = len(params["messages"])
+                capture = getattr(agent, "capture_keepalive", None)
+                if capture is not None:
+                    capture(wire, base, {})
             with _SocketTracker(agent) as tracker:
                 _hook_httpx_sockets(client, tracker)
                 if probing:
@@ -1586,7 +1632,14 @@ class Anthropic:
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
+                        usage: dict[str, Any] = {}
                         for event in stream:
+                            if side_request and event.type in ("message_start", "message_delta"):
+                                snapshot = event.message.usage if event.type == "message_start" else event.usage
+                                if snapshot is not None:
+                                    usage.update({key: value for key, value in snapshot.to_dict().items()
+                                                  if value is not None})
+                                    agent.keepalive_usage(self.usage(usage, reported=True))
                             self.relay(agent, event, kinds)
                         msg = stream.get_final_message()
                     finally:
@@ -1616,9 +1669,8 @@ class Anthropic:
             # block without its signature. It is not a reply; retry rather than keep it.
             agent._check_cancel()
             raise StreamInterrupted("the stream ended before message_stop (no stop_reason)")
-        agent.request_ends = (agent.request_ends + [len(params["messages"])])[-3:]
-        u = data.get("usage") or {}
-        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+        if message_count is not None:
+            agent.request_ends = (agent.request_ends + [message_count])[-3:]
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
@@ -1627,10 +1679,23 @@ class Anthropic:
                 else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
                 "input_transformations": data.get("input_transformations"),
-                "usage": {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
-                          "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                          "output_tokens": int(u.get("output_tokens") or 0),
-                          "output_tokens_details": {"reasoning_tokens": 0}}}
+                "usage": self.usage(data.get("usage") or {}, reported=side_request)}
+
+    @staticmethod
+    def usage(data: dict[str, Any], *, reported: bool = False) -> dict[str, Any]:
+        read = int(data.get("cache_read_input_tokens") or 0)
+        written = int(data.get("cache_creation_input_tokens") or 0)
+        out = {"input_tokens": int(data.get("input_tokens") or 0) + read + written,
+               "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+               "output_tokens": int(data.get("output_tokens") or 0),
+               "output_tokens_details": {"reasoning_tokens": 0}}
+        if reported:
+            cost = usd_amount(data.get("cost_usd"))
+            if cost is None:
+                cost = usd_amount(data.get("cost"))
+            if cost is not None:
+                out["cost_usd"] = cost
+        return out
 
     @staticmethod
     def relay(agent: Any, event: Any, kinds: dict[int, str]) -> None:

@@ -217,8 +217,7 @@ class Conversation:
 
     def close(self) -> None:
         self.cancel()
-        self.ctl.closed = True
-        self.ctl.suggestions.cancel()
+        self.ctl.close()
         if self.ctl.tail:
             self.ctl.tail.set()
         if self.finished:
@@ -340,8 +339,8 @@ class Server:
         broker = acp_mcp.Broker(directory, specs)
         try:
             ctl = control.Controller(directory, cwd)
+            ctl.agent.keepalive_idle = False
             if ctl.locked_elsewhere():
-                ctl.closed = True
                 raise RpcError(-32000, "Session is running in another Freehand process.")
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
@@ -357,8 +356,7 @@ class Server:
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
-                ctl.closed = True
-                ctl.suggestions.cancel()
+                ctl.close()
             broker.close()
             raise
         return {} if load else {"sessionId": directory.name}

@@ -258,6 +258,19 @@ def save_prompt_cache_profiles(changes: dict[str, dict[str, Any]], *, existing_o
         return updated
 
 
+def save_keepalive_options(changes: Any) -> dict[str, Any]:
+    prompt_cache.KeepAliveOptions.parse(changes)
+    with _settings_lock():
+        settings = read_settings()
+        block = settings.setdefault("prompt_cache", {})
+        updated = {**block.get("keepalive", {}), **changes}
+        options = prompt_cache.KeepAliveOptions.parse(updated)
+        if updated != block.get("keepalive", {}):
+            block["keepalive"] = updated
+            write_settings(settings)
+        return options.public()
+
+
 def subagent_settings(raw: Any) -> dict[str, Any]:
     """Expose only settings that the page can edit, including its normalized defaults."""
     config = subagent.merge_config(raw)

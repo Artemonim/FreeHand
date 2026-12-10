@@ -108,7 +108,7 @@ class FakeAnthropic(_Server):
             yield "content_block_stop", {"type": "content_block_stop", "index": i}
         yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None,
                                                                    **({"stop_details": details} if details else {})},
-                                "usage": {"output_tokens": 40}}
+                                "usage": {"output_tokens": self.usage.get("output_tokens", 40)}}
         yield "message_stop", {"type": "message_stop"}
 
 

@@ -384,7 +384,9 @@ class CacheService:
                 groups.append({"id": cid, "label": connection["name"], "models": models,
                                "saved": bool(connection.get("models"))})
             self.choices = choices
-        return {"connections": groups, "profiles": settings.get("prompt_cache", {}).get("profiles", {}),
+        block = settings.get("prompt_cache", {})
+        return {"connections": groups, "profiles": block.get("profiles", {}),
+                "keepalive": prompt_cache.KeepAliveOptions.parse(block.get("keepalive", {})).public(),
                 "defaults": vars(cache_probe.Options()).copy(), "limits": {"max_start_s": cache_probe.MAX_START_S}}
 
     def _select(self, ids: Any) -> list[cache_probe.Route]:
@@ -512,9 +514,16 @@ class CacheService:
         with self.lock:
             job = self._job(data.get("job_id"))
             snapshot = job.snapshot()
-            if self.busy() or not snapshot["profiles"]:
+            profiles = snapshot["profiles"]
+            if self.busy() or not profiles:
                 raise Conflict("There are no probe results to apply.")
-            return {"profiles": session.save_prompt_cache_profiles(snapshot["profiles"])}
+            # * A profile's instance identifies its measured route even when connections share a profile key.
+            levels = {item.id: item.route.reduced_effort for items in job.instances.values() for item in items}
+            for profile in profiles.values():
+                category = profile["keepalive_effort"]
+                instance = profile["instances_summary"][0]["id"]
+                profile["keepalive_effort_level"] = levels[instance] if category == "minimal" else None
+            return {"profiles": session.save_prompt_cache_profiles(profiles)}
 
     def manual(self, data: dict) -> dict:
         if "manual_ttl_s" not in data:
