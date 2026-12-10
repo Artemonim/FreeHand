@@ -577,6 +577,12 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
+    if getattr(tracker.agent, "cache_probe", False):
+        class NoProbeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+                return None
+
+        return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), NoProbeRedirect())
     return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
 
 
@@ -627,7 +633,10 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
         req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
-            with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
+            opener = _abortable_opener(tracker)
+            if getattr(agent, "cache_probe", False):
+                agent.probe_sending()
+            with opener.open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
                 try:
@@ -1061,7 +1070,8 @@ class Chat:
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
-            if exc.status == 400 and "stream_options" in exc.body and body.get("stream_options"):
+            if (exc.status == 400 and "stream_options" in exc.body and body.get("stream_options")
+                    and not getattr(agent, "cache_probe", False)):
                 agent._no_stream_options = True
                 body = self.body(agent)
                 agent.sending(body, "messages")
@@ -1137,6 +1147,8 @@ class Chat:
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]
+                if getattr(agent, "cache_probe", False):
+                    agent.probe_usage(self.usage(usage))
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 refused = refused or bool(delta.get("refusal"))
@@ -1234,7 +1246,7 @@ VERTEX = re.compile(r"(?P<root>https?://[^/]+/v1)/projects/(?P<project>[^/]+)/lo
 
 
 def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout: float = 300,
-                     google: bool = False) -> Any:
+                     google: bool = False, *, follow_redirects: bool = True) -> Any:
     """An SDK client. Loopback addresses (a local gateway, a test double) never go through a proxy: the SDK mounts the
     system proxy for every host, and unlike urllib it ignores the macOS proxy exception list, so 127.0.0.1 would be
     sent to the proxy. A mount of None is httpx's own "no proxy" rule (the same one NO_PROXY produces).
@@ -1244,9 +1256,11 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     the model in the path and the API version in the body."""
     import anthropic
     kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
+    mounts = {}
     if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
-        kwargs["http_client"] = anthropic.DefaultHttpxClient(
-            mounts={"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None})
+        mounts = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+    if mounts or not follow_redirects:
+        kwargs["http_client"] = anthropic.DefaultHttpxClient(mounts=mounts, follow_redirects=follow_redirects)
     vertex = VERTEX.fullmatch(base_url) if google else None
     if google and not vertex:
         raise ValueError(f"{base_url} is not a Vertex AI address like "
@@ -1525,6 +1539,9 @@ class Anthropic:
             "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
             "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
         }
+        if getattr(agent, "cache_probe", False):
+            params.pop("cache_control")
+            params["system"] = [{"type": "text", "text": agent.prompt, "cache_control": {"type": "ephemeral"}}]
         effort = str(cfg.get("reasoning_effort") or "medium")
         if not old and effort in ("none", "off"):    # Claude has no "none" effort: thinking is turned off instead
             params["thinking"] = {"type": "disabled"}
@@ -1551,8 +1568,10 @@ class Anthropic:
         if not token:
             raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
                                                              f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
+        probing = getattr(agent, "cache_probe", False)
         client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
-                                  timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
+                                  timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google",
+                                  **({"follow_redirects": False} if probing else {}))
         params = self.params(agent)
         points = self.cache_points(agent.request_ends, params["messages"])
         agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
@@ -1560,6 +1579,8 @@ class Anthropic:
         try:
             with _SocketTracker(agent) as tracker:
                 _hook_httpx_sockets(client, tracker)
+                if probing:
+                    agent.probe_sending()
                 with client.beta.messages.stream(**wire) as stream:
                     agent._response_started = True
                     agent._resp = stream

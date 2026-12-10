@@ -5581,7 +5581,8 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["subagents", "Subagents"],
+              ["account", "Models"], ["cache", "Prompt Cache"], ["context", "Context"],
+              ["mcp", "MCP servers"], ["subagents", "Subagents"],
               ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
@@ -5591,6 +5592,7 @@ const SETTINGS_HEADS = {
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
+  cache: ["Prompt Cache", "Measure how long model routes keep a cached prompt and set per-route TTL overrides."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   subagents: ["Subagents", "Routes the model can delegate to. Changes apply on the next turn you start."],
@@ -5900,6 +5902,357 @@ function renderSubagentSettings(pane, config, options, save) {
   drawRoutes();
 }
 
+function renderPromptCache(pane, alive) {
+  const base = "/api/prompt-cache";
+  const root = el("section", "prompt-cache");
+  const profilesBox = el("div", "cache-profiles");
+  const routesBox = el("div", "cache-routes");
+  const estimateBox = el("div", "cache-estimate");
+  const jobBox = el("div", "cache-job");
+  const errors = el("div", "cache-error");
+  errors.setAttribute("role", "status");
+  const settings = el("div", "cache-options");
+  const actions = el("div", "settings-actions cache-actions");
+  const picked = new Set(), drafts = new Map(), expanded = new Set();
+  const fields = {};
+  let groups = [], profiles = {}, job = null, pending = false, catalogRevision = 0;
+  let estimateRevision = 0, statusRevision = 0, estimateTimer, pollTimer, estimated = false;
+  const active = () => alive() && root.isConnected;
+  const running = () => ["running", "cancelling"].includes(job?.status);
+  const say = (message) => { if (active()) errors.textContent = message; };
+  const button = (label, run, cls = "btn") => {
+    const node = el("button", cls, label);
+    node.type = "button";
+    node.addEventListener("click", run);
+    return node;
+  };
+  const table = (columns) => {
+    const frame = el("div", "cache-table"), tableNode = el("table");
+    const head = tableNode.createTHead().insertRow();
+    for (const title of columns) {
+      const cell = el("th", "", title);
+      cell.scope = "col";
+      head.append(cell);
+    }
+    const body = tableNode.createTBody();
+    frame.append(tableNode);
+    return { frame, body };
+  };
+  const row = (body, ...values) => {
+    const line = body.insertRow();
+    for (const value of values) {
+      const cell = line.insertCell();
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = value ?? "—";
+    }
+  };
+  const count = (n) => n == null ? "—" : new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(n);
+  const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+  const money = (n) => n == null ? "Unknown" : usd.format(n);
+  const display = (model) => model.display_name !== model.model && model.display_name
+    ? model.display_name : modelLabel(model.model);
+  const modelCell = (model) => {
+    const name = el("div", "cache-model");
+    name.append(el("strong", "raw", display(model) || model.model), el("small", "raw", model.label));
+    name.title = model.model;
+    return name;
+  };
+  const words = {
+    queued: "Queued", running: "Running", cancelling: "Stopping", complete: "Complete", cancelled: "Cancelled",
+    no_cache: "No cache hit in sanity check", attempt_limit: "Attempt limit reached", budget_stop: "Budget stop",
+    error: "Probe failed", lower_bound: "Lower bound only", inconclusive: "Inconclusive", unsupported: "Unsupported",
+    output_cap_unsupported: "This route does not accept an output token cap.",
+    endpoint_unavailable: "Configure an endpoint for this connection.",
+    custom_request_unsupported: "This route has custom request parameters the probe cannot safely send.",
+    warm: "Warm-up", sanity: "Sanity check", output_cap: "One-token check", output_fallback: "16-token fallback",
+    effort: "Effort check", search: "TTL search", rewarm: "Rewarm",
+    sliding_warm: "Sliding warm-up", sliding_first: "Sliding first check", sliding_second: "Sliding second check",
+    usage_unavailable: "Token usage unavailable", token_bound_exceeded: "Token bound exceeded",
+    cost_bound_exceeded: "Provider cost exceeded the estimate",
+    credentials_unavailable: "Credentials unavailable", transport: "Transport failed", refused: "Request refused",
+    incomplete: "Incomplete response",
+  };
+  const word = (key) => words[key] || key;
+  const start = button("Start Probe", () => change("start", payload()), "btn primary");
+  const stop = button("Stop", () => change("cancel", { job_id: job?.id }));
+  const apply = button("Apply results", () => change("apply", { job_id: job?.id }));
+  actions.append(start, stop, apply);
+
+  function controls() {
+    start.disabled = pending || running() || !estimated;
+    stop.disabled = pending || job?.status !== "running";
+    apply.disabled = pending || running() || !Object.keys(job?.profiles || {}).length;
+  }
+  function drawProfiles() {
+    const { frame, body } = table(["Model route", "Effective TTL (s)", "Sliding", "Keep-Alive compatibility",
+      "Measured at", "Manual TTL (s)"]);
+    const entries = new Map();
+    for (const group of groups) {
+      for (const model of group.models) if (!entries.has(model.profile_key)) entries.set(model.profile_key, model);
+    }
+    for (const key of Object.keys(profiles)) {
+      if (!entries.has(key)) {
+        const stored = /^route:([a-f0-9]{64}):(.*)$/.exec(key);
+        entries.set(key, { model: stored?.[2] ?? key, label: stored ? stored[1].slice(0, 12) : "" });
+      }
+    }
+    for (const [key, model] of entries) {
+      const fallback = profiles[model.model] || {};
+      const exact = profiles[key];
+      const profile = exact ? { manual_ttl_s: fallback.manual_ttl_s, ...exact } : fallback;
+      const field = el("input");
+      field.type = "number"; field.min = "1"; field.max = String(Number.MAX_SAFE_INTEGER); field.step = "1";
+      field.value = drafts.get(key) ?? exact?.manual_ttl_s ?? "";
+      field.setAttribute("aria-label", "Manual TTL (s)");
+      const manual = el("form", "cache-manual");
+      const save = el("button", "btn", "Save");
+      save.type = "submit";
+      manual.append(field, save);
+      field.addEventListener("input", () => drafts.set(key, field.value));
+      manual.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!field.reportValidity()) return;
+        save.disabled = field.disabled = true;
+        try {
+          const selector = model.id ? { route_id: model.id } : { profile_key: key };
+          await api(`${base}/manual`, { ...selector, manual_ttl_s: field.value ? +field.value : null });
+          if (!active()) return;
+          drafts.delete(key);
+          // * Re-read the profiles after a write so independent rows can save concurrently.
+          await catalog();
+        } catch (error) { say(error.message); }
+        finally { save.disabled = field.disabled = false; }
+      });
+      const ttl = profile.manual_ttl_s ?? profile.min_ttl_s ?? profile.measured_ttl_s;
+      const sliding = profile.sliding == null ? null : el("span", "", profile.sliding ? "Yes" : "No");
+      const cap = profile.keepalive_max_tokens;
+      const compatibility = cap == null ? null
+        : `${cap} ${cap === 1 ? "token" : "tokens"} · ${profile.keepalive_effort ?? "—"}`;
+      const measuredAt = profile.measured_at ? new Date(profile.measured_at).toLocaleString() : null;
+      row(body, modelCell(model), count(ttl), sliding, compatibility, measuredAt, manual);
+    }
+    profilesBox.replaceChildren(body.rows.length ? frame : el("p", "lede", "No model routes available."));
+  }
+  function drawRoutes() {
+    routesBox.replaceChildren();
+    for (const group of groups) {
+      const section = el("details", "cache-route-group");
+      const summary = el("summary", "raw", group.label);
+      const list = el("div", "cache-route-list");
+      section.open = expanded.has(group.id) || groups.length === 1;
+      section.addEventListener("toggle", () => {
+        if (section.open) expanded.add(group.id); else expanded.delete(group.id);
+      });
+      for (const model of group.models) {
+        const label = el("label", "cache-choice");
+        const selection = el("input");
+        selection.type = "checkbox"; selection.checked = picked.has(model.id);
+        selection.value = model.id;
+        const name = el("span");
+        name.append(el("span", "raw", display(model)), el("small", "raw", model.model));
+        if (model.limitation) name.append(el("small", "", word(model.limitation)));
+        selection.addEventListener("change", () => {
+          if (selection.checked) picked.add(model.id); else picked.delete(model.id);
+          scheduleEstimate();
+        });
+        label.append(selection, name);
+        list.append(label);
+      }
+      section.append(summary, list);
+      if (!group.saved) {
+        const discover = button("Discover models", async () => {
+          discover.disabled = true;
+          try { await catalog(group.id); } finally { discover.disabled = false; }
+        });
+        section.append(discover);
+      }
+      routesBox.append(section);
+    }
+  }
+  function payload() {
+    const options = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, Number(field.value)]));
+    options.budget_usd = fields.budget_usd.value ? options.budget_usd : null;
+    return { route_ids: [...picked], options };
+  }
+  function scheduleEstimate() {
+    clearTimeout(estimateTimer);
+    const revision = ++estimateRevision;
+    estimated = false;
+    controls();
+    estimateBox.replaceChildren();
+    if (!picked.size || Object.values(fields).some((field) => !field.validity.valid)) return;
+    estimateTimer = setTimeout(async () => {
+      if (!active()) return;
+      try {
+        const selection = payload();
+        const result = await api(`${base}/estimate`, selection);
+        if (!active() || revision !== estimateRevision) return;
+        const columns = ["Model route", "Max requests", "Input / output token bounds", "Worst case (USD)"];
+        const { frame, body } = table(columns);
+        for (const model of result.models) {
+          const bounds = model.limitation ? null : `${model.input_tokens_bound} / ${model.max_output_tokens}`;
+          row(body, modelCell(model), model.max_requests, bounds,
+            model.limitation ? el("span", "", word(model.limitation)) : money(model.worst_case_usd));
+        }
+        const explanation = result.models.some((model) => model.source === "openrouter_endpoint_rates")
+          ? "OpenRouter estimates include endpoint rates and request fees. Actual charges can vary."
+          : "Uses available list rates and a conservative token count per request.";
+        const note = el("p", "lede", explanation);
+        estimateBox.replaceChildren(el("h3", "", "Worst-case cost"), frame, note);
+        estimated = selection.options.budget_usd == null
+          || result.models.every((model) => model.limitation || model.worst_case_usd != null);
+        if (!estimated) say("A USD budget requires a known estimate for each supported route.");
+        else say("");
+        controls();
+      } catch (error) { if (revision === estimateRevision) say(error.message); }
+    }, 180);
+  }
+  async function catalog(discover) {
+    const revision = ++catalogRevision;
+    try {
+      const query = discover ? `?discover=${encodeURIComponent(discover)}` : "";
+      const data = await api(`${base}/routes${query}`);
+      if (!active() || revision !== catalogRevision) return;
+      groups = data.connections;
+      profiles = data.profiles;
+      const offered = new Set(groups.flatMap((group) => group.models.map((model) => model.id)));
+      for (const id of picked) if (!offered.has(id)) picked.delete(id);
+      for (const [key, field] of Object.entries(fields)) {
+        if (field.dataset.loading) {
+          field.value = data.defaults[key] ?? "";
+          delete field.dataset.loading;
+          field.disabled = false;
+        }
+      }
+      drawProfiles();
+      drawRoutes();
+      scheduleEstimate();
+      return true;
+    } catch (error) {
+      if (revision === catalogRevision) say(error.message);
+    }
+  }
+
+  function spendRow(cost) {
+    const spend = el("div", "cache-spend");
+    for (const [label, value] of [["Provider-reported", money(cost.reported_usd)],
+      ["Estimated at list rates", money(cost.estimated_usd)], ["Requests with unknown cost", cost.unknown_requests]]) {
+      const item = el("span");
+      item.append(el("small", "", label), el("strong", "", String(value)));
+      spend.append(item);
+    }
+    return spend;
+  }
+  function drawJob() {
+    if (!job) { jobBox.replaceChildren(); return; }
+    const open = new Set([...jobBox.querySelectorAll("details[open]")].map((node) => node.dataset.instance));
+    const top = el("h3", "", "Probe status");
+    const badge = el("span", "cache-job-state", word(job.status));
+    top.append(badge);
+    jobBox.replaceChildren(top, spendRow(job.spend));
+    for (const model of job.models) {
+      const group = el("section", "cache-job-model");
+      group.append(modelCell(model));
+      if (model.limitation) group.append(el("p", "lede", word(model.limitation)));
+      if (job.models.length > 1) group.append(spendRow(model));
+      for (const instance of model.instances) {
+        const details = el("details", "cache-instance");
+        details.dataset.instance = instance.id;
+        details.open = open.has(instance.id);
+        const summary = el("summary");
+        summary.append(el("strong", "", `#${instance.number}`), el("span", "", word(instance.status)),
+          el("span", "", word(instance.phase)), el("span", "mono", `[${count(instance.lo)}, ${count(instance.hi)}] s`),
+          el("span", "mono", `${instance.attempts} / ${job.options.max_attempts}`));
+        if (instance.wait_s != null) summary.append(el("span", "mono", `${count(Math.ceil(instance.wait_s))} s`));
+        details.append(summary);
+        if (instance.sliding != null) {
+          details.append(el("p", "lede", instance.sliding ? "Sliding TTL" : "Fixed TTL"));
+        }
+        if (instance.logs.length) {
+          const { frame, body } = table(["Check", "Gap (s)", "TTFT (s)", "Latency (s)", "Cached tokens", "Result"]);
+          for (const log of instance.logs) {
+            const result = log.http_status ? `HTTP ${log.http_status}`
+              : word(log.error) || (log.cached_tokens ? "Hit" : "Miss");
+            row(body, el("span", "", word(log.phase)), count(log.gap_s), count(log.ttft_s), count(log.latency_s),
+              count(log.cached_tokens), el("span", "", result));
+          }
+          details.append(frame);
+        }
+        group.append(details);
+      }
+      jobBox.append(group);
+    }
+  }
+  async function change(action, data) {
+    pending = true;
+    ++statusRevision;
+    controls();
+    say("");
+    try {
+      const result = await api(`${base}/${action}`, data);
+      if (!active()) return;
+      if (action === "apply") {
+        if (await catalog()) say("Probe results applied.");
+      } else {
+        job = result.job;
+        drawJob();
+      }
+    } catch (error) { say(error.message); }
+    finally {
+      pending = false;
+      if (active()) { controls(); pollSoon(); }
+    }
+  }
+  function pollSoon() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, running() ? 850 : 2500);
+  }
+  async function poll() {
+    if (!active() || pending) return;
+    const revision = ++statusRevision;
+    try {
+      const result = await api(`${base}/status`);
+      if (!active() || revision !== statusRevision) return;
+      if (job?.id !== result.job?.id || job?.status !== result.job?.status || running()) {
+        job = result.job;
+        drawJob();
+      }
+      controls();
+    } catch (error) { if (revision === statusRevision) say(error.message); }
+    finally { if (active() && revision === statusRevision) pollSoon(); }
+  }
+  const definitions = [["instances", "Instances per model", 1, 12], ["start_s", "Start gap (s)", 1, 86400],
+    ["precision_s", "Precision (s)", 15, 60], ["prefix_tokens", "Approximate prefix tokens", 1024, 32000],
+    ["max_attempts", "Attempts per instance", 1, 100], ["budget_usd", "Optional budget (USD)", .000001, 100000]];
+  for (const [key, label, min, max] of definitions) {
+    const field = el(key === "precision_s" ? "select" : "input");
+    if (key === "precision_s") {
+      for (const n of [15, 30, 60]) {
+        const option = el("option", "", `±${n}`);
+        option.value = String(n);
+        field.append(option);
+      }
+    } else {
+      field.type = "number"; field.min = String(min); field.max = String(max);
+      field.step = key === "budget_usd" ? "any" : "1";
+      field.required = key !== "budget_usd";
+    }
+    field.disabled = true;
+    field.dataset.loading = "1";
+    field.addEventListener("input", scheduleEstimate);
+    fields[key] = field;
+    const control = el("label");
+    control.append(el("span", "", label), field);
+    settings.append(control);
+  }
+  root.append(el("h3", "", "Cache profiles"), profilesBox, el("h3", "", "TTL Probe"), routesBox, settings,
+    estimateBox, actions, errors, jobBox);
+  pane.append(root);
+  controls();
+  void catalog();
+  void poll();
+}
+
 // *adding*: open Models on adding a connection, to that service ("pick" for the list of them)
 async function openSettings(tab = null, adding = null) {
   // the models page while there is none to talk to; the general one after
@@ -5966,6 +6319,7 @@ async function openSettings(tab = null, adding = null) {
     };
     let modelConnection = null;
     const panes = {
+      cache() { renderPromptCache(pane, () => alive() && tab === "cache"); },
       subagents() {
         renderSubagentSettings(pane, data.subagent, data.subagent_options, async (operation) => {
           const saved = await api("/api/settings/subagent", operation);

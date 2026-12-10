@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import cache_service
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, providers, shellenv, subagent
@@ -244,6 +245,7 @@ class Hub:
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
+        self.cache_probe = cache_service.CacheService(self.cwd)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
@@ -276,7 +278,7 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return any(c.busy for c in self.controllers.values())
+            return self.cache_probe.busy() or any(c.busy for c in self.controllers.values())
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -943,6 +945,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"commands": hub.commands(hub.location(query), hub.controller(sid) if sid else None)})
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
+        elif parts == ["api", "prompt-cache", "routes"]:
+            self.json(cache_action(hub.cache_probe.catalog, query.get("discover")))
+        elif parts == ["api", "prompt-cache", "status"]:
+            self.json(hub.cache_probe.status())
         elif parts == ["api", "search"]:
             q = str(query.get("q") or "")[:200]
             self.json({"hits": hub.search(q), "projects": hub.found_projects(q, hub.location(query))})
@@ -1154,12 +1160,20 @@ class Handler(BaseHTTPRequestHandler):
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
             if value is None:
-                kept = session.read_settings()
-                kept.pop(key, None)
-                session.write_settings(kept)
+                with session._settings_lock():
+                    kept = session.read_settings()
+                    kept.pop(key, None)
+                    session.write_settings(kept)
             else:
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
+        if len(parts) == 3 and parts[:2] == ["api", "prompt-cache"]:
+            service = hub.cache_probe
+            operations = {"estimate": service.estimate, "start": service.start, "cancel": service.cancel,
+                          "apply": service.apply, "manual": service.manual}
+            action = operations.get(parts[2])
+            if action:
+                return cache_action(action, data)
         if parts == ["api", "settings", "subagent"]:
             try:
                 return {"subagent": session.save_subagent_settings(data)}
@@ -1284,6 +1298,18 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
+def cache_action(action: Any, data: Any) -> dict:
+    try:
+        return action(data)
+    except (session.SettingsError, workbench.WorkbenchError):
+        raise
+    except cache_service.Conflict as exc:
+        raise ApiError(409, str(exc), code="cache_conflict") from None
+    except ValueError as exc:
+        message = str(exc).encode("utf-8", errors="backslashreplace").decode("utf-8")
+        raise ApiError(400, message, code="cache_input") from None
+
+
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
@@ -1292,6 +1318,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     close = httpd.server_close
 
     def close_workbench() -> None:
+        hub.cache_probe.close()
         for controller in list(hub.controllers.values()):
             controller.closed = True
             controller.suggestions.cancel()
