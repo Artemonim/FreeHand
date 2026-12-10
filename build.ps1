@@ -1,0 +1,528 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+    Builds the local Freehand desktop harness and installs it over the per-user app.
+
+.DESCRIPTION
+    Refuses to touch a running service that has a model turn, keep-alive ping, cache probe, or integrated
+    terminal. Prints KEY=value lines and never writes tokens. run.ps1 is the agent-facing entry point.
+
+.PARAMETER Action
+    status     inspect the installed app, daemon, busy state, and autostart task
+    build      produce desktop/dist/win-unpacked (does not stop the running app)
+    update     build (unless -SkipBuild), replace the install if idle, restart if it was open
+    autostart  create the current-user logon task when it is missing
+
+.PARAMETER SkipBuild
+    Reuse an existing unpacked build instead of running npm run app.
+
+.PARAMETER DryRun
+    Report what would change; do not copy files, stop processes, or register a task.
+
+.PARAMETER NoRestart
+    After a successful install, leave the app stopped even if it was running.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('status', 'update', 'build', 'autostart')]
+    [string]$Action = 'update',
+    [switch]$SkipBuild,
+    [switch]$DryRun,
+    [switch]$NoRestart
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# * ===== Configuration =====
+$RepoRoot = $PSScriptRoot
+$DesktopDir = Join-Path $RepoRoot 'desktop'
+$DefaultInstall = Join-Path $env:LOCALAPPDATA 'Programs\freehand-desktop'
+$InstallRoot = if ($env:FREEHAND_HARNESS_INSTALL) { $env:FREEHAND_HARNESS_INSTALL } else { $DefaultInstall }
+$TaskName = if ($env:FREEHAND_HARNESS_TASK) { $env:FREEHAND_HARNESS_TASK } else { 'Freehand' }
+$UnpackedDir = if ($env:FREEHAND_HARNESS_UNPACKED) {
+    $env:FREEHAND_HARNESS_UNPACKED
+} else {
+    Join-Path $DesktopDir 'dist\win-unpacked'
+}
+$AppExeName = 'Freehand.exe'
+$DaemonRel = Join-Path 'resources' (Join-Path 'freehand' 'freehand.exe')
+$StopTimeoutSec = 15
+$StartTimeoutSec = 45
+$BusyExitCode = 2
+
+function Write-Field {
+    param([Parameter(Mandatory)][string]$Name, $Value)
+    $line = '{0}={1}' -f $Name, $(if ($null -eq $Value) { '' } else { [string]$Value })
+    # * Console.Out keeps KEY=value off the success stream so `exit $code` can still capture an int.
+    [Console]::Out.WriteLine($line)
+}
+
+function Get-HarnessHome {
+    if ($env:FREEHAND_HOME) { return $env:FREEHAND_HOME }
+    return (Join-Path $env:USERPROFILE '.freehand')
+}
+
+function Protect-SecretText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $Text = [regex]::Replace($Text, '(?i)Bearer\s+\S+', 'Bearer <redacted>')
+    return [regex]::Replace($Text, '(?i)([?&]token=)[^&\s]+', '${1}<redacted>')
+}
+
+function Get-AppExe { Join-Path $InstallRoot $AppExeName }
+function Get-DaemonExe { Join-Path $InstallRoot $DaemonRel }
+
+function Get-MatchingProcesses {
+    param([string]$Executable)
+    if (-not $IsWindows) { return @() }
+    if (-not $Executable -or -not (Test-Path -LiteralPath $Executable)) { return @() }
+    $wanted = [System.IO.Path]::GetFullPath($Executable)
+    @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $wanted)
+    })
+}
+
+function Get-MainApps {
+    $exe = Get-AppExe
+    @(Get-MatchingProcesses $exe | Where-Object {
+        $_ -and (-not $_.CommandLine -or $_.CommandLine -notmatch '--type=')
+    })
+}
+
+function Get-Daemons {
+    $exe = Get-DaemonExe
+    @(Get-MatchingProcesses $exe | Where-Object {
+        $_ -and $_.CommandLine -and $_.CommandLine -match 'web --daemon'
+    })
+}
+
+function Read-WebState {
+    $path = Join-Path (Get-HarnessHome) 'web.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+        $state = $raw | ConvertFrom-Json
+        if (-not $state.url -or -not $state.token) { return $null }
+        return $state
+    } catch {
+        return $null
+    }
+}
+
+function Invoke-HarnessApi {
+    param(
+        [Parameter(Mandatory)]$State,
+        [ValidateSet('GET', 'POST')][string]$Method,
+        [Parameter(Mandatory)][string]$Path,
+        $Body
+    )
+    $base = ([string]$State.url).Split('/?')[0]
+    $headers = @{ Authorization = ('Bearer {0}' -f $State.token) }
+    $uri = $base + $Path
+    try {
+        if ($Method -eq 'GET') {
+            return Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 5
+        }
+        return Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' `
+            -Body ($(if ($null -eq $Body) { '{}' } else { ($Body | ConvertTo-Json -Compress) })) -TimeoutSec 5
+    } catch {
+        throw (Protect-SecretText $_.Exception.Message)
+    }
+}
+
+function Get-OverviewBusyCount {
+    param($State)
+    $overview = Invoke-HarnessApi $State 'GET' '/api/state'
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($row in @($overview.sessions)) { $rows.Add($row) }
+    foreach ($row in @($overview.pinned)) { $rows.Add($row) }
+    if ($overview.PSObject.Properties['no_project'] -and $overview.no_project) {
+        foreach ($row in @($overview.no_project.sessions)) { $rows.Add($row) }
+    }
+    foreach ($project in @($overview.projects)) {
+        foreach ($row in @($project.sessions)) { $rows.Add($row) }
+    }
+    @(@($rows) | Where-Object { $_ -and $_.busy }).Count
+}
+
+function Get-ServiceReport {
+    $report = [ordered]@{
+        AppRunning     = 0
+        AppPid         = ''
+        DaemonRunning  = 0
+        DaemonPid      = ''
+        Ping           = 'miss'
+        Busy           = 0
+        Warming        = 0
+        SessionBusy    = 0
+        BusyReason     = 'none'
+        Version        = ''
+        Build          = ''
+        ServerPid      = ''
+    }
+    $mains = @(Get-MainApps)
+    $daemons = @(Get-Daemons)
+    $report.AppRunning = [int](@($mains).Count -gt 0)
+    if (@($mains).Count -eq 1) { $report.AppPid = [string]$mains[0].ProcessId }
+    elseif (@($mains).Count -gt 1) { $report.AppPid = 'multiple' }
+    $report.DaemonRunning = [int](@($daemons).Count -gt 0)
+    if (@($daemons).Count -eq 1) { $report.DaemonPid = [string]$daemons[0].ProcessId }
+    elseif (@($daemons).Count -gt 1) { $report.DaemonPid = 'multiple' }
+
+    $state = Read-WebState
+    if ($null -eq $state) { return [pscustomobject]$report }
+    try {
+        $ping = Invoke-HarnessApi $state 'GET' '/api/ping'
+        $report.Ping = 'ok'
+        $report.Busy = [int][bool]$ping.busy
+        if ($ping.PSObject.Properties['warming']) { $report.Warming = [int][bool]$ping.warming }
+        $report.Version = [string]$ping.version
+        $report.Build = [string]$ping.build
+        $report.ServerPid = [string]$ping.pid
+        try { $report.SessionBusy = Get-OverviewBusyCount $state } catch { $report.SessionBusy = 0 }
+    } catch {
+        $report.Ping = 'failed'
+        if ($report.AppRunning -or $report.DaemonRunning) {
+            $report.BusyReason = 'unknown'
+            $report.Busy = 1
+        }
+        return [pscustomobject]$report
+    }
+    if ($report.Busy) { $report.BusyReason = 'service' }
+    elseif ($report.Warming) { $report.BusyReason = 'keepalive' }
+    elseif ($report.SessionBusy -gt 0) { $report.BusyReason = 'session' }
+    return [pscustomobject]$report
+}
+
+function Test-HarnessBusy {
+    param($Report)
+    return [bool]($Report.Busy -or $Report.Warming -or $Report.SessionBusy -gt 0)
+}
+
+function Write-ServiceReport {
+    param($Report)
+    Write-Field 'APP_RUNNING' $Report.AppRunning
+    Write-Field 'APP_PID' $Report.AppPid
+    Write-Field 'DAEMON_RUNNING' $Report.DaemonRunning
+    Write-Field 'DAEMON_PID' $Report.DaemonPid
+    Write-Field 'PING' $Report.Ping
+    Write-Field 'BUSY' $Report.Busy
+    Write-Field 'WARMING' $Report.Warming
+    Write-Field 'SESSION_BUSY' $Report.SessionBusy
+    Write-Field 'BUSY_REASON' $Report.BusyReason
+    Write-Field 'VERSION' $Report.Version
+    Write-Field 'BUILD' $Report.Build
+    Write-Field 'SERVER_PID' $Report.ServerPid
+    Write-Field 'INSTALL' $InstallRoot
+    Write-Field 'APP_EXE' (Get-AppExe)
+}
+
+function Stop-ProcessTree {
+    param([int[]]$ProcessIds, [int]$Seconds)
+    foreach ($id in $ProcessIds) {
+        if ($id -gt 0) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    }
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        Start-Sleep -Milliseconds 300
+        $left = @(Get-Process -Id $ProcessIds -ErrorAction SilentlyContinue)
+    } while (@($left).Count -gt 0 -and (Get-Date) -lt $deadline)
+    foreach ($id in $ProcessIds) {
+        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Stop-Harness {
+    $mains = @(Get-MainApps)
+    $daemons = @(Get-Daemons)
+    if (@($mains).Count -gt 1 -or @($daemons).Count -gt 1) {
+        throw 'More than one Freehand app or daemon is running; refusing to replace the shared service.'
+    }
+    $mainIds = @($mains | ForEach-Object { [int]$_.ProcessId })
+    if (@($mainIds).Count) {
+        Stop-ProcessTree -ProcessIds $mainIds -Seconds $StopTimeoutSec
+        $leftApps = @(Get-MatchingProcesses (Get-AppExe))
+        if (@($leftApps).Count) {
+            Stop-ProcessTree -ProcessIds @($leftApps | ForEach-Object { [int]$_.ProcessId }) -Seconds 5
+        }
+    }
+    $state = Read-WebState
+    $shutdown = 'skipped'
+    if ($state) {
+        try {
+            Invoke-HarnessApi $state 'POST' '/api/shutdown' @{} | Out-Null
+            $shutdown = 'ok'
+        } catch {
+            $status = 0
+            if ($_.Exception.PSObject.Properties['StatusCode']) {
+                $status = [int]$_.Exception.StatusCode
+            }
+            $msg = Protect-SecretText $_.Exception.Message
+            if ($status -eq 409 -or $msg -match '409') {
+                throw 'BUSY:service refused shutdown because it is busy'
+            }
+            $shutdown = 'failed'
+        }
+    } else {
+        $shutdown = 'no-web-json'
+    }
+    Write-Field 'SHUTDOWN' $shutdown
+    $deadline = (Get-Date).AddSeconds(12)
+    do {
+        Start-Sleep -Milliseconds 300
+        $leftDaemons = @(Get-Daemons)
+    } while (@($leftDaemons).Count -gt 0 -and (Get-Date) -lt $deadline)
+    if (@(Get-Daemons).Count) {
+        Stop-ProcessTree -ProcessIds @((Get-Daemons) | ForEach-Object { [int]$_.ProcessId }) -Seconds 5
+    }
+    if (@(Get-MainApps).Count -or @(Get-Daemons).Count) {
+        throw 'Failed to stop Freehand app or daemon'
+    }
+}
+
+function Invoke-DesktopBuild {
+    if (-not (Test-Path -LiteralPath (Join-Path $DesktopDir 'package.json'))) {
+        throw 'desktop/package.json is missing'
+    }
+    $npm = Get-Command npm -ErrorAction SilentlyContinue
+    if (-not $npm) { throw 'npm is not on PATH' }
+    $log = Join-Path $DesktopDir 'dist\harness-build.log'
+    $dist = Split-Path $log -Parent
+    if (-not (Test-Path -LiteralPath $dist)) {
+        New-Item -ItemType Directory -Path $dist | Out-Null
+    }
+    Write-Field 'BUILD_LOG' $log
+    Push-Location $DesktopDir
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $DesktopDir 'node_modules\electron'))) {
+            & npm ci
+            if ($LASTEXITCODE -ne 0) { throw ('npm ci failed with {0}' -f $LASTEXITCODE) }
+        }
+        & npm run app *>&1 | Tee-Object -FilePath $log | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('npm run app failed with {0}; see {1}' -f $LASTEXITCODE, $log) }
+    } finally {
+        Pop-Location
+    }
+}
+
+function Test-UnpackedBuild {
+    $exe = Join-Path $UnpackedDir $AppExeName
+    $daemon = Join-Path $UnpackedDir $DaemonRel
+    return (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $daemon)
+}
+
+function Install-UnpackedApp {
+    if (-not (Test-UnpackedBuild)) {
+        throw ('Unpacked build is missing at {0}' -f $UnpackedDir)
+    }
+    if (-not (Test-Path -LiteralPath $InstallRoot)) {
+        New-Item -ItemType Directory -Path $InstallRoot | Out-Null
+    }
+    $from = $UnpackedDir
+    $to = $InstallRoot
+    & robocopy $from $to /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
+    $copied = $LASTEXITCODE
+    # * Robocopy uses 0-7 for success (files copied / extras / mismatches).
+    if ($copied -ge 8) { throw ('robocopy failed with exit {0}' -f $copied) }
+    Write-Field 'ROBOCOPY' $copied
+    if (-not (Test-Path -LiteralPath (Get-AppExe))) { throw 'Installed Freehand.exe is missing after copy' }
+    if (-not (Test-Path -LiteralPath (Get-DaemonExe))) { throw 'Installed freehand.exe is missing after copy' }
+}
+
+function Get-AutostartTask {
+    return Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+}
+
+function Get-OtherAutostart {
+    $found = [System.Collections.Generic.List[string]]::new()
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    try {
+        $props = Get-ItemProperty -LiteralPath $runKey -ErrorAction Stop
+        foreach ($name in $props.PSObject.Properties.Name) {
+            if ($name -like 'PS*') { continue }
+            $val = [string]$props.PSObject.Properties[$name].Value
+            if ($val -match '(?i)Freehand') { $found.Add('run_key') }
+        }
+    } catch { }
+    $startup = if ($env:FREEHAND_HARNESS_STARTUP) {
+        $env:FREEHAND_HARNESS_STARTUP
+    } else {
+        Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+    }
+    if (Test-Path -LiteralPath $startup) {
+        $hits = @(Get-ChildItem -LiteralPath $startup -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '(?i)Freehand' })
+        if (@($hits).Count) { $found.Add('startup_folder') }
+    }
+    if ($found.Count) { return ($found | Select-Object -Unique) -join ',' }
+    return 'none'
+}
+
+function Register-HarnessAutostart {
+    if ((Get-OtherAutostart) -ne 'none' -and -not (Get-AutostartTask)) {
+        return 'present'
+    }
+    $exe = Get-AppExe
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw ('Cannot register autostart; {0} is missing' -f $exe)
+    }
+    $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallRoot
+    $user = $env:USERNAME
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $existing = Get-AutostartTask
+    if ($existing) {
+        Set-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
+            -Principal $principal -ErrorAction Stop | Out-Null
+        return 'updated'
+    }
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
+        -Principal $principal -Description 'Start Freehand at user logon.' | Out-Null
+    return 'created'
+}
+
+function Start-HarnessApp {
+    $exe = Get-AppExe
+    if (-not (Test-Path -LiteralPath $exe)) { throw ('Cannot start missing {0}' -f $exe) }
+    $started = Start-Process -FilePath $exe -WorkingDirectory $InstallRoot -PassThru
+    Write-Field 'STARTED_PID' $started.Id
+    $deadline = (Get-Date).AddSeconds($StartTimeoutSec)
+    $report = $null
+    do {
+        Start-Sleep -Milliseconds 500
+        $report = Get-ServiceReport
+    } while (($report.AppRunning -eq 0 -or $report.Ping -ne 'ok') -and (Get-Date) -lt $deadline)
+    if ($report.AppRunning -eq 0) { throw 'Desktop app did not restart' }
+    if ($report.Ping -ne 'ok') { throw 'New server did not answer /api/ping' }
+    return $report
+}
+
+function Write-AutostartReport {
+    $task = Get-AutostartTask
+    Write-Field 'TASK_NAME' $TaskName
+    Write-Field 'TASK' $(if ($task) { 'present' } else { 'missing' })
+    Write-Field 'TASK_OTHER' (Get-OtherAutostart)
+}
+
+function Invoke-Status {
+    $report = Get-ServiceReport
+    Write-ServiceReport $report
+    Write-AutostartReport
+    Write-Field 'UNPACKED' $(if (Test-UnpackedBuild) { 'present' } else { 'missing' })
+    $busy = Test-HarnessBusy $report
+    Write-Field 'IDLE' $([int](-not $busy))
+    if ($busy) {
+        Write-Field 'STATUS' 'busy'
+        return $BusyExitCode
+    }
+    Write-Field 'STATUS' 'idle'
+    return 0
+}
+
+function Invoke-BuildOnly {
+    if ($DryRun) {
+        Write-Field 'BUILD' 'dry-run'
+        Write-Field 'STATUS' 'ok'
+        return 0
+    }
+    Invoke-DesktopBuild
+    if (-not (Test-UnpackedBuild)) { throw ('npm run app did not produce {0}' -f $UnpackedDir) }
+    Write-Field 'UNPACKED' $UnpackedDir
+    Write-Field 'BUILD' 'ok'
+    Write-Field 'STATUS' 'ok'
+    return 0
+}
+
+function Invoke-AutostartOnly {
+    Write-AutostartReport
+    if ($DryRun) {
+        $task = Get-AutostartTask
+        $exists = [bool]$task -or ((Get-OtherAutostart) -ne 'none')
+        Write-Field 'AUTOSTART' $(if ($exists) { 'present' } else { 'would-create' })
+        Write-Field 'STATUS' 'ok'
+        return 0
+    }
+    $result = Register-HarnessAutostart
+    Write-Field 'AUTOSTART' $result
+    Write-AutostartReport
+    Write-Field 'STATUS' 'ok'
+    return 0
+}
+
+function Invoke-Update {
+    $before = Get-ServiceReport
+    Write-ServiceReport $before
+    Write-AutostartReport
+    $wasRunning = [bool]$before.AppRunning
+    Write-Field 'WAS_RUNNING' $([int]$wasRunning)
+    if (Test-HarnessBusy $before) {
+        Write-Field 'STATUS' 'busy'
+        return $BusyExitCode
+    }
+    if ($DryRun) {
+        Write-Field 'BUILD' $(if ($SkipBuild) { 'skip' } else { 'would-build' })
+        Write-Field 'INSTALL_PLAN' 'would-replace'
+        Write-Field 'RESTART_PLAN' $(if ($wasRunning -and -not $NoRestart) { 'would-restart' } else { 'leave-stopped' })
+        Write-Field 'STATUS' 'ok'
+        return 0
+    }
+    if (-not $SkipBuild) {
+        Invoke-DesktopBuild
+    } elseif (-not (Test-UnpackedBuild)) {
+        throw ('-SkipBuild requires an unpacked app at {0}' -f $UnpackedDir)
+    }
+    Write-Field 'UNPACKED' $UnpackedDir
+    $afterBuild = Get-ServiceReport
+    if (Test-HarnessBusy $afterBuild) {
+        Write-ServiceReport $afterBuild
+        Write-Field 'STATUS' 'busy'
+        Write-Field 'BUILD' 'ready'
+        return $BusyExitCode
+    }
+    try {
+        Stop-Harness
+    } catch {
+        if ($_.Exception.Message -like 'BUSY:*') {
+            Write-Field 'STATUS' 'busy'
+            Write-Field 'BUSY_REASON' 'service'
+            Write-Field 'BUILD' 'ready'
+            return $BusyExitCode
+        }
+        throw
+    }
+    Install-UnpackedApp
+    $auto = Register-HarnessAutostart
+    Write-Field 'AUTOSTART' $auto
+    Write-AutostartReport
+    if ($wasRunning -and -not $NoRestart) {
+        $started = Start-HarnessApp
+        Write-ServiceReport $started
+        Write-Field 'RESTART' 'ok'
+    } else {
+        Write-Field 'RESTART' 'skipped'
+        Write-Field 'PING' 'n/a'
+    }
+    Write-Field 'STATUS' 'ok'
+    return 0
+}
+
+Write-Field 'ACTION' $Action
+Write-Field 'DRY_RUN' $([int][bool]$DryRun)
+Write-Field 'SKIP_BUILD' $([int][bool]$SkipBuild)
+try {
+    $code = switch ($Action) {
+        'status' { Invoke-Status }
+        'build' { Invoke-BuildOnly }
+        'autostart' { Invoke-AutostartOnly }
+        'update' { Invoke-Update }
+    }
+    exit $code
+} catch {
+    Write-Field 'REASON' (Protect-SecretText $_.Exception.Message)
+    Write-Field 'STATUS' 'failed'
+    exit 1
+}

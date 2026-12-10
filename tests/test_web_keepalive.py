@@ -121,6 +121,8 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         status, started = warm(client, sid, turn)
         assert status == 200 and started["keepalive"]["active"] is True
         assert started["keepalive"]["next_in_s"] == 40
+        ping = client.request("/api/ping")[1]
+        assert ping["warming"] is True and ping["busy"] is False
         after = events.mark()
         clock.advance(40)
         state = wait_ping(events, 1, after=after, active=True)
@@ -139,6 +141,7 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         assert row["cost_source"] == "estimated" and row["cost_usd"] == pytest.approx(0.00195)
         status, stopped = warm(client, sid, turn, "stop")
         assert status == 200 and stopped["keepalive"]["active"] is False
+        assert client.request("/api/ping")[1]["warming"] is False
         clock.advance(1000)
         assert len(srv.requests) == 2
     finally:

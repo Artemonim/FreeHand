@@ -82,6 +82,14 @@ def project(tmp_path):
     c.close()
 
 
+def test_ping_reports_idle_turns_and_keep_alive(client):
+    status, body = client.request("/api/ping")
+    assert status == 200
+    assert body["busy"] is False and body["warming"] is False
+    assert isinstance(body["pid"], int) and body["pid"] > 0
+    assert body.get("version")
+
+
 def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_path, client):
     srv = FakeResponses([])
     try:

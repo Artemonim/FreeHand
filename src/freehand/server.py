@@ -280,6 +280,12 @@ class Hub:
         with self.lock:
             return self.cache_probe.busy() or any(c.busy for c in self.controllers.values())
 
+    def warming(self) -> bool:
+        """True when a loaded session is sending keep-alive pings to a model."""
+        with self.lock:
+            controllers = list(self.controllers.values())
+        return any(c.agent.keepalive.state().get("active") for c in controllers)
+
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
         with self.lock:
@@ -918,7 +924,8 @@ class Handler(BaseHTTPRequestHandler):
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
-                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+                       "busy": hub.busy() or hub.workbench.terminals_running(),
+                       "warming": hub.warming(), "pid": os.getpid()})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
