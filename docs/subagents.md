@@ -33,7 +33,7 @@ Use model IDs available on your provider.
           "--api-key-env", "OPENROUTER_API_KEY"
         ]
       },
-      "deepseek-fast": { "provider": "Dsh", "model": "deepseek-official/deepseek-v4-flash", "timeout_s": 300 },
+      "deepseek-fast": { "provider": "Dsh", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "timeout_s": 300 },
       "pi-review": {
         "provider": "Pi",
         "model": "openrouter/google/gemini-4-neon",
@@ -47,6 +47,11 @@ Use model IDs available on your provider.
   }
 }
 ```
+
+A Dsh id is the advertised `provider/model` pair. `deepseek-official/...` calls the official DeepSeek API.
+Routes saved in the DSH desktop profile are not visible to `dsh --profile acp` until they are also in
+`$DSH_HOME/profiles/acp/cordis.patch.yml`. An OpenRouter model then looks like
+`openrouter/deepseek/deepseek-v4.1-flash-1017`.
 
 `backend` defaults to `agentrelay`. `shell` selects a PowerShell executable or command; otherwise Freehand looks
 for `pwsh` (`FREEHAND_AGENTRELAY_SHELL` can override the default). The default timeout is `default_timeout_s: 600`.
