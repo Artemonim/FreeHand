@@ -2883,6 +2883,7 @@ function setStopping(on) {
   if (!view.state) return;
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
+  drawKeepAlive();
 }
 function setState(state) {
   view.state = state;
@@ -3092,15 +3093,16 @@ function drawUsage() {
   if (!state) return;
   const context = $("session-context");
   const used = state.context_tokens;
-  context.textContent = state.context_share != null ? `${Math.round(state.context_share * 100)}%`
+  context.textContent = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}`
     : used ? tokens(used) : "—";
-  context.title = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}` : "";
+  context.title = state.context_share == null ? "" : `${Math.round(state.context_share * 100)}%`;
+  const compacted = state.compacted_tokens || 0;
+  $("session-compacted").textContent = compacted ? `≈${compacted.toLocaleString()}` : "0";
+  $("run-cost").textContent = state.run_cost || "—";
   $("session-cost").textContent = state.cost || "—";
 }
 
-const keepAliveMoney = new Intl.NumberFormat(undefined, {
-  style: "currency", currency: "USD", maximumFractionDigits: 6,
-});
+const keepAliveMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const keepAliveReasons = {
   output_cap_unsupported: "This route does not accept an output token cap.",
   custom_request_unsupported: "This route uses request fields that Keep-Alive cannot safely replay.",
@@ -3110,6 +3112,57 @@ const keepAliveReasons = {
   transport_error: "Keep-Alive request failed.", usage_unavailable: "The provider did not report token usage.",
 };
 let keepAliveAt = 0, keepAliveSnapshot = null, keepAlivePending = null;
+const warmTurn = (state) => state?.arm_turn || state?.turn;
+let warmReminder = null;
+
+function silenceWarmReminder() {
+  if (!warmReminder) return;
+  clearInterval(warmReminder.timer);
+  warmReminder.events?.abort();
+  warmReminder.audio?.close();
+  warmReminder = null;
+}
+
+function prepareWarmReminder(turn) {
+  if (!desktop || view.notify !== "system" || !window.AudioContext) return;
+  // * The arm click supplies the user gesture required for playback after the run finishes.
+  try {
+    const audio = new AudioContext();
+    warmReminder = { turn, audio };
+    void audio.resume().catch(() => {
+      if (warmReminder?.audio === audio) silenceWarmReminder();
+    });
+  } catch {
+    // * An unavailable audio device must not break the warming controls.
+    silenceWarmReminder();
+  }
+}
+
+function remindWhileWarm(state) {
+  if (!warmReminder) return;
+  if (state?.arm_turn === warmReminder.turn && (state.armed || keepAlivePending?.turn === state.arm_turn)) return;
+  if (!state?.active || state.turn !== warmReminder.turn || view.notify !== "system") {
+    silenceWarmReminder();
+    return;
+  }
+  if (warmReminder.timer) return;
+  warmReminder.events = new AbortController();
+  for (const event of ["focus", "pointerdown", "pointermove", "keydown", "wheel"]) {
+    window.addEventListener(event, silenceWarmReminder, { passive: true, signal: warmReminder.events.signal });
+  }
+  warmReminder.timer = setInterval(() => {
+    if (view.notify !== "system") return silenceWarmReminder();
+    const { audio } = warmReminder;
+    if (audio.state !== "running") return;
+    const note = audio.createOscillator(), volume = audio.createGain();
+    note.frequency.value = 660;
+    volume.gain.setValueAtTime(0.04, audio.currentTime);
+    volume.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + 0.35);
+    note.connect(volume).connect(audio.destination);
+    note.start();
+    note.stop(audio.currentTime + 0.35);
+  }, 20000);
+}
 
 function keepAliveSpend(state) {
   if (state.cost_usd == null) return state.pings ? "Unknown" : "$0.00";
@@ -3131,12 +3184,15 @@ function tickKeepAlive() {
     if (clock.title !== tooltip) clock.title = tooltip;
   }
   const warm = box.querySelector(".keepalive-start");
-  if (warm) warm.hidden = left(state.expires_in_s) <= 0;
+  if (warm) warm.hidden = left(Math.min(state.start_window_s ?? state.expires_in_s,
+    state.auto_stop_in_s ?? Infinity)) <= 0;
 }
 
 function leaveKeepAlive() {
-  const turn = view.state?.keepalive?.turn;
-  if (!view.session || !turn || (!view.state.keepalive.active && keepAlivePending?.turn !== turn)) return;
+  silenceWarmReminder();
+  const state = view.state?.keepalive, turn = warmTurn(state);
+  const warming = state?.armed || (state?.mode === "idle" && state.active);
+  if (!view.session || !turn || (!warming && keepAlivePending?.turn !== turn)) return;
   const headers = { ...window.freehandAuthHeaders(), "Content-Type": "application/json" };
   void fetch(at("keepalive"), { method: "POST", headers, keepalive: true,
     body: JSON.stringify({ turn, action: "stop" }) }).catch(() => {});
@@ -3146,6 +3202,7 @@ function drawKeepAlive() {
   const usage = $("session-usage");
   let box = $("keepalive-status");
   const state = view.state?.keepalive;
+  remindWhileWarm(state);
   if (keepAliveSnapshot !== state) {
     keepAliveSnapshot = state;
     keepAliveAt = Date.now();
@@ -3159,13 +3216,17 @@ function drawKeepAlive() {
   const working = atWork(view.state);
   const idle = !working && state.mode === "idle" && state.turn;
   const nodes = [];
-  const action = (label, operation) => {
-    const button = el("button", `keepalive-action keepalive-${operation}`, label);
+  const turn = warmTurn(state);
+  const action = (label, operation, name = operation) => {
+    const button = el("button", `keepalive-action keepalive-${name}`, label);
     button.type = "button";
-    button.disabled = keepAlivePending?.turn === state.turn;
+    if (name === "arm" || name === "disarm") button.title = "Leaving this conversation cancels scheduled warming.";
+    button.disabled = keepAlivePending?.turn === turn;
     button.addEventListener("click", async () => {
-      const id = view.session, turn = state.turn;
+      const id = view.session;
       const receipt = { id, turn };
+      silenceWarmReminder();
+      if (name === "arm") prepareWarmReminder(turn);
       keepAlivePending = receipt;
       button.disabled = true;
       const path = at("keepalive");
@@ -3177,12 +3238,13 @@ function drawKeepAlive() {
           drawKeepAlive();
         }
       } catch (error) {
+        if (warmReminder?.turn === turn) silenceWarmReminder();
         if (view.session === id) notice(keepAliveReasons[error.code?.replace(/^keepalive_/, "")] || error.message);
       } finally {
         if (keepAlivePending === receipt) keepAlivePending = null;
         if (view.session === id) {
           const current = $("keepalive-status")?.querySelector("button");
-          if (current) current.disabled = keepAlivePending?.turn === view.state?.keepalive?.turn;
+          if (current) current.disabled = keepAlivePending?.turn === warmTurn(view.state?.keepalive);
         }
       }
     });
@@ -3198,10 +3260,14 @@ function drawKeepAlive() {
       el("time", ""));
     badge.append(countdown);
     nodes.push(badge);
-    if (idle) nodes.push(action("Stop", "stop"));
+    if (idle) nodes.push(action("Stop warming", "stop"));
   } else if (idle && state.eligible) nodes.push(action("Keep warm", "start"));
   else if ((idle || working && state.mode === "tools") && keepAliveReasons[state.reason]) {
     nodes.push(el("span", "keepalive-detail", keepAliveReasons[state.reason]));
+  }
+  if (view.state.busy && !view.state.stopping && state.arm_turn) {
+    nodes.push(state.armed ? action("Cancel warm-up", "stop", "disarm")
+      : action("Keep warm after run", "start", "arm"));
   }
   if (state.totals?.pings) {
     const total = el("span", "keepalive-detail", `Keep-Alive ${keepAliveSpend(state.totals)}`);

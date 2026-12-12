@@ -657,15 +657,27 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 #thumbs .file button:hover { background: var(--hover); color: var(--ink); }
 #hint { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--faint);
         padding: 6px 6px 0; min-height: 24px; }
-#session-usage { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px; margin-inline-start: auto;
+#session-usage { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px;
+                 margin-inline-start: auto; max-width: 100%;
                  color: var(--muted); font-variant-numeric: tabular-nums; }
 #session-usage > span { white-space: nowrap; }
-.keepalive-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.keepalive-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; }
 .keepalive-status:empty { display: none; }
-.keepalive-action { padding: 1px 7px; border: 1px solid var(--hair); border-radius: 6px;
-  background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.keepalive-action { --warm: #fac827; padding: 1px 7px; border-radius: 6px; font: inherit; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--warm) 52%, var(--hair));
+  background: color-mix(in srgb, var(--warm) 12%, transparent); color: var(--ink); }
 .keepalive-action:disabled { opacity: .55; cursor: default; }
-.keepalive-action:not(:disabled):hover { background: var(--fill); color: var(--ink); }
+.keepalive-action:not(:disabled):hover { border-color: var(--warm); }
+.keepalive-disarm { --warm: var(--accent); }
+.keepalive-stop { --warm: #55cf88; }
+@keyframes warm-pulse {
+  50% { background: color-mix(in srgb, var(--warm) 32%, transparent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--warm) 23%, transparent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .keepalive-start, .keepalive-arm { animation: warm-pulse 1.8s ease-in-out infinite; }
+  .keepalive-stop { animation: warm-pulse 4s ease-in-out infinite; }
+}
 .keepalive-badge { color: var(--muted); font-variant-numeric: tabular-nums; }
 .keepalive-detail { color: var(--faint); }
 

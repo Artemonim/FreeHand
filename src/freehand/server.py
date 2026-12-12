@@ -1090,7 +1090,8 @@ class Handler(BaseHTTPRequestHandler):
                 {"type": "hello", "state": state, "resumed": missed is not None, "seq": hello_seq},
             ]
             # * Replayed conversation events must keep the current usage and warming state advertised by hello.
-            keys = ("context_tokens", "context_window", "context_share", "cost", "keepalive")
+            keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
+                    "keepalive")
             usage = {key: state[key] for key in keys}
             for event in missed or ():
                 if event.get("type") in ("usage", "keepalive"):
@@ -1321,7 +1322,7 @@ class Handler(BaseHTTPRequestHandler):
                 turn, operation = data.get("turn"), data.get("action")
                 if not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{32}", turn) or operation not in (
                         "start", "stop") or data.keys() - {"turn", "action"}:
-                    raise ApiError(400, "Choose a completed turn and a Keep-Alive action.")
+                    raise ApiError(400, "Choose a turn and a Keep-Alive action.")
                 try:
                     return c.keep_warm(turn, stop=operation == "stop")
                 except ValueError as exc:

@@ -3,6 +3,11 @@
   const zh = {
     "Prompt Cache": "提示缓存", "Cache profiles": "缓存配置", "TTL Probe": "TTL 探测",
     "Keep-Alive": "缓存保活", "Keep warm": "保持缓存", "Warm": "保活中", "Tool cache warming": "工具运行期间缓存保活",
+    "Keep warm after run": "完成后保持缓存", "Cancel warm-up": "取消预定保活", "Stop warming": "停止保活",
+    "Leaving this conversation cancels scheduled warming.": "离开此会话会取消预定保活。",
+    "Run cost": "本次费用", "Compacted": "已压缩",
+    "Estimated tokens freed by summaries and context edits this session": "本次会话中摘要和上下文编辑预计释放的 Token 数",
+    "Model calls since the prompt, including follow-ups and queued messages": "从提问开始的模型调用，包括追问和排队消息",
     "Auto-stop in": "自动停止倒计时", "Expires in": "过期倒计时",
     "Auto keep-alive during long agent tool runs": "工具长时间运行时自动保持缓存",
     "Min context tokens": "最少上下文 Token 数", "Ping interval ratio": "保活间隔比例",

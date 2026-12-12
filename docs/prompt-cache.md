@@ -30,9 +30,18 @@ updates measured fields while preserving any manual override.
 
 Routes with a usable TTL profile can keep a sufficiently large prompt warm
 while a tool runs. This is automatic unless you turn it off under
-**Settings → Prompt Cache**. After a completed turn, use **Keep warm** to opt
-in for that turn only. Sending another message, changing the model or effort,
-rewinding, compacting, or closing the session ends idle warming.
+**Settings → Prompt Cache**. Use **Keep warm** after a reply or select
+**Keep warm after run** while the agent works. You can cancel this choice
+before the run ends. Warming starts only after the final successful reply,
+including follow-ups and queued messages, if the resulting cache is eligible.
+It applies to that run only. Sending a new prompt, changing the model or
+effort, rewinding, compacting, or leaving the session ends idle warming.
+Leaving the session also cancels a scheduled start.
+
+Yellow marks an available action, blue marks a scheduled start, and green
+means idle warming is active. With system notifications enabled, Desktop
+plays a soft tone every 20 seconds after a scheduled start until you return
+to the window, interact with it, or warming stops.
 
 Pings reuse the provider's cached prefix but do not add to the conversation.
 The response is discarded and ping costs are reported separately from

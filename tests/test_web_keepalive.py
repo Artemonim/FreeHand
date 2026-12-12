@@ -106,6 +106,16 @@ def wait_ping(events, count, *, after=0, active=None):
     return events.wait("keepalive", after=after, predicate=done)["keepalive"]
 
 
+def hold_response(gate, message, started=None):
+    def respond(_body):
+        if started is not None:
+            started.set()
+        assert gate.wait(20)
+        return [say(message)]
+
+    return respond
+
+
 def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(client):
     srv = FakeResponses([[say("real answer")], [say("discard this ping")]], usage=RESPONSES_USAGE)
     clock = VirtualClock(paused=True)
@@ -597,4 +607,200 @@ def test_chrome_settings_keep_warm_stop_and_tool_indicator(client, chrome_page):
         stop_if_active(client, controller, sid)
         close_keepalive(controller, clock)
         barrier.close()
+        srv.close()
+
+
+def test_chrome_armed_warming_waits_for_queued_followup_and_bills_separately(client, chrome_page):
+    first, last, last_started = threading.Event(), threading.Event(), threading.Event()
+    pricing = {"input": 0.00005, "cached_input": 0.00001, "output": 0}
+
+    def usage(_body, index):
+        # * A regular 1,000-token request costs five cents. The all-cached ping costs one cent.
+        return {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 1000 if index == 2 else 0},
+                "output_tokens": 1}
+
+    srv = FakeResponses([
+        hold_response(first, "First reply"),
+        hold_response(last, "Reply to queued question", last_started),
+        [say("Discard the ping reply")],
+        [say("Reply to new run")],
+    ], usage=usage)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, options={"auto_tools": False}, pricing=pricing)
+    page = chrome_page
+    pulse = ("?.getAnimations().find(animation => animation.effect.getTiming().iterations === Infinity)"
+             "?.effect.getTiming().duration")
+    border_color = """(selector => {
+      const ctx = new OffscreenCanvas(1, 1).getContext('2d');
+      ctx.fillStyle = getComputedStyle(document.querySelector(selector)).borderTopColor;
+      ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    })"""
+    try:
+        start(page, client, sid)
+        e2e._type(page, "First prompt")
+        key(page, "Enter")
+        page.wait_for("document.querySelector('.keepalive-arm')?.checkVisibility() && !view.sending")
+        available_pulse = page.eval("document.querySelector('.keepalive-arm')" + pulse)
+        assert available_pulse > 0
+        red, green, blue = page.eval(border_color + "('.keepalive-arm')")
+        assert red > blue and green > blue
+        click(page, ".keepalive-arm")
+        page.wait_for("document.querySelector('.keepalive-disarm:not(:disabled)')?.checkVisibility()")
+
+        e2e._type(page, "Queued question")
+        key(page, "Enter", modifiers=2)
+        page.wait_for("view.state.queued_messages.some(message => message.mode === 'queue')")
+        first.set()
+        assert last_started.wait(15)
+        clock.advance(100)
+        assert len(srv.requests) == 2
+        assert not page.eval("document.querySelector('.keepalive-stop')?.checkVisibility()")
+        assert page.eval("document.querySelector('.keepalive-disarm')?.checkVisibility()")
+
+        last.set()
+        page.wait_for("document.querySelector('.keepalive-stop')?.checkVisibility() && !view.state.busy")
+        assert page.eval("document.querySelector('.keepalive-stop')" + pulse) > available_pulse
+        red, green, blue = page.eval(border_color + "('.keepalive-stop')")
+        assert green > max(red, blue)
+        assert len(srv.requests) == 2
+        after = events.mark()
+        clock.advance(80)
+        wait_ping(events, 1, after=after, active=True)
+        page.wait_for("document.querySelector('.keepalive-detail')?.textContent.endsWith(' $0.01')")
+        assert page.eval("[$('run-cost').textContent, $('session-cost').textContent]") == ["$0.10", "$0.10"]
+        assert "Queued question" in str(srv.requests[1]["input"])
+        assert_wire_prefix(srv.requests[1], srv.requests[2], providers.RESPONSES)
+
+        after = events.mark()
+        e2e._type(page, "New prompt after warming")
+        key(page, "Enter")
+        events.wait("idle", after=after)
+        page.wait_for("document.querySelector('.keepalive-start')?.checkVisibility()")
+        clock.advance(1000)
+        assert len(srv.requests) == 4
+        assert page.eval("[$('run-cost').textContent, $('session-cost').textContent]") == ["$0.05", "$0.15"]
+    finally:
+        first.set()
+        last.set()
+        if controller.worker is not None:
+            controller.worker.join(timeout=10)
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "leave", "below_threshold"])
+def test_chrome_armed_warming_respects_cancellation_and_eligibility(client, chrome_page, outcome):
+    reply = threading.Event()
+    srv = FakeResponses([hold_response(reply, "Finished")], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    options = {"min_context_tokens": 1001} if outcome == "below_threshold" else {}
+    sid, controller, events = configure(client, srv, clock, options=options)
+    page = chrome_page
+    try:
+        other = wb.create(client) if outcome == "leave" else None
+        start(page, client, sid)
+        after = events.mark()
+        e2e._type(page, "Keep this cache warm")
+        key(page, "Enter")
+        page.wait_for("document.querySelector('.keepalive-arm')?.checkVisibility()")
+        click(page, ".keepalive-arm")
+        page.wait_for("document.querySelector('.keepalive-disarm:not(:disabled)')?.checkVisibility()")
+
+        if outcome == "cancel":
+            click(page, ".keepalive-disarm")
+            page.wait_for("document.querySelector('.keepalive-arm:not(:disabled)')?.checkVisibility()")
+        if outcome == "leave":
+            switched = events.mark()
+            page.eval(f"location.hash = {json.dumps(other)}")
+            page.wait_for(f"view.session === {json.dumps(other)}")
+            events.wait("keepalive", after=switched, predicate=lambda event: event["keepalive"].get("armed") is False
+                        and event["keepalive"].get("arm_turn"))
+
+        reply.set()
+        idle = events.wait("idle", after=after)["state"]
+        assert idle["keepalive"]["active"] is False
+        if outcome == "below_threshold":
+            page.wait_for("!view.state.busy && $('notice').textContent.trim().length > 0")
+            assert idle["keepalive"]["eligible"] is False
+        clock.advance(1000)
+        assert len(srv.requests) == 1
+    finally:
+        reply.set()
+        if controller.worker is not None:
+            controller.worker.join(timeout=10)
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_chrome_keep_warm_disappears_when_the_cache_cannot_finish_a_ping_in_time(client, chrome_page):
+    srv = FakeResponses([[say("Finished")]], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, profile={"avg_latency_s": 10})
+    page = chrome_page
+    try:
+        start(page, client, sid)
+        complete_turn(client, events, sid, "Test the start deadline")
+        available = "document.querySelector('.keepalive-start')?.checkVisibility()"
+        page.wait_for(available)
+        # * The cache lives for 100 seconds, but takes 10 seconds to refresh. Advance only the browser clock.
+        page.eval("const realNow = Date.now.bind(Date); Date.now = () => realNow() + 91_000")
+        page.wait_for(f"!({available})", timeout=3)
+    finally:
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_chrome_desktop_reminder_repeats_until_the_person_returns(client, chrome_page):
+    session.save_setting("notify", "system")
+    reply = threading.Event()
+    srv = FakeResponses([hold_response(reply, "Finished")], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, _ = configure(client, srv, clock)
+    page = chrome_page
+    page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
+      window.freehandDesktop = {platform: 'linux', lastFolder: async () => null, notify() {}};
+      window.reminderTones = 0;
+      const start = OscillatorNode.prototype.start;
+      OscillatorNode.prototype.start = function(...args) {
+        start.apply(this, args);
+        window.reminderTones++;
+      };
+    """})
+
+    def advance(milliseconds):
+        deadline = page.eval("Date.now()") + milliseconds
+        page.call("Emulation.setVirtualTimePolicy", {"policy": "advance", "budget": milliseconds})
+        page.wait_for(f"Date.now() >= {deadline - 1}")
+
+    try:
+        start(page, client, sid)
+        page.wait_for("view.notify === 'system' && view.stream?.readyState === EventSource.OPEN")
+        e2e._type(page, "Finish while I am away")
+        key(page, "Enter")
+        page.wait_for("document.querySelector('.keepalive-arm')?.checkVisibility()")
+        click(page, ".keepalive-arm")
+        page.wait_for("document.querySelector('.keepalive-disarm:not(:disabled)')?.checkVisibility()")
+        page.call("Emulation.setVirtualTimePolicy", {"policy": "pause"})
+        advance(21_000)
+        assert page.eval("window.reminderTones") == 0
+
+        reply.set()
+        page.wait_for("document.querySelector('.keepalive-stop')?.checkVisibility() && !view.state.busy")
+        advance(19_000)
+        assert page.eval("window.reminderTones") == 0
+        advance(21_200)
+        assert page.eval("window.reminderTones") == 2
+        key(page, "ArrowRight")
+        advance(21_000)
+        assert page.eval("window.reminderTones") == 2
+        assert page.eval("document.querySelector('.keepalive-stop')?.checkVisibility()")
+    finally:
+        reply.set()
+        if controller.worker is not None:
+            controller.worker.join(timeout=10)
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
         srv.close()

@@ -351,6 +351,7 @@ class Manager:
                     "active": run is not None, "eligible": not reason and not prefix.pending and prefix.mode == "idle",
                     "in_flight": run is not None and run.next_at is None,
                     "reason": reason, "expires_in_s": expires,
+                    "start_window_s": max(0., expires - prefix.policy.latency),
                     "next_in_s": max(0., next_at - at) if next_at is not None else None,
                     "auto_stop_in_s": max(0., prefix.idle_until - at) if prefix.idle_until is not None else None,
                     "budget_usd": prefix.limit() if prefix.mode == "idle" else None}

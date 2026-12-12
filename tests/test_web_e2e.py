@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from browser_ui import review_screenshots
+from browser_ui import key, review_screenshots
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from freehand import server, session
@@ -790,12 +790,12 @@ def test_web_e2e_composer_usage_follows_the_active_session(tmp_path, isolated_ho
         assert cfg["provider"] == providers.CHAT and cfg["api_base"] == srv.url and cfg["auth"] == "none"
         chrome_page.eval(f"location.hash = {active.dir.name!r}")
         chrome_page.wait_for(f"view.session === {active.dir.name!r} && view.stream?.readyState === EventSource.OPEN "
-                             f"&& {values} === '— —'")
+                             f"&& {values} === '0 / 10.0K —'")
 
         _type(chrome_page, "Check the project.")
         _press(chrome_page, "Enter", 13)
         assert second_request.wait(15), "the fake provider did not receive the follow-up request"
-        chrome_page.wait_for(f"{values} === '23% $0.37' && document.querySelector('#send').matches('.stop')")
+        chrome_page.wait_for(f"{values} === '2.3K / 10.0K $0.37' && document.querySelector('#send').matches('.stop')")
         assert chrome_page.eval("""(() => {
             const shortcuts = document.getElementById('composer-shortcuts');
             const usage = document.getElementById('session-usage');
@@ -815,14 +815,214 @@ def test_web_e2e_composer_usage_follows_the_active_session(tmp_path, isolated_ho
         })()""")
 
         finish_turn.set()
-        chrome_page.wait_for(f"{values} === '23% $0.74' && !document.querySelector('#send').matches('.stop')")
+        chrome_page.wait_for(f"{values} === '2.3K / 10.0K $0.74' && !document.querySelector('#send').matches('.stop')")
         empty = hub.create(project)
         chrome_page.eval(f"location.hash = {empty.dir.name!r}")
-        chrome_page.wait_for(f"{values} === '— —'")
+        chrome_page.wait_for(f"{values} === '0 / 10.0K —'")
         chrome_page.eval(f"location.hash = {active.dir.name!r}")
-        chrome_page.wait_for(f"{values} === '23% $0.74'")
+        chrome_page.wait_for(f"{values} === '2.3K / 10.0K $0.74'")
     finally:
         finish_turn.set()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_web_e2e_run_cost_counts_steers_and_queue_then_resets(tmp_path, isolated_home, chrome_page):
+    allow_first, allow_unknown = threading.Event(), threading.Event()
+
+    def call_tool(_body):
+        assert allow_first.wait(20)
+        return {"tool_calls": [("bash", {"command": "echo ready"})]}
+
+    def unknown(_body):
+        assert allow_unknown.wait(20)
+        return {"content": "Unpriced reply"}
+
+    costs = [0.10, 0.20, 0.30, None, 0.40]
+
+    def usage(_body):
+        cost = costs[len(srv.requests) - 1]
+        return {"prompt_tokens": 2300, "completion_tokens": 50, **({"cost": cost} if cost is not None else {})}
+
+    srv = FakeChat([call_tool, {"content": "Reply after steering"}, {"content": "Reply to queued message"}, unknown,
+                    {"content": "Priced reply"}], usage=usage)
+    session.set_default_provider(providers.CHAT, {"api_base": srv.url, "auth": "none", "model": "metered-test"})
+    project = tmp_path / "project"
+    project.mkdir()
+    httpd = _serve_page(project, srv, chrome_page)
+    page = chrome_page
+    run = "document.querySelector('#run-cost').textContent"
+    total = "document.querySelector('#session-cost').textContent"
+    try:
+        _type(page, "Start this run")
+        key(page, "Enter")
+        page.wait_for(f"view.state?.busy && !view.sending && {run} === '$0.00'")
+        _type(page, "Steer this run")
+        key(page, "Enter")
+        page.wait_for("!view.sending && view.state.queued_messages.some(message => message.mode === 'steer')")
+        _type(page, "Queue this message")
+        key(page, "Enter", modifiers=2)
+        page.wait_for("!view.sending && view.state.queued_messages.some(message => message.mode === 'queue')")
+        allow_first.set()
+        page.wait_for(f"!view.state.busy && {run} === '$0.60' && {total} === '$0.60'")
+        assert "Steer this run" in str(srv.requests[1]["messages"])
+        assert "Queue this message" in str(srv.requests[2]["messages"])
+
+        _type(page, "A new run with unknown prices")
+        key(page, "Enter")
+        page.wait_for(f"view.state.busy && {run} === '$0.00' && {total} === '$0.60'")
+        allow_unknown.set()
+        page.wait_for(f"!view.state.busy && {run} === '—'")
+        _type(page, "A priced run")
+        key(page, "Enter")
+        page.wait_for(f"!view.state.busy && {run} === '$0.40'")
+        assert len(srv.requests) == 5
+    finally:
+        allow_first.set()
+        allow_unknown.set()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "reverted"])
+def test_web_e2e_compacted_tokens_follow_the_context_that_was_kept(tmp_path, isolated_home, chrome_page, accepted):
+    long_reply = "Details from the first reply: " + "x" * 12_000
+    rejection = ("error", 400, {"error": {"code": "invalid_request_error", "message": "Invalid input format."}})
+
+    # * The first call's usage crosses the summary threshold. Later requests, including recovery, stay below it.
+    def usage(_body, index):
+        return {"input_tokens": 50_000 if index == 0 else 1_500, "output_tokens": 100}
+
+    continuation = [[say("Final reply")], [say("Accept the added context")], [say("Accept the reduced context")]]
+    srv = FakeResponses([[say(long_reply)], [say("Checkpoint")],
+                         *(continuation if accepted else [rejection, [say("Recovered reply")]])], usage=usage)
+    session.set_default_provider(providers.RESPONSES, {"api_base": srv.url, "auth": "none", "model": "gpt-6.1-sol"})
+    session.save_setting("compaction", {"enabled": True, "threshold_tokens": 30_000, "keep_recent_tokens": 200})
+    project = tmp_path / "project"
+    project.mkdir()
+    httpd = _serve_page(project, srv, chrome_page)
+    page = chrome_page
+    meter = r"Number($('session-compacted').textContent.match(/\d/g)?.join('') ?? NaN)"
+    try:
+        _type(page, "Establish conversation history")
+        key(page, "Enter")
+        page.wait_for(f"view.state?.model_calls === 1 && !view.state.busy && {meter} === 0")
+        sid = page.eval("view.session")
+        folder = session.sessions_dir() / sid
+
+        def records(kind):
+            lines = (folder / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            return [row for row in map(json.loads, lines) if row["kind"] == kind]
+
+        _type(page, "Continue the conversation with this recent context: " + "y" * 2000)
+        key(page, "Enter")
+        page.wait_for("view.state?.model_calls === 3 && !view.state.busy")
+        assert len(srv.requests) == (3 if accepted else 4)
+        assert long_reply not in json.dumps(srv.requests[2]["input"])
+        summary, = records("compaction")
+        saved = summary["tokens_before"] - summary["estimated_tokens_after"]
+        assert saved > 0
+        calls, expected = 3, 0
+        if accepted:
+            assert page.eval(meter) == saved
+            transcript = folder / "transcript.json"
+            added = {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "Added context " + "z" * 2000}]}
+            data = json.loads(transcript.read_text(encoding="utf-8"))
+            data["items"].append(added)
+            transcript.write_text(json.dumps(data), encoding="utf-8")
+            _type(page, "Read the added context")
+            key(page, "Enter")
+            page.wait_for("view.state.model_calls === 4 && !view.state.busy")
+            assert page.eval(meter) == saved
+
+            data = json.loads(transcript.read_text(encoding="utf-8"))
+            data["items"].remove(added)
+            transcript.write_text(json.dumps(data), encoding="utf-8")
+            _type(page, "Continue with the smaller context")
+            key(page, "Enter")
+            page.wait_for("view.state.model_calls === 5 && !view.state.busy")
+            growth, reduction = records("transcript_edit")
+            assert growth["tokens_after_est"] > growth["tokens_before"]
+            edit_saved = reduction["tokens_before"] - reduction["tokens_after_est"]
+            assert edit_saved > 0
+            calls, expected = 5, saved + edit_saved
+        else:
+            assert long_reply in json.dumps(srv.requests[-1]["input"])
+
+        visible_amount = page.eval(meter)
+        httpd.shutdown()
+        httpd.server_close()
+        httpd = _serve_page(project, srv, page)
+        page.eval(f"location.hash = {json.dumps(sid)}")
+        page.wait_for(f"view.session === {json.dumps(sid)} && view.state?.model_calls === {calls}")
+        assert [visible_amount, page.eval(meter)] == [expected, expected]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["retained", "restored"])
+def test_web_e2e_stopped_context_edit_counts_only_when_accepted(tmp_path, isolated_home, chrome_page, restored):
+    long_reply = "An earlier reply: " + "x" * 12_000
+    received, release = threading.Event(), threading.Event()
+
+    def held_reply(_body):
+        received.set()
+        assert release.wait(20)
+        return [say("Stopped reply")]
+
+    srv = FakeResponses([[say(long_reply)], held_reply, [say("Confirmed context")]],
+                        usage={"input_tokens": 5_000, "output_tokens": 100})
+    session.set_default_provider(providers.RESPONSES, {"api_base": srv.url, "auth": "none", "model": "gpt-6.1-sol"})
+    project = tmp_path / "project"
+    project.mkdir()
+    httpd = _serve_page(project, srv, chrome_page)
+    page = chrome_page
+    meter = r"Number($('session-compacted').textContent.match(/\d/g)?.join('') ?? NaN)"
+    try:
+        _type(page, "Establish conversation history")
+        key(page, "Enter")
+        page.wait_for(f"view.state?.model_calls === 1 && !view.state.busy && {meter} === 0")
+        folder = session.sessions_dir() / page.eval("view.session")
+        transcript = folder / "transcript.json"
+        data = json.loads(transcript.read_text(encoding="utf-8"))
+        index = next(i for i, item in enumerate(data["items"]) if item.get("role") == "assistant")
+        removed = data["items"].pop(index)
+        assert removed["content"][0]["text"] == long_reply
+        transcript.write_text(json.dumps(data), encoding="utf-8")
+
+        _type(page, "Continue with the shorter context")
+        key(page, "Enter")
+        assert received.wait(15)
+        page.wait_for("document.querySelector('#send.stop')?.checkVisibility() && !view.sending")
+        assert long_reply not in json.dumps(srv.requests[1]["input"])
+        key(page, "Escape")
+        # * Some transports wait for response headers before they can finish cancelling the request.
+        page.wait_for("performance.getEntriesByType('resource').some(r => r.name.endsWith('/interrupt'))")
+        release.set()
+        page.wait_for(f"!view.state.busy && view.state.model_calls === 1 && {meter} === 0")
+
+        lines = (folder / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        reduction, = [row for row in map(json.loads, lines) if row["kind"] == "transcript_edit"]
+        saved = reduction["tokens_before"] - reduction["tokens_after_est"]
+        assert saved > 0
+        if restored:
+            data = json.loads(transcript.read_text(encoding="utf-8"))
+            data["items"].insert(index, removed)
+            transcript.write_text(json.dumps(data), encoding="utf-8")
+
+        _type(page, "Continue after stopping")
+        key(page, "Enter")
+        page.wait_for("view.state.model_calls === 2 && !view.state.busy")
+        assert len(srv.requests) == 3
+        assert (long_reply in json.dumps(srv.requests[2]["input"])) == restored
+        assert page.eval(meter) == (0 if restored else saved)
+    finally:
+        release.set()
         httpd.shutdown()
         httpd.server_close()
         srv.close()

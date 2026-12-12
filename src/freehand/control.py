@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime import filelock, filetools
-from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime import filelock, filetools, providers
+from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, estimate_from_sizes, image_part,
+                                    plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -221,6 +222,64 @@ def item_summary(item: Any) -> dict[str, Any]:
 said_item = ui.said_item
 
 
+class ContextSavings:
+    """Count accepted reductions from the same journal for live, external and resumed sessions."""
+
+    def __init__(self, directory: Path) -> None:
+        self.path = directory / "log" / "journal.jsonl"
+        self.lock = threading.Lock()
+        self.offset = self.total = self.pending = 0
+        self.baseline: tuple[int, int, int] | None = None
+
+    def tokens(self) -> int:
+        # * An external writer can still be finishing a line. Advance only through complete records.
+        with self.lock:
+            try:
+                with self.path.open("rb") as journal:
+                    journal.seek(self.offset)
+                    for line in journal:
+                        if not line.endswith(b"\n"):
+                            break
+                        self.offset += len(line)
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict):
+                            self._record(row)
+            except OSError:
+                # * The journal may not exist yet, or a concurrent move may make it temporarily unavailable.
+                pass
+            return self.total
+
+    def _record(self, row: dict[str, Any]) -> None:
+        # * A successful summary call alone cannot confirm that the provider accepts the edited transcript.
+        kind = row.get("kind")
+        if kind in ("transcript_revert", "rewind"):
+            self.pending = 0
+            self.baseline = None
+        elif kind == "model_call" and row.get("purpose") != "compaction":
+            self.total += self.pending
+            self.pending = 0
+            self.baseline = None
+        elif kind in ("compaction", "transcript_edit"):
+            before = row.get("tokens_before")
+            after = row.get("estimated_tokens_after" if kind == "compaction" else "tokens_after_est")
+            # * After an interrupt, edits can undo a reduction before the next accepted model request.
+            # * Reuse the original scale because new messages change the text-to-token ratio between edits.
+            chars, images = row.get("chars_after"), row.get("images_after")
+            if self.baseline and type(chars) is int and type(images) is int and min(chars, images) >= 0:
+                before, original_chars, original_images = self.baseline
+                after, _, _ = estimate_from_sizes(before, (original_chars, original_images), (chars, images))
+                self.pending = 0
+            elif not self.baseline:
+                chars, images = row.get("chars_before"), row.get("images_before")
+                if all(type(n) is int and n >= 0 for n in (before, chars, images)) and before and chars:
+                    self.baseline = before, chars, images
+            if type(before) is int and type(after) is int and min(before, after) >= 0:
+                self.pending = max(0, self.pending + before - after)
+
+
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path) -> None:
         self.dir, self.cwd = session_dir, cwd
@@ -228,6 +287,8 @@ class Controller:
         self.agent.keepalive_idle = True
         self.agent.keepalive.idle_current = self.keepalive_current
         self._keepalive_stamp: tuple[tuple[int, int, int], ...] | None = None
+        self._warm_turn: str | None = None
+        self._warm_armed = False
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -264,6 +325,7 @@ class Controller:
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
+        self.context_savings = ContextSavings(self.dir)
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
@@ -344,7 +406,7 @@ class Controller:
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
-                "keepalive": self.agent.keepalive.state(),
+                "keepalive": self.keepalive_state(),
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -358,9 +420,20 @@ class Controller:
                 "queued_messages": waiting, "pending": dict(self.pending)}
 
     def usage(self) -> dict[str, Any]:
+        cost = self.agent.meta.get("run_cost_usd")
+        prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
         return {"context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
+                "compacted_tokens": self.context_savings.tokens(),
+                "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
                 "cost": ui.cost_text(self.agent, long=False)}
+
+    def keepalive_state(self) -> dict[str, Any]:
+        with self.lock:
+            state = self.agent.keepalive.state()
+            if self.busy and self._warm_turn and not self.stopping:
+                state.update(arm_turn=self._warm_turn, armed=self._warm_armed)
+            return state
 
     def _context_stamp(self) -> tuple[tuple[int, int, int], ...] | None:
         try:
@@ -379,8 +452,14 @@ class Controller:
 
     def keep_warm(self, turn: str, *, stop: bool = False) -> dict[str, Any]:
         with self.lock:
-            if self.closed or self.busy or self.elsewhere:
+            if self.closed or self.elsewhere or self.stopping:
                 raise ValueError("session_busy")
+            if self.busy:
+                if not turn or turn != self._warm_turn:
+                    raise ValueError("stale_turn")
+                self._warm_armed = not stop
+                self.observe("keepalive", {})
+                return {"keepalive": self.keepalive_state()}
             if not stop and not self.keepalive_current():
                 raise ValueError("stale_turn")
             self.agent.keepalive.idle(turn, stop=stop)
@@ -518,7 +597,7 @@ class Controller:
         elif kind == "keepalive":
             with self.lock:
                 if not self.closed:
-                    self.emit({"type": "keepalive", "keepalive": self.agent.keepalive.state()})
+                    self.emit({"type": "keepalive", "keepalive": self.keepalive_state()})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -655,10 +734,18 @@ class Controller:
             self.invalidate_suggestion()
             self.agent.reset_cancel()
             self.stopping = False
+            can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
+                       and not plan_signs(self.agent.cfg))
             self.busy = True
+            self.agent.meta["run_cost_usd"] = 0.0
+            self._warm_turn = uuid.uuid4().hex if can_arm else None
+            self._warm_armed = False
             self.asked_at = time.time()
         self.emit({"type": "user", "text": export.without_skills(text), "images": len(images or []),
                    "n": len(self.asked())})
+        self.observe("usage", {})
+        if self._warm_turn:
+            self.observe("keepalive", {})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -719,11 +806,13 @@ class Controller:
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         completed = False
+        follow_up = False
         try:
             message: str | None = text
             while message:
                 completed = False
-                completed = self.turn(message, images)
+                completed = self.turn(message, images, follow_up=follow_up)
+                follow_up = True
                 if not completed:
                     break
                 with self.lock:
@@ -761,9 +850,18 @@ class Controller:
                 self.waiting.clear()
                 self.deferred.clear()
                 problem = self.apply_pending()
+                warm_turn, self._warm_turn = self._warm_turn, None
+                armed, self._warm_armed = self._warm_armed, False
                 if completed and self.suggestion_turn and not stopped_early and not self.closed and not problem:
                     self._keepalive_stamp = self._context_stamp()
-                    self.agent.keepalive.complete(self.suggestion_turn)
+                    # * A click racing completion still addresses the same run, including its final queued message.
+                    turn = warm_turn or self.suggestion_turn
+                    self.agent.keepalive.complete(turn)
+                    if armed:
+                        try:
+                            self.keep_warm(turn)
+                        except ValueError:
+                            problem = "Keep-Alive is unavailable for this turn."
                 else:
                     self.agent.keepalive.invalidate()
                 state = self.state()
@@ -785,7 +883,7 @@ class Controller:
                 return str(exc)
         return None
 
-    def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
+    def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = export.without_skills(text), len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
@@ -832,7 +930,8 @@ class Controller:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
+                                                on_cancel=stopped, follow_up=follow_up)
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
