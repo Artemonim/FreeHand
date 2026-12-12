@@ -284,6 +284,8 @@ def relay(tmp_path, monkeypatch):
     traces = tmp_path / "relay-traces"
     traces.mkdir()
     script = write_relay_stub(tmp_path / "relay[1] scripts")
+    # * Keep parallel offline shells from sharing first-run telemetry state in the test profile.
+    monkeypatch.setenv("POWERSHELL_TELEMETRY_OPTOUT", "1")
     monkeypatch.setenv("FREEHAND_TEST_STUB_TRACE", str(traces))
     monkeypatch.setenv("FREEHAND_TEST_PYTHON", sys.executable)
     monkeypatch.delenv("FREEHAND_TEST_STUB_SCENARIO", raising=False)
