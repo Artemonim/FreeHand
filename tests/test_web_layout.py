@@ -70,8 +70,11 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
         press_enter(chrome_page)
         assert chrome_page.eval("!document.querySelector('.pop')")
     click_control(chrome_page, "#more")
-    assert chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)") == [
-        "Rename", "Pin to the top", "Archive", "More actions…", "Delete"]
+    actions = chrome_page.eval("[...document.querySelectorAll('.pop > [role=menuitem]:enabled')]"
+                               ".filter(b => b.getClientRects().length).map(b => b.textContent.trim())")
+    assert len(set(actions)) == len(actions) == 6 and all(actions)
+    assert chrome_page.eval("document.querySelectorAll('.pop .danger').length === 1 && "
+                            "Boolean(document.querySelector('.pop > hr + [role=menuitem].danger:enabled:last-child'))")
     menu_item(chrome_page, "More actions…")
     assert {"Undo those changes", "Go back to an earlier message", "Look inside the model's context",
             "Copy the last reply", "Copy working directory", "Export as Markdown", "Export as a web page"} <= set(

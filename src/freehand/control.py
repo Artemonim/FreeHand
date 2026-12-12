@@ -398,6 +398,7 @@ class Controller:
             queued = [export.without_skills(text) for text in self.queued]
             waiting = [dict(e, text=export.without_skills(e["text"])) for e in self.waiting]
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
+                **session.copy_path_fields(self.dir),
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "elsewhere": bool(self.elsewhere and not self.busy),

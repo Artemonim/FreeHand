@@ -373,6 +373,7 @@ class Hub:
         c = self.controllers.get(s["id"])
         folder = session.project_path(s)
         return {"id": s["id"], "title": s.get("title") or "", "updated": s["updated"], "asked": s["asked"],
+                **session.copy_path_fields(s["path"]),
                 "project": Path(folder).name if folder else "No project",
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),

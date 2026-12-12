@@ -8,11 +8,108 @@ import threading
 import pytest
 
 import test_web_e2e as e2e
+from browser_ui import click
 from fakes import FakeResponses, call, say
 from freehand import server, session
 from repl_driver import wait_until
+from test_web_e2e_more import serve, stop
 
 chrome_page = e2e.chrome_page
+
+
+def _capture_clipboard(page):
+    page.eval("""window.clipboardWrites = [];
+        Object.defineProperty(navigator, 'clipboard', {value: {
+          async writeText(text) {
+            if (window.clipboardBlocked) throw new DOMException('', 'NotAllowedError');
+            window.clipboardWrites.push(text);
+          }
+        }});""")
+
+
+def _copy_session_path(page, trigger):
+    page.eval(f"document.querySelector({json.dumps(trigger)})?.closest('.row')?.focus()")
+    click(page, trigger)
+    index = page.eval("[...document.querySelectorAll('.pop > [role=menuitem]')].findIndex(button => "
+                      r"/\b(transcript|session|log)\b/i.test(button.textContent) "
+                      r"&& /\bpath\b/i.test(button.textContent))")
+    assert index >= 0
+    click(page, f".pop > :nth-child({index + 1} of [role=menuitem])")
+
+
+def test_conversation_menus_copy_the_transcript_path_of_the_selected_session(tmp_path, chrome_page, isolated_home):
+    api = FakeResponses([[say("Reply in the first conversation")], [say("Reply in the second conversation")]])
+    page = chrome_page
+    page.set_viewport(1440, 900)
+    httpd, _ = serve(tmp_path, api.url, page, before="localStorage.setItem('freehand.cwd', 'null');")
+    try:
+        _capture_clipboard(page)
+        ids = []
+        for name in ("first", "second"):
+            if ids:
+                click(page, "#new")
+            page.wait_for("view.cwd === null && view.session === null")
+            e2e._type(page, f"Start the {name} conversation")
+            e2e._press(page, "Enter", 13)
+            page.wait_for(f"view.state && !view.state.busy && log.textContent.includes('Reply in the {name}')")
+            ids.append(page.eval("location.hash.slice(1)"))
+
+        inactive, active = ids
+        first_path, second_path = (isolated_home / "sessions" / sid / "transcript.json" for sid in ids)
+        assert first_path.is_file() and second_path.is_file() and first_path != second_path
+        sidebar_menu = f'#conversations [data-menu="session:{inactive}"]'
+        page.wait_for(f"Boolean(document.querySelector({json.dumps(sidebar_menu)}))")
+
+        page.eval("window.clipboardBlocked = true")
+        _copy_session_path(page, sidebar_menu)
+        page.wait_for("[...document.querySelectorAll('#toasts[aria-live] .toast')].some(el => "
+                      "/clipboard/i.test(el.textContent) && /could not|denied|blocked|failed/i.test(el.textContent))")
+        assert page.eval("clipboardWrites") == []
+        assert page.eval("location.hash") == f"#{active}"
+
+        page.eval("window.clipboardBlocked = false")
+        _copy_session_path(page, sidebar_menu)
+        page.wait_for("clipboardWrites.length > 0")
+        assert page.eval("clipboardWrites") == [str(first_path)]
+        assert page.eval("location.hash") == f"#{active}"
+
+        _copy_session_path(page, "#more")
+        page.wait_for("clipboardWrites.length > 1")
+        assert page.eval("clipboardWrites") == [str(first_path), str(second_path)]
+        assert page.eval("location.hash") == f"#{active}"
+    finally:
+        stop(httpd, api)
+
+
+def test_session_menu_copies_an_existing_path_before_the_first_model_turn(tmp_path, chrome_page, isolated_home):
+    api = FakeResponses([[say("First model turn finished")]])
+    page = chrome_page
+    page.set_viewport(1440, 900)
+    httpd, _ = serve(tmp_path, api.url, page)
+    try:
+        _capture_clipboard(page)
+        e2e._type(page, "!!echo shell-only-session")
+        e2e._press(page, "Enter", 13)
+        page.wait_for("location.hash && document.querySelector('#log .shell')?.textContent"
+                      ".includes('shell-only-session')")
+        directory = isolated_home / "sessions" / page.eval("location.hash.slice(1)")
+        transcript = directory / "transcript.json"
+        assert directory.is_dir() and not transcript.exists()
+
+        _copy_session_path(page, "#more")
+        copied_path = Path(page.wait_for("clipboardWrites[0]"))
+        assert copied_path.is_absolute() and copied_path.exists(), copied_path
+        assert copied_path == directory
+
+        e2e._type(page, "Send the first message")
+        e2e._press(page, "Enter", 13)
+        page.wait_for("view.state && !view.state.busy && log.textContent.includes('First model turn finished')")
+        assert transcript.is_file()
+        _copy_session_path(page, "#more")
+        page.wait_for("clipboardWrites.length > 1")
+        assert page.eval("clipboardWrites") == [str(directory), str(transcript)]
+    finally:
+        stop(httpd, api)
 
 
 def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, isolated_home):
