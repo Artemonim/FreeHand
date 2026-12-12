@@ -245,7 +245,8 @@ AgentOpt シリーズのプロジェクトは今後も追加予定です。詳�
 @article{zeng2026freehand,
   title  = {Freehand: The Bitter Lesson Comes to Agent Harnesses},
   author = {Zeng, Zezi and Zhao, Yuke and Tian, Muzhao and Yang, Yifan and Dai, Qi and Liu, Bei and Qiu, Kai
-            and Zhao, Xinyi and Tian, Yurun and Li, Ji and Zhuang, Bohan and Zhu, Jihua and Luo, Chong},
+            and Luo, Zhaoxin and Li, Ji and Fu, Rao and Castro, Carlos and Fu, Shengyu and Zhuang, Bohan
+            and Zhu, Jihua and Luo, Chong},
   journal = {arXiv preprint arXiv:2612.02442},
   year   = {2026}
 }

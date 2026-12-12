@@ -45,7 +45,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "command_shell",
+                 "next_question", "command_shell", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier", "subagent")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -486,7 +486,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
-    env = str(cfg.get("api_key_env") or prov.api_key_env)
+    env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
         return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
@@ -652,7 +652,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto",
-                              "api_key_env": prov.api_key_env, "retry_budget_s": RETRY_BUDGET_S}
+                              "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
     same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
@@ -672,6 +672,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config.update(overrides or {})
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    # Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
 
 

@@ -432,5 +432,6 @@ By default, the model decides what to keep by editing its own transcript. To ena
 open **Settings → Context** in the browser or desktop app: turn on **Summarize automatically**, set where it
 starts (a token threshold), and choose how much recent context to keep. Save for new conversations, or for the current conversation and
 new defaults. A running turn finishes before the setting changes. Turning it off restores model-managed behavior
-for future requests; existing summaries remain. See [configuration](config.md#optional-context-compaction) for
+for future requests; existing summaries remain. While it is off, a last-resort fallback still summarizes once
+if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.

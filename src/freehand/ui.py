@@ -25,6 +25,7 @@ from typing import Any
 from rich import box
 from rich._loop import loop_first
 from rich.console import COLOR_SYSTEMS, Console, Group
+from rich.containers import Lines
 from rich.markdown import (
     CodeBlock,
     Heading,
@@ -118,7 +119,8 @@ NOT_VERBS = {"anything", "billing", "ceiling", "evening", "everything", "morning
 def compaction_note(data: dict[str, Any]) -> str:
     if data.get("error"):
         return "Context compaction skipped: " + str(data["error"])
-    return (f"Context compacted: {int(data.get('tokens_before') or 0):,} → "
+    head = "Context nearly full, compacted as a fallback" if data.get("fallback") else "Context compacted"
+    return (f"{head}: {int(data.get('tokens_before') or 0):,} → "
             f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; original transcript archived")
 
 
@@ -253,6 +255,9 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     return "OpenAI API"
 
 
+NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another address that is sent no key
+
+
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
@@ -261,9 +266,12 @@ def plan_text(agent: Agent) -> str:
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
     own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
+    # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
+    unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
     if provider == "anthropic":
         key = key_text(env)
-        return f"Anthropic API{via} · {key}" if key else "Anthropic API · no key: freehand login anthropic"
+        return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
+                else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -275,7 +283,7 @@ def plan_text(agent: Agent) -> str:
         return f"Using {key_text(env)}{via}"
     if kind == "api_key":
         return f"Using an API key{via}"
-    return "Not signed in: /login, or set OPENAI_API_KEY"
+    return unnamed[0].upper() + unnamed[1:] if unnamed else "Not signed in: /login, or set OPENAI_API_KEY"
 
 
 def user_item_text(item: Any) -> str:
@@ -355,7 +363,7 @@ class Md(Markdown):
 
     def __init__(self, text: str, code_theme: Any = "ansi_dark") -> None:
         # show links as text and address: terminal hyperlinks (OSC 8) came out of the full screen as "8;id=…;https://…"
-        super().__init__(text, code_theme=code_theme, hyperlinks=False)
+        super().__init__(clean(text), code_theme=code_theme, hyperlinks=False)
 
 
 class Deferred:
@@ -434,6 +442,12 @@ def plain_line(line: str) -> str:
     return ESCAPES.sub("", line.expandtabs(4))
 
 
+def clean(text: Any) -> str:
+    """Text from the model or a command with terminal control sequences removed: written raw, they act on the
+    terminal (clear the screen, move the cursor, set the clipboard) instead of being read. Newlines and tabs stay."""
+    return ESCAPES.sub("", str(text))
+
+
 def paste_lines(data: str) -> int:
     """Lines in pasted text as an editor counts them: a newline at the end starts no line of its own."""
     return data.rstrip("\n").count("\n") + 1
@@ -470,10 +484,47 @@ def tail_lines(body: str, limit: int, hint: str = "") -> list[str]:
     return [f"… +{len(lines) - limit + 1} earlier lines{hint}"] + lines[-(limit - 1):]
 
 
+_rich_wrap = Text.wrap
+
+
+def _wrap(self: Text, console: Console, width: int, **kwargs: Any) -> Lines:
+    """Text.wrap, and on the full screen a mark at the end of each line it wrapped, which a copy joins to the next
+    (rich wraps a line of the text on its own and does not say where it did)."""
+    if not isinstance(console.file, tui.ScreenLog):
+        return _rich_wrap(self, console, width, **kwargs)
+    out = Lines()
+    for piece in self.split(allow_blank=True):
+        lines = list(_rich_wrap(piece, console, width, **kwargs))
+        if len(lines) > 1:
+            source = piece.copy()
+            source.expand_tabs(kwargs.get("tab_size", 8))
+            text, at = source.plain, 0
+            for k, line in enumerate(lines[:-1]):
+                shown, after = line.plain.strip(), lines[k + 1].plain.strip()
+                if not shown or not after:
+                    continue
+                at = text.find(shown, at)
+                end = at + len(shown) if at >= 0 else -1
+                nxt = text.find(after, end) if end >= 0 else -1
+                mark = tui.WRAP_JOIN if nxt == end >= 0 else tui.WRAP_SPACE
+                at = max(nxt, 0)
+                cut = len(line.plain.rstrip())
+                head, tail = line.divide([cut]) if cut < len(line) else (line, Text())
+                head.append(mark)
+                head.append_text(tail)
+                lines[k] = head
+        out.extend(lines)
+    return out
+
+
+Text.wrap = _wrap  # type: ignore[method-assign]
+
+
 def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) -> Text:
     """*body* rendered beside *mark* (before its first line) and *rest* (before the others; blank by default),
     without padding: no trailing spaces, and no blank lines above or below (rich puts them around lists and tables)."""
     rest = rest if rest is not None else Text(" " * mark.cell_len)
+    screen = isinstance(console.file, tui.ScreenLog)
     rows = []
     for line in console.render_lines(body, console.options.update(width=max(console.width - mark.cell_len, 10)), pad=False):
         segs = [seg for seg in line if not seg.control]
@@ -491,6 +542,8 @@ def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) ->
         if i:
             out.append("\n")
         out.append_text(mark if i == 0 else rest)
+        if screen:                         # a copy starts after it: the thread and the › are not the text
+            out.append(tui.TEXT_START)
         for seg in segs:
             out.append(seg.text, seg.style)
     return out
@@ -698,7 +751,7 @@ class Renderer:
         for i, line in enumerate(lines):
             t.append("\n" if i else "")
             t.append(indent, style="rule")
-            t.append(self.fit(line, len(INDENT) + 1), style=style_)
+            t.append(self.fit(clean(line), len(INDENT) + 1), style=style_)
         return t
 
     # ---- streamed text ------------------------------------------------------------------------------------------ #
@@ -751,7 +804,7 @@ class Renderer:
         if kind == "reasoning":
             self.flush_md()
             if line.strip():
-                self.c.print(self.threaded(Text(line, style="dim italic"), Text(PIPE + " ", style="rule")))
+                self.c.print(self.threaded(Text(clean(line), style="dim italic"), Text(PIPE + " ", style="rule")))
             return
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
@@ -886,11 +939,11 @@ class Renderer:
             return
         self.close_line()
         self.gap("reasoning")
-        self.c.print(Text(" ◇ " + (past_tense(title) if finished else title)))
+        self.c.print(Text(" ◇ " + clean(past_tense(title) if finished else title)))
         if self.thinking == "full":
             for line in body.splitlines():
                 if line.strip():                          # under its title, which starts a cell left of a reply
-                    self.c.print(self.threaded(Text(line, style="dim italic"), Text(PIPE + " ", style="rule")))
+                    self.c.print(self.threaded(Text(clean(line), style="dim italic"), Text(PIPE + " ", style="rule")))
         self.spinner.start("thinking")
 
     # ---- people ------------------------------------------------------------------------------------------------- #
@@ -900,7 +953,7 @@ class Renderer:
         lines = text.splitlines() or [""]
         if len(lines) > 12:            # the end stays in sight: a question asked after a long paste is there
             lines = lines[:6] + [f"… {len(lines) - 9} more lines"] + lines[-3:]
-        body = Text("\n".join(lines), style="bold")
+        body = Text("\n".join(clean(line) for line in lines), style="bold")
         for label in attachments or []:
             body.append("\n⎿  " + label, style="dim")
         # a shaded band across the full width sets what you sent apart from the thread (the input stays clear)
@@ -918,12 +971,12 @@ class Renderer:
         not to the model, and its answer follows right under it."""
         self.close_line()
         self.gap("command", aside=True)
-        self.c.print(Deferred(lambda: gutter(self.c, Text(" › ", style="accent.bold"), Text(text))))
+        self.c.print(Deferred(lambda: gutter(self.c, Text(" › ", style="accent.bold"), Text(clean(text)))))
 
     def shell(self, command: str, rc: int, output: str) -> None:
         self.gap("shell")
         head = Text(" ! ", style="shell.bold")
-        head.append(command, style="shell")
+        head.append(clean(command), style="shell")
         self.c.print(head)
         # your own command between turns has no thread to hang on
         # you ran it to see it: most of a screen of it stays in sight, not the model's six lines
@@ -941,7 +994,7 @@ class Renderer:
     def notice(self, text: str, style_: str = "dim") -> None:
         self.close_line()
         self.gap("notice", aside=True)
-        self.c.print(self.threaded(Text(text, style=style_)))
+        self.c.print(self.threaded(Text(clean(text), style=style_)))
 
     def interrupted(self) -> None:
         self._active_tools.clear()
@@ -963,7 +1016,7 @@ class Renderer:
             room -= sum(len(text) for _, text in notes)
             return [("bold", tui.fit(title, max(room, 12))), *notes]
         if name in COMMAND_TOOLS:
-            lines = str(args.get("command", "")).strip().splitlines() or [""]
+            lines = clean(args.get("command", "")).strip().splitlines() or [""]
             notes = []
             if len(lines) > 1:
                 notes.append(("dim", f" +{len(lines) - 1} line{'s' * (len(lines) > 2)}"))
@@ -974,7 +1027,7 @@ class Renderer:
                 pass
             room -= 2 + sum(len(text) for _, text in notes)
             return [("shell", "$ "), ("", tui.fit(lines[0], max(room, 12))), *notes]
-        shown = tui.fit(json.dumps(args, ensure_ascii=False), max(room - len(str(name)) - 2, 12))
+        shown = tui.fit(clean(json.dumps(args, ensure_ascii=False)), max(room - len(str(name)) - 2, 12))
         return [("bold", str(name)), ("", f"({shown})")]
 
     def header(self, name: str, args: dict[str, Any], meta: Text | None = None,
@@ -1147,7 +1200,7 @@ class Renderer:
         for line in tail_lines(body, FAILED_LINES, hint):
             t.append("\n")
             t.append(PIPE + "      ", style="rule")
-            t.append(self.fit(line, 9), style="dim")
+            t.append(self.fit(clean(line), 9), style="dim")
         return t
 
     def group_detail(self, g: Commands) -> Text:
@@ -1168,7 +1221,7 @@ class Renderer:
             for line in str(c["args"].get("command", "")).strip().splitlines()[1:]:
                 t.append("\n")
                 t.append(PIPE + "  ", style="rule")
-                t.append(self.fit("  " + line.expandtabs(4), 5))
+                t.append(self.fit(clean("  " + line.expandtabs(4)), 5))
             if c["result"] is None and not body.strip():
                 continue
             lines = body.rstrip("\n").splitlines() or ["(no output)"]
@@ -1177,7 +1230,7 @@ class Renderer:
             for line in lines:
                 t.append("\n")
                 t.append(INDENT, style="rule")
-                t.append(self.fit(line, len(INDENT) + 1), style="dim")
+                t.append(self.fit(clean(line), len(INDENT) + 1), style="dim")
         return t
 
     def result(self, name: str, args: dict[str, Any], ok: bool, lines: list[str]) -> None:
@@ -1198,7 +1251,7 @@ class Renderer:
             if status:
                 out.append("\n")
                 out.append(indent, style="rule")
-                out.append(status, style="err")
+                out.append(clean(status), style="err")
             return out
         self.c.print(Deferred(build))
 
@@ -1724,7 +1777,7 @@ class Interactive:
                 # the conversation stays in the terminal's scrollback, as other coding agents leave it: on the
                 # alternate screen it went with it, and nothing of the session was left to scroll back to or find
                 for line in self.log.lines[-SCROLLBACK_LINES:]:
-                    sys.stdout.write(line.rsplit("\r", 1)[-1] + "\x1b[0m\n")
+                    sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
                 sys.stdout.flush()
                 Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
 
@@ -1917,8 +1970,9 @@ class Interactive:
         else:
             try:
                 self.agent.add_user_context(shared)
-            except SessionBusy as exc:
-                self.renderer.notice(str(exc), "warn")
+            except SessionBusy:
+                self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
+                                     "this output was not shared.", "warn")
                 return
         later = "at its next step" if self.busy else "with your next message"
         self.renderer.info(Text(f"The model will see this output {later} (!! runs without sharing).", style="dim"))
@@ -2052,10 +2106,10 @@ class Interactive:
                                          command_shell=self.agent.command_shell) + text
             self.fresh = False
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # what the person read of a stopped reply is what the model goes on from, as in the browser
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
@@ -2066,6 +2120,11 @@ class Interactive:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
+            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
@@ -2166,7 +2225,7 @@ class Interactive:
             self.asking = None
 
     def say(self, text: str, style_: str = "") -> None:
-        self.renderer.info(Text(text, style=style_))
+        self.renderer.info(Text(clean(text), style=style_))
 
     # ---- rewind (Esc Esc) ------------------------------------------------------------------------------------------ #
     def messages(self) -> list[dict[str, Any]]:
@@ -3378,6 +3437,17 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
+    tidied: list[bool] = []
+
+    def stopped() -> None:
+        # For a message, submit() runs this while it holds the session lock, so the save cannot land in a turn
+        # another process started on this session after the lock was let go.
+        tidied.append(True)
+        renderer.settle(finished=False)
+        renderer.close_line()
+        agent.interrupted()
+        agent.finish("interrupted", "interrupted by the user")
+
     try:
         if message is None:
             rc = agent.run()
@@ -3395,7 +3465,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
-            status, summary = agent.submit(message)       # leaves the session idle, for the next message
+            # leaves the session idle, for the next message
+            status, summary = agent.submit(message, on_cancel=stopped)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except SessionBusy as exc:
         console.print(Text(str(exc)))
@@ -3403,14 +3474,14 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             renderer.emit({"type": "result", "status": "error", "summary": str(exc), "session": str(session_dir)})
         return 2, ""
     except KeyboardInterrupt:
-        renderer.settle(finished=False)
-        renderer.close_line()
-        try:
-            with agent._session_lock():
-                agent.interrupted()
-                agent.finish("interrupted", "interrupted by the user")
-        except (SessionBusy, FileNotFoundError):
-            pass  # Another process may already own or have removed this session.
+        if not tidied:
+            try:
+                with agent._session_lock():
+                    stopped()
+            except (SessionBusy, FileNotFoundError):
+                # Another process may already own or have removed this session.
+                renderer.settle(finished=False)
+                renderer.close_line()
         return 130, ""
     renderer.settle()
     renderer.close_line()

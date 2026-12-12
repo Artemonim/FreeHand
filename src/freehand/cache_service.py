@@ -440,7 +440,7 @@ class CacheService:
         # * These routing variants share the base model's endpoint list.
         model = model.removesuffix(":nitro").removesuffix(":floor")
         try:
-            token = None if mode == "none" else providers.api_key(cfg.get("api_key_env") or providers.Chat.api_key_env)
+            token = None if mode == "none" else providers.api_key(providers.key_env(cfg, providers.Chat))
             digest = hashlib.sha256((token or "").encode("utf-8")).digest()
         except (TypeError, ValueError):
             return route

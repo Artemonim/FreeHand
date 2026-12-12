@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import threading
 
 import pytest
 
 from browser_ui import click, key
-from fake_providers import FakeAnthropic, text as anthropic_text, tool_use
+from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
 from fakes import FakeResponses, TEST_PRICING, call, say
 from freehand import session
 from freehand.runtime import auth, providers
-from test_cache_probe import VirtualClock
-from test_keepalive import (ANTHROPIC_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical)
+from test_cache_probe import OPENROUTER, VirtualClock
+from test_keepalive import (ANTHROPIC_USAGE, CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical)
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_web_workbench import start
@@ -48,8 +50,9 @@ class SessionEvents:
 
 
 def configure(client, srv, clock, *, provider=providers.RESPONSES, model="gpt-6.1-sol", pricing=TEST_PRICING,
-              options=None, profile=None, env_name=ENV):
-    for key_name, value in [("provider", provider), ("model", model), ("api_base", srv.url), ("auth", "api_key"),
+              options=None, profile=None, env_name=ENV, api_base=None):
+    for key_name, value in [("provider", provider), ("model", model), ("api_base", api_base or srv.url),
+                            ("auth", "api_key"),
                             ("api_key_env", env_name), ("reasoning_effort", "low"), ("pricing_per_token", pricing)]:
         session.save_setting(key_name, value)
     selected_profile = {"manual_ttl_s": 100, "sliding": True, "keepalive_max_tokens": 1,
@@ -144,6 +147,63 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         assert client.request("/api/ping")[1]["warming"] is False
         clock.advance(1000)
         assert len(srv.requests) == 2
+    finally:
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_openrouter_neon_idle_keepalive_keeps_the_authenticated_prefix(client, monkeypatch):
+    model = "google/gemini-4-neon"
+    env_name = "OPENROUTER_API_KEY"
+    reasoning = [{"index": 0, "type": "reasoning.text", "text": "fixture reasoning"}]
+    ping_cost = 0.00042
+    srv = FakeChat([{"content": "first", "reasoning_details": reasoning}, {"content": "ping"}],
+                   usage={**CHAT_USAGE, "cost": ping_cost})
+    connect = socket.create_connection
+
+    # * The configured host still selects OpenRouter's wire format; the test replaces only its network and TLS.
+    def loopback(address, *args, **kwargs):
+        if address == ("openrouter.ai", 443):
+            address = srv.httpd.server_address
+        assert address[0] == "127.0.0.1", f"unexpected external destination {address[0]}"
+        return connect(address, *args, **kwargs)
+
+    def unwrap(_context, sock, *, server_hostname, **_kwargs):
+        assert server_hostname == "openrouter.ai"
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", loopback)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", unwrap)
+    monkeypatch.setenv("no_proxy", "127.0.0.1,openrouter.ai")
+    monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai-key")
+    session.save_setting("request_extra", {"service_tier": "flex"})
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, provider=providers.CHAT, model=model, pricing=None,
+                                        env_name=env_name, api_base=OPENROUTER)
+    try:
+        state = complete_turn(client, events, sid, "first prompt")
+        transcript_path = controller.dir / "transcript.json"
+        meta_path = controller.dir / ".state" / "meta.json"
+        transcript_before, meta_before = transcript_path.read_bytes(), meta_path.read_bytes()
+        assert warm(client, sid, state["keepalive"]["turn"])[0] == 200
+        assert clock.waiting.wait(5), "keep-alive did not schedule a ping"
+        after = events.mark()
+        clock.advance(80)
+        observed = wait_ping(events, 1, after=after, active=True)
+
+        assert srv.paths == ["/api/v1/chat/completions"] * 2
+        assert [headers.get("authorization") for headers in srv.headers] == ["Bearer fixture-old-key"] * 2
+        original, ping = srv.requests
+        assert original["model"] == model and original["service_tier"] == "flex"
+        assert original["reasoning"] == {"effort": "low"}
+        assert ping["max_tokens"] == 1
+        suffix = assert_wire_prefix(original, ping, providers.CHAT)
+        assert suffix[-2]["reasoning_details"] == reasoning
+        assert observed["totals"]["cached_tokens"] == 900
+        assert observed["totals"]["reported_usd"] == pytest.approx(ping_cost)
+        assert transcript_path.read_bytes() == transcript_before and meta_path.read_bytes() == meta_before
     finally:
         stop_if_active(client, controller, sid)
         close_keepalive(controller, clock)

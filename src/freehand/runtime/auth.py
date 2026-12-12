@@ -62,8 +62,25 @@ class NeedLogin(AuthError):
     """No usable credentials: the user has to run `freehand login`."""
 
 
+_PRIVATE_HOMES: set[str] = set()
+
+
 def home() -> Path:
-    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+    """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
+
+    Everything under it (sessions, transcripts, traces, snapshots, logs) is written with the default umask, so the
+    directory itself is what keeps other local accounts out. A home created or left wider by an older version is
+    tightened the first time this process uses it."""
+    path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+    key = str(path)
+    if key not in _PRIVATE_HOMES:
+        _PRIVATE_HOMES.add(key)
+        with contextlib.suppress(OSError):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Windows has no owner uid and its mode bits do not express access; its ACLs already keep the profile private.
+            if hasattr(os, "getuid") and path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
+                path.chmod(0o700)
+    return path
 
 
 def auth_base() -> str:

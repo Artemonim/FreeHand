@@ -6,6 +6,39 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
+### Changed
+- Context compaction has a last-resort fallback: while automatic summaries are off, Freehand summarizes once only
+  when the context would no longer fit the model's window (or the service reports an overflow), instead of ending
+  the turn as *context full*. Models that manage their own context never reach it.
+
+### Security
+- The terminal interface removes terminal control sequences from model replies, reasoning, commands and command
+  output before showing them (#420). Written raw, a file printed by `cat`, a web page the model read or the reply
+  itself could clear the screen, draw over the interface or set the clipboard.
+- `~/.freehand` (or `FREEHAND_HOME`) is private to your account (#412). It is created with mode 0700, and a
+  directory an earlier version left open to other local accounts is tightened the first time Freehand uses it.
+  Sessions and logs under it are plain text and were readable by other accounts on a shared machine.
+
+### Fixed
+- Copying a selection with the mouse in the terminal keeps the text as it was written: lines wrapped to fit the
+  terminal's width are joined again, and your own messages are copied without the indent beside them. The
+  selection now includes the character the drag ends on, and the highlight covers only the text that is copied
+  (#217).
+- Persistent MCP servers report socket timeouts and invalid proxy replies as single-line errors instead of Python
+  tracebacks, apply caller timeouts on daemon requests, and no longer wait out the timeout on calls after a
+  server closes standard output (#182).
+- Undoing a turn that renamed a file only in case (`Foo.txt` to `foo.txt`) keeps the file when the project is on
+  a drive that ignores case and the snapshots are not, as in WSL on `/mnt/c` (#425). Both names used to be
+  removed; the content now stays, under the new name.
+- A leftover `index.lock` in a session's snapshot store no longer turns `/undo` off for the rest of the session
+  (#439). The lock is cleared, and undo comes back when a later checkpoint succeeds after a one-off failure.
+- A persistent MCP server that crashed is started again on the next call, instead of staying unusable for as long
+  as calls kept it active (#153).
+- `send_reasoning` set in `~/.freehand/config.json` reaches new sessions (#392). The setting was dropped when a
+  session was created, so earlier reasoning was resent only for the hosts and models Freehand knows.
+
 ## [0.1.4] - 2026-12-08
 
 ### Added

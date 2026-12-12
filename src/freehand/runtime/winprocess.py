@@ -136,6 +136,10 @@ class WindowsBashProcess:
                     raise TimeoutError(f"{self._label} job did not terminate")
                 time.sleep(0.01)
 
+    def terminate(self) -> None:
+        # Callers written against subprocess.Popen (MCP transports among them) stop the process this way.
+        self.terminate_tree()
+
     def close(self) -> None:
         with self._lock:
             if self._job is not None:

@@ -537,7 +537,7 @@ def test_budget_guard_stops_before_an_unaffordable_request(client):
 
 def metadata_opener(payload, calls):
     def open(request, timeout):
-        calls.append((request.full_url, timeout))
+        calls.append((request, timeout))
         return io.BytesIO(json.dumps(payload).encode())
     return open
 
@@ -571,7 +571,26 @@ def test_openrouter_estimate_includes_request_fees_and_a_pricier_alternate_endpo
     assert row["per_request_usd"] == pytest.approx(expected)
     assert row["worst_case_usd"] == pytest.approx(expected * row["max_requests"])
     assert row["source"] == "openrouter_endpoint_rates"
-    assert calls == [("https://openrouter.ai/api/v1/models/openai/gpt-6.1-sol/endpoints", 3)]
+    assert [(request.full_url, timeout) for request, timeout in calls] == [
+        ("https://openrouter.ai/api/v1/models/openai/gpt-6.1-sol/endpoints", 3)]
+
+
+@pytest.mark.parametrize("binding, authorization", [
+    pytest.param({}, None, id="unnamed"),
+    pytest.param({"api_key_env": "OPENROUTER_API_KEY"}, "Bearer fixture-router-key", id="named"),
+])
+def test_openrouter_estimate_only_sends_a_key_named_for_the_connection(client, monkeypatch, binding, authorization):
+    """Metadata fetches must never substitute the OpenAI key for an unnamed OpenRouter credential."""
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-router-key")
+    session.write_settings({"provider": providers.CHAT, "api_base": OPENROUTER, "model": "openai/gpt-6.1-sol",
+                            "auth": "api_key", **binding})
+    route = routes(client, "current")[0]
+    calls = []
+    client.hub.cache_probe.metadata_opener = metadata_opener(openrouter_payload(), calls)
+
+    assert estimate(client, route["id"])["per_request_usd"] > 0
+    assert [request.get_header("Authorization") for request, _ in calls] == [authorization]
 
 
 def test_openrouter_conditional_override_above_base_is_included_in_the_bound(client):

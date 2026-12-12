@@ -155,7 +155,7 @@ class Request:
         body[key] = body[key] + tail
         # * A local allowance for uncached text and per-item framing, used only for the next ping's cost estimate.
         tail_tokens = (len(json.dumps(tail, ensure_ascii=False).encode("utf-8")) + 2) // 3 + 8 * len(tail)
-        api_key_env = (cfg.get("api_key_env") or provider.api_key_env) if auth == "api_key" else None
+        api_key_env = providers.key_env(cfg, provider) if auth == "api_key" else None
         return cls(provider.name, url, headers, body, token, auth, api_key_env, user_agent, cap, tail_tokens)
 
 
