@@ -13,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +100,20 @@ $trace = [ordered]@{
 }
 Write-JsonFile (Join-Path $traceDir ("trace-$PID.json")) $trace
 
+$busyCount = 0
+$cursorCollision = $scenario -in @('cursor-repeat', 'cursor-partial')
+$missingRetryReport = $scenario -eq 'cursor-no-report'
+if ($missingRetryReport -or ($scenario -eq 'cursor-wave' -and $trace.prompt -match '(?m)^cursor collision ([0-9]+)$')) {
+    if (-not $missingRetryReport) { $busyCount = [int]$Matches[1] }
+    $seen = Join-Path $traceDir ('cursor-{0}.started' -f $busyCount)
+    $cursorCollision = -not [IO.File]::Exists($seen)
+    if ($cursorCollision) {
+        [IO.File]::WriteAllText($seen, '', $utf8)
+    } elseif ($missingRetryReport) {
+        exit 1
+    }
+}
+
 if ($scenario -in @('legacy', 'legacy-create')) {
     foreach ($flag in @('--no-subagent', '--no-tools')) {
         if ($ProviderArgs -contains $flag) {
@@ -154,7 +169,7 @@ if ($scenario -eq 'mixed-access') {
     [IO.File]::WriteAllText((Join-Path $Cwd $name), 'written', $utf8)
 }
 
-$hold = $scenario -in @('hold', 'mixed-access')
+$hold = $scenario -in @('hold', 'mixed-access', 'cursor-wave')
 if ($scenario -in @('hang', 'mutate-hang') -or $hold) {
     $grandchildId = 0
     if (-not $hold) {
@@ -207,6 +222,34 @@ if ($scenario -eq 'mismatch-cwd') { $report.cwd = Join-Path $Cwd 'different' }
 if ($scenario -eq 'mismatch-check') { $report.model_check = 'mismatch' }
 if ($scenario -eq 'mismatch-session' -and $Resume) { $report.session_id = "different-$Resume" }
 if ($scenario -eq 'ephemeral') { $report.resume_hint = '' }
+if ($cursorCollision) {
+    $root = Join-Path ([IO.Path]::GetDirectoryName($traceDir)) 'agent-runs'
+    $runName = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $runDir = Join-Path $root $runName
+    [IO.Directory]::CreateDirectory($runDir) | Out-Null
+    $config = 'C:\Users\Example\.cursor\cli-config.json'
+    $temporary = '{0}.{1}.01234567-abcd-4000-abcd-123456789abc.tmp' -f $config, $PID
+    $rename = "Error: EPERM: operation not permitted, rename '{0}' -> '{1}'" -f $temporary, $config
+    $busy = 'The process cannot access the file because it is being used by another process.'
+    $lines = @($busy) * $busyCount + @($rename)
+    # * AgentRelay skips blank lines, so stdout can be nonempty even when the relay sees no events.
+    $rawOutput = if ($scenario -eq 'cursor-partial') { "`n" } else { '' }
+    [IO.File]::WriteAllText((Join-Path $runDir 'stdout.txt'), $rawOutput, $utf8)
+    [IO.File]::WriteAllText((Join-Path $runDir 'stderr.txt'), ($lines -join "`n") + "`n", $utf8)
+    $report.status = 'failed'
+    if (-not $Resume) {
+        $report.session_id = ''
+        $report.resume_hint = ''
+    }
+    $report.model_used = @()
+    $report.model_check = 'unverified'
+    $report.reason = 'the provider exited with code 1; Cursor printed no events on stdout'
+    $report.run_dir = $runDir
+    $report.answer = "DIAGNOSTICS (stderr tail):`r`n" + (($lines | Select-Object -Last 15) -join "`r`n")
+    Write-JsonFile $OutputFile $report
+    [IO.File]::WriteAllText($OutputFile + '.exit_code', '1', $utf8)
+    exit 1
+}
 Write-JsonFile $OutputFile $report
 [IO.File]::WriteAllText($OutputFile + '.exit_code', '0', $utf8)
 exit 0
@@ -250,6 +293,15 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.delenv(shellenv.ENV_SUBAGENT_DEPTH, raising=False)
     monkeypatch.delenv(subagent.ENV_RELAY, raising=False)
     return SimpleNamespace(script=script, traces=traces)
+
+
+@pytest.fixture
+def cursor_config(tmp_path, monkeypatch, relay):
+    # * Isolate the provider streams from AgentRelay runs outside the test.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    models = {"cursor": {"provider": "Cursor", "model": "grok-4.7-xhigh",
+                         "mode_args": {"read_only": ["--mode", "ask"]}}}
+    return relay_config(relay.script, models, default_model="cursor")
 
 
 def make_agent(tmp_path: Path, config: dict | None = None, *, url: str = "http://127.0.0.1:1", **extra) -> Agent:
@@ -1546,6 +1598,112 @@ def test_parallel_cap_queues_work_and_preserves_result_order(tmp_path, relay, mo
     assert [json.loads(item["output"])["status"] for item in outputs] == ["ok"] * 4
     assert {trace["prompt"].rsplit("\n", 2)[-2] for trace in traces(relay)} == {
         f"task {number}" for number in range(1, 5)}
+
+
+def test_cursor_parallel_wave_recovers_only_startup_collisions(tmp_path, relay, cursor_config, monkeypatch):
+    """Four pre-event failures recover without replaying the healthy first launch or cross-wiring results."""
+    gate = _HoldGate(monkeypatch)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "cursor-wave")
+    tasks = ["cursor success", *(f"cursor collision {busy_count}" for busy_count in (0, 1, 10, 9))]
+    calls = [call("subagent", number, description=task, prompt=task, mode="read_only", execution="parallel",
+                  require_status=True) for number, task in enumerate(tasks, 1)]
+    srv = FakeResponses([calls, [say("finished")]])
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = None
+    try:
+        agent = make_agent(tmp_path, cursor_config, url=srv.url)
+        running = pool.submit(agent.submit, "delegate")
+        first_pids = {gate.next()["pid"] for _ in tasks}
+        healthy = next(trace["pid"] for trace in traces(relay) if f"\n{tasks[0]}\n" in trace["prompt"])
+        for pid in first_pids - {healthy}:
+            gate.release(pid)
+        # * Recovery can proceed while the healthy child and other retries are still running.
+        retry_pids = {gate.next()["pid"] for _ in tasks[1:]}
+        for pid in retry_pids | {healthy}:
+            gate.release(pid)
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if running is not None and not running.done():
+            agent.cancel()
+        gate.close()
+        pool.shutdown(wait=True)
+        srv.close()
+
+    dispatches = {trace["pid"]: trace for trace in traces(relay)}
+    assert set(dispatches) == first_pids | retry_pids
+    outputs = [item for item in transcript(agent.h) if item.get("type") == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == [item["call_id"] for item in calls]
+    catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+    bindings = set()
+    for index, (task, item) in enumerate(zip(tasks, outputs)):
+        result = json.loads(item["output"])
+        assert result["status"] == "ok" and result["exit_code"] == 0
+        assert result["integrity"]["status"] == "clean"
+        metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+        attempts = metadata["logs"]["attempts"]
+        assert [attempt["exit_code"] for attempt in attempts] == ([1, 0] if index else [0])
+        assert metadata["retried_without_freehand_flags"] is False
+        first, final = attempts[0], attempts[-1]
+        initial_call, final_call = dispatches[first["pid"]], dispatches[final["pid"]]
+        assert f"\n{task}\n" in final_call["prompt"]
+        if index:
+            assert final["pid"] in retry_pids
+            for field in ("provider", "model", "reasoning", "cwd", "prompt", "provider_args", "require_status",
+                          "new", "resume"):
+                assert final_call[field] == initial_call[field]
+            assert Path(first["relay_stdout"]).read_bytes() == b""
+            assert b"EPERM" in Path(first["relay_stderr"]).read_bytes()
+            assert json.loads(Path(first["report"]).read_text(encoding="utf-8"))["status"] == "failed"
+            assert Path(result["report"]).name == "report-retry.json"
+        else:
+            assert final["pid"] == healthy
+        assert result["report"] == final["report"]
+        final_report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
+        assert Path(result["artifact"]).read_text(encoding="utf-8").splitlines()[-1] == "STATUS: complete"
+        bindings.add(result["resume_id"])
+        assert catalog[result["resume_id"]]["relay_session_id"] == final_report["session_id"]
+    assert len(bindings) == len(tasks) and set(catalog) == bindings
+
+
+@pytest.mark.parametrize("guard", ["read_write", "resumed", "partial-stdout"])
+def test_cursor_collision_does_not_replay_unsafe_calls(tmp_path, relay, cursor_config, monkeypatch, guard):
+    """A config rename error must not replay writing, resuming, or ambiguous provider work."""
+    agent = make_agent(tmp_path, cursor_config)
+    args = {"description": "Check replay guard", "prompt": "review"}
+    if guard == "read_write":
+        args["mode"] = "read_write"
+    if guard == "resumed":
+        initial = invoke(agent, args, "initial")
+        assert initial["status"] == "ok" and initial["resume_id"]
+        args["resume_id"] = initial["resume_id"]
+    before = len(traces(relay))
+    scenario = "cursor-partial" if guard == "partial-stdout" else "cursor-repeat"
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+
+    result = invoke(agent, args)
+
+    assert result["status"] == "error" and result["exit_code"] == 1 and result["resume_id"] is None
+    assert len(traces(relay)) == before + 1
+
+
+@pytest.mark.parametrize("retry", ["repeat", "no-report"])
+def test_cursor_collision_retry_failure_uses_final_attempt(tmp_path, relay, cursor_config, monkeypatch, retry):
+    """A failed retry must stop and must not substitute the initial report for a missing final one."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", f"cursor-{retry}")
+    agent = make_agent(tmp_path, cursor_config)
+    result = invoke(agent, {"description": "Check recovery failure", "prompt": "review", "mode": "no_tools"})
+
+    assert result["status"] == "error" and result["exit_code"] == 1 and result["resume_id"] is None
+    assert len(traces(relay)) == 2
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    first, final = metadata["logs"]["attempts"]
+    assert Path(first["report"]).is_file()
+    if retry == "no-report":
+        assert "report" not in result and "report" not in metadata["logs"]
+        assert "EPERM" not in result["summary"]
+    else:
+        assert result["report"] == final["report"] != first["report"]
+        assert Path(final["report"]).is_file()
 
 
 @pytest.mark.parametrize("barrier", ["bash", "sequential", "invalid"])

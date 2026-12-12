@@ -68,6 +68,14 @@ _FREEHAND_BLOCKED = ("--no-subagent", "--no-tools")
 _FLAG_REJECTION = "Invoke-Agent: Unsupported or relay-managed Freehand argument: "
 # * Exact stderr lines from AgentRelay Exit-Usage. A prefix or a blank line is not a rejection.
 _LEGACY_REJECTION_LINES = frozenset(_FLAG_REJECTION + flag for flag in _FREEHAND_BLOCKED)
+_CURSOR_RETRY_INTERVAL = 0.75
+_CURSOR_RETRY_LOCK = threading.Lock()
+_cursor_next_retry = 0.0
+_CURSOR_CONFIG_RENAME = re.compile(
+    r"Error: EPERM: operation not permitted, rename "
+    r"'(?P<config>[A-Za-z]:\\(?:[^\\\r\n:*?\"<>|]+\\)*\.cursor\\cli-config\.json)"
+    r"\.[1-9][0-9]*\.[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp' -> '(?P=config)'"
+)
 _WINDOWS_POWERSHELL = {"powershell", "powershell.exe"}
 _PS7_REQUIRED = "AgentRelay requires PowerShell 7 (pwsh), not Windows PowerShell 5.1."
 _BULKY = {".venv", "node_modules", ".git", ".ci_cache", ".mypy_cache", ".pytest_cache", ".ruff_cache",
@@ -1459,10 +1467,9 @@ def _owned_run_dir(root: Path, attempt: dict[str, Any]) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _capture_attempt(state: _Call, attempt: dict[str, Any], suffix: str) -> None:
+def _capture_attempt(state: _Call, attempt: dict[str, Any], suffix: str, report: Path) -> None:
     """Index files that exist and preserve the provider logs when their run directory is known."""
     assert state.call_dir is not None
-    report = state.call_dir / "report.json"
     if report.exists():
         attempt["report"] = str(report)
         state.report = _load_report(report)
@@ -1503,6 +1510,57 @@ def _identity_error(report: dict[str, Any], state: _Call) -> str | None:
     if state.relay_session is not None and report.get("session_id") != state.relay_session:
         return "relay session id does not match the resumed session"
     return None
+
+
+def _cursor_startup_collision(state: _Call, attempt: dict[str, Any]) -> bool:
+    """Require the relay report and both raw streams to agree on a pre-event config collision."""
+    report = state.report
+    if (state.provider != "Cursor" or state.mode not in AUDITED or state.relay_session is not None
+            or state.cleanup_error or attempt.get("timed_out") or attempt.get("exit_code") != 1
+            or attempt.get("relay_log_error") or not report or _identity_error(report, state)):
+        return False
+    if (report["status"] != "failed" or report.get("reasoning") != state.reasoning.lower()
+            or report.get("reason") != "the provider exited with code 1; Cursor printed no events on stdout"
+            or report.get("session_id") != "" or report.get("resume_hint") != ""
+            or report.get("model_check") != "unverified" or report.get("model_used") != []
+            or report.get("refused_commands") != 0 or report.get("refusal") != ""):
+        return False
+    try:
+        marker = Path(attempt["report_exit_code"])
+        if not _regular_file(marker) or Path(attempt["relay_stdout"]).stat().st_size != 0:
+            return False
+        with marker.open("rb") as source:
+            if source.read(2) != b"1":
+                return False
+        with Path(attempt["relay_stderr"]).open("rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            return False
+        lines = [line for line in raw.decode("utf-8-sig").splitlines() if line]
+    except (KeyError, OSError, UnicodeError):
+        return False
+    busy = "The process cannot access the file because it is being used by another process."
+    answer = report.get("answer")
+    return (bool(lines) and all(line == busy for line in lines[:-1])
+            and _CURSOR_CONFIG_RENAME.fullmatch(lines[-1]) is not None
+            and isinstance(answer, str) and answer.splitlines() == ["DIAGNOSTICS (stderr tail):", *lines[-15:]])
+
+
+def _wait_cursor_retry(agent: Any, deadline: float) -> None:
+    # * Give the config writer time to finish and space out retries without locking running children.
+    global _cursor_next_retry
+    ready = time.monotonic() + _CURSOR_RETRY_INTERVAL
+    while True:
+        agent._check_cancel()
+        with _CURSOR_RETRY_LOCK:
+            now = time.monotonic()
+            if now >= deadline:
+                return
+            start = max(ready, _cursor_next_retry)
+            if start <= now:
+                _cursor_next_retry = now + _CURSOR_RETRY_INTERVAL
+                return
+        agent._sleep(min(start, deadline) - now)
 
 
 def _legacy_rejection(state: _Call, attempt: dict[str, Any]) -> bool:
@@ -1630,6 +1688,9 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
     attempt: dict[str, Any] = {"number": len(state.attempts) + 1, "exit_code": None}
     state.attempts.append(attempt)
     suffix = "" if attempt["number"] == 1 else "-retry"
+    # * A failed Cursor launch has a real report. Keep it separate even if the retry produces nothing.
+    report = state.call_dir / ("report-retry.json" if suffix and state.provider == "Cursor" else "report.json")
+    state.report = None
     envelope = state.call_dir / (".envelope-" + uuid.uuid4().hex + ".json")
     wake = threading.Event()
     proc = job = None
@@ -1650,7 +1711,7 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                     "relay_script": state.relay_script, "provider": state.provider, "model": state.model,
                     "reasoning": state.reasoning, "prompt_file": str(state.call_dir / "prompt.md"),
                     "cwd": state.cwd, "timeout_s": max(1, math.ceil(deadline - time.monotonic())),
-                    "output_file": str(state.call_dir / "report.json"), "require_status": state.require_status,
+                    "output_file": str(report), "require_status": state.require_status,
                     "provider_args": args, "resume": state.relay_session or "",
                 }, handle)
             agent._add_abort(wake.set)
@@ -1700,7 +1761,7 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
         except OSError as exc:
             attempt["cleanup_error"] = state.cleanup_error = str(exc)
         finally:
-            _capture_attempt(state, attempt, suffix)
+            _capture_attempt(state, attempt, suffix, report)
     return attempt
 
 
@@ -1737,6 +1798,14 @@ def _run_child(agent: Any, state: _Call) -> str:
     if (not state.cleanup_error and args != legacy_args and not attempt.get("timed_out")
             and _legacy_rejection(state, attempt)):
         attempt = _attempt(agent, state, legacy_args, deadline)
+        agent._check_cancel()
+    elif _cursor_startup_collision(state, attempt):
+        _wait_cursor_retry(agent, deadline)
+        agent._check_cancel()
+        if time.monotonic() >= deadline:
+            state.reason = "timed out"
+            return "timed_out"
+        attempt = _attempt(agent, state, args, deadline)
         agent._check_cancel()
     report = state.report
     if attempt.get("timed_out") or state.exit_code == 124:
@@ -1873,9 +1942,9 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         return _dumps(result)
     output = state.call_dir / "output.txt"
     metadata = state.call_dir / "meta.json"
-    report_path = state.call_dir / "report.json"
-    if report_path.is_file():
-        result["report"] = str(report_path)
+    latest = state.attempts[-1] if state.attempts else {}
+    if "report" in latest and Path(latest["report"]).is_file():
+        result["report"] = latest["report"]
     try:
         # * Save the full answer. The character budget applies only to summary above.
         _write_text(output, answer or state.reason)
@@ -1883,7 +1952,6 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         _artifact_error(result, exc)
     else:
         result["artifact"] = str(output)
-    latest = state.attempts[-1] if state.attempts else {}
     logs: dict[str, Any] = {key: latest[key] for key in ("stdout", "stderr") if key in latest}
     if result.get("artifact"):
         logs["output"] = result["artifact"]
@@ -1899,7 +1967,8 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         return {
             **result, "reasoning": state.reasoning, "requested_resume_id": state.resume_id,
             "relay_session_id": report.get("session_id"), "process_exit_code": state.exit_code,
-            "timed_out": underlying == "timed_out", "retried_without_freehand_flags": len(state.attempts) > 1,
+            "timed_out": underlying == "timed_out",
+            "retried_without_freehand_flags": state.provider == "Freehand" and len(state.attempts) > 1,
             "require_status": state.require_status, "answer_chars": len(answer),
             "max_output_chars": state.limit, "integrity": full, "audit_limitations": AUDIT_LIMITATIONS,
             "result": result, "logs": logs, "relay_run_dir": (state.attempts[-1].get("relay_run_dir")

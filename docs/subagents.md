@@ -157,6 +157,16 @@ provider arguments as a PowerShell string array, and sends the task in a UTF-8 p
 not modify AgentRelay or its provider configuration. The launcher supports Windows and POSIX process
 cleanup; the installed AgentRelay script and selected provider must also support the host OS.
 
+For a new Cursor call in `read_only` or `no_tools`, Freehand retries once if the relay reports a failure
+before any events and the raw logs confirm empty stdout and a Windows `EPERM` rename of Cursor's temporary
+configuration file to `.cursor\cli-config.json`. A session, model activity, incomplete evidence or a cleanup error
+prevents the retry. Resumed calls and `read_write` calls never use this recovery.
+
+Retries share the original timeout. Freehand spaces their starts within the same process while running
+children continue in parallel. Another process can still hold the file when the retry starts. The first
+report stays in `report.json` and the retry uses `report-retry.json`. See `logs.attempts` in `meta.json`
+for each attempt's exit code and available logs. Only the final attempt can provide a continuation.
+
 AgentRelay versions that reject `--no-subagent` and `--no-tools` for Freehand before provider launch can
 still delegate to this fork. Freehand retries that argument-validation failure once without the unsupported
 flags, retaining the equivalent environment restrictions. Make this fork the Freehand executable resolved
