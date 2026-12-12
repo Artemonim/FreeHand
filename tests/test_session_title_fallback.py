@@ -44,6 +44,9 @@ def test_context_only_first_message_has_no_title(tmp_path, content):
 @pytest.mark.parametrize(("content", "expected"), [
     ("First line\nSecond line", "First line"),
     ("<context>demo</context>\n  你好\nSecond line", "你好"),
+    pytest.param('<context>\n<project_instructions path="AGENTS.md">\nThe example uses `</context>`.\n'
+                 '</project_instructions>\n</context>\n\nReview the changelog', "Review the changelog",
+                 id="context-tag-in-project-instructions"),
     ([{"text": "<context>demo</context>\nHello "}, None, 7, {}, {"text": "world"}], "Hello world"),
     (" \n\t", ""),
     ([], ""),

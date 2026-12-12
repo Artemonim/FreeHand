@@ -333,7 +333,8 @@ class Controller:
         cfg, m = self.agent.cfg, self.agent.meta
         info = session.info(self.dir)
         with self.lock:
-            queued, waiting = list(self.queued), list(self.waiting)
+            queued = [export.without_skills(text) for text in self.queued]
+            waiting = [dict(e, text=export.without_skills(e["text"])) for e in self.waiting]
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -568,7 +569,7 @@ class Controller:
                 entry = self.forget_waiting(text, "steer")
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
-            self.emit({"type": "user", "text": text, "queued": True,
+            self.emit({"type": "user", "text": export.without_skills(text), "queued": True,
                        "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
@@ -656,7 +657,8 @@ class Controller:
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        self.emit({"type": "user", "text": export.without_skills(text), "images": len(images or []),
+                   "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -676,6 +678,8 @@ class Controller:
             entry = next((e for e in self.waiting if e["id"] == queue_id), None) if queue_id else None
             if queue_id and entry is None:
                 raise ControlError("The model has read it already.")
+            if not queue_id and text not in self.queued:
+                text = next((t for t in reversed(self.queued) if export.without_skills(t) == text), text)
             if entry is not None:
                 text = entry["text"]
             if entry is None or entry["mode"] == "queue":
@@ -688,7 +692,8 @@ class Controller:
                     if removed:
                         self.waiting.remove(removed)
                     self.queued.remove(text)
-                    self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
+                    self.emit({"type": "unqueued", "text": export.without_skills(text),
+                               "queue_id": removed["id"] if removed else None,
                                "state": self.state()})
                     return
             if entry is not None:
@@ -698,7 +703,8 @@ class Controller:
             if text not in self.queued or not self.agent.unqueue(text):
                 raise ControlError("The model has read it already.")
             removed = self.forget_waiting(text, "steer", latest=True)
-            self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
+            self.emit({"type": "unqueued", "text": export.without_skills(text),
+                       "queue_id": removed["id"] if removed else None,
                        "state": self.state()})
 
     def name(self) -> None:
@@ -732,7 +738,7 @@ class Controller:
                         parts = [p for p in parts if p]
                     if message:
                         entry = self.forget_waiting(message, mode)
-                        self.emit({"type": "user", "text": message, "images": len(images),
+                        self.emit({"type": "user", "text": export.without_skills(message), "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
                                    "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
                     else:
@@ -747,7 +753,7 @@ class Controller:
                 self.stopping = False
                 if self.deferred:
                     # A failed turn must not silently discard the follow-ups it never started.
-                    self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
+                    self.emit({"type": "returned", "texts": [export.without_skills(t) for t, _ in self.deferred],
                                "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
                                            "url": (image_part(data) or {}).get("image_url")}
                                           for _, images in self.deferred for name, data in images]})
@@ -781,7 +787,7 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, at, sent = export.without_skills(text), len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
         self._turn_tools = 0
 
@@ -833,7 +839,7 @@ class Controller:
             with self.lock:
                 deferred, self.deferred = self.deferred, []
             pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
-            dropped = [text for text, _ in pending]
+            dropped = [export.without_skills(text) for text, _ in pending]
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
                                for _, parts in pending for p in parts]
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
@@ -841,7 +847,8 @@ class Controller:
                 self.report_changes(snap.get("commit"))
             # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
-                                       "not_sent": dropped, "give_back": list(self.queued),
+                                       "not_sent": dropped,
+                                       "give_back": [export.without_skills(t) for t in self.queued],
                                        "returned_images": returned_images, "kept": bool(kept)}
             return False
         except SessionBusy:

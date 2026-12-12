@@ -1448,7 +1448,7 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
             return _headless_error('Start a native Windows interactive session in a terminal, or use '
                                    '`freehand -p TASK` for scripts. WSL2 is also available via `wsl --install`.',
                                    as_json=False)
-        if args.command not in {None, "doctor", "web", "status", "login", "logout", "mcp"}:
+        if args.command not in {None, "doctor", "web", "status", "login", "logout", "mcp", "skills"}:
             return _headless_error("Use WSL2 for this command (`wsl --install`). Native Windows supports the terminal, "
                                    "`freehand -p TASK`, and `freehand web`.", as_json=False)
         if args.task is not None and args.fork:

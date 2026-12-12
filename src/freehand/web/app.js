@@ -5816,7 +5816,7 @@ const SETTINGS_HEADS = {
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   subagents: ["Subagents", "Routes the model can delegate to. Changes apply on the next turn you start."],
-  skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
+  skills: ["Skills", "Type / followed by a skill name to include its instructions in your message."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
   workspaces: ["Workspaces", "Folders Freehand made so a conversation could work apart from your checkout."],
   trash: ["Trash", "Deleted conversations, with their history, until you delete them for good."],
@@ -6852,12 +6852,16 @@ async function openSettings(tab = null, adding = null) {
         pane.append(form);
       },
       skills() {
-        // the person's own skills are listed (and edited) above, by the workbench; a project's come from its folder
-        const mine = `${data.home}/skills/`;
-        const project = data.skills.filter((skill) => !skill.path.startsWith(mine));
-        if (project.length) {
-          pane.append(el("h3", "", "From this project"));
-          for (const skill of project) pane.append(card(skill.name, skill.description || short(skill.path)));
+        // * Older servers only distinguish workbench skills and project skills by path.
+        const mine = `${data.home.replaceAll("\\", "/")}/skills/`;
+        const source = (skill) => skill.source ||
+          (skill.path.replaceAll("\\", "/").startsWith(mine) ? "freehand" : "project");
+        const groups = [["shared", "Shared personal skills (read-only)"], ["project", "From this project"]];
+        for (const [group, title] of groups) {
+          const skills = data.skills.filter((skill) => source(skill) === group);
+          if (!skills.length) continue;
+          pane.append(el("h3", "", title));
+          for (const skill of skills) pane.append(card(skill.name, skill.description || short(skill.path)));
         }
         pane.append(el("h3", "", "Instructions for every conversation"));
         const where = data.instructions || `${data.home}/AGENTS.md`;

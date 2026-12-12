@@ -918,7 +918,7 @@ class Renderer:
         elif kind == "transcript_edit":
             self.images_viewed(data) if data.get("viewed") else self.context_edit(data)
         elif kind == "delivered":
-            self.user(str(data.get("text", "")))
+            self.user(export.without_skills(str(data.get("text", ""))))
 
     def find_title(self, final: bool) -> None:
         """Reasoning summaries arrive as "**Title**" followed by a paragraph. While the step is under way its title is
@@ -1433,9 +1433,9 @@ class Interactive:
         self.quit_requested = False
         self.turns_started = 0
         self.turn_t0 = 0.0
-        self.queued: list[str] = []
+        # * Identical requests can expand differently if a skill or an attached file changes between submissions.
+        self._queued: list[tuple[str, str]] = []
         self.queue_lock = threading.RLock()
-        self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
         self.pastes: dict[int, str] = {}
@@ -1472,11 +1472,26 @@ class Interactive:
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
+    @property
+    def queued(self) -> list[str]:
+        return [typed for typed, _ in self._queued]
+
+    @queued.setter
+    def queued(self, messages: list[str]) -> None:
+        self._queued = [(text, text) for text in messages]
+
+    def _pop_queued(self, message: str) -> str:
+        """Shared shell output has no composer entry and must leave the next typed message in place."""
+        for i, (typed, expanded) in enumerate(self._queued):
+            if expanded == message:
+                self._queued.pop(i)
+                return typed
+        return message
+
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
             with self.queue_lock:
-                if self.queued:
-                    self.queued.pop(0)
+                self._pop_queued(data["text"])
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
@@ -1583,10 +1598,11 @@ class Interactive:
             for line in [] if r.expanded and self.logc is not None else r.live_tail(TAIL_LINES):
                 out += [("class:rule", "\n" + PIPE + "    "),
                         ("class:dim", tui.fit(plain_line(line), max(width - 8, 12)))]
-        for n, text in enumerate(self.queued):
+        queued = self.queued
+        for n, text in enumerate(queued):
             first = text.splitlines()[0] if text else ""
             note = " · at the next step"
-            if n == len(self.queued) - 1 and tui.get_cwidth(first) + len(note) + 26 <= width:   # only where it fits
+            if n == len(queued) - 1 and tui.get_cwidth(first) + len(note) + 26 <= width:   # only where it fits
                 note += " · ↑ takes it back"
             out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
                     ("class:dim", tui.fit(first, max(width - 8 - len(note), 12)) + note)]
@@ -1936,7 +1952,12 @@ class Interactive:
             if self.login():
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
-        model_text, images, labels, problems = self.compose(model_text or text)
+        # * Only the person's input may attach files or expand clipboard placeholders from a skill invocation.
+        if model_text and model_text.startswith("<invoked_skill ") and model_text.endswith(stripped):
+            request, images, labels, problems = self.compose(stripped)
+            model_text = model_text.removesuffix(stripped) + request
+        else:
+            model_text, images, labels, problems = self.compose(model_text or text)
         with self.queue_lock:
             if self.busy:
                 if images:
@@ -1944,8 +1965,7 @@ class Interactive:
                                          "message is back in the input.", "warn")
                     self.prefill = text
                     return None
-                self.queued.append(text)
-                self.sent_as[text] = model_text
+                self._queued.append((text, model_text))
                 self.agent.queue_message(model_text)
                 return None
         self.renderer.user(stripped, labels)
@@ -2035,10 +2055,10 @@ class Interactive:
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
-                            self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
+                            self._queued.clear()
+                    message = export.join_messages(leftovers) if leftovers else None
                     if message:
-                        self.renderer.user(message)
+                        self.renderer.user(export.without_skills(message))
             finally:
                 with self.queue_lock:
                     self.return_pending()
@@ -2053,14 +2073,8 @@ class Interactive:
     def return_pending(self) -> None:
         """A failed or stopped turn must leave no invisible messages for the next request."""
         with self.queue_lock:
-            pending = self.agent.take_inbox()
-            queued = list(self.queued)
-            self.queued.clear()
-            restored = []
-            for message in pending:
-                index = next((i for i, text in enumerate(queued) if self.sent_as.get(text, text) == message), None)
-                restored.append(queued.pop(index) if index is not None else message)
-            self.sent_as.clear()
+            restored = [self._pop_queued(message) for message in self.agent.take_inbox()]
+            self._queued.clear()
             if restored:
                 self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
                                         + " · back in the input", style="dim"))
@@ -2088,10 +2102,11 @@ class Interactive:
     def take_back(self) -> str | None:
         """↑ while the model works: the last queued message back into the input, if the model has not read it."""
         with self.queue_lock:
-            if not self.queued or not self.agent.unqueue(self.sent_as.get(self.queued[-1], self.queued[-1])):
+            if not self._queued or not self.agent.unqueue(self._queued[-1][1]):
                 return None
+            typed, _ = self._queued.pop()
             self.refresh()
-            return self.queued.pop()
+            return typed
 
     def notify(self, elapsed: float, status: str) -> None:
         """After a turn longer than 30 s: the terminal bell, or a macOS notification with "notify": "system"."""
@@ -2115,7 +2130,7 @@ class Interactive:
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, at, sent = export.without_skills(text), len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
             with self.snap_lock:

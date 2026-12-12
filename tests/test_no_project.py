@@ -87,12 +87,21 @@ def test_no_project_only_loads_personal_commands_and_skills(client, isolated_hom
         (base / "commands" / f"{name}.md").write_text(f"A {name} command")
         (base / "skills" / name).mkdir(parents=True)
         (base / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nA skill")
+    shared = Path.home() / ".agents" / "skills" / "shared-personal"
+    shared.mkdir(parents=True)
+    (shared / "SKILL.md").write_text(
+        "---\ndescription: A shared workflow\n---\nDraft the release notes.", encoding="utf-8")
+
     names = {c["name"] for c in client.request("/api/commands?no_project=1")[1]["commands"]}
     assert "personal" in names and "projectonly" not in names
-    skills = client.request("/api/settings?no_project=1")[1]["skills"]
-    assert [s["name"] for s in skills] == ["personal"]
+    personal_skills = [("personal", "freehand"), ("shared-personal", "shared")]
+    status, data = client.request("/api/settings?no_project=1")
+    assert status == 200 and sorted((s["name"], s.get("source")) for s in data["skills"]) == personal_skills
     status, data = client.request("/api/settings", {"project": None, "key": "web_theme", "value": "dark"})
-    assert status == 200 and [s["name"] for s in data["skills"]] == ["personal"]
+    assert status == 200 and sorted((s["name"], s.get("source")) for s in data["skills"]) == personal_skills
+    status, data = client.request("/api/settings")
+    assert status == 200 and sorted((s["name"], s.get("source")) for s in data["skills"]) == sorted(
+        [*personal_skills, ("projectonly", "project")])
     names = {c["name"] for c in client.request("/api/commands")[1]["commands"]}
     assert "projectonly" in names
 
