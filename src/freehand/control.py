@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime import filelock
+from freehand.runtime import filelock, filetools
 from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -48,6 +48,10 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
         description = " ".join(description.split())[:120] if isinstance(description, str) else ""
+        if event.get("name") in filetools.NAMES:
+            path = filetools.display_args(event["name"], args).get("path", "")
+            title = description or " ".join(f"{event['name']} {path}".split())[:160]
+            return {"kind": "tool", "text": title, "label": title}
         line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
@@ -147,6 +151,11 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+        elif k in filetools.NAMES:
+            result = e.get("result")
+            view = export.file_view(k, e["args"], result, stopped=bool(e.get("stopped")))
+            out.append({"type": "tool", "name": k, "args": e["args"], "done": view["status"] != "incomplete",
+                        "at": (result or {}).get("ts"), **_tool_history_state(e), **view})
         elif k == "subagent":
             out.append(_subagent_history(e))
         elif k in ("bash", "apply_patch", "view_image"):
@@ -522,14 +531,19 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
-                       "call_id": data.get("call_id")})
+            name, args = data["name"], data["args"]
+            if name in filetools.NAMES:
+                args = filetools.display_args(name, args)
+            self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id")})
             if data["name"] in COMMAND_TOOLS:
                 self.follow_output(data.get("call_id"))
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
-            if data.get("name") == "subagent":
+            if data.get("name") in filetools.NAMES:
+                view = export.file_view(data["name"], data.get("args"), data)
+                self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"), **view})
+            elif data.get("name") == "subagent":
                 # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
                 view = export.subagent_view(data.get("args"), data.get("result"))
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],

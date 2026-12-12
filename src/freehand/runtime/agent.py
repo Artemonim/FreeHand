@@ -4,7 +4,7 @@
 A run lives in a session directory, $FREEHAND_SESSION (default /freehand):
 
   prompt.md         system prompt; loaded once at startup
-  config.json       runtime settings; loaded at startup, with subagent settings refreshed between user turns
+  config.json       runtime settings; loaded at startup, with optional tools refreshed between user turns
   task.md           the task statement (first user message)
   transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
                     transcript before the next call (reverted, with the error shown, if the API rejects it)
@@ -51,6 +51,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import filelock as _filelock
+    from . import filetools as _filetools
     from . import keepalive as _keepalive
     from . import keepalive_request as _keepalive_request
     from . import prompt_cache as _prompt_cache
@@ -66,6 +67,7 @@ except ImportError:                    # run as a script (container mode): its o
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
     import filelock as _filelock  # noqa: E402
+    import filetools as _filetools
     import keepalive as _keepalive  # noqa: E402
     import keepalive_request as _keepalive_request  # noqa: E402
     import prompt_cache as _prompt_cache  # noqa: E402
@@ -247,6 +249,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_extra": None,
     "accounts": None,
     "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
+    "file_tools": {"enabled": False},
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -294,6 +297,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
         "subagent": "optional AgentRelay delegation (enabled false). routes, timeouts and depth; unknown keys kept",
+        "file_tools": "enable write_file and edit_file for UTF-8 text (enabled false by default)",
     },
 }
 
@@ -408,6 +412,8 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 REQUIRED_ARGS = {name: ("command",) for name in COMMAND_TOOLS}
 REQUIRED_ARGS["subagent"] = ("description", "prompt")
+REQUIRED_ARGS["write_file"] = ("description", "path", "content")
+REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -419,11 +425,17 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
     if not isinstance(args, dict):
         return f"{name}: arguments must be a JSON object; nothing was run"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
+    missing = [k for k in REQUIRED_ARGS.get(str(name), ())
+               if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name == "subagent":
+        if name == "subagent" or name in _filetools.NAMES:
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
+    if name in _filetools.NAMES:
+        try:
+            _filetools.validate_arguments(name, args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
     if name == "subagent":
         try:
             _subagent.validate_arguments(args, model_required=subagent_model_required)
@@ -443,6 +455,12 @@ class _ToolCall:
     args: Any
     error: str | None
     prepared: _subagent._Call | None = None
+
+    @property
+    def display_args(self) -> dict[str, Any]:
+        if self.name in _filetools.NAMES:
+            return _filetools.display_args(self.name, self.args)
+        return self.args if isinstance(self.args, dict) else {}
 
     @property
     def call_id(self) -> str:
@@ -647,6 +665,8 @@ def image_input_error(body: str) -> bool:
 
 def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
+    if isinstance(exc, _providers.InvalidToolJSON):
+        return str(exc)
     if isinstance(exc, StreamInterrupted):
         return "the connection was cut before the reply was finished"
     if isinstance(exc, _providers.StreamStalled):
@@ -780,7 +800,7 @@ class Agent:
             raise FileNotFoundError(root)
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=not local_windows, exist_ok=True)
-        self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"])}
         self._subagent_loaded = False
         self._base_prompt = ""
         self.prompt: str = ""
@@ -858,6 +878,8 @@ class Agent:
         specs = tool_specs(self.user, self.command_shell)
         if _subagent.available(self):
             specs.append(_subagent.tool_spec(self))
+        if self.cfg["file_tools"]["enabled"]:
+            specs.extend(_filetools.tool_specs())
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -1034,8 +1056,23 @@ class Agent:
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("home")
             effective = self.cfg["subagent"] if self._subagent_loaded else local
-        self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env")}
+        self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
+                    "file_tools": self._effective_file_tools(data)}
         self._subagent_loaded = True
+
+    def _effective_file_tools(self, session: dict[str, Any]) -> dict[str, bool]:
+        try:
+            source = session
+            if "file_tools" not in session:
+                home = _auth.home()
+                if self.h.parent.resolve() == (home / "sessions").resolve() and (self.h / "session.json").is_file():
+                    source = read_json(home / "config.json", {})
+                    if not isinstance(source, dict):
+                        raise ValueError("config.json must be a JSON object")
+            return _filetools.settings(source.get("file_tools", {}))
+        except (OSError, ValueError, RecursionError):
+            self.notes.append("[harness] Invalid or unreadable file_tools settings. Previous settings stay in effect.")
+            return self.cfg["file_tools"]
 
     def _effective_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
         source = session.get("subagent_source")
@@ -1059,11 +1096,15 @@ class Agent:
         self.notes.append(f"[harness] Subagent settings in the {source} config.json could not be read or validated. "
                           "The previous settings stay in effect.")
 
-    def _refresh_subagent(self) -> None:
+    def _refresh_optional_tools(self) -> None:
         try:
             data = read_json(self.h / "config.json", None)
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
+            files = self._effective_file_tools(data)
+            if files != self.cfg["file_tools"]:
+                self.cfg["file_tools"] = files
+                self._apply_prompt_notes()
             local = _subagent.merge_config(data.get("subagent"))
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("session")
@@ -1100,6 +1141,8 @@ class Agent:
             self.prompt = self.prompt.replace("Tool: bash.", f"Tool: {self.command_tool}.", 1)
         if _subagent.available(self):
             self.prompt += _subagent.PROMPT_NOTE
+        if not _subagent.tools_disabled() and self.cfg["file_tools"]["enabled"]:
+            self.prompt += _filetools.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1825,7 +1868,7 @@ class Agent:
                 env["FREEHAND_CMD_SCRIPT"] = source
             elif windows:
                 shell = _shellenv.resolve_windows_bash(os.environ)
-                argv = _shellenv.windows_bash_command(shell, cmd)
+                argv = _shellenv.windows_bash_command(shell, cmd, stack=shell_args)
             else:
                 argv = [shutil.which("bash") or shutil.which("sh") or "bash", "-lc", cmd]
             p = None
@@ -1991,7 +2034,7 @@ class Agent:
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
-                self._refresh_subagent()
+                self._refresh_optional_tools()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.repair_tool_pairs()
                 self.flush_notes()
@@ -2028,7 +2071,7 @@ class Agent:
         name = call.get("name")
         try:
             args = json.loads(call.get("arguments") or "{}")
-        except json.JSONDecodeError as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
         else:
             needs_model = _subagent.model_required(self) if name == "subagent" else True
@@ -2044,25 +2087,67 @@ class Agent:
 
     def _tool_start(self, call: _ToolCall) -> None:
         self.meta["tool_calls"] += 1
-        self.journal("tool_call", tool=call.name, args=json.dumps(call.args, ensure_ascii=False), call_id=call.call_id)
+        args = call.display_args
+        logged = args if call.name in _filetools.NAMES else call.args
+        self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
         output = str(self.out_path(call.number)) if call.name == self.command_tool and call.error is None else None
-        args = call.args if isinstance(call.args, dict) else {}
         self.observe("tool_start", name=call.name, args=args, output=output, call_id=call.call_id)
 
     def _tool_end(self, call: _ToolCall, result: str, *, cancelled: bool = False,
-                  append_result: bool = True) -> str:
+                  append_result: bool = True, **metadata: Any) -> str:
         if call.name == "subagent":
             result, structured = _subagent.pair_result(result)
             self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
         if append_result:
             self.items.append(self.provider.tool_result(call.provider_id, result))
-        args = call.args if isinstance(call.args, dict) else {}
-        self.observe("tool_end", name=call.name, args=args, result=result, call_id=call.call_id,
-                     cancelled=cancelled)
+        self.observe("tool_end", name=call.name, args=call.display_args, result=result, call_id=call.call_id,
+                     cancelled=cancelled, **metadata)
         return result
+
+    def _run_file_tool(self, call: _ToolCall) -> BaseException | None:
+        stop = None
+        error = call.error
+        if _subagent.tools_disabled():
+            error = f"{call.name}: tools are disabled for this process; nothing was run"
+        elif not self.cfg["file_tools"]["enabled"]:
+            error = f"{call.name}: file tools are disabled; nothing was run"
+        if not error:
+            try:
+                limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+                gate = self.tools_gate
+                while gate is not None and not gate.wait(0.2):
+                    self._check_cancel()
+                self._check_cancel()
+                cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
+                details = _filetools.run(call.name, call.args, Path(cwd), self._check_cancel)
+            except (Cancelled, KeyboardInterrupt) as exc:
+                error, stop = f"{call.name}: interrupted", exc
+            except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
+                error = f"{call.name}: {exc}"
+        if error:
+            details = dict(path=call.display_args.get("path", ""), added=0, removed=0, diff="", summary=error,
+                           status="cancelled" if stop is not None else "error", error=error)
+        elif details["diff"] and 0 < limit < len(details["summary"]) + 1 + len(details["diff"]):
+            # * Keep the summary visible, even when the configured limit is shorter than the path.
+            limit = max(1, limit - len(details["summary"]) - 1)
+            output = self.out_dir / f"edit-{uuid.uuid4().hex}.txt"
+            try:
+                _atomicfile.write_bytes(output, (details["summary"] + "\n" + details["diff"]).encode("utf-8"))
+            except OSError:
+                # * The edit has already committed. A logging failure must not invite a retry.
+                details["summary"] += " (could not save full diff)"
+                details["diff"] = truncate_middle(details["diff"], limit, None)
+            else:
+                details["diff"] = truncate_middle(details["diff"], limit, str(output))
+        result = details["summary"] + ("\n" + details["diff"] if details["diff"] else "")
+        self.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
+        self._tool_end(call, result, cancelled=stop is not None, **details)
+        return stop
 
     def _run_tool(self, call: _ToolCall) -> BaseException | None:
         self._tool_start(call)
+        if call.name in _filetools.NAMES:
+            return self._run_file_tool(call)
         result = error = call.error
         stop = None
         if result is None:

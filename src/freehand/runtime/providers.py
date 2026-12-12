@@ -73,6 +73,13 @@ class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
 
 
+class InvalidToolJSON(StreamInterrupted):
+    """The provider failed to decode streamed tool arguments."""
+
+    def __init__(self) -> None:
+        super().__init__("the stream contained invalid tool JSON")
+
+
 class StreamStalled(TimeoutError):
     """The connection stayed alive on keep-alives, but no part of the reply came within the idle limit."""
 
@@ -325,7 +332,7 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         tools = []
         for spec in agent.tools:
-            if spec.get("name") == "subagent":
+            if spec.get("name") in ("subagent", "write_file", "edit_file"):
                 # * Strict mode would require every property and drop the optional ones.
                 tools.append({**spec, "strict": False})
             else:
@@ -1502,9 +1509,11 @@ class Anthropic:
                   if keep_reasoning or b.get("type") not in ("thinking", "redacted_thinking")]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         calls = []
-        cut = resp.get("stop_reason") in ("max_tokens", "refusal")
+        stop = resp.get("stop_reason")
         for b in blocks:
             if b.get("type") == "tool_use":
+                cut = stop in ("max_tokens", "refusal") or (
+                    stop == "model_context_window_exceeded" and b.get("name") in ("write_file", "edit_file"))
                 calls.append({"call_id": b.get("id"), "name": b.get("name"), "arguments": json.dumps(b.get("input")),
                               "invalid": "the response was cut off before this call was complete; it was not run"
                               if cut else None})
@@ -1746,6 +1755,11 @@ class Anthropic:
                                 self.relay(agent, event, kinds)
                             watch.ended()
                         msg = stream.get_final_message()
+                    except ValueError as exc:
+                        # * The SDK embeds the raw tool input in this parse error, before argument validation.
+                        if not str(exc).startswith("Unable to parse tool parameter JSON from model"):
+                            raise
+                        raise InvalidToolJSON() from None
                     finally:
                         agent._resp = None
         except anthropic.APIStatusError as exc:

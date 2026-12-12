@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
+from freehand.runtime import filetools
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -22,7 +23,8 @@ MAX_OUTPUT_LINES = 400
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        # * Unicode line separators inside JSON strings (including diffs) are part of the record.
+        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
         return
     for raw in lines:
@@ -88,8 +90,9 @@ def _known_calls(d: Path) -> dict[str, Any]:
 
 
 def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, finish, edit, interrupt,
-    refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, write_file, edit_file,
+    finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the
+    message it went back before."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
         if e["kind"] != "rewind":
@@ -136,7 +139,7 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
         elif kind == "tool_result" or (kind == "tool_error" and ev.get("tool") != "subagent"):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
-                if kind == "tool_result":
+                if kind == "tool_result" or ev.get("tool") in filetools.NAMES:
                     call, _ = batch[i]
                     batch[i] = (call, ev)
                 if key is not None:
@@ -170,6 +173,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "ts": ev.get("ts")}
         elif kind == "tool_call":
             args = _args(str(ev.get("args") or ""), known)
+            if ev.get("tool") in filetools.NAMES:
+                args = filetools.display_args(ev["tool"], args)
             if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
@@ -456,13 +461,72 @@ def subagent_detail_lines(view: dict[str, Any], *, prompt: bool, summary_limit: 
     return lines
 
 
-def _fenced(text: str) -> list[str]:
+def file_view(name: str, args: Any, result: Any, *, stopped: bool = False) -> dict[str, Any]:
+    """The same compact file result for observers and journal readers. Never include the request body."""
+    args = filetools.display_args(name, args)
+    r = result if isinstance(result, dict) else {}
+    status = r.get("status")
+    if stopped or r.get("cancelled"):
+        status = "cancelled"
+    elif status not in ("ok", "error", "cancelled"):
+        status = "error" if r.get("error") or r.get("kind") == "tool_error" else "incomplete"
+    path = _display(r.get("path")) or _display(args.get("path"))
+    description = _one_line(args.get("description"))[:120] or name
+    view = {"path": path, "description": description, "status": status, "ok": status == "ok",
+            "error": _display(r.get("error")), "summary": _display(r.get("summary")), "diff": ""}
+    if status == "ok":
+        for key in ("added", "removed", "bytes", "lines", "edit_count"):
+            if type(r.get(key)) is int:
+                view[key] = r[key]
+        if name == "write_file":
+            view.update(mode="append" if r.get("mode") == "append" else "overwrite", created=r.get("created") is True)
+        elif isinstance(r.get("diff"), str):
+            view["diff"] = r["diff"]
+    return view
+
+
+def file_caption(view: dict[str, Any]) -> str:
+    path = view["path"]
+    title = view["description"]
+    shown = path in title and re.search(r"(?<!\w)" + re.escape(path) + r"(?!\w)", title)
+    return f"{title} · {path}" if path and not shown else title
+
+
+def file_status(view: dict[str, Any]) -> str:
+    status = view["status"]
+    if not view["ok"]:
+        return status
+    if "mode" in view:
+        action = ("created · " if view["created"] else "") + view["mode"]
+        return f"{action} · {view.get('bytes', '?')} bytes · {view.get('lines', '?')} lines · {status}"
+    return f"+{view.get('added', '?')}/-{view.get('removed', '?')} · {status}"
+
+
+def _fenced(text: str, language: str = "text") -> list[str]:
     """A text fence long enough that a backtick run inside *text* does not close it."""
-    size = 3
-    while "`" * size in text:
-        size += 1
+    size = max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
     bar = "`" * size
-    return [f"{bar}text", text, bar]
+    return [f"{bar}{language}", text, bar]
+
+
+def file_markdown(name: str, args: Any, result: Any, stopped: bool) -> list[str]:
+    view = file_view(name, args, result, stopped=stopped)
+    lines = [file_caption(view), file_status(view)]
+    if view["error"]:
+        lines.append(view["error"])
+    out = [f"### {name}", "", *_fenced("\n".join(lines)), ""]
+    if view["diff"]:
+        out += [*_fenced(view["diff"], "diff"), ""]
+    return out
+
+
+def file_html(entry: dict[str, Any]) -> str:
+    view = file_view(entry["kind"], entry["args"], entry.get("result"), stopped=bool(entry.get("stopped")))
+    cls = "file" if view["ok"] else "file bad"
+    body = f'<pre class="out">{html.escape(view["error"] or view["summary"])}</pre>'
+    if view["diff"]:
+        body += _diff(view["diff"], unified=True)
+    return _tool(cls, entry["kind"], file_caption(view), file_status(view), body, bool(view["error"]))
 
 
 def subagent_markdown_call(args: Any) -> list[str]:
@@ -577,6 +641,9 @@ details.tool[open] > summary { border-bottom:1px solid var(--line); }
 .name { font-weight:600; } .arg { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; } .side { color:var(--dim); font-size:12px; white-space:nowrap; }
 details.tool.subagent > summary { flex-wrap:wrap; }
+details.tool.file > summary { flex-wrap:wrap; }
+details.tool.file .arg { flex-basis:12em; white-space:pre-wrap; overflow-wrap:anywhere; }
+details.tool.file .side { white-space:normal; }
 details.tool[open] .arg.sub { white-space:pre-wrap; text-overflow:clip; overflow:visible; }
 .badge { flex:none; border:1px solid var(--line); border-radius:999px; padding:0 6px; font-size:11px;
   color:var(--dim); }
@@ -618,12 +685,13 @@ def _tool(cls: str, name: str, arg: str, side: str, body: str, open_: bool = Fal
             f'<span class="side">{html.escape(side)}</span></summary><div class="body">{body}</div></details>')
 
 
-def _diff(patch: str) -> str:
+def _diff(patch: str, *, unified: bool = False) -> str:
     rows = []
-    for line in patch.splitlines():
-        if line in ("*** Begin Patch", "*** End Patch"):
+    for i, line in enumerate(patch.split("\n") if unified else patch.splitlines()):
+        if not unified and line in ("*** Begin Patch", "*** End Patch"):
             continue
-        cls = "f" if line.startswith("***") or line.startswith("@@") else "a" if line.startswith("+") else \
+        header = (unified and i < 2) or line.startswith(("***", "@@"))
+        cls = "f" if header else "a" if line.startswith("+") else \
             "d" if line.startswith("-") else ""
         rows.append(f'<div class="{cls}">{html.escape(line) or " "}</div>')
     return f'<div class="diff">{"".join(rows)}</div>'
@@ -691,6 +759,8 @@ def export_html(d: Path) -> str:
             ok = r.get("ok", True) is not False
             out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", _img(path) if ok else "")
                        + "</div>")
+        elif k in filetools.NAMES:
+            out.append('<div class="entry">' + file_html(e) + "</div>")
         elif k == "subagent":
             out.append('<div class="entry">' + subagent_html(e) + "</div>")
         elif k == "finish":

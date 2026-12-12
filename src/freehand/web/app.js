@@ -860,13 +860,15 @@ function step(kind, cls) {
   return add(box, group());
 }
 
-function toolDescription(args) {
-  return typeof args?.description === "string" ? args.description.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+function toolDescription(args, name) {
+  const text = typeof args?.description === "string" ? args.description.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  if (text || (name !== "write_file" && name !== "edit_file")) return text;
+  return `${name} ${plainText(args?.path)}`.replace(/\s+/g, " ").trim().slice(0, 160);
 }
 
 function liveDescription() {
   const tool = [...view.tools.values()].at(-1) || view.tool;
-  return toolDescription(tool?.args) || view.workDescription;
+  return toolDescription(tool?.args, tool?.file) || view.workDescription;
 }
 
 function liveLabel() {
@@ -1023,14 +1025,19 @@ function paintSubagent(tool, fields, running) {
   if (!running && fields.ok === false) tool.box.open = true;
 }
 
-function addSubagent(args) {
-  const fields = subagentFields(args, null);
-  const box = step("tool", "running subagent");
+function toolStep(cls = "") {
+  const box = step("tool", cls ? `running ${cls}` : "running");
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
     run.classList.add("cmds");
     run.open = true;
   }
+  return box;
+}
+
+function addSubagent(args) {
+  const fields = subagentFields(args, null);
+  const box = toolStep("subagent");
   const summary = el("summary");
   const cmd = el("span", "cmd description");
   const model = el("span", "badge model");
@@ -1069,14 +1076,69 @@ function finishSubagent(tool, data) {
   paintSubagent(tool, fields, false);
 }
 
+function addFileTool(name, args) {
+  const box = toolStep("file-tool");
+  const path = plainText(args?.path);
+  const description = toolDescription(args) || name;
+  box.dataset.description = description;
+  box.dataset.tool = name;
+  const summary = el("summary");
+  const cmd = el("span", "cmd description", description);
+  const shown = ` ${description.replace(/[`"']/g, " ")} `.includes(` ${path} `);
+  if (path && !shown) cmd.append(el("code", "file-path", path));
+  const counts = el("span", "file-counts");
+  const status = el("span", "status");
+  setChromeText(status, "running", true);
+  summary.append(cmd, counts, status);
+  const output = el("pre", "tool-output");
+  output.tabIndex = 0;
+  output.setAttribute("aria-label", name);
+  box.append(summary, output);
+  return { box, output, status, counts, file: name, args, command: "", live: "", started: Date.now() };
+}
+
+function showFileDiff(output, diff) {
+  // * Native unified diffs lack Git headers. Keep their text literal, including any HTML in changed lines.
+  const rows = diff.split("\n");
+  const fragment = document.createDocumentFragment();
+  for (const [i, line] of rows.entries()) {
+    const cls = i < 2 || line.startsWith("@@") ? "file-hunk"
+      : line.startsWith("+") ? "d-add" : line.startsWith("-") ? "d-del" : "";
+    fragment.append(el("span", cls, line + (i < rows.length - 1 ? "\n" : "")));
+  }
+  output.replaceChildren(fragment);
+}
+
+function finishFileTool(tool, data) {
+  const { box, output, counts, status } = tool;
+  const stopped = ["cancelled", "stopped"].includes(data.status);
+  box.classList.remove("running");
+  box.classList.toggle("stopped", stopped);
+  box.classList.toggle("failed", !stopped && data.ok === false);
+  setChromeText(status, data.status || "incomplete", true);
+  if (data.ok && tool.file === "edit_file") {
+    counts.append(el("span", "plus", `+${data.added ?? "?"}`), "/", el("span", "minus", `-${data.removed ?? "?"}`));
+  } else if (data.ok) {
+    if (data.created) counts.append(chromeLabel("created"), " · ");
+    const amount = `${data.bytes ?? "?"} bytes · ${data.lines ?? "?"} lines`;
+    counts.append(chromeLabel(data.mode), " · ", chromeLabel(amount));
+  }
+  if (tool.file === "edit_file" && data.diff) {
+    output.classList.add("file-diff");
+    // * A long session can contain thousands of diff lines that are never expanded.
+    output.textContent = data.diff;
+    if (box.open) showFileDiff(output, data.diff);
+    else box.addEventListener("toggle", () => showFileDiff(output, output.textContent), { once: true });
+  } else {
+    output.textContent = data.error || data.summary || data.status || "incomplete";
+  }
+  if (data.error && !stopped) box.open = true;
+}
+
 function addTool(name, args) {
   if (name === "subagent") return addSubagent(args);
-  const box = step("tool", "running");
-  const run = box.parentNode;
-  if (!run.classList.contains("cmds")) {
-    run.classList.add("cmds");
-    run.open = true;
-  }
+  if (name === "write_file" || name === "edit_file") return addFileTool(name, args);
+  const box = toolStep();
   const summary = el("summary");
   const command = ["bash", "powershell", "cmd"].includes(name);
   const description = command ? toolDescription(args) : "";
@@ -1105,6 +1167,7 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
+  if (tool.file) return finishFileTool(tool, data);
   if (tool.subagent) {
     finishSubagent(tool, data || {});
     return;
@@ -1997,8 +2060,9 @@ function showEvent(ev) {
       if (ev.call_id) view.tools.set(ev.call_id, tool);
       else view.tool = tool;
       // Fast commands finish before the next status tick; keep their purpose through the following model call.
-      view.workDescription = toolDescription(ev.args) || view.workDescription;
-      working(toolDescription(ev.args) || "working");
+      const description = toolDescription(ev.args, ev.name);
+      view.workDescription = description || view.workDescription;
+      working(description || "working");
       // The model edits its context with a command like any other, and the edit is only known once the command
       // has ended. A command that names the transcript is the best sign of one under way; if it was only a look,
       // the line goes away again.
@@ -2025,13 +2089,13 @@ function showEvent(ev) {
       if (ev.call_id) view.tools.delete(ev.call_id);
       else view.tool = null;
       const active = [...view.tools.values()].at(-1) || view.tool;
-      working(active ? toolDescription(active.args) || "working" : "thinking");
+      working(active ? toolDescription(active.args, active.file) || "working" : "thinking");
       if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
       break;
     }
     case "tool":
       closeBlocks();
-      view.workDescription = toolDescription(ev.args) || view.workDescription;
+      view.workDescription = toolDescription(ev.args, ev.name) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
       break;
     case "compaction_start":
@@ -6483,6 +6547,7 @@ async function openSettings(tab = null, adding = null) {
   let poll = 0;
   // a question asked in place (a dialog cannot open over this one): what would be removed or replaced
   let confirming = null, notifyNote = "";
+  let savingFileTools = false;
   window.freehandWorkbench?.resetModels(adding);
   const progressSession = view.session;
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
@@ -6648,6 +6713,32 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
+        if (data.file_tools) {
+          const label = "File tools";
+          const control = toggle(data.file_tools.enabled, async (enabled) => {
+            control.setAttribute("aria-checked", String(data.file_tools.enabled));
+            savingFileTools = control.disabled = true;
+            try {
+              const saved = await api("/api/settings/file_tools", { enabled });
+              if (alive()) data.file_tools = saved.file_tools;
+            } catch (err) { toast(err.message); }
+            finally {
+              savingFileTools = false;
+              if (alive()) {
+                const current = pane.querySelector(".file-tools-setting .switch");
+                if (current) {
+                  current.setAttribute("aria-checked", String(data.file_tools.enabled));
+                  current.disabled = false;
+                  if (current === control) current.focus();
+                }
+              }
+            }
+          }, label);
+          control.disabled = savingFileTools;
+          const row = card(label, "Allow write_file and edit_file for UTF-8 text from the next turn.", control);
+          row.classList.add("file-tools-setting");
+          pane.append(row);
+        }
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],
           ["zed", "Zed"]]) {

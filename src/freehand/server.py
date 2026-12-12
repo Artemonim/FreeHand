@@ -547,6 +547,7 @@ class Hub:
                 "connection_name": (s.get("connections", {}).get(s.get("active_connection")) or {}).get("name"),
                 "connection_credential": connections.credential(s),
                 "values": {k: s.get(k) for k in SETTINGS},
+                "file_tools": session.filetools.settings(s.get("file_tools", {})),
                 "subagent": session.subagent_settings(s.get("subagent")),
                 "subagent_options": {"providers": subagent.PROVIDERS, "efforts": ui.EFFORTS, "modes": subagent.MODES},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
@@ -1192,6 +1193,11 @@ class Handler(BaseHTTPRequestHandler):
                 for controller in controllers:
                     controller.agent.keepalive.invalidate()
             return result
+        if parts == ["api", "settings", "file_tools"]:
+            try:
+                return {"file_tools": session.save_file_tools_settings(data)}
+            except session.SettingsError as exc:
+                raise ApiError(400, str(exc)) from None
         if parts == ["api", "settings", "subagent"]:
             try:
                 return {"subagent": session.save_subagent_settings(data)}

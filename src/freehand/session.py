@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import atomicfile, auth, filelock, prompt_cache, providers, shellenv, subagent
+from freehand.runtime import atomicfile, auth, filelock, filetools, prompt_cache, providers, shellenv, subagent
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -46,7 +46,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent")
+                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -179,6 +179,8 @@ def read_settings() -> dict[str, Any]:
         # * Check types only. Unknown nested keys stay in the file for later writers.
         if "subagent" in data:
             subagent.validate_config(data["subagent"])
+        if "file_tools" in data:
+            filetools.settings(data["file_tools"])
         if "prompt_cache" in data:
             prompt_cache.profiles(data["prompt_cache"])
     except ValueError as exc:
@@ -269,6 +271,19 @@ def save_keepalive_options(changes: Any) -> dict[str, Any]:
             block["keepalive"] = updated
             write_settings(settings)
         return options.public()
+
+
+def save_file_tools_settings(changes: Any) -> dict[str, bool]:
+    """Update the shared flag without overwriting other settings or future keys."""
+    if not isinstance(changes, dict) or changes.keys() != {"enabled"} or type(changes["enabled"]) is not bool:
+        raise SettingsError("Supply a boolean file_tools.enabled setting.")
+    with _settings_lock():
+        settings = read_settings()
+        block = settings.get("file_tools", {})
+        if block.get("enabled") != changes["enabled"]:
+            settings["file_tools"] = {**block, **changes}
+            write_settings(settings)
+        return filetools.settings(changes)
 
 
 def subagent_settings(raw: Any) -> dict[str, Any]:
@@ -691,6 +706,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if "file_tools" not in (overrides or {}):
+        config.pop("file_tools", None)
     if "subagent" in (overrides or {}):
         config["subagent_source"] = "session"
     else:
@@ -982,6 +999,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
+            elif ev.get("tool") in filetools.NAMES:
+                out += export.file_markdown(ev["tool"], args, result, bool(ev.get("stopped")))
             elif ev.get("tool") == "subagent":
                 out += export.subagent_markdown_call(args)
                 if result is None:

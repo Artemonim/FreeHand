@@ -42,7 +42,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, filetools, providers
 from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -655,6 +655,8 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
+        if self.tool and self.tool[0] in filetools.NAMES:
+            return clean(export.file_caption(export.file_view(*self.tool, None)))
         if self.tool and self.tool[0] == "subagent":
             view = export.subagent_view(self.tool[1] if isinstance(self.tool[1], dict) else {}, None)
             head = f"Subagent · {view['mode']} · {view['badge_model']}"
@@ -898,7 +900,10 @@ class Renderer:
                 self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
             self._active_tools.pop(data.get("call_id"), None)
-            result = STOPPED if data.get("cancelled") and data["name"] in COMMAND_TOOLS else str(data["result"])
+            if data["name"] in filetools.NAMES:
+                result = data
+            else:
+                result = STOPPED if data.get("cancelled") and data["name"] in COMMAND_TOOLS else str(data["result"])
             self.tool_end(data["name"], data["args"], result)
             if self._active_tools:
                 name, args, started = next(reversed(self._active_tools.values()))
@@ -1009,6 +1014,9 @@ class Renderer:
     def header_parts(self, name: str, args: dict[str, Any], room: int) -> list[tuple[str, str]]:
         """A tool call as (style, text) pieces that fit in *room* cells: $ and the command (its first line, cut
         where the room ends), or the tool's name and arguments."""
+        if name in filetools.NAMES:
+            title = export.file_caption(export.file_view(name, args, None))
+            return [("bold", tui.fit(clean(title), max(room, 12)))]
         if name == "subagent":
             view = export.subagent_view(args if isinstance(args, dict) else {}, None)
             title = view["description"] or "Subagent"
@@ -1048,6 +1056,10 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        if name in filetools.NAMES:
+            if not self.live:
+                self.spinner.start("running")
+            return
         if name == "subagent":
             self._begin_subagent(args)
             return
@@ -1125,10 +1137,24 @@ class Renderer:
         rest = Text(INDENT, style="rule")
         return gutter(self.c, lead, body, rest)
 
+    def _show_file(self, name: str, args: dict[str, Any], result: Any) -> None:
+        view = export.file_view(name, args, result, stopped=result == STOPPED)
+        self.gap("tool")
+        body = Text(clean(export.file_caption(view)), style="bold")
+        body.append("  " + export.file_status(view), style="dim" if view["ok"] else "err")
+        if view["error"]:
+            body.append("\n" + clean(view["error"])[:500], style="err")
+        head = Deferred(lambda: gutter(self.c, Text(BRANCH, style="rule"), body, Text(INDENT, style="rule")))
+        self.c.print(head)
+        self.last_output = (head, clean(view["diff"] or view["error"] or view["summary"]))
+
     def tool_end(self, name: str, args: dict[str, Any], result: Any) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
+        if name in filetools.NAMES:
+            self._show_file(name, args, result)
+            return
         if name == "subagent":
             self._show_subagent(args, result)
             return
@@ -1322,6 +1348,9 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+        elif k in filetools.NAMES:
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], STOPPED if entry.get("stopped") else entry.get("result"))
         elif k == "subagent":
             args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
             if set(args) <= {"_truncated"}:
@@ -3401,8 +3430,14 @@ class JsonEvents:
         elif kind == "model_call":
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
-                       "call_id": data.get("call_id")})
+            name, args = data["name"], data["args"]
+            if name in filetools.NAMES:
+                args = filetools.display_args(name, args)
+            self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id")})
+        elif kind == "tool_end" and data["name"] in filetools.NAMES:
+            view = export.file_view(data["name"], data.get("args"), data)
+            self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"),
+                       "result": view["summary"], **view})
         elif kind == "tool_end":
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"]),
                        "call_id": data.get("call_id")})
