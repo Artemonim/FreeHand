@@ -1306,6 +1306,108 @@ def test_a_failed_turn_returns_followups_it_never_started(project, monkeypatch):
     assert not c.queued and not c.deferred
 
 
+def test_a_failed_web_turn_returns_a_queued_skill_invocation_and_attachment(project, isolated_home):
+    skill = isolated_home / "skills" / "review-cut" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: Review a release candidate\n---\nCompare the changes with the checklist.\n",
+                     encoding="utf-8")
+    release = threading.Event()
+
+    def reject(_request):
+        assert release.wait(10)
+        return "error", 400, {"error": {"type": "invalid_request_error", "message": "Invalid request"}}
+
+    srv = FakeChat([reject])
+    try:
+        session.save_setting("provider", "openai-chat")
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        project.events(sid, seen)
+        assert project.request(at + "/message", {"text": "Start the release"}) == (200, {"result": "started"})
+        wait_until(lambda: srv.requests, what="the provider to receive the active turn")
+
+        invocation = "/review-cut v2"
+        data = base64.b64encode(b"\x89PNG\r\n\x1a\ncomparison").decode()
+        body = {"mode": "queue", "text": invocation, "images": [{"name": "compare.png", "data": data}]}
+        assert project.request(at + "/message", body) == (200, {"result": "queued"})
+        state = project.request(at)[1]["state"]
+        assert [entry["text"] for entry in state["queued_messages"]] == [invocation]
+        release.set()
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the failed turn to end")
+
+        assert next(e for e in seen if e["type"] == "turn_end")["status"] == "error"
+        returned = next(e for e in seen if e["type"] == "returned")
+        assert returned["texts"] == [invocation]
+        assert [(image["name"], image["data"]) for image in returned["images"]] == [("compare.png", data)]
+        assert project.request(at)[1]["state"]["queued_messages"] == []
+        assert len(srv.requests) == 1
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_web_message_with_a_text_attachment_still_invokes_a_bare_skill_command(project):
+    skill = project.hub.cwd / ".agents" / "skills" / "release-notes" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    description = "Summarize an attached changelog"
+    markdown = "# Release notes\n\nGroup the changes by audience.\n"
+    skill.write_text(f"---\ndescription: {description}\n---\n{markdown}", encoding="utf-8")
+
+    # * A text attachment is a separate fenced block in the browser's message text.
+    message = "/release-notes\n\nchanges.txt:\n```txt\nFixed the export\n```"
+    srv = FakeResponses([[say("Drafted the release notes.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        project.events(sid, seen)
+        assert project.request(f"/api/sessions/{sid}/message", {"text": message}) == (200, {"result": "started"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the request with the attachment to finish")
+    finally:
+        srv.close()
+
+    sent = srv.requests[0]["input"][0]["content"][0]["text"]
+    _, context_end, task = sent.partition("</context>")
+    assert context_end and task.rstrip().endswith(message)
+    assert str(skill) in task and description in task and markdown in task
+    assert task.index(markdown) < task.index(message)
+
+
+def test_web_history_keeps_a_skill_payload_pasted_as_ordinary_text(project, isolated_home):
+    skill = isolated_home / "skills" / "release-notes" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: Prepare release notes\n---\nGroup changes by their audience.\n",
+                     encoding="utf-8")
+    srv = FakeResponses([[say("Notes prepared.")], [say("I see the copied request.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        project.events(sid, seen)
+        invocation = "/release-notes version 3"
+        assert project.request(at + "/message", {"text": invocation}) == (200, {"result": "started"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the skill invocation to finish")
+        request = srv.requests[0]["input"][0]["content"][0]["text"]
+        _, context_end, expanded = request.partition("</context>")
+        assert context_end and "Group changes by their audience." in expanded
+
+        pasted = "Explain how Freehand built the following request:\n\n" + expanded.strip()
+        assert project.request(at + "/message", {"text": pasted}) == (200, {"result": "started"})
+        wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the copied request to finish")
+    finally:
+        srv.close()
+
+    sent = [i["content"][0]["text"] for i in srv.requests[1]["input"] if i.get("role") == "user"]
+    assert sent[-1] == pasted
+    history = project.request(at)[1]["history"]
+    replayed = [e["text"] for e in history if e["type"] == "user"]
+    streamed = [e["text"] for e in seen if e["type"] == "user"]
+    assert replayed == streamed == [invocation, pasted]
+
+
 def test_queue_state_ids_attachment_recovery_and_exact_withdrawal(project):
     session.set_trust(project.hub.cwd, True)
     sid = project.request("/api/sessions", {})[1]["id"]

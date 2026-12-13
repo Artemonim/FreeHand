@@ -219,6 +219,87 @@ def test_print_mode_uses_a_trusted_projects_commands(tmp_path, monkeypatch):
     assert task.endswith("The project's own way.\n\nnow\n")
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"], ids=["utf8", "utf8-bom"])
+def test_print_mode_injects_a_personal_skill_into_new_and_continued_sessions(
+        tmp_path, isolated_home, monkeypatch, encoding):
+    skill = isolated_home / "skills" / "release-digest" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    details = "Compare the release notes with the changelog and group entries by audience. " * 8
+    description = details + "Give the commit range last."
+    markdown = "# Draft a release digest\n\n```text\nexample: $ARGUMENTS\n```\n\nList skipped entries separately.\n"
+    skill.write_text(
+        "---\nname: release-digest\ndisable-model-invocation: true\ndescription: >\n"
+        f"  {details.rstrip()}\n  Give the commit range last.\n---\n{markdown}", encoding=encoding)
+
+    fresh, resumed = "/release-digest version 3", "/release-digest version 2"
+    srv = FakeResponses([[say("Ready")], [say("Earlier digest")], [say("Latest digest")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "List the current version"]) == 0
+        assert cli.main(["-c", "-p", resumed]) == 0
+        assert cli.main(["-p", fresh]) == 0
+    finally:
+        srv.close()
+
+    first = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert "release-digest" not in first and description not in first and markdown not in first
+    for request, invocation in zip(srv.requests[1:], (resumed, fresh), strict=True):
+        user_text = [item["content"][0]["text"] for item in request["input"] if item.get("role") == "user"][-1]
+        assert user_text.count(str(skill)) == 1
+        path_at = user_text.index(str(skill))
+        description_at = user_text.index(description, path_at + len(str(skill)))
+        markdown_at = user_text.index(markdown, description_at + len(description))
+        assert user_text.rstrip().endswith(invocation)
+        assert user_text.index(invocation) > markdown_at + len(markdown)
+
+
+@pytest.mark.parametrize(("trusted", "selected"), [(False, "personal"), (True, "project")])
+def test_print_mode_resolves_a_skill_using_personal_priority_and_project_trust(
+        tmp_path, isolated_home, monkeypatch, trusted, selected):
+    roots = {"personal": isolated_home / "skills", "project": tmp_path / ".agents" / "skills"}
+    descriptions = {"personal": "Use personal rules", "project": 'Label project results as "ready"'}
+    for source, root in roots.items():
+        skill = root / "format-report" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\ndescription: {descriptions[source]}\n---\n# {source} report rules\n", encoding="utf-8")
+
+    srv = FakeResponses([[say("Done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, trusted)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "/format-report"]) == 0
+    finally:
+        srv.close()
+
+    text = srv.requests[0]["input"][0]["content"][0]["text"]
+    _, context_end, task = text.partition("</context>")
+    assert context_end and f"# {selected} report rules" in task
+    assert str(roots[selected] / "format-report" / "SKILL.md") in task
+    assert descriptions[selected] in task
+    assert all(descriptions[source] not in text for source in roots if source != selected)
+
+
+def test_print_mode_keeps_an_indented_separator_in_a_skill_description(tmp_path, isolated_home, monkeypatch):
+    skill = isolated_home / "skills" / "verify-release" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: >-\n  Verify the package signature.\n  ---\n  Check the release manifest.\n"
+                     "---\n# List verification results\n", encoding="utf-8")
+    srv = FakeResponses([[say("Verification reported.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "/verify-release"]) == 0
+    finally:
+        srv.close()
+
+    text = srv.requests[0]["input"][0]["content"][0]["text"]
+    _, context_end, task = text.partition("</context>")
+    assert context_end and "# List verification results" in task
+    assert "Verify the package signature. --- Check the release manifest." in " ".join(task.split())
+
+
 def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkeypatch, capsys):
     srv = FakeResponses([[say("first done")], [say("The second answer.")]])
     try:

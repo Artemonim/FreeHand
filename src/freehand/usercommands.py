@@ -1,6 +1,6 @@
 """Slash commands that are messages: the person's own (a Markdown file each), the skills by name, and two that come
-with Freehand (/init, /review). Typed as `/name more words`, they send their text to the model, with the words put
-in at `$ARGUMENTS` (or after it). They decide nothing for the model: they are what the person would type, kept.
+with Freehand (/init, /review). File and built-in commands insert the words from `/name more words` at `$ARGUMENTS`
+or append them. Skill commands include the skill instructions before the typed request.
 
 Where they are looked for, a later one replacing an earlier one of the same name:
   ~/.freehand/commands/NAME.md                     the person's own
@@ -67,22 +67,28 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
 
 def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str | None:
     """The message a `/name words` stands for, or None when no such command is here."""
-    head, _, rest = text.strip().partition(" ")
-    if not head.startswith("/"):
+    parts = text.split(maxsplit=1)
+    if not parts or not parts[0].startswith("/"):
         return None
-    name, args = head[1:].lower(), rest.strip()
+    name = parts[0][1:].lower()
+    args = parts[1].strip() if len(parts) > 1 else ""
     command = next((c for c in available(cwd, project, taken) if c["name"] == name), None)
     if command is None:
         return None
     if command["kind"] == "builtin":
         body = BUILTIN[name][1]
-    elif command["kind"] == "skill":
-        body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
     else:
         try:
-            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
+            encoding = "utf-8-sig" if command["kind"] == "skill" else "utf-8"
+            source = Path(command["path"]).read_text(encoding=encoding, errors="replace")
         except OSError:
             return None
+        body = _without_front_matter(source)
+        if command["kind"] == "skill":
+            description = session.front_matter(source).get("description", "")
+            content = f'Path: {command["path"]}\nDescription: {description}\nInstructions:\n{body}'
+            return (f'<invoked_skill name="{name}" chars="{len(content)}">\n{content}\n</invoked_skill>\n\n'
+                    f'{text.strip()}')
     if "$ARGUMENTS" in body:
         body = body.replace("$ARGUMENTS", args)
     elif args:
@@ -91,11 +97,11 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
 
 
 def _without_front_matter(text: str) -> str:
-    lines = text.splitlines()
+    lines = text.splitlines(keepends=True)
     if lines and lines[0].strip() == "---":
         for i, line in enumerate(lines[1:], 1):
-            if line.strip() == "---":
-                return "\n".join(lines[i + 1:])
+            if line.rstrip() == "---":
+                return "".join(lines[i + 1:])
     return text
 
 

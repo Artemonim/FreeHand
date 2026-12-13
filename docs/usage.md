@@ -139,10 +139,12 @@ description: Cut a release: bump the version, tag, build, publish.
 ```
 
 Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
-description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
-then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
-it was. `/NAME` (a skill's name) asks the model to use that skill.
+`.freehand/skills/` of the repository and of the current directory.
+
+`freehand skills` and `/skills` list available skills. A new session includes a short catalog of names,
+descriptions and paths. Use `/NAME` with an optional request to include that skill's full path, description
+and Markdown instructions directly in the message to the model. Set `disable-model-invocation: true` in the
+front matter to leave a skill out of the initial catalog while keeping its slash command.
 
 ### Your own commands
 

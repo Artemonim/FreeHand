@@ -1,15 +1,19 @@
 """The arrow-key picker, pasted text and images, the clipboard, Markdown without padding, and the HTML export."""
 from __future__ import annotations
 
+import base64
 import io
 import re
 import subprocess
 import sys
+import threading
 
+import pytest
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from freehand import export, inputs, session, style, tui, ui
 
@@ -45,6 +49,81 @@ def test_pasted_text_and_images_become_placeholders_that_expand_when_sent(tmp_pa
     assert text.startswith("look line 0\n") and "line 29" in text and "[Image #1]" in text
     assert [label for label, _ in images] == ["shot.png", "clipboard"] and not problems
     assert labels[0].startswith("[Image #1] shot.png")
+
+
+def test_invoking_a_skill_in_the_terminal_keeps_its_examples_out_of_composer_processing(tmp_path, isolated_home):
+    skill = isolated_home / "skills" / "inspect-screen" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    (tmp_path / "example.png").write_bytes(PNG + b"example")
+    shot = tmp_path / "mine.png"
+    shot.write_bytes(PNG + b"actual attachment")
+    pasted = "\n".join(f"Reproduction step {i}" for i in range(30))
+    markdown = ('# Compare the screens\n\nExample reference: "example.png"\n\n'
+                'Template: `[Pasted text #1 +30 lines]` or `</context>`\n')
+    skill.write_text(f"---\ndescription: Check visual changes\n---\n{markdown}", encoding="utf-8")
+
+    srv = FakeResponses([[say("Found the change.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        out = io.StringIO()
+        app = ui.Interactive(d, tmp_path, console=Console(file=out, width=100), pt_output=DummyOutput())
+        app.handle(f"/inspect-screen {app.on_paste(pasted)}{app.on_paste(str(shot))}".strip())
+        assert app.worker is not None
+        app.worker.join(10)
+        assert not app.worker.is_alive()
+    finally:
+        srv.close()
+
+    content = srv.requests[0]["input"][0]["content"]
+    text, image = content
+    assert markdown in text["text"] and pasted in text["text"].split(markdown, 1)[1]
+    assert image["type"] == "input_image"
+    assert base64.b64decode(image["image_url"].split(",", 1)[1]) == shot.read_bytes()
+    shown = next(event["text"] for event in export.timeline(d) if event["kind"] == "user")
+    assert shown.startswith("/inspect-screen ") and pasted in shown and "example.png" not in shown
+    assert session.info(d)["title"] == "/inspect-screen Reproduction step 0"
+    assert "/inspect-screen" in out.getvalue() and "Compare the screens" not in out.getvalue()
+
+
+@pytest.mark.parametrize("take_back", [False, True], ids=["failed-turn", "take-back"])
+def test_terminal_recovers_identical_queued_skill_calls_after_a_skill_edit(tmp_path, isolated_home, take_back):
+    skill = isolated_home / "skills" / "review-release" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    header = "---\ndescription: Review a release candidate\n---\n"
+    skill.write_text(header + "Check the release notes.\n", encoding="utf-8")
+    started = threading.Event()
+    release = threading.Event()
+
+    def reject(_request):
+        started.set()
+        assert release.wait(10)
+        return "error", 400, {"error": {"type": "invalid_request_error", "message": "Invalid request"}}
+
+    invocation = "/review-release v2"
+    srv = FakeChat([reject])
+    try:
+        session.save_setting("provider", "openai-chat")
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO()), pt_output=DummyOutput())
+        app.handle("Open the release checklist")
+        assert started.wait(10)
+        app.handle(invocation)
+        skill.write_text(header + "Check the release manifest.\n", encoding="utf-8")
+        app.handle(invocation)
+        withdrawn = [app.take_back(), app.take_back()] if take_back else None
+        release.set()
+        assert app.worker is not None
+        app.worker.join(10)
+        assert not app.worker.is_alive()
+    finally:
+        release.set()
+        srv.close()
+
+    assert len(srv.requests) == 1
+    recovered = withdrawn if withdrawn is not None else app.prefill.split("\n\n")
+    assert recovered == [invocation, invocation]
 
 
 def test_clipboard_image_on_macos(monkeypatch):

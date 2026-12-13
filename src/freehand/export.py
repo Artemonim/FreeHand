@@ -54,12 +54,47 @@ def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"_truncated": raw}
 
 
+_SKILL_HEADER = re.compile(r'<invoked_skill name="([a-z0-9_-]{1,40})" chars="([0-9]{1,10})">\n(?=Path: )')
+_SKILL_CALL = re.compile(r'(?:^|(?<=\n\n))/([a-zA-Z0-9_-]{1,40})(?=\s|$)')
+
+
+def without_skills(text: str) -> str:
+    """Skip only leading instruction blocks, leaving examples in the person's message intact."""
+    # * Markdown can itself contain example closing tags and slash commands.
+    start = 0
+    end = "\n</invoked_skill>\n\n"
+    names = []
+    while match := _SKILL_HEADER.match(text, start):
+        at = match.end() + int(match[2])
+        if not text.startswith(end, at):
+            break
+        names.append(match[1])
+        start = at + len(end)
+    if not names:
+        return text
+    # * Queued calls occur in prefix order, possibly interleaved with ordinary messages.
+    requests = text[start:]
+    calls = (call[1].lower() for call in _SKILL_CALL.finditer(requests))
+    return requests if all(name in calls for name in names) else text
+
+
+def join_messages(messages: list[str]) -> str:
+    """Group skill instructions before the queued requests so replay can preserve arbitrary pasted text."""
+    prefixes, requests = [], []
+    for message in messages:
+        request = without_skills(message)
+        prefixes.append(message.removesuffix(request))
+        requests.append(request)
+    return "".join(prefixes) + "\n\n".join(requests)
+
+
 def user_text(text: str) -> str:
-    """A message as the person wrote it: without the project context Freehand put before the first one (only there;
-    a "</context>" inside a pasted text stays)."""
+    """A message as the person wrote it, with generated context and skill instructions removed."""
     if text.startswith("<context>"):
-        text = text.split("</context>", 1)[1] if "</context>" in text else ""
-    return text.strip()
+        # * The generated context ends after its last section. Older transcripts can have inline context.
+        end = re.search(r"\n</[a-z_]+>\n</context>\n\n", text) if text.startswith("<context>\n") else None
+        text = text[end.end():] if end else text.partition("</context>")[2]
+    return without_skills(text.strip())
 
 
 OLD_TEXT_CUT = 4000                                    # before 0.1 the journal kept this many characters of a reply

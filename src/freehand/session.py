@@ -659,7 +659,8 @@ def first_user_text(d: Path) -> str:
                 text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
             else:
                 text = ""
-            text = text.rsplit("</context>", 1)[-1].strip()
+            from freehand import export
+            text = export.user_text(text)
             return clip_title(text.splitlines()[0]) if text else ""
     return ""
 
@@ -997,16 +998,16 @@ def user_file() -> Path | None:
     return f if f.is_file() else None
 
 
-def front_matter(text: str) -> dict[str, str]:
+def front_matter(text: str | Iterator[str]) -> dict[str, str]:
     """The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
     indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    lines = iter(text.splitlines()) if isinstance(text, str) else text
+    if next(lines, "").strip() != "---":
         return {}
     out: dict[str, str] = {}
     key = None
-    for line in lines[1:]:
-        if line.strip() == "---":
+    for line in lines:
+        if line.rstrip() == "---":
             break
         if key and line[:1] in (" ", "\t"):
             out[key] = (out[key] + " " + line.strip()).strip()
@@ -1015,7 +1016,11 @@ def front_matter(text: str) -> dict[str, str]:
         if not sep or not name.strip() or name.lstrip().startswith("#"):
             continue
         key, value = name.strip(), value.strip()
-        out[key] = "" if value in (">", "|", ">-", "|-") else value.strip("\"'")
+        if value in (">", "|", ">-", "|-"):
+            value = ""
+        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        out[key] = value
     return out
 
 
@@ -1036,7 +1041,8 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     for root in skill_dirs(cwd, project):
         for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
             try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
+                with f.open(encoding="utf-8-sig", errors="replace") as source:
+                    meta = front_matter(source)
             except OSError:
                 continue
             name = meta.get("name") or f.parent.name
@@ -1068,8 +1074,8 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     listed = [s for s in skills(cwd, project) if s["model_invocation"]]
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
-        parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
-                     f"file when your task matches its description.\n{rows}\n</skills>")
+        parts.append("<skills>\nAvailable skills. Explicit invocations include the full instructions "
+                     f"in the request.\n{rows}\n</skills>")
     from freehand import mcp
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
