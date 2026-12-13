@@ -409,7 +409,11 @@ def text_size(value: Any) -> tuple[int, int]:
 def estimate_tokens(t0: int, before: list[Any], after: list[Any]) -> tuple[int | None, int, int]:
     """The context after an edit, from the context before it (*t0* tokens): text scaled by its size, images counted.
     Returns (estimate, images before, images after)."""
-    (b, bi), (a, ai) = text_size(before), text_size(after)
+    return estimate_from_sizes(t0, text_size(before), text_size(after))
+
+
+def estimate_from_sizes(t0: int, before: tuple[int, int], after: tuple[int, int]) -> tuple[int | None, int, int]:
+    (b, bi), (a, ai) = before, after
     if not t0 or not b:
         return None, bi, ai
     text = max(t0 - bi * IMAGE_TOKENS_EST, 0)
@@ -1042,11 +1046,13 @@ class Agent:
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        t1, i0, i1 = estimate_tokens(t0, old, items)
+        size_before, size_after = text_size(old), text_size(items)
+        t1, i0, i1 = estimate_from_sizes(t0, size_before, size_after)
         self.context_est = t1
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
+                     chars_before=size_before[0], chars_after=size_after[0],
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
@@ -1387,6 +1393,8 @@ class Agent:
         m["output_tokens"] += out
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
+        if m.get("run_cost_usd") is not None:
+            m["run_cost_usd"] = round(m["run_cost_usd"] + cost, 6) if has_cost else None
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
@@ -1396,6 +1404,8 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        if not self._compacting:
+            self.observe("usage")
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1490,7 +1500,9 @@ class Agent:
         self.edited_pending = True
         self.save_transcript()
         self.save_meta()
+        chars, images = text_size(original)
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
+                              chars_before=chars, images_before=images,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
                               reason=reason, fallback=not opts["enabled"])
         return True
@@ -1661,13 +1673,15 @@ class Agent:
             self.save_transcript()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
         with self._session_lock():
             try:
                 self.sync()                 # first, so that a stop before the turn began tidies the session as it is
+                if not follow_up:
+                    self.meta["run_cost_usd"] = 0.0
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()

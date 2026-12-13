@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, estimate_from_sizes, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -193,6 +193,64 @@ def item_summary(item: Any) -> dict[str, Any]:
 said_item = ui.said_item
 
 
+class ContextSavings:
+    """Count accepted reductions from the same journal for live, external and resumed sessions."""
+
+    def __init__(self, directory: Path) -> None:
+        self.path = directory / "log" / "journal.jsonl"
+        self.lock = threading.Lock()
+        self.offset = self.total = self.pending = 0
+        self.baseline: tuple[int, int, int] | None = None
+
+    def tokens(self) -> int:
+        # * An external writer can still be finishing a line. Advance only through complete records.
+        with self.lock:
+            try:
+                with self.path.open("rb") as journal:
+                    journal.seek(self.offset)
+                    for line in journal:
+                        if not line.endswith(b"\n"):
+                            break
+                        self.offset += len(line)
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict):
+                            self._record(row)
+            except OSError:
+                # * The journal may not exist yet, or a concurrent move may make it temporarily unavailable.
+                pass
+            return self.total
+
+    def _record(self, row: dict[str, Any]) -> None:
+        # * A successful summary call alone cannot confirm that the provider accepts the edited transcript.
+        kind = row.get("kind")
+        if kind in ("transcript_revert", "rewind"):
+            self.pending = 0
+            self.baseline = None
+        elif kind == "model_call" and row.get("purpose") != "compaction":
+            self.total += self.pending
+            self.pending = 0
+            self.baseline = None
+        elif kind in ("compaction", "transcript_edit"):
+            before = row.get("tokens_before")
+            after = row.get("estimated_tokens_after" if kind == "compaction" else "tokens_after_est")
+            # * After an interrupt, edits can undo a reduction before the next accepted model request.
+            # * Reuse the original scale because new messages change the text-to-token ratio between edits.
+            chars, images = row.get("chars_after"), row.get("images_after")
+            if self.baseline and type(chars) is int and type(images) is int and min(chars, images) >= 0:
+                before, original_chars, original_images = self.baseline
+                after, _, _ = estimate_from_sizes(before, (original_chars, original_images), (chars, images))
+                self.pending = 0
+            elif not self.baseline:
+                chars, images = row.get("chars_before"), row.get("images_before")
+                if all(type(n) is int and n >= 0 for n in (before, chars, images)) and before and chars:
+                    self.baseline = before, chars, images
+            if type(before) is int and type(after) is int and min(before, after) >= 0:
+                self.pending = max(0, self.pending + before - after)
+
+
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path) -> None:
         self.dir, self.cwd = session_dir, cwd
@@ -232,6 +290,7 @@ class Controller:
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
+        self.context_savings = ContextSavings(self.dir)
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
@@ -307,14 +366,22 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
-                "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
+                **self.usage(),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def usage(self) -> dict[str, Any]:
+        cost = self.agent.meta.get("run_cost_usd")
+        prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
+        return {"context_tokens": self.agent.meta.get("last_context_tokens") or 0,
+                "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
+                "compacted_tokens": self.context_savings.tokens(),
+                "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
+                "cost": ui.cost_text(self.agent, long=False)}
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -425,6 +492,8 @@ class Controller:
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
+        elif kind == "usage":
+            self.emit({"type": "usage", "usage": self.usage()})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -546,8 +615,10 @@ class Controller:
             self.agent.reset_cancel()
             self.stopping = False
             self.busy = True
+            self.agent.meta["run_cost_usd"] = 0.0
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        self.observe("usage", {})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -603,11 +674,13 @@ class Controller:
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+        follow_up = False
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                if not self.turn(message, images, follow_up=follow_up):
                     break
+                follow_up = True
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
@@ -661,7 +734,7 @@ class Controller:
                 return str(exc)
         return None
 
-    def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
+    def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
@@ -707,7 +780,8 @@ class Controller:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
+                                                on_cancel=stopped, follow_up=follow_up)
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()

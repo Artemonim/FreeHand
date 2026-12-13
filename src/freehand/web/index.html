@@ -119,7 +119,19 @@
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>
         </div>
       </form>
-      <div id="hint"></div>
+      <div id="hint">
+        <span id="composer-shortcuts"></span>
+        <div id="session-usage" hidden>
+          <span><span>Context</span> <span id="session-context"></span></span>
+          <span title="Estimated tokens freed by summaries and context edits this session">
+            <span>Compacted</span> <span id="session-compacted"></span>
+          </span>
+          <span title="Model calls since the prompt, including follow-ups and queued messages">
+            <span>Run cost</span> <span id="run-cost"></span>
+          </span>
+          <span><span>Session cost</span> <span id="session-cost"></span></span>
+        </div>
+      </div>
     </div>
   </main>
 

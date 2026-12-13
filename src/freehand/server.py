@@ -1064,10 +1064,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            state = c.state()
             pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": c.state(), "resumed": missed is not None, "seq": hello_seq},
-                *(missed or []),
+                {"type": "hello", "state": state, "resumed": missed is not None, "seq": hello_seq},
             ]
+            # * Replayed conversation events must keep the usage advertised by hello.
+            keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens")
+            usage = {key: state[key] for key in keys}
+            for event in missed or ():
+                if event.get("type") == "usage":
+                    continue
+                if isinstance(event.get("state"), dict):
+                    event = {**event, "state": {**event["state"], **usage}}
+                pending.append(event)
             while True:
                 if pending:
                     event: dict[str, Any] | None = pending.pop(0)

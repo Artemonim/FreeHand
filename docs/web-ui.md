@@ -103,6 +103,11 @@ add model tools, change messages, or introduce automatic agent workflows.
 
 ## Composer and model picker
 
+- **Context** shows input tokens used and the window size. Hover for the percentage.
+  **Compacted** estimates how many tokens summaries and context edits have freed across this session.
+  Reductions count once the provider accepts the updated context.
+  **Run cost** covers model calls from the initial prompt through all follow-ups and queued messages
+  until the agent returns to idle. **Session cost** includes earlier runs.
 - **Settings → General → Next question** optionally suggests your next message in grey after a reply. Off by
   default, with a cost warning: each suggestion is a separate model request. Only Tab or Right fills the editor,
   never sends. Clicking the hint only focuses the editor. Clearing the editor after accepting restores the same

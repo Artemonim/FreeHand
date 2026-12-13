@@ -1116,7 +1116,7 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
     observed = []
     monkeypatch.setattr(session, "credentials_problem", lambda _cfg: None)
 
-    def submit(text, images, clear_cancel, on_cancel):
+    def submit(text, images, clear_cancel, on_cancel, *, follow_up=False):
         c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
         c.agent.journal("user", text=text)
         c.agent.save_transcript()
@@ -1296,7 +1296,7 @@ def test_a_failed_turn_returns_followups_it_never_started(project, monkeypatch):
     c = project.hub.controller(sid)
     seen = []
     monkeypatch.setattr(c, "emit", seen.append)
-    monkeypatch.setattr(c, "turn", lambda text, images: False)
+    monkeypatch.setattr(c, "turn", lambda text, images, *, follow_up=False: False)
     c.busy = True
     c.send("later", [("shot.png", b"image")], mode="queue")
     c.work("start", [])
@@ -1348,7 +1348,7 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     seen, pending_at_turn_start = [], []
     c.listeners.append(seen.append)
 
-    def turn(text, images):
+    def turn(text, images, *, follow_up=False):
         pending_at_turn_start.append([e["id"] for e in c.state()["queued_messages"]])
         return True
 

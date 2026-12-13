@@ -263,6 +263,9 @@
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
+    "Session cost": "会话费用", "Run cost": "本次费用", "Compacted": "已压缩",
+    "Estimated tokens freed by summaries and context edits this session": "本次会话中摘要和上下文编辑预计释放的 Token 数",
+    "Model calls since the prompt, including follow-ups and queued messages": "从提问开始的模型调用，包括追问和排队消息",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
     "Resize sessions sidebar": "调整侧栏宽度", "Resize details panel": "调整侧边面板宽度",
