@@ -5,10 +5,13 @@ for people who ask for that, so the model does not see them in a command's outpu
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import fnmatch
 import hashlib
 import os
 from pathlib import Path
+import subprocess
+import tempfile
 from typing import Any, Mapping
 
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
@@ -74,10 +77,23 @@ def _bash_candidates_on_path(env: Mapping[str, str]) -> list[Path]:
     return list(dict.fromkeys(folder / "bash.exe" for folder in folders if folder.is_absolute()))
 
 
-def windows_bash_command(shell: str, command: str | None = None) -> list[str]:
-    if _is_win_bash(Path(shell)):
-        return [shell, "-i"] if command is None else [shell, "-c", command]
-    return [shell, "--login", "-i"] if command is None else [shell, "-lc", command]
+def windows_bash_command(shell: str, command: str | None = None, *, stack: ExitStack | None = None) -> list[str]:
+    login = not _is_win_bash(Path(shell))
+    if command is None:
+        return [shell, "--login", "-i"] if login else [shell, "-i"]
+    argv = [shell, "-lc" if login else "-c", command]
+    # * Each character needs at most two UTF-16 units after quoting. Reserve room for Git's Bash launcher.
+    limit = 30000
+    if stack is None or 2 * (len(shell) + len(command)) + 10 <= limit:
+        return argv
+    if len(command) < limit and len(subprocess.list2cmdline(argv).encode("utf-16-le")) <= 2 * limit:
+        return argv
+    if "\0" in command:
+        raise ValueError("Bash source cannot contain NUL")
+    folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="freehand-bash-"))
+    source = Path(folder) / "command.sh"
+    source.write_bytes(command.encode("utf-8"))
+    return [shell, "-l", source.as_posix()] if login else [shell, source.as_posix()]
 
 
 def windows_bash_environment(shell: str, env: Mapping[str, str]) -> Mapping[str, str]:

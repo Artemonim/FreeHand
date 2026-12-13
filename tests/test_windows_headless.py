@@ -429,6 +429,30 @@ def test_windows_cli_headless(tmp_path, cli_env, mode):
         model.close()
 
 
+def test_windows_bash_runs_long_utf8_script_from_native_workdir(tmp_path, cli_env):
+    work = tmp_path / "작업 폴더 with spaces"
+    work.mkdir()
+    temp = tmp_path / "임시 폴더 with spaces"
+    temp.mkdir()
+    env = {**cli_env, "TEMP": str(temp), "TMP": str(temp), "TMPDIR": str(temp)}
+    content = ("Keep 'quotes', \"double quotes\", $HOME, and 한글 verbatim.\n") * 1024
+    command = ("cat > '파일 이름.txt' <<'END_OF_TEXT'\n" + content + "END_OF_TEXT\n"
+               "printf 'long script complete\\n'; exit 7\n")
+    assert len(command) > 40 * 1024
+    model = FakeResponses([[call("bash", 1, command=command, description="Write the report")], [say("Done")]])
+    try:
+        cli_settings(env, api_base=model.url, model="fake", auth="none", command_shell="bash")
+        result = cli_run(work, env, "-p", "Write the report")
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        output = next(item["output"] for item in model.requests[1]["input"]
+                      if item.get("type") == "function_call_output")
+        assert "long script complete" in output and "[exit 7" in output
+        assert (work / "파일 이름.txt").read_bytes() == content.encode("utf-8")
+        assert not list(temp.iterdir())
+    finally:
+        model.close()
+
+
 @pytest.mark.parametrize(("case", "expected"), [
     ("missing", "Git Bash not found"), ("invalid", "FREEHAND_BASH"),
     ("fork", "without --fork"),

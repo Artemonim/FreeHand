@@ -1584,7 +1584,7 @@ class Agent:
                 env["FREEHAND_CMD_SCRIPT"] = source
             elif windows:
                 shell = _shellenv.resolve_windows_bash(os.environ)
-                argv = _shellenv.windows_bash_command(shell, cmd)
+                argv = _shellenv.windows_bash_command(shell, cmd, stack=shell_args)
             else:
                 argv = [shutil.which("bash") or shutil.which("sh") or "bash", "-lc", cmd]
             p = None
