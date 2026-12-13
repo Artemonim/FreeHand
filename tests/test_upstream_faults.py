@@ -2,10 +2,15 @@
 what a transcript cannot send (e.g. left by such a reply in an older session) stays out of the request."""
 from __future__ import annotations
 
+import io
 import json
+from types import SimpleNamespace
 
-from fake_providers import FakeAnthropic, _Server, text, thinking, tool_use
+import pytest
+
+from fake_providers import FakeAnthropic, _Server, _sse, text, thinking, tool_use
 from fakes import load_runtime, make_session, meta, send_json, transcript
+from freehand.runtime import providers
 
 
 def anthropic_session(tmp_path, url, monkeypatch):
@@ -134,3 +139,122 @@ def test_chat_requests_leave_out_empty_assistant_messages(tmp_path, monkeypatch)
     sent = agent.provider.body(agent)["messages"]
     assert [m["role"] for m in sent] == ["system", "user", "assistant", "user"]
     assert sent[2]["content"] == "ok"
+
+
+def _sse_bytes(*chunks):
+    return io.BytesIO(b"".join(
+        b"data: [DONE]\n\n" if chunk == "[DONE]" else f"data: {json.dumps(chunk)}\n\n".encode()
+        for chunk in chunks))
+
+
+@pytest.mark.parametrize("chunks,code,details,wait", [
+    pytest.param(({"choices": [{"delta": {}, "finish_reason": "error"}]}, "[DONE]"),
+                 "error", ("finish_reason: error",), None, id="empty-error-finish"),
+    pytest.param(({"choices": [{"delta": {"role": "assistant", "content": "partial"}}]},
+                  {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_cut", "type": "function",
+                                                         "function": {"name": "bash",
+                                                                      "arguments":
+                                                                          '{"command":"touch failed-turn"}'}}]}}]},
+                  {"choices": [{"delta": {}, "finish_reason": "error", "native_finish_reason": "backend_cut",
+                                "error": {"code": "flex_cut", "message": "generation aborted",
+                                          "retry_after_ms": 125}}]}, "[DONE]"),
+                 "flex_cut", ("generation aborted", "backend_cut"), 0.125, id="partial-text-and-tool-call"),
+    pytest.param(({"choices": [{"delta": {}, "error": {"code": "provider_cut",
+                                                       "message": "connection lost upstream"}}]}, "[DONE]"),
+                 "provider_cut", ("connection lost upstream",), None, id="choice-error-without-finish-reason"),
+    pytest.param(({"choices": [{"delta": {}, "finish_reason": "error", "native_finish_reason": "MAX_TOKENS"}]},
+                  "[DONE]"),
+                 "error", ("MAX_TOKENS",), None, id="native-finish-reason-only"),
+])
+def test_chat_terminal_choice_errors_raise_stream_failure(chunks, code, details, wait):
+    agent = SimpleNamespace(_on_stream=lambda *_: None)
+    with pytest.raises(providers.StreamFailure) as caught:
+        providers.Chat().read_stream(_sse_bytes(*chunks), agent)
+    error = json.loads(caught.value.body)["error"]
+    assert caught.value.code == code and caught.value.retry_after == wait
+    assert all(detail in error["message"] for detail in details)
+
+
+def test_chat_from_json_rejects_a_failed_nonempty_message():
+    data = {"choices": [{"finish_reason": "error", "native_finish_reason": "length",
+                         "message": {"role": "assistant", "content": "partial but not acceptable"}}]}
+    with pytest.raises(providers.StreamFailure) as caught:
+        providers.Chat().from_json(data)
+    error = json.loads(caught.value.body)["error"]
+    assert caught.value.code == "error"
+    assert "finish_reason: error" in error["message"] and "length" in error["message"]
+
+
+def _observed_chat_agent(h):
+    agent = fast(h).Agent(h)
+    waits, events = [], []
+    agent._sleep = waits.append
+    agent.observer = lambda kind, data: events.append((kind, data))
+    return agent, waits, events
+
+
+def test_chat_json_choice_error_keeps_detail_and_native_reason_in_retry(tmp_path, monkeypatch):
+    replies = [{"model": "m", "choices": [{"index": 0, "native_finish_reason": "json_native_cut",
+                                           "error": {"code": "json_choice", "detail": "json backend detail",
+                                                     "retry_after_ms": 250}}]},
+               {"model": "m", "choices": [{"index": 0, "finish_reason": "stop",
+                                           "message": {"role": "assistant", "content": "Recovered."}}]}]
+    srv = _Server(lambda handler, k, body: send_json(handler, 200, replies[k]))
+    try:
+        h = chat_session(tmp_path, srv.url, monkeypatch)
+        agent, waits, events = _observed_chat_agent(h)
+        assert agent.run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2 and meta(h)["finish_summary"] == "Recovered."
+    retries = [data for kind, data in events if kind == "retry"]
+    assert len(retries) == 1 and retries[0]["layer"] == "stream"
+    retry = retries[0]
+    assert {"classified": "json_choice" in retry["reason"],
+            "detail": "json backend detail" in retry["detail"],
+            "native": "json_native_cut" in retry["detail"], "wait": waits} == {
+                "classified": True, "detail": True, "native": True, "wait": [0.25]}
+
+
+def test_chat_stream_choice_detail_keeps_top_level_retry_and_discards_partial_turn(tmp_path, monkeypatch):
+    failed = [
+        {"choices": [{"delta": {"role": "assistant", "content": "failed partial text"}}]},
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_failed", "type": "function",
+                                               "function": {"name": "bash",
+                                                            "arguments": '{"command":"touch failed-turn"}'}}]}}]},
+        {"error": {"code": "top_level_cut", "detail": "top-level diagnostic", "retry_after_ms": 9000},
+         "choices": [{"delta": {}, "finish_reason": "error", "native_finish_reason": "flex_upstream_cut",
+                      "error": {"code": "choice_cut", "message": "choice-specific diagnostic",
+                                "retry_after_ms": 125}}]},
+    ]
+
+    def respond(handler, k, body):
+        events = failed if k == 0 else [
+            {"choices": [{"delta": {"role": "assistant", "content": "Recovered."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+        _sse(handler, [(None, chunk) for chunk in events] + [(None, "[DONE]")])
+
+    srv = _Server(respond)
+    try:
+        h = chat_session(tmp_path, srv.url, monkeypatch)
+        agent, waits, events = _observed_chat_agent(h)
+        assert agent.run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2 and meta(h)["status"] == "done"
+    assert meta(h)["finish_summary"] == "Recovered." and meta(h)["bash_calls"] == 0
+    assert not (tmp_path / "work" / "failed-turn").exists()
+    assert [i["content"] for i in transcript(h) if i.get("role") == "assistant"] == ["Recovered."]
+    retried = srv.requests[1]["messages"]
+    assert not any(m["role"] in ("assistant", "tool") for m in retried)
+    assert "failed partial text" not in json.dumps(retried) and "call_failed" not in json.dumps(retried)
+    retries = [data for kind, data in events if kind == "retry"]
+    assert len(retries) == 1 and retries[0]["layer"] == "stream"
+    retry = retries[0]
+    assert {"top_code": "top_level_cut" in retry["reason"],
+            "choice_code": "choice_cut" in retry["reason"],
+            "top_detail": "top-level diagnostic" in retry["detail"],
+            "choice_message": "choice-specific diagnostic" in retry["detail"],
+            "native": "flex_upstream_cut" in retry["detail"], "wait": waits} == {
+                "top_code": True, "choice_code": False, "top_detail": True, "choice_message": True,
+                "native": True, "wait": [9.0]}

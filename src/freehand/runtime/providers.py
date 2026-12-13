@@ -878,6 +878,67 @@ def _chat_mark_anthropic_cache(messages: list[dict[str, Any]]) -> list[dict[str,
     return out
 
 
+def _chat_diag(err: Any) -> str:
+    """The string error_detail shows: message, then detail, then error_description, or the string itself."""
+    if isinstance(err, str):
+        return err.strip()
+    if not isinstance(err, dict):
+        return ""
+    for key in ("message", "detail", "error_description"):
+        value = err.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _chat_choice_failure(choice: Any) -> dict[str, Any] | None:
+    # * "error" finish or a choice error fails the turn. Code, type and retry_after_ms stay.
+    if not isinstance(choice, dict):
+        return None
+    raw, finish = choice.get("error"), choice.get("finish_reason")
+    if finish != "error" and not raw:
+        return None
+    err = dict(raw) if isinstance(raw, dict) else ({"message": str(raw)} if raw else {})
+    code = err.get("code") if err.get("code") not in (None, "") else err.get("type")
+    err["code"] = (code.strip() if isinstance(code, str) else code) or "error"
+    native = choice.get("native_finish_reason")
+    native = native.strip() if isinstance(native, str) else ""
+    note = ", ".join(part for part in ("finish_reason: error" if finish == "error" else "",
+                                       f"native_finish_reason: {native}" if native else "") if part)
+    text = _chat_diag(err)
+    # * Put the note on message so a detail/error_description is not hidden from error_detail.
+    if note:
+        err["message"] = f"{text} ({note})" if text else note
+    elif not text:
+        err["message"] = "error"
+    return err
+
+
+def _chat_json_finished(data: dict[str, Any]) -> bool:
+    choice = ((data.get("choices") or [{}])[0] or {})
+    return bool(data.get("choices")) and bool(_chat_choice_failure(choice) or (
+        isinstance(choice.get("message"), dict) and choice.get("finish_reason") is not None))
+
+
+def _raise_chat_top(err: Any, choices: Any) -> None:
+    # * Code, type and retry_after_ms stay on this error. Choice text is appended, not merged in.
+    body = dict(err) if isinstance(err, dict) else {"message": str(err)}
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    notes: list[str] = []
+    if choice.get("finish_reason") == "error" or choice.get("error"):
+        choice_text = _chat_diag(choice.get("error"))
+        if choice_text:
+            notes.append(choice_text)
+        raw = choice.get("native_finish_reason")
+        if isinstance(raw, str) and raw.strip():
+            notes.append("native_finish_reason: " + raw.strip())
+    if notes:
+        text = _chat_diag(body)
+        extra = ", ".join(notes)
+        body["message"] = f"{text} ({extra})" if text else extra
+    raise StreamFailure(body.get("code") or body.get("type"), json.dumps({"error": body}))
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1072,11 +1133,16 @@ class Chat:
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
-        return self.from_json(check_json_reply(out, lambda d: bool(d.get("choices")) and isinstance(
-            (d["choices"][0] or {}).get("message"), dict) and (d["choices"][0] or {}).get("finish_reason") is not None))
+        # * A choice-local error is a finished failure, so a missing message is not an interrupt.
+        if isinstance(out, dict) and out.get("error"):
+            _raise_chat_top(out["error"], out.get("choices"))
+        return self.from_json(check_json_reply(out, _chat_json_finished))
 
     def from_json(self, data: dict[str, Any]) -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]
+        failure = _chat_choice_failure(choice)
+        if failure is not None:   # * partial text here is not a completed turn
+            raise StreamFailure(failure["code"], json.dumps({"error": failure}))
         msg = choice.get("message") or {}
         out: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
         if msg.get("tool_calls"):
@@ -1124,8 +1190,11 @@ class Chat:
             except json.JSONDecodeError:
                 continue
             if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+                _raise_chat_top(chunk["error"], chunk.get("choices"))
+            for choice in chunk.get("choices") or []:
+                failure = _chat_choice_failure(choice)
+                if failure is not None:   # * before this delta can become a turn
+                    raise StreamFailure(failure["code"], json.dumps({"error": failure}))
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]
