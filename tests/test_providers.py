@@ -8,7 +8,7 @@ import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, thinking, tool_use
 from fakes import expected_prompt, load_runtime, make_session, meta, transcript
-from freehand import session
+from freehand import session, ui
 from freehand.runtime import providers
 
 
@@ -528,6 +528,52 @@ def test_openrouter_reasoning_details_and_mistral_quirks_and_stream_options_fall
     m = meta(h)
     assert m["finish_summary"] == "mistral ok" and len(srv.requests) == 3
     assert m["cost_known"] is True and m["cost_usd"] == 0.0025
+
+
+def test_openrouter_flex_cost_reaches_the_interactive_session_total(tmp_path):
+    # * Reproduce the reported Neon Flex charge over two requests so the status shows the accumulated cost.
+    usage = {"prompt_tokens": 2434, "completion_tokens": 612, "cost": 0.008241}
+    srv = FakeChat([{"content": "First reply"}, {"content": "Second reply"}], usage=usage)
+    try:
+        h = chat_session(tmp_path, srv.url, model="google/gemini-4-neon", request_extra={"service_tier": "flex"})
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        assert agent.cfg["api_base"] == srv.url + "/v1"
+        assert agent.submit("First prompt")[0] == "replied"
+        assert agent.submit("Follow-up prompt")[0] == "replied"
+    finally:
+        srv.close()
+
+    m = meta(h)
+    assert m["cost_known"] is True
+    assert m["cost_usd"] == pytest.approx(2 * 0.008241)
+    assert (m["input_tokens"], m["output_tokens"]) == (4868, 1224)
+    assert "$0.02" in ui.status_text(agent)
+    events = (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [e["cost_usd"] for e in map(json.loads, events) if e["kind"] == "model_call"] == pytest.approx(
+        [0.008241, 0.008241])
+
+
+@pytest.mark.parametrize("model, reported_cost, pricing, expected_cost, cost_known", [
+    pytest.param("google/gemini-4-neon", 0, None, 0.0, True, id="reported-zero"),
+    pytest.param("google/gemini-4-neon", 0.0042, {"input": 1e-5, "output": 5e-5}, 0.012, True, id="override"),
+    pytest.param("google/gemini-4-neon", True, None, 0.0036, True, id="boolean"),
+    pytest.param("google/gemini-4-neon", -0.01, None, 0.0036, True, id="negative"),
+    pytest.param("google/gemini-4-neon", float("inf"), None, 0.0036, True, id="infinite"),
+    pytest.param("some/model", float("nan"), None, 0.0, False, id="nan-without-rates"),
+])
+def test_chat_session_cost_uses_valid_billing_data(tmp_path, model, reported_cost, pricing, expected_cost, cost_known):
+    usage = {"prompt_tokens": 1000, "completion_tokens": 40, "cost": reported_cost}
+    srv = FakeChat([("json", {"content": "ok"})], usage=usage)
+    try:
+        h = chat_session(tmp_path, srv.url, model=model, pricing_per_token=pricing)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+
+    m = meta(h)
+    assert m["cost_known"] is cost_known
+    assert m["cost_usd"] == pytest.approx(expected_cost)
 
 
 def test_service_presets_configure_chat_sessions(tmp_path, monkeypatch, capsys):

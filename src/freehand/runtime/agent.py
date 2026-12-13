@@ -251,9 +251,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
-        "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
-                             "cache_write (default: the input rate); null = the built-in price of the model (a gateway "
-                             "prefix such as gw- is ignored), or no cost shown when the model is unknown",
+        "pricing_per_token": "override cost with USD rates for input, cached_input, output and optionally cache_write "
+                             "(defaults to the input rate). With null, use the reported cost, then model rates",
         "context_window": "the model's context window in tokens, shown to you in the status line; null = not shown",
         "shell_environment_policy": "Subprocess env filter: inherit (all|core|none), "
                                     "ignore_default_excludes, exclude, include_only, set",
@@ -1364,17 +1363,19 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+        pr = self.cfg.get("pricing_per_token")
+        reported_cost = None if pr else _providers.usd_amount(u.get("cost_usd"))
+        if not pr and reported_cost is None:
+            pr = PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
-        reported_cost = u.get("cost_usd")
         if pr:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
                     + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
             has_cost = True
-        elif isinstance(reported_cost, (int, float)):
-            cost = float(reported_cost)
+        elif reported_cost is not None:
+            cost = reported_cost
             has_cost = True
         else:
             cost = 0.0

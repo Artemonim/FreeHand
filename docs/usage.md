@@ -353,11 +353,12 @@ is off when the working directory is your home directory.
 
 ## Prices
 
-The cost shown to you and to the model comes from a built-in table of list prices
-(`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py), with the date each block was read). Providers
-change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
-does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
-at API prices, not what you are charged.
+`pricing_per_token` in a session's `config.json` overrides the cost calculation with explicit token rates.
+By default Freehand uses the provider's reported cost for each call, including zero. This reflects the tier
+applied by the provider, such as Flex. If the provider omits the cost or reports an invalid amount, Freehand uses
+the built-in prices (`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py)) or a price cached by
+`freehand models --sync`. When all sources are unavailable, the cost is unknown. With a ChatGPT sign-in, the displayed
+cost is an API-price estimate.
 
 ## Steering a running response
 

@@ -878,6 +878,19 @@ def _chat_mark_anthropic_cache(messages: list[dict[str, Any]]) -> list[dict[str,
     return out
 
 
+def usd_amount(value: Any) -> float | None:
+    """Return a finite, non-negative USD amount or None if invalid."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(cost) or cost < 0:
+        return None
+    return cost
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1103,8 +1116,9 @@ class Chat:
             "output_tokens_details": {"reasoning_tokens": int(
                 (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
         }
-        if isinstance(u.get("cost"), (int, float)):
-            out["cost_usd"] = float(u["cost"])
+        amount = usd_amount(u.get("cost"))
+        if amount is not None:
+            out["cost_usd"] = amount
         return out
 
     def read_stream(self, lines: Any, agent: Any) -> dict[str, Any]:
