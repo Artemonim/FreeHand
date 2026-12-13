@@ -33,6 +33,7 @@
       "另一个会话正在使用此目录，本次仅回退对话。",
     "Search": "搜索", "Filter sessions": "筛选会话", "Navigation": "导航",
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
+    "Copy transcript path": "复制会话记录路径", "Copy session folder path": "复制会话文件夹路径",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
     "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
@@ -133,7 +134,7 @@
     "Appearance": "外观",
     "Check": "检查",
     "None yet.": "暂无。",
-    "File path copied": "已复制文件路径",
+    "File path copied": "已复制文件路径", "Folder path copied": "已复制文件夹路径",
     "This document type has no inline preview. Download it or open it with an app instead.":
       "暂不支持预览此类文件，可以下载或使用默认应用打开。",
     "This is a binary file or not UTF-8 text. Download it or open it with an app instead.":

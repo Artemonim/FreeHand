@@ -606,6 +606,15 @@ def project_path(info: dict[str, Any]) -> str | None:
     return info.get("project", info.get("cwd"))
 
 
+def copy_path_fields(d: Path) -> dict[str, str]:
+    """Shell-only sessions can exist before the first model turn writes a transcript."""
+    directory = d.absolute()
+    transcript = directory / "transcript.json"
+    if transcript.is_file():
+        return {"transcript_path": str(transcript)}
+    return {"session_folder_path": str(directory)}
+
+
 def info(d: Path) -> dict[str, Any]:
     try:
         data = json.loads((d / "session.json").read_text(encoding="utf-8"))

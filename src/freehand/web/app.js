@@ -3206,11 +3206,14 @@ const showArchived = guard(async (p) => {
 });
 
 function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
+  const path = flags.transcript_path || flags.session_folder_path;
+  const copyLabel = flags.transcript_path ? "Copy transcript path" : "Copy session folder path";
   return [
     ["Rename", () => renameSession(id, title)],
     ...(flags.archived ? [] : [[flags.pinned ? "Unpin" : "Pin to the top", () => flagSession(id, "pinned",
                                                                                          !flags.pinned)]]),
     [flags.archived ? "Unarchive" : "Archive", () => flagSession(id, "archived", !flags.archived)],
+    ...(path ? [[copyLabel, () => copy(path, flags.transcript_path ? "file path copied" : "folder path copied")]] : []),
     [extra.length ? "More actions…" : "Export…", () => popMenu(anchor, [
       ...extra,
       ["Export as a web page", () => { void exportSession(id); }],
