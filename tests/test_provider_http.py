@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -86,6 +87,48 @@ def test_post_user_agent_preserves_explicit_headers_and_uses_running_version(tmp
     assert srv.headers[0]["x-test-header"] == "unchanged"
     assert srv.headers[0]["content-type"] == "application/json"
     assert srv.requests == [body]
+
+
+def test_openrouter_app_attribution_headers_follow_the_request_host(tmp_path, monkeypatch):
+    """Catches OpenRouter chat calls that omit app attribution, and other hosts that receive it.
+
+    The fake server stays on localhost. Requests whose configured host is not that server are retargeted
+    after Chat.send has chosen headers, so this never contacts OpenRouter.
+    """
+    srv = FakeChat([("json", {"content": "ok"}), ("json", {"content": "ok"})])
+    real_post = providers._post
+    local = urllib.parse.urlsplit(srv.url)
+
+    def stay_local(agent, url, headers, body, read_stream):
+        parts = urllib.parse.urlsplit(url)
+        if parts.hostname != local.hostname:
+            url = urllib.parse.urlunsplit((local.scheme, local.netloc, parts.path, parts.query, ""))
+        return real_post(agent, url, headers, body, read_stream)
+
+    monkeypatch.setattr(providers, "_post", stay_local)
+    try:
+        routed_root = tmp_path / "routed"
+        other_root = tmp_path / "other"
+        routed_root.mkdir()
+        other_root.mkdir()
+        routed = make_session(routed_root, "https://openrouter.ai/api/v1", provider="openai-chat", stream=False)
+        other = make_session(other_root, srv.url + "/v1", provider="openai-chat", stream=False)
+        assert runtime.Agent(routed).run() == 0
+        assert runtime.Agent(other).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.headers) == 2
+    routed_headers, other_headers = srv.headers
+    assert routed_headers["http-referer"] == "https://github.com/microsoft/FreeHand"
+    assert routed_headers["x-openrouter-title"] == "Freehand"
+    assert routed_headers["x-openrouter-categories"] == "cli-agent"
+    assert routed_headers["content-type"] == "application/json"
+    assert routed_headers["user-agent"] == f"freehand/{__version__}"
+    assert routed_headers.get("x-session-id")
+    for name in ("http-referer", "x-openrouter-title", "x-openrouter-categories", "x-session-id"):
+        assert name not in other_headers
+    assert other_headers["content-type"] == "application/json"
+    assert other_headers["user-agent"] == f"freehand/{__version__}"
 
 
 def test_post_user_agent_does_not_hide_unrelated_forbidden_errors(tmp_path):

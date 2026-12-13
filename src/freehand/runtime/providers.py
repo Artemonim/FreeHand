@@ -878,6 +878,14 @@ def _chat_mark_anthropic_cache(messages: list[dict[str, Any]]) -> list[dict[str,
     return out
 
 
+# * OpenRouter uses HTTP-Referer for app rankings and displays the title and category.
+_OPENROUTER_APP_HEADERS = {
+    "HTTP-Referer": "https://github.com/microsoft/FreeHand",
+    "X-OpenRouter-Title": "Freehand",
+    "X-OpenRouter-Categories": "cli-agent",
+}
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1054,8 +1062,10 @@ class Chat:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
+        host = (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower()
+        if "openrouter.ai" in host:
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
+            headers.update(_OPENROUTER_APP_HEADERS)
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
         body = self.body(agent)
         agent.sending(body, "messages")
