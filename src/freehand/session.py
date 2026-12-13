@@ -997,16 +997,16 @@ def user_file() -> Path | None:
     return f if f.is_file() else None
 
 
-def front_matter(text: str) -> dict[str, str]:
+def front_matter(text: str | Iterator[str]) -> dict[str, str]:
     """The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
     indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    lines = iter(text.splitlines()) if isinstance(text, str) else text
+    if next(lines, "").strip() != "---":
         return {}
     out: dict[str, str] = {}
     key = None
-    for line in lines[1:]:
-        if line.strip() == "---":
+    for line in lines:
+        if line.rstrip() == "---":
             break
         if key and line[:1] in (" ", "\t"):
             out[key] = (out[key] + " " + line.strip()).strip()
@@ -1015,13 +1015,17 @@ def front_matter(text: str) -> dict[str, str]:
         if not sep or not name.strip() or name.lstrip().startswith("#"):
             continue
         key, value = name.strip(), value.strip()
-        out[key] = "" if value in (">", "|", ">-", "|-") else value.strip("\"'")
+        if value in (">", "|", ">-", "|-"):
+            value = ""
+        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        out[key] = value
     return out
 
 
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+    dirs = [Path.home() / ".agents" / "skills", auth.home().absolute() / "skills"]
     if project:
         cwd = cwd.resolve()
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
@@ -1036,7 +1040,8 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     for root in skill_dirs(cwd, project):
         for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
             try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
+                with f.open(encoding="utf-8-sig", errors="replace") as source:
+                    meta = front_matter(source)
             except OSError:
                 continue
             name = meta.get("name") or f.parent.name

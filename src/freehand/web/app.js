@@ -5737,12 +5737,16 @@ async function openSettings(tab = null, adding = null) {
         pane.append(form);
       },
       skills() {
-        // the person's own skills are listed (and edited) above, by the workbench; a project's come from its folder
-        const mine = `${data.home}/skills/`;
-        const project = data.skills.filter((skill) => !skill.path.startsWith(mine));
-        if (project.length) {
-          pane.append(el("h3", "", "From this project"));
-          for (const skill of project) pane.append(card(skill.name, skill.description || short(skill.path)));
+        // * Older servers only distinguish workbench skills and project skills by path.
+        const mine = `${data.home.replaceAll("\\", "/")}/skills/`;
+        const source = (skill) => skill.source ||
+          (skill.path.replaceAll("\\", "/").startsWith(mine) ? "freehand" : "project");
+        const groups = [["shared", "Shared personal skills (read-only)"], ["project", "From this project"]];
+        for (const [group, title] of groups) {
+          const skills = data.skills.filter((skill) => source(skill) === group);
+          if (!skills.length) continue;
+          pane.append(el("h3", "", title));
+          for (const skill of skills) pane.append(card(skill.name, skill.description || short(skill.path)));
         }
         pane.append(el("h3", "", "Instructions for every conversation"));
         const where = data.instructions || `${data.home}/AGENTS.md`;

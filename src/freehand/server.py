@@ -529,6 +529,11 @@ class Hub:
         from freehand import connections
         s = session.load_settings()
         user = session.user_file()
+        skills = session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True)
+        shared, managed = session.skill_dirs(cwd or auth.home(), project=False)
+        sources = {shared: "shared", managed: "freehand"}
+        for skill in skills:
+            skill["source"] = sources.get(Path(skill["path"]).parent.parent, "project")
         return {"credentials": self.credentials(),
                 "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service")},
                 "provider": s.get("provider") or providers.RESPONSES,
@@ -540,7 +545,7 @@ class Hub:
                 "values": {k: s.get(k) for k in SETTINGS},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
-                "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
+                "skills": skills,
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
 

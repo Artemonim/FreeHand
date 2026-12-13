@@ -79,8 +79,11 @@ def pytest_runtest_makereport(item, call):
 
 
 @pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
-    """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
+def isolated_home(tmp_path, tmp_path_factory, monkeypatch):
+    """Keep personal skills and real sign-ins out of requests to fake servers."""
+    profile = tmp_path_factory.mktemp("profile")
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
     home = tmp_path / "freehand-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)

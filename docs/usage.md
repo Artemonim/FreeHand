@@ -138,11 +138,13 @@ description: Cut a release: bump the version, tag, build, publish.
 1. ...
 ```
 
-Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
-description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
-then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
-it was. `/NAME` (a skill's name) asks the model to use that skill.
+Freehand looks in `~/.agents/skills/`, then `~/.freehand/skills/` (or `$FREEHAND_HOME/skills/`). In a trusted
+folder it also checks `.agents/skills/` and `.freehand/skills/` in the repository root and then the current
+directory. A later skill with the same name takes precedence.
+
+The model is told each skill's name, description and path, and reads the file itself when a task matches;
+nothing of a skill is in the context until then. `freehand skills` (or `/skills`) lists what a session is told
+about. Without skills the first message is what it was. `/NAME` (a skill's name) asks the model to use that skill.
 
 ### Your own commands
 
@@ -346,7 +348,7 @@ is off when the working directory is your home directory.
 | `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
-| `~/.freehand/skills/` | your skills |
+| `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
 | `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |

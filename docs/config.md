@@ -1,6 +1,7 @@
 # Configuration
 
-Freehand keeps everything under `~/.freehand/` (or `$FREEHAND_HOME`).
+Freehand stores its files under `~/.freehand/` (or `$FREEHAND_HOME`). It also reads shared personal skills
+from `~/.agents/skills/` even when `$FREEHAND_HOME` is set.
 
 | Path | Contents |
 |---|---|
