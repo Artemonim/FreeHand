@@ -17,6 +17,13 @@
 
 # Freehand
 
+> [!NOTE]
+> **Personal fork (`dev` branch)** of [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand).
+>
+> - **Native Windows support** is incorporated from [`chynggi/FreeHand-Windows`](https://github.com/chynggi/FreeHand-Windows).
+> - **Additional features** (provider-reported cost, OpenRouter headers, Chat choice error handling, `~/.agents/skills`, inline `/skill` blocks, Web composer usage/savings, Copy transcript path, Prompt Cache probe & keep-alive, opt-in `write_file`/`edit_file`, and long Windows Bash commands) are submitted upstream as PRs ([`microsoft/FreeHand#589–#597`](https://github.com/microsoft/FreeHand/pulls/Artemonim), [`chynggi/FreeHand-Windows#4`](https://github.com/chynggi/FreeHand-Windows/pull/4)).
+> - **Experimental `subagent` tool** integrates with **AgentRelay** (not yet publicly released); this fork-only integration is disabled unless configured and is intentionally not proposed upstream.
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
