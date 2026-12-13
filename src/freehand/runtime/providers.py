@@ -71,6 +71,13 @@ class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
 
 
+class InvalidToolJSON(StreamInterrupted):
+    """The provider failed to decode streamed tool arguments."""
+
+    def __init__(self) -> None:
+        super().__init__("the stream contained invalid tool JSON")
+
+
 class StreamStalled(TimeoutError):
     """The connection stayed alive on keep-alives, but no part of the reply came within the idle limit."""
 
@@ -321,8 +328,16 @@ class Responses:
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
+        tools = []
+        for spec in agent.tools:
+            if spec.get("name") in ("write_file", "edit_file"):
+                # * Strict mode would require every property and drop the optional ones.
+                tools.append({**spec, "strict": False})
+            else:
+                tools.append(spec)
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt,
+            "input": items, "tools": tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
@@ -1347,9 +1362,11 @@ class Anthropic:
                   if keep_reasoning or b.get("type") not in ("thinking", "redacted_thinking")]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         calls = []
-        cut = resp.get("stop_reason") in ("max_tokens", "refusal")
+        stop = resp.get("stop_reason")
         for b in blocks:
             if b.get("type") == "tool_use":
+                cut = stop in ("max_tokens", "refusal") or (
+                    stop == "model_context_window_exceeded" and b.get("name") in ("write_file", "edit_file"))
                 calls.append({"call_id": b.get("id"), "name": b.get("name"), "arguments": json.dumps(b.get("input")),
                               "invalid": "the response was cut off before this call was complete; it was not run"
                               if cut else None})
@@ -1561,6 +1578,11 @@ class Anthropic:
                                 self.relay(agent, event, kinds)
                             watch.ended()
                         msg = stream.get_final_message()
+                    except ValueError as exc:
+                        # * The SDK embeds the raw tool input in this parse error, before argument validation.
+                        if not str(exc).startswith("Unable to parse tool parameter JSON from model"):
+                            raise
+                        raise InvalidToolJSON() from None
                     finally:
                         agent._resp = None
         except anthropic.APIStatusError as exc:

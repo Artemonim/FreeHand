@@ -22,7 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, filetools, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -47,7 +47,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier")
+                 "context_window", "max_output_tokens", "model_options", "service_tier", "file_tools")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -177,6 +177,8 @@ def read_settings() -> dict[str, Any]:
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
+        if "file_tools" in data:
+            filetools.settings(data["file_tools"])
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -299,6 +301,19 @@ def save_setting(key: str, value: Any) -> None:
         data[key] = value
         sync_connection(data)
         write_settings(data)
+
+
+def save_file_tools_settings(changes: Any) -> dict[str, bool]:
+    """Update the shared flag without overwriting other settings or future keys."""
+    if not isinstance(changes, dict) or changes.keys() != {"enabled"} or type(changes["enabled"]) is not bool:
+        raise SettingsError("Supply a boolean file_tools.enabled setting.")
+    with _settings_lock():
+        settings = read_settings()
+        block = settings.get("file_tools", {})
+        if block.get("enabled") != changes["enabled"]:
+            settings["file_tools"] = {**block, **changes}
+            write_settings(settings)
+        return filetools.settings(changes)
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
@@ -584,6 +599,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if "file_tools" not in (overrides or {}):
+        config.pop("file_tools", None)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -852,15 +869,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
-    try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for raw in lines:
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
+    for ev in export.journal_with_file_results(d):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
             out += [fence, ""]
@@ -879,6 +888,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 open_console = True
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
+            elif ev.get("tool") in filetools.NAMES:
+                out += export.file_markdown(ev["tool"], args, ev.get("result"), bool(ev.get("stopped")))
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:

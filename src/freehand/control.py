@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
+from freehand.runtime import filetools
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -52,6 +53,10 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
         description = " ".join(description.split())[:120] if isinstance(description, str) else ""
+        if event.get("name") in filetools.NAMES:
+            path = filetools.display_args(event["name"], args).get("path", "")
+            title = description or " ".join(f"{event['name']} {path}".split())[:160]
+            return {"kind": "tool", "text": title, "label": title}
         line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
@@ -132,6 +137,11 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+        elif k in filetools.NAMES:
+            result = e.get("result")
+            view = export.file_view(k, e["args"], result, stopped=bool(e.get("stopped")))
+            out.append({"type": "tool", "name": k, "args": e["args"], "done": view["status"] != "incomplete",
+                        "call_id": e.get("call_id"), "at": (result or {}).get("ts", e.get("ts")), **view})
         elif k in ("bash", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
@@ -438,12 +448,19 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            name, args = data["name"], data["args"]
+            if name in filetools.NAMES:
+                args = filetools.display_args(name, args)
+            self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id")})
             if data["name"] == "bash":
                 self.follow_output()
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
+            if data["name"] in filetools.NAMES:
+                view = export.file_view(data["name"], data.get("args"), data)
+                self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"), **view})
+                return
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)

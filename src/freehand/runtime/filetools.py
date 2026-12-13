@@ -1,0 +1,266 @@
+"""Optional UTF-8 file operations for the local and standalone runtimes."""
+from __future__ import annotations
+
+import codecs
+import difflib
+import os
+import re
+import stat
+import tempfile
+import time
+from bisect import bisect_left
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+NAMES = ("write_file", "edit_file")
+PROMPT_NOTE = ("\nPrefer write_file to create, overwrite or append to UTF-8 files instead of using shell scripts.\n"
+               "Use edit_file for precise text replacements, with enough context to match uniquely.\n")
+
+
+def write_bytes(path: Path, raw: bytes, *, preserve_mode: bool = False) -> None:
+    """Stage bytes beside the destination and atomically replace it."""
+    mode = None
+    if preserve_mode and os.name == "posix":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode) & 0o777
+        except FileNotFoundError:
+            pass
+    staged = None
+    try:
+        # * NamedTemporaryFile opens an exclusive, private (0o600 on POSIX) staging file.
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=".", delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(raw)
+        if mode is not None:
+            staged.chmod(mode)
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                os.replace(staged, path)
+                return
+            except PermissionError as exc:
+                # * Windows can deny replacement while a reader holds the destination open.
+                if os.name != "nt" or exc.winerror not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
+def settings(raw: Any) -> dict[str, bool]:
+    if not isinstance(raw, dict) or type(raw.get("enabled", False)) is not bool:
+        raise ValueError("file_tools must be an object with a boolean enabled setting")
+    return {"enabled": raw.get("enabled", False)}
+
+
+def tool_specs() -> list[dict[str, Any]]:
+    description = {"type": "string", "description": "Brief active title in the user's language. Do not copy file text."}
+    common = {"description": description, "path": {"type": "string"}}
+    edit = {"type": "object", "required": ["old_text", "new_text"], "additionalProperties": False,
+            "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"},
+                           "replace_all": {"type": "boolean"}}}
+    return [
+        {"type": "function", "name": "write_file",
+         "description": "Write UTF-8 text, creating parent directories. Defaults to overwrite.",
+         "parameters": {"type": "object", "required": [*common, "content"], "additionalProperties": False,
+                        "properties": {**common, "content": {"type": "string"},
+                                       "mode": {"type": "string", "enum": ["overwrite", "append"]}}}},
+        {"type": "function", "name": "edit_file",
+         "description": "Apply exact UTF-8 replacements in order, atomically. Each nonempty old_text must match "
+                        "once unless replace_all is true (default false).",
+         "parameters": {"type": "object", "required": [*common, "edits"], "additionalProperties": False,
+                        "properties": {**common, "edits": {"type": "array", "minItems": 1, "items": edit}}}},
+    ]
+
+
+def display_args(name: str, args: Any) -> dict[str, str]:
+    """Keep streamed file bodies out of the journal and display events, even on validation errors."""
+    if not isinstance(args, dict):
+        return {}
+    keys = ("description", "path", "mode") if name == "write_file" else ("description", "path")
+    return {k: args[k].encode("utf-8", "replace").decode("utf-8") for k in keys if isinstance(args.get(k), str)}
+
+
+def validate_arguments(name: str, args: dict[str, Any]) -> None:
+    for key in ("description", "path"):
+        if not args[key].strip() or "\0" in args[key]:
+            raise ValueError(f"{key} must be nonempty and contain no NUL")
+        args[key].encode("utf-8")
+    if name == "write_file":
+        if args.keys() - {"description", "path", "mode", "content"}:
+            raise ValueError("unexpected write_file argument")
+        if args.get("mode", "overwrite") not in ("overwrite", "append"):
+            raise ValueError("mode must be overwrite or append")
+        args["content"].encode("utf-8")
+        return
+    if args.keys() - {"description", "path", "edits"}:
+        raise ValueError("unexpected edit_file argument")
+    if not isinstance(args.get("edits"), list) or not args["edits"]:
+        raise ValueError("edits must be a nonempty array")
+    for i, edit in enumerate(args["edits"]):
+        if not isinstance(edit, dict) or edit.keys() - {"old_text", "new_text", "replace_all"}:
+            raise ValueError(f"edits[{i}] must be an object with old_text, new_text and optional replace_all")
+        for key in ("old_text", "new_text"):
+            value = edit.get(key)
+            if not isinstance(value, str) or "\0" in value or (key == "old_text" and not value):
+                raise ValueError(f"edits[{i}].{key} must be text without NUL (old_text cannot be empty)")
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                raise ValueError(f"edits[{i}].{key} must be valid UTF-8") from None
+        if type(edit.get("replace_all", False)) is not bool:
+            raise ValueError(f"edits[{i}].replace_all must be boolean")
+
+
+def _replace(text: str, edit: dict[str, Any], index: int, eol: str) -> str:
+    # * Match on LF, then splice the original spans so untouched mixed line endings survive.
+    normalized = text.replace("\r\n", "\n")
+    old = edit["old_text"].replace("\r\n", "\n")
+    new = edit["new_text"].replace("\r\n", "\n").replace("\n", eol)
+    start = normalized.find(old)
+    if start < 0:
+        raise ValueError(f"edits[{index}]: 0 matches")
+    if not edit.get("replace_all") and normalized.find(old, start + 1) >= 0:
+        count, lines, previous, line = 0, [], 0, 1
+        while start >= 0:
+            count += 1
+            if count <= 10:
+                line += normalized.count("\n", previous, start)
+                lines.append(str(line))
+                previous = start
+            start = normalized.find(old, start + 1)
+        where = ", ".join(lines) + (", ..." if count > len(lines) else "")
+        raise ValueError(f"edits[{index}]: {count} matches found at lines {where}; "
+                         "pass more context or replace_all=true")
+    if "\r\n" not in text:
+        return text.replace(old, new)
+    # * Each CRLF before an LF-based offset contributes one extra character in the original.
+    crlf = [match.start() - i for i, match in enumerate(re.finditer("\r\n", text))]
+    parts = []
+    original = 0
+    while start >= 0:
+        end = start + len(old)
+        parts.extend((text[original:start + bisect_left(crlf, start)], new))
+        original = end + bisect_left(crlf, end)
+        start = normalized.find(old, end)
+    return "".join(parts) + text[original:]
+
+
+def _diff_windows(old: list[str], new: list[str]) -> Iterator[tuple[int, list[str], list[str]]]:
+    # * At 200 lines difflib can discard repeated context as matching anchors. Keep three lines
+    # * around each change without disabling autojunk on large, repetitive inputs.
+    if len(new) < 200:
+        yield 0, old, new
+    elif len(old) == len(new):
+        start = end = 0
+        for i, (left, right) in enumerate(zip(old, new)):
+            if left == right:
+                continue
+            if i - 3 > end:
+                if end:
+                    yield start, old[start:end], new[start:end]
+                start = i - 3
+            end = i + 4
+        if end:
+            yield start, old[start:end], new[start:end]
+    else:
+        prefix = suffix = 0
+        limit = min(len(old), len(new))
+        while prefix < limit and old[prefix] == new[prefix]:
+            prefix += 1
+        while suffix < limit - prefix and old[-1 - suffix] == new[-1 - suffix]:
+            suffix += 1
+        start, trim = max(0, prefix - 3), max(0, suffix - 3)
+        yield start, old[start:len(old) - trim], new[start:len(new) - trim]
+
+
+def _anchor_repeats(old: list[str], new: list[str]) -> None:
+    # * A line insertion can shift a whole block of repeated context between two edits.
+    # * Number equally frequent occurrences so difflib retains them as distinct anchors.
+    counts = Counter(old)
+    popular = {line for line, n in Counter(new).items() if n > len(new) // 100 + 1 and counts[line] == n}
+    if popular:
+        for block in (old, new):
+            seen: Counter[str] = Counter()
+            for i, line in enumerate(block):
+                if line in popular:
+                    seen[line] += 1
+                    block[i] = f"{line}\0{seen[line]}"
+
+
+def _diff(path: str, before: str, after: str) -> tuple[int, int, str]:
+    def lines(text: str) -> list[str]:
+        return re.findall(r"[^\n]*\n|[^\n]+$", text.replace("\r\n", "\n"))
+
+    added = removed = 0
+    output = []
+    for offset, old, new in _diff_windows(lines(before), lines(after)):
+        if len(new) >= 200:
+            _anchor_repeats(old, new)
+        for i, line in enumerate(difflib.unified_diff(old, new, fromfile=path, tofile=path)):
+            if i < 2:
+                if not added and not removed:
+                    output.append(line)
+                continue
+            if offset and line.startswith("@@ "):
+                line = re.sub(r"(?<=[+-])\d+", lambda m: str(int(m[0]) + offset), line)
+            # * Both file contents and edit arguments exclude NUL, so only internal labels are removed.
+            line = line.partition("\0")[0]
+            added += line.startswith("+")
+            removed += line.startswith("-")
+            output.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return added, removed, "".join(output)
+
+
+def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[], None]) -> dict[str, Any]:
+    """Execute a validated call after the snapshot gate opens."""
+    label = args["path"]
+    path = workdir / label
+    if path.is_symlink():
+        path = path.resolve()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        if name == "edit_file":
+            raise
+        info = None
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} is not a regular file")
+    if name == "write_file":
+        mode = args.get("mode", "overwrite")
+        raw = args["content"].encode("utf-8")
+        lines = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
+        check_cancel()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "append":
+            with path.open("ab") as stream:
+                stream.write(raw)
+        else:
+            write_bytes(path, raw, preserve_mode=True)
+        action = "created" if info is None else "appended" if mode == "append" else "overwritten"
+        summary = f"{label}: {action} ({mode}), {len(raw)} bytes, {lines} lines"
+        return dict(path=label, mode=mode, created=info is None, bytes=len(raw), lines=lines, summary=summary,
+                    added=lines, removed=0, diff="", status="ok")
+
+    raw = path.read_bytes()
+    if b"\0" in raw:
+        raise ValueError(f"{label} contains NUL bytes and cannot be edited as text")
+    try:
+        before = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"{label} is not valid UTF-8") from None
+    eol = "\r\n" if before.count("\r\n") * 2 > before.count("\n") else "\n"
+    after = before
+    for i, edit in enumerate(args["edits"]):
+        check_cancel()
+        after = _replace(after, edit, i, eol)
+    added, removed, diff = _diff(label, before, after)
+    count = len(args["edits"])
+    summary = f"{label}: {count} edits, +{added}/-{removed} lines"
+    if after != before:
+        encoded = after.encode("utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8")
+        check_cancel()
+        write_bytes(path, encoded, preserve_mode=True)
+    return dict(path=label, edit_count=count, summary=summary, added=added, removed=removed, diff=diff, status="ok")

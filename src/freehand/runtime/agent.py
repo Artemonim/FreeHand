@@ -5,7 +5,7 @@ A run lives in a session directory, $FREEHAND_SESSION (default /freehand). Only 
 time:
 
   prompt.md         system prompt; loaded once at startup
-  config.json       runtime settings; loaded once at startup (each key documented in the file)
+  config.json       runtime settings; loaded at startup, with file tools refreshed between user turns
   task.md           the task statement (first user message)
   transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
                     transcript before the next call (reverted, with the error shown, if the API rejects it)
@@ -52,6 +52,7 @@ except ImportError:
 
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
+    from . import filetools as _filetools
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
@@ -60,6 +61,7 @@ try:                                   # imported as freehand.runtime.agent
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
+    import filetools as _filetools  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
@@ -220,6 +222,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "send_reasoning": "auto",
     "request_extra": None,
     "accounts": None,
+    "file_tools": {"enabled": False},
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -265,6 +268,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
+        "file_tools": "enable write_file and edit_file for UTF-8 text (enabled false by default)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
     },
@@ -363,7 +367,8 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {"bash": ("command",), "write_file": ("description", "path", "content"),
+                 "edit_file": ("description", "path", "edits")}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -375,9 +380,16 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
     if not isinstance(args, dict):
         return f"{name}: arguments must be a JSON object; nothing was run"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
+    missing = [k for k in REQUIRED_ARGS.get(str(name), ())
+               if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
+        error = f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
+        return error if name in _filetools.NAMES else f"{error}. Received: {json.dumps(args)[:500]}"
+    if name in _filetools.NAMES:
+        try:
+            _filetools.validate_arguments(name, args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
     t = args.get("timeout_s") if name == "bash" else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return "bash: timeout_s must be a number of seconds; nothing was run"
@@ -582,6 +594,8 @@ def image_input_error(body: str) -> bool:
 
 def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
+    if isinstance(exc, _providers.InvalidToolJSON):
+        return str(exc)
     if isinstance(exc, StreamInterrupted):
         return "the connection was cut before the reply was finished"
     if isinstance(exc, _providers.StreamStalled):
@@ -713,6 +727,7 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._base_prompt = ""
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
@@ -764,7 +779,10 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        specs = tool_specs(self.user)
+        if self.cfg["file_tools"]["enabled"]:
+            specs.extend(_filetools.tool_specs())
+        return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -912,7 +930,40 @@ class Agent:
         if not data.get("api_key_env"):
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
+        cfg["file_tools"] = self._effective_file_tools(data)
         self.cfg = cfg
+
+    def _file_tools_config_note(self) -> None:
+        note = "[harness] Invalid or unreadable file_tools settings. Previous settings stay in effect."
+        if note not in self.notes:
+            self.notes.append(note)
+
+    def _effective_file_tools(self, session: dict[str, Any]) -> dict[str, bool]:
+        try:
+            source = session
+            if "file_tools" not in session:
+                home = _auth.home()
+                if self.h.parent.resolve() == (home / "sessions").resolve() and (self.h / "session.json").is_file():
+                    source = read_json(home / "config.json", {})
+                    if not isinstance(source, dict):
+                        raise ValueError("config.json must be a JSON object")
+            return _filetools.settings(source.get("file_tools", {}))
+        except (OSError, ValueError, RecursionError):
+            self._file_tools_config_note()
+            return self.cfg["file_tools"]
+
+    def _refresh_file_tools(self) -> None:
+        try:
+            data = read_json(self.h / "config.json", None)
+            if not isinstance(data, dict):
+                raise ValueError("config.json must be a JSON object")
+        except (OSError, ValueError, RecursionError):
+            self._file_tools_config_note()
+            return
+        files = self._effective_file_tools(data)
+        if files != self.cfg["file_tools"]:
+            self.cfg["file_tools"] = files
+            self._apply_prompt_notes()
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -923,8 +974,14 @@ class Agent:
             p.write_bytes(raw)
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+        self._base_prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+                             .replace("{image_part}", self.provider.image_part))
+        self._apply_prompt_notes()
+
+    def _apply_prompt_notes(self) -> None:
+        self.prompt = self._base_prompt
+        if self.cfg["file_tools"]["enabled"]:
+            self.prompt += _filetools.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1499,6 +1556,51 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
+    def _run_file_tool(self, name: str, args: Any, provider_id: str | None, number: int,
+                       error: str | None) -> None:
+        call_id = str(provider_id or number)
+        shown = _filetools.display_args(name, args)
+        self.journal("tool_call", tool=name, args=json.dumps(shown, ensure_ascii=False), call_id=call_id)
+        self.observe("tool_start", name=name, args=shown, call_id=call_id)
+        stop = None
+        if not self.cfg["file_tools"]["enabled"]:
+            error = f"{name}: file tools are disabled; nothing was run"
+        if not error:
+            try:
+                limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+                gate = self.tools_gate
+                while gate is not None and not gate.wait(0.2):
+                    self._check_cancel()
+                self._check_cancel()
+                cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
+                details = _filetools.run(name, args, Path(cwd), self._check_cancel)
+            except (Cancelled, KeyboardInterrupt) as exc:
+                error, stop = f"{name}: interrupted", exc
+            except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
+                error = f"{name}: {exc}"
+        if error:
+            details = dict(path=shown.get("path", ""), added=0, removed=0, diff="", summary=error,
+                           status="cancelled" if stop is not None else "error", error=error)
+        elif details["diff"] and 0 < limit < len(details["summary"]) + 1 + len(details["diff"]):
+            # * Keep the summary visible even when the configured limit is shorter than the path.
+            limit = max(1, limit - len(details["summary"]) - 1)
+            output = self.out_dir / f"edit-{uuid.uuid4().hex}.txt"
+            try:
+                _filetools.write_bytes(output, (details["summary"] + "\n" + details["diff"]).encode("utf-8"))
+            except OSError:
+                # * The edit has already committed. A logging failure must not invite a retry.
+                details["summary"] += " (could not save full diff)"
+                details["diff"] = truncate_middle(details["diff"], limit, None)
+            else:
+                details["diff"] = truncate_middle(details["diff"], limit, str(output))
+        result = details["summary"] + ("\n" + details["diff"] if details["diff"] else "")
+        self.journal("tool_error" if error else "tool_result", tool=name, call_id=call_id, **details)
+        self.items.append(self.provider.tool_result(provider_id, result))
+        self.observe("tool_end", name=name, args=shown, result=result, call_id=call_id,
+                     cancelled=stop is not None, **details)
+        if stop is not None:
+            raise stop
+
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
@@ -1706,6 +1808,7 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        self._refresh_file_tools()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1845,11 +1948,14 @@ class Agent:
                 name = call.get("name")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
-                except json.JSONDecodeError as exc:
+                except (ValueError, TypeError, RecursionError) as exc:
                     args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
+                if name in _filetools.NAMES:
+                    self._run_file_tool(name, args, call.get("call_id"), k, result)
+                    continue
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,

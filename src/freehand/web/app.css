@@ -520,6 +520,16 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step pre:empty { display: none; }
 .step.shell::before { border-color: var(--ink); }
 .step .shared { font-size: 12px; color: var(--faint); }
+.step.file-tool > summary { flex-wrap: wrap; gap: 2px 10px; }
+.step.file-tool .cmd { flex-basis: 12rem; }
+.step.file-tool .file-path { display: block; font: 12px/1.5 var(--mono); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; }
+.step.file-tool[open] .file-path { white-space: pre-wrap; overflow-wrap: anywhere; }
+.step.file-tool .file-counts { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; }
+.step.file-tool .file-counts:empty { display: none; }
+.step.file-tool .file-hunk { color: var(--violet); }
+.step.file-tool .file-diff { max-height: min(420px, 50vh); }
 
 /* where the model edited its own context: a rule across the conversation, with the logo's colours at its ends.
    What is above it, the model no longer has in full */

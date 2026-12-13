@@ -232,8 +232,16 @@
     "No title": "无标题",
     "(no title)": "（无标题）",
   };
-  // strings with a number or a name in them
+  Object.assign(zh, {
+    "File tools": "文件工具", "Allow write_file and edit_file for UTF-8 text from the next turn.":
+      "从下一轮开始，允许使用 write_file 和 edit_file 写入和编辑 UTF-8 文本。",
+    "created": "已创建", "overwrite": "覆盖", "append": "追加", "ok": "成功", "error": "错误",
+    "incomplete": "未完成", "cancelled": "已取消", "stopped": "已停止", "running": "运行中",
+  });
+  // * Patterns match labels with a variable number or name.
   const patterns = [
+    [/^(\d+) bytes · (\d+) lines$/, "$1 字节 · $2 行"],
+    [/^running · (.+)$/, "运行中 · $1"],
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
       + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
       + "No files were changed; checkpoints were kept\\. "
@@ -523,14 +531,15 @@
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#log .step.file-tool > summary,#latest";
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (node.parentElement?.closest(excluded)) continue;
+        const parent = node.parentElement;
+        if (parent?.closest(excluded) && !parent.matches(".file-tool .status, .file-tool .file-label")) continue;
         let source = originals.get(node) || node.nodeValue;
         if (node.nodeValue !== source && node.nodeValue !== translate(source)) source = node.nodeValue;
         const translated = translate(source);

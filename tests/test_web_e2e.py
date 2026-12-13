@@ -1162,3 +1162,111 @@ def test_web_e2e_the_opening_animation_ends_as_the_sidebar_logo_and_plays_once_p
         httpd.shutdown()
         httpd.server_close()
         srv.close()
+
+
+def test_web_e2e_file_tools_settings_live_cards_and_saved_history(tmp_path, isolated_home, chrome_page):
+    project = tmp_path / "project"
+    project.mkdir()
+    draft, release, missing = "draft.txt", "release.txt", "missing.txt"
+    draft_title, edit_title = "Create a rough draft", "Publish the notes"
+    draft_body = "Raw draft body belongs in the file only.\n"
+    markup = "<em>published</em>"
+    (project / release).write_bytes(b"unreleased\n")
+    allow_reply = threading.Event()
+
+    def reply_after_live_cards(_request):
+        if not allow_reply.wait(25):
+            raise TimeoutError("The browser did not finish checking the live cards")
+        return [say("Release ready")]
+
+    srv = FakeResponses([
+        [say("Ready to start")],
+        [call("write_file", 1, description=draft_title, path=draft, content=draft_body),
+         call("edit_file", 2, description=edit_title, path=release,
+              edits=[{"old_text": "unreleased", "new_text": markup + "\nsecond line"}]),
+         call("edit_file", 3, description="", path=missing, edits=[{"old_text": "old", "new_text": "new"}])],
+        reply_after_live_cards,
+        [say("Finished checking settings")],
+    ])
+    session.save_setting("model", "fake")
+    session.save_setting("auth", "none")
+    page = chrome_page
+    httpd = _serve_page(project, srv, page)
+    edit_card = "document.querySelector('.step.file-tool[data-tool=edit_file]:not(.failed)')"
+    write_card = "document.querySelector('.step.file-tool[data-tool=write_file]')"
+    failed_card = "document.querySelector('.step.file-tool[data-tool=edit_file].failed')"
+    idle = "view.state && !view.state.busy && !view.paced.size"
+
+    def toggle_file_tools(enabled):
+        page.eval("document.getElementById('settings').click()")
+        page.wait_for("document.querySelector('#dialog nav button[data-tab=defaults]') !== null")
+        page.eval("document.querySelector('#dialog nav button[data-tab=defaults]').click()")
+        switch = "document.querySelector('#dialog .file-tools-setting [role=switch]')"
+        before, after = ("false", "true") if enabled else ("true", "false")
+        page.wait_for(f"{switch}?.getAttribute('aria-checked') === '{before}' && !{switch}.disabled")
+        page.eval(f"{switch}.click()")
+        page.wait_for(f"{switch}?.getAttribute('aria-checked') === '{after}' && !{switch}.disabled")
+        assert session.read_settings()["file_tools"]["enabled"] is enabled
+        page.eval("document.getElementById('dialog').close()")
+
+    def check_cards():
+        assert page.eval("document.querySelectorAll('.step.file-tool').length") == 3
+        for card, title, path in [(write_card, draft_title, draft), (edit_card, edit_title, release)]:
+            caption = page.eval(f"{card}.querySelector('summary').textContent")
+            assert title in caption and path in caption
+        assert missing in page.eval(f"{failed_card}.querySelector('summary').textContent")
+        assert draft_body.rstrip() not in page.eval(f"{write_card}.textContent")
+        assert "+2/-1" in page.eval(f"{edit_card}.querySelector('.file-counts').textContent")
+        assert page.eval(f"{edit_card}.open") is False
+        page.eval(f"{edit_card}.querySelector('summary').click()")
+        diff = f"{edit_card}.querySelector('.file-diff')"
+        page.wait_for(f"{edit_card}.open && {diff}.getBoundingClientRect().height > 0")
+        assert {f"+{markup}", "-unreleased", "+second line"} <= set(page.eval(f"{diff}.textContent").splitlines())
+        assert page.eval(f"{diff}.querySelector('em') === null")
+        page.eval(f"{edit_card}.querySelector('summary').click()")
+        assert page.eval(f"{edit_card}.open") is False
+
+    try:
+        _type(page, "Start the conversation")
+        _press(page, "Enter", 13)
+        page.wait_for(f"{idle} && document.querySelector('.say:not(.think)') !== null")
+        sid = page.eval("view.session")
+        controller = httpd.RequestHandlerClass.hub.controllers[sid]
+        activity = {}
+
+        def remember_activity(event):
+            if event["type"] == "tool_start":
+                activity[event["call_id"]] = controller.doing
+
+        controller.listeners.append(remember_activity)
+        toggle_file_tools(True)
+        _type(page, "Publish the draft and notes")
+        _press(page, "Enter", 13)
+        page.wait_for(f"view.state?.busy && {edit_card}?.querySelector('.file-diff') && Boolean({failed_card})")
+        check_cards()
+        assert (project / draft).read_bytes() == draft_body.encode("utf-8")
+        assert (project / release).read_bytes() == (markup + "\nsecond line\n").encode("utf-8")
+        assert not (project / missing).exists()
+        assert [item["text"] for item in activity.values()] == [draft_title, edit_title, f"edit_file {missing}"]
+
+        allow_reply.set()
+        page.wait_for(idle)
+        page.eval("window.__beforeReload = 1; location.reload()")
+        page.wait_for(f"!window.__beforeReload && typeof view !== 'undefined' && view.session === {sid!r} && "
+                      f"{idle} && Boolean({failed_card})")
+        check_cards()
+
+        toggle_file_tools(False)
+        _type(page, "Check the next turn")
+        _press(page, "Enter", 13)
+        page.wait_for(f"{idle} && document.querySelectorAll('.say:not(.think)').length === 3")
+        names = {"write_file", "edit_file"}
+        assert [{tool["name"] for tool in request["tools"]} & names for request in srv.requests] == [
+            set(), names, names, set(),
+        ]
+        assert not page.exceptions, page.exceptions
+    finally:
+        allow_reply.set()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()

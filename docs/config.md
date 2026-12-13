@@ -46,6 +46,21 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
+### Native file tools
+
+Turn on **File tools** in **Settings → General** or add `"file_tools": {"enabled": true}` to `~/.freehand/config.json`.
+The default is `false`. Sessions inherit this setting at the start of each turn. A session's own
+`file_tools` object overrides it until removed. The standalone runtime reads only its local `config.json`.
+
+`write_file` creates parent directories and writes UTF-8 text, replacing the file atomically by default.
+Append mode adds bytes directly. `edit_file` applies a sequence of exact replacements in memory and saves
+once, preserving the UTF-8 BOM and line endings. Each match must be unique unless the edit sets
+`replace_all` to `true`. A failed match leaves the file unchanged. Large diffs are saved in the session's
+`log/outputs/` directory.
+
+These tools use your account's permissions and bypass shell hooks. Relative paths start in the working
+directory. Absolute paths and paths outside that directory are allowed. See the [security model](security.md).
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,
