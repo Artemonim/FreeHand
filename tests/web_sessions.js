@@ -21,6 +21,7 @@ function browser(render = false) {
     api(url) {
       return new Promise((resolve, reject) => requests.push({ url, resolve, reject, done: false }));
     },
+    fetch() { return Promise.resolve({}); },
     EventSource: class {
       constructor(url) { this.url = url; this.closed = false; streams.push(this); }
       close() { this.closed = true; }
@@ -52,6 +53,9 @@ function browser(render = false) {
   vm.runInContext(app.slice(app.indexOf("const recall ="), app.indexOf("view.folded =")), context);
   vm.runInContext(app.slice(app.indexOf("async function loadOverview("), app.indexOf("const SHOWN =")), context);
   vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("// Status takes precedence")), context);
+  vm.runInContext(app.slice(app.indexOf("const at ="), app.indexOf("const withTicket")), context);
+  vm.runInContext(app.slice(app.indexOf("const keepAliveMoney ="),
+                            app.indexOf('window.addEventListener("pagehide"')), context);
   vm.runInContext(app.slice(app.indexOf("// ---- sessions"), app.indexOf("// ---- the composer")), context);
   if (render) {
     const end = app.indexOf("// ---- state: the header");

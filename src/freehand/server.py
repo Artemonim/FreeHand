@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import cache_service
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, providers
@@ -245,6 +246,7 @@ class Hub:
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
+        self.cache_probe = cache_service.CacheService(self.cwd)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
@@ -277,7 +279,13 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return any(c.busy for c in self.controllers.values())
+            return self.cache_probe.busy() or any(c.busy for c in self.controllers.values())
+
+    def warming(self) -> bool:
+        """True when a loaded session is sending keep-alive pings to a model."""
+        with self.lock:
+            controllers = list(self.controllers.values())
+        return any(c.agent.keepalive.state().get("active") for c in controllers)
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -670,8 +678,7 @@ class Hub:
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
-        c.suggestions.cancel()
+        c.close()
         with self.lock:
             self.controllers.pop(sid, None)
         trash = auth.home() / "trash"
@@ -914,7 +921,8 @@ class Handler(BaseHTTPRequestHandler):
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
-                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+                       "busy": hub.busy() or hub.workbench.terminals_running(),
+                       "warming": hub.warming(), "pid": os.getpid()})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
@@ -941,6 +949,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"commands": hub.commands(hub.location(query), hub.controller(sid) if sid else None)})
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
+        elif parts == ["api", "prompt-cache", "routes"]:
+            self.json(cache_action(hub.cache_probe.catalog, query.get("discover")))
+        elif parts == ["api", "prompt-cache", "status"]:
+            self.json(hub.cache_probe.status())
         elif parts == ["api", "search"]:
             q = str(query.get("q") or "")[:200]
             self.json({"hits": hub.search(q), "projects": hub.found_projects(q, hub.location(query))})
@@ -1064,10 +1076,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            state = c.state()
             pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": c.state(), "resumed": missed is not None, "seq": hello_seq},
-                *(missed or []),
+                {"type": "hello", "state": state, "resumed": missed is not None, "seq": hello_seq},
             ]
+            # * Replaying history must not restore warming advertised by an older event.
+            for event in missed or ():
+                if event.get("type") == "keepalive":
+                    continue
+                if isinstance(event.get("state"), dict):
+                    event = {**event, "state": {**event["state"], "keepalive": state["keepalive"]}}
+                pending.append(event)
             while True:
                 if pending:
                     event: dict[str, Any] | None = pending.pop(0)
@@ -1144,9 +1163,10 @@ class Handler(BaseHTTPRequestHandler):
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
             if value is None:
-                kept = session.read_settings()
-                kept.pop(key, None)
-                session.write_settings(kept)
+                with session._settings_lock():
+                    kept = session.read_settings()
+                    kept.pop(key, None)
+                    session.write_settings(kept)
             else:
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
@@ -1164,6 +1184,23 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "logout"]:
             hub.sign_out(str(data.get("service")))
             return hub.settings(hub.location(data))
+        if len(parts) == 3 and parts[:2] == ["api", "prompt-cache"]:
+            service = hub.cache_probe
+            operations = {"estimate": service.estimate, "start": service.start, "cancel": service.cancel,
+                          "apply": service.apply, "manual": service.manual}
+            action = operations.get(parts[2])
+            if parts[2] == "keepalive":
+                result = {"keepalive": cache_action(session.save_keepalive_options, data)}
+            elif action:
+                result = cache_action(action, data)
+            else:
+                raise ApiError(404, "Not found.")
+            if parts[2] in ("keepalive", "apply", "manual"):
+                with hub.lock:
+                    controllers = list(hub.controllers.values())
+                for controller in controllers:
+                    controller.agent.keepalive.invalidate()
+            return result
         if parts == ["api", "mcp"]:
             name, raw = str(data.get("name") or ""), session.read_settings().get("mcp_servers")
             raw = raw if isinstance(raw, dict) else {}
@@ -1256,6 +1293,15 @@ class Handler(BaseHTTPRequestHandler):
                 return {"state": c.state()}
             if action == "suggestion":
                 return c.suggest(str(data.get("turn") or ""), cancel=data.get("cancel") is True)
+            if action == "keepalive":
+                turn, operation = data.get("turn"), data.get("action")
+                if not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{32}", turn) or operation not in (
+                        "start", "stop") or data.keys() - {"turn", "action"}:
+                    raise ApiError(400, "Choose a turn and a Keep-Alive action.")
+                try:
+                    return c.keep_warm(turn, stop=operation == "stop")
+                except ValueError as exc:
+                    raise ApiError(409, "Keep-Alive is unavailable for this turn.", code=f"keepalive_{exc}") from None
             if action == "config":
                 c.configure(str(data.get("key")), data.get("value"))
                 return {"state": c.state()}
@@ -1266,6 +1312,18 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
+def cache_action(action: Any, data: Any) -> dict:
+    try:
+        return action(data)
+    except (session.SettingsError, workbench.WorkbenchError):
+        raise
+    except cache_service.Conflict as exc:
+        raise ApiError(409, str(exc), code="cache_conflict") from None
+    except ValueError as exc:
+        message = str(exc).encode("utf-8", errors="backslashreplace").decode("utf-8")
+        raise ApiError(400, message, code="cache_input") from None
+
+
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
@@ -1274,9 +1332,9 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     close = httpd.server_close
 
     def close_workbench() -> None:
+        hub.cache_probe.close()
         for controller in list(hub.controllers.values()):
-            controller.closed = True
-            controller.suggestions.cancel()
+            controller.close()
         hub.workbench.close()
         hub.html_previews.close()
         close()

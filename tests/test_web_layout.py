@@ -396,7 +396,7 @@ def test_grouped_settings_mobile_picker_shortcuts_and_chinese_labels(client, chr
     chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .card select'))")
     assert chrome_page.eval("document.querySelectorAll('.settings-group').length") == 3
     assert chrome_page.eval("[...document.querySelectorAll('.settings-select option')].map(o => o.value)") == [
-        "defaults", "appearance", "shortcuts", "account", "context", "mcp", "skills", "usage",
+        "defaults", "appearance", "shortcuts", "account", "cache", "context", "mcp", "skills", "usage",
         "workspaces", "trash", "about"]
     # the keys have a page of their own, each shortcut a row with its keys to press
     chrome_page.eval("document.querySelector('.settings nav button[data-tab=shortcuts]').click()")

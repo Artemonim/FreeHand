@@ -12,6 +12,7 @@ import platform
 import re
 import subprocess
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -22,7 +23,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, prompt_cache, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -177,6 +178,8 @@ def read_settings() -> dict[str, Any]:
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
+        if "prompt_cache" in data:
+            prompt_cache.profiles(data["prompt_cache"])
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -241,6 +244,35 @@ def write_settings(data: dict[str, Any]) -> None:
     _atomic_write_json(settings_path(), data)
 
 
+def save_prompt_cache_profiles(changes: dict[str, dict[str, Any]], *, existing_only: bool = False) -> dict:
+    """Merge fields into the latest profiles, including any manually edited TTL."""
+    with _settings_lock():
+        settings = read_settings()
+        block = settings.setdefault("prompt_cache", {})
+        profiles = block.setdefault("profiles", {})
+        if existing_only and changes.keys() - profiles.keys():
+            raise SettingsError("Prompt cache profile not found.")
+        updated = {**profiles, **{key: {**profiles.get(key, {}), **fields} for key, fields in changes.items()}}
+        prompt_cache.profiles({"profiles": updated})
+        if updated != profiles:
+            block["profiles"] = updated
+            write_settings(settings)
+        return updated
+
+
+def save_keepalive_options(changes: Any) -> dict[str, Any]:
+    prompt_cache.KeepAliveOptions.parse(changes)
+    with _settings_lock():
+        settings = read_settings()
+        block = settings.setdefault("prompt_cache", {})
+        updated = {**block.get("keepalive", {}), **changes}
+        options = prompt_cache.KeepAliveOptions.parse(updated)
+        if updated != block.get("keepalive", {}):
+            block["keepalive"] = updated
+            write_settings(settings)
+        return options.public()
+
+
 CONNECTION_SETTINGS = ("provider", "gateway", "reasoning_effort", *PROVIDER_SETTINGS)
 
 
@@ -252,12 +284,14 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
-def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
+def model_efforts(config: dict[str, Any], model: str | None = None, *,
+                  tables: list[dict[str, dict[str, str]]] | None = None) -> list[str]:
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
-    found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
+    if tables is None:
+        tables = [modelmetadata.clean_efforts(models_cache().get("efforts")), modelmetadata.bundled_efforts()]
+    found = modelmetadata.efforts(tables, config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
 
 
@@ -271,22 +305,23 @@ def fit_effort(effort: Any, efforts: list[str]) -> Any:
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
-def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
+def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] | None = None,
+                  effort_tables: list[dict[str, dict[str, str]]] | None = None) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model)}
+        changed: dict[str, Any] = {"context_window": window or context_window(model, cache=models)}
     else:
         defaults = config.get("model_defaults") or {}
         changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
         if not changed.get("context_window"):
-            changed["context_window"] = context_window(model)
+            changed["context_window"] = context_window(model, cache=models)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
+    fitted = fit_effort(effort, model_efforts({**config, **changed}, model, tables=effort_tables))
     if fitted != effort:
         changed["reasoning_effort"] = fitted
     return changed
@@ -451,8 +486,9 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
         cache = {"fetched": time.time(), "models": known}
-        if previous.get("efforts"):                  # synced from the catalog, which a service's list does not carry
-            cache["efforts"] = previous["efforts"]
+        for key in ("efforts", "prompt_cache_pricing"):
+            if previous.get(key):
+                cache[key] = previous[key]
         _atomic_write_json(auth.home() / "models.json", cache)
     return models
 
@@ -470,10 +506,13 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
         return 0
     updates: dict[str, dict[str, Any]] = modelmetadata.build(raw)
     efforts = modelmetadata.build_efforts(raw)
-    for prov in raw.values():
+    scoped_prices: dict[str, dict[str, Any]] = {}
+    for source, prov in raw.items():
         models = prov.get("models") if isinstance(prov, dict) else None
         if not isinstance(models, dict):
             continue
+        api = prov.get("api")
+        host = urllib.parse.urlsplit(api).hostname if isinstance(api, str) else None
         for slug, info in models.items():
             if not isinstance(info, dict):
                 continue
@@ -488,6 +527,14 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
                 cw_raw = cost.get("cache_write")
                 cw = float(cw_raw) / 1e6 if isinstance(cw_raw, (int, float)) else inp
                 entry["pricing"] = {"input": inp, "cached_input": cr, "cache_write": cw, "output": out}
+                # * Bare aliases in the general cost table can point to a different billing service.
+                if all(prompt_cache.amount(cost.get(key)) is not None for key in ("input", "output")):
+                    scoped = {"input": inp, "output": out}
+                    if prompt_cache.amount(cost.get("cache_read")) is not None:
+                        scoped["cached_input"] = cr
+                    if prompt_cache.amount(cw_raw) is not None:
+                        scoped["cache_write"] = cw
+                    scoped_prices.setdefault(host or source, {})[slug] = scoped
             if entry:
                 for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
                     updates.setdefault(key, {}).update(entry)
@@ -501,7 +548,8 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
             known[slug] = {**prev, **entry}
         _atomic_write_json(auth.home() / "models.json", {"fetched": time.time(), "catalog_synced": time.time(),
                                                           "models": known,
-                                                          "efforts": efforts or cache.get("efforts") or {}})
+                                                          "efforts": efforts or cache.get("efforts") or {},
+                                                          "prompt_cache_pricing": scoped_prices})
     return len(updates)
 
 
@@ -528,9 +576,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):

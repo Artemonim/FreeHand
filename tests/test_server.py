@@ -45,9 +45,10 @@ class Client:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.headers, resp.read()
 
-    def events(self, sid, seen):
+    def events(self, sid, seen, *, after=None):
         """Read the session's event stream into *seen* until the server closes."""
-        req = urllib.request.Request(f"{self.base}/api/sessions/{sid}/events",
+        suffix = "" if after is None else f"?after={after}"
+        req = urllib.request.Request(f"{self.base}/api/sessions/{sid}/events{suffix}",
                                      headers={"Authorization": f"Bearer {self.hub.token}"})
 
         def read():
@@ -79,6 +80,14 @@ def project(tmp_path):
     c = Client(tmp_path / "project")
     yield c
     c.close()
+
+
+def test_ping_reports_idle_turns_and_keep_alive(client):
+    status, body = client.request("/api/ping")
+    assert status == 200
+    assert body["busy"] is False and body["warming"] is False
+    assert isinstance(body["pid"], int) and body["pid"] > 0
+    assert body.get("version")
 
 
 def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_path, client):

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import getpass
 import hashlib
@@ -52,6 +53,9 @@ except ImportError:
 
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
+    from . import keepalive as _keepalive
+    from . import keepalive_request as _keepalive_request
+    from . import prompt_cache as _prompt_cache
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
@@ -60,6 +64,9 @@ try:                                   # imported as freehand.runtime.agent
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
+    import keepalive as _keepalive  # noqa: E402
+    import keepalive_request as _keepalive_request  # noqa: E402
+    import prompt_cache as _prompt_cache  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
@@ -98,6 +105,15 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # Benchmark runs pin flat gpt-6-astra rates instead (integrations/harbor.py). Prices change: pricing_per_token
 # in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
+KEEPALIVE_PRICE_HOSTS = {
+    "api.openai.com": ("openai", "gpt-", "o"), "api.anthropic.com": ("anthropic", "claude-"),
+    "generativelanguage.googleapis.com": ("google", "gemini-"), "api.deepseek.com": ("deepseek", "deepseek-"),
+    "api.moonshot.ai": ("moonshot", "kimi-"), "api.moonshot.cn": ("moonshot", "kimi-"),
+    "dashscope-intl.aliyuncs.com": ("alibaba", "qwen"), "dashscope.aliyuncs.com": ("alibaba", "qwen"),
+    "api.z.ai": ("zai", "glm-"), "open.bigmodel.cn": ("zhipu", "glm-"),
+    "api.minimax.io": ("minimax", "minimax-"), "api.minimaxi.com": ("minimax", "minimax-"),
+    "api.x.ai": ("xai", "grok-"), "api.mistral.ai": ("mistral", "mistral-"),
+}
 PRICING: dict[str, dict[str, Any]] = {
     "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
@@ -705,7 +721,7 @@ class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
 
-    def __init__(self, root: Path = H) -> None:
+    def __init__(self, root: Path = H, *, keepalive_clock: Any = None) -> None:
         self.h = root
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
@@ -761,6 +777,13 @@ class Agent:
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
+        self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
+                                            lambda: self.observe("keepalive"), clock=keepalive_clock)
+        self.keepalive_idle = False
+        self._keepalive_in_turn = False
+        self._keepalive_wire: tuple[dict[str, Any], str, dict[str, str]] | None = None
+        self._keepalive_policy: _keepalive.Policy | None = None
+        self._keepalive_reply: tuple[int, float, str | None, str] | None = None
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -802,6 +825,7 @@ class Agent:
         with self._cancel_lock:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
+        self.keepalive.invalidate()
         if proc is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -831,6 +855,7 @@ class Agent:
 
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
+        self.keepalive.invalidate()
         with self._inbox_lock:
             self._inbox.append((text, list(images or [])))
             # Do not let a later text steer overtake an image waiting for the next call.
@@ -932,6 +957,7 @@ class Agent:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        self.keepalive.invalidate()
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
         items = _providers.convert(self.items, old, provider)
@@ -1020,6 +1046,7 @@ class Agent:
             return
         if sha(raw) == self.transcript_sha:
             return
+        self.keepalive.invalidate()
         tail = self.items[self.saved_len:]
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -1066,6 +1093,7 @@ class Agent:
                 return False
         except FileNotFoundError:
             return False
+        self.keepalive.invalidate()
         self.load_state()
         self.context_est = None
         return True
@@ -1139,18 +1167,26 @@ class Agent:
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
-        t1 = now()
         self._req, self._summary = None, ""
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
+        self._keepalive_reply = self._keepalive_wire = None
+        self._keepalive_policy = None
+        generation = self.keepalive.invalidate()
+        if self._keepalive_in_turn and not self._compacting and not self.keepalive.closed:
+            self._keepalive_policy = self.keepalive_policy()
+        t1 = now()
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            self._keepalive_wire = None
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
             raise
+        if self._keepalive_policy is not None:
+            self._keepalive_reply = (generation, self.keepalive.clock.monotonic(), token, kind)
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
@@ -1352,6 +1388,83 @@ class Agent:
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
+    def keepalive_policy(self) -> _keepalive.Policy | None:
+        try:
+            home = read_json(_auth.home() / "config.json", {})
+            shared = home.get("prompt_cache", {}) if isinstance(home, dict) else {}
+            local = self.cfg.get("prompt_cache", {})
+            _prompt_cache.profiles(shared)
+            _prompt_cache.profiles(local)
+            block = {key: {**local.get(key, {}), **shared.get(key, {})} for key in ("profiles", "keepalive")}
+            policy = _keepalive.Policy.resolve(block, self.cfg)
+            return policy if policy and (policy.options.auto_tools or self.keepalive_idle) else None
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+            return None
+
+    def capture_keepalive(self, body: dict[str, Any], url: str, headers: dict[str, str]) -> None:
+        if self._keepalive_policy is not None and self.meta.get("auth") != "chatgpt":
+            try:
+                self._keepalive_wire = copy.deepcopy(body), url, dict(headers)
+            except (TypeError, ValueError, RecursionError):
+                self._keepalive_wire = None
+
+    def _keepalive_prices(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
+        override = self.cfg.get("pricing_per_token")
+        if isinstance(override, dict):
+            return copy.deepcopy(override)
+        host = urllib.parse.urlsplit(endpoint).hostname
+        direct = KEEPALIVE_PRICE_HOSTS.get(host)
+        if not direct or self.cfg.get("gateway") or body.get("service_tier") not in (None, "default"):
+            return {}
+        model = str(body.get("model"))
+        name = base_model(model)
+        builtin = PRICING.get(name, {}) if model.lower() == name and name.startswith(direct[1:]) else {}
+        try:
+            catalog = read_json(_auth.home() / "models.json", {})
+        except (OSError, UnicodeError, ValueError):
+            return builtin
+        tables = catalog.get("prompt_cache_pricing", {}) if isinstance(catalog, dict) else {}
+        for source in (host, direct[0]):
+            entries = tables.get(source) if isinstance(tables, dict) else None
+            prices = entries.get(model) if isinstance(entries, dict) else None
+            if isinstance(prices, dict) and _keepalive.Rates.parse(prices):
+                return {**builtin, **prices}
+        return builtin
+
+    def _retain_keepalive(self, response: dict[str, Any], mode: str) -> None:
+        policy, self._keepalive_policy = self._keepalive_policy, None
+        wire, self._keepalive_wire = self._keepalive_wire, None
+        reply, self._keepalive_reply = self._keepalive_reply, None
+        tokens = _keepalive.context_tokens(response)
+        if (not policy or reply is None or tokens < policy.options.min_context_tokens or self._cancel.is_set()
+                or (mode == "idle" and not self.keepalive_idle) or (mode == "tools" and not policy.options.auto_tools)):
+            return
+        generation, ended, token, auth = reply
+        request, reason, prices = None, None, {}
+        if auth in ("chatgpt", "copilot") or self.provider.name == _providers.COPILOT:
+            reason = "output_cap_unsupported"
+        elif wire is not None:
+            body, endpoint, headers = wire
+            try:
+                request = _keepalive_request.Request.build(self.provider, self.cfg, policy.profile, endpoint, headers,
+                                                           body, token, auth, self.user_agent, response, mode,
+                                                           effort_catalog=_auth.home() / "models.json")
+                prices = self._keepalive_prices(endpoint, body)
+            except _keepalive_request.Unsupported as exc:
+                reason = str(exc)
+            except (OSError, ValueError, UnicodeError, TypeError, KeyError, RecursionError):
+                request, reason = None, "request_unavailable"
+        else:
+            reason = "request_unavailable"
+        self.keepalive.retain(generation, _keepalive.Prefix(policy, request, mode, ended, tokens, self.cfg["model"],
+                                                           self.meta["turn"], prices, reason))
+        if reason and mode == "tools":
+            try:
+                self.journal("keepalive", mode=mode, reason=reason, dispatched=False, model=self.cfg["model"])
+            except OSError:
+                pass
+            self.observe("keepalive")
+
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
@@ -1413,6 +1526,7 @@ class Agent:
         if prepared is None:
             return False
         self._check_cancel()
+        self.keepalive.invalidate()
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
@@ -1652,6 +1766,7 @@ class Agent:
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
+        self.keepalive.invalidate()
         # Unlocked, this save could land inside another process's turn and replace what that turn had written.
         with self._session_lock():
             self.sync()
@@ -1665,6 +1780,7 @@ class Agent:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
+        self.keepalive.invalidate()
         with self._session_lock():
             try:
                 self.sync()                 # first, so that a stop before the turn began tidies the session as it is
@@ -1706,6 +1822,19 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        completed = False
+        self._keepalive_in_turn = True
+        try:
+            status, summary = self._run_turn(interactive)
+            completed = status == "replied" and self.keepalive_idle
+            return status, summary
+        finally:
+            self._keepalive_in_turn = False
+            self._keepalive_reply = self._keepalive_wire = self._keepalive_policy = None
+            if not completed:
+                self.keepalive.invalidate()
+
+    def _run_turn(self, interactive: bool) -> tuple[str, str]:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1840,6 +1969,8 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
+            if calls or resp.get("status") != "incomplete":
+                self._retain_keepalive(resp, "tools" if calls else "idle")
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
@@ -1855,8 +1986,10 @@ class Agent:
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
                 if result is None:
+                    warming = None
                     try:
                         if name == "bash":
+                            warming = self.keepalive.start_tools()
                             result = self.tool_bash(args, k)
                         else:
                             result = f"unknown tool {name}"
@@ -1865,6 +1998,8 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
+                    finally:
+                        self.keepalive.stop_tools(warming)
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit

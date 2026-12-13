@@ -2382,6 +2382,15 @@ class Interactive:
                                      f"{m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
+        warming = self.agent.keepalive.state()["totals"]
+        if warming["pings"]:
+            cost = warming["cost_usd"]
+            discount = warming["cache_discount_usd"]
+            price = f"${cost:.6g}" if cost is not None else "unknown cost"
+            if cost is not None and warming["unknown_pings"]:
+                price += f" + {warming['unknown_pings']} unpriced"
+            saving = f" · estimated cache-read discount ${discount:.6g}" if discount is not None else ""
+            grid.add_row("Keep-Alive", f"{warming['pings']} pings · {price}{saving}")
         servers = len(mcp.servers(session.load_settings()))
         skills = len(session.skills(self.cwd, cfg.get("project_instructions", True) is not False))
         grid.add_row("Extras", f"{servers} MCP server{'s' * (servers != 1)} (/mcp) · "

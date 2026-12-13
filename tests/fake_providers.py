@@ -108,7 +108,7 @@ class FakeAnthropic(_Server):
             yield "content_block_stop", {"type": "content_block_stop", "index": i}
         yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None,
                                                                    **({"stop_details": details} if details else {})},
-                                "usage": {"output_tokens": 40}}
+                                "usage": {"output_tokens": self.usage.get("output_tokens", 40)}}
         yield "message_stop", {"type": "message_stop"}
 
 
@@ -126,7 +126,7 @@ class FakeChat(_Server):
             if isinstance(entry, tuple) and entry and entry[0] == "error":
                 send_json(handler, entry[1], entry[2])
                 return
-            u = dict(usage) if usage is not None else {
+            u = usage(body) if callable(usage) else dict(usage) if usage is not None else {
                 "prompt_tokens": 1000 + k, "completion_tokens": 30,
                 "prompt_tokens_details": {"cached_tokens": 800}, "completion_tokens_details": {"reasoning_tokens": 5},
             }
@@ -157,7 +157,9 @@ class FakeChat(_Server):
                      "function": {"name": name, "arguments": raw[:5]}, **extra}]}}]})
                 chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": n, "function": {"arguments": raw[5:]}}]}}]})
-            chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if entry.get("tool_calls") else "stop"}]})
+            finish = entry.get("finish_reason", "stop")
+            chunks.append({"choices": [{"index": 0, "delta": {},
+                                        "finish_reason": "tool_calls" if entry.get("tool_calls") else finish}]})
             chunks.append({"choices": [], "usage": u, "model": body["model"]})
             _sse(handler, [(None, c) for c in chunks] + [(None, "[DONE]")])
 

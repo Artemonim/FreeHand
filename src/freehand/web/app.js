@@ -1137,6 +1137,7 @@ function tick() {
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  tickKeepAlive();
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1603,6 +1604,13 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "keepalive") {
+    if (!view.replaying && view.state) {
+      view.state = { ...view.state, keepalive: ev.keepalive };
+      drawKeepAlive();
+    }
+    return;
+  }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -2581,6 +2589,7 @@ function setStopping(on) {
   if (!view.state) return;
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
+  drawKeepAlive();
 }
 function setState(state) {
   view.state = state;
@@ -2603,6 +2612,7 @@ function setState(state) {
   drawModel();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
+  drawKeepAlive();
   if (!state) { setChanges(null); hint(); return; }
   hint();
 }
@@ -2780,8 +2790,194 @@ function hint() {
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+  let shortcuts = $("composer-shortcuts");
+  if (!shortcuts) {
+    shortcuts = el("span", "");
+    shortcuts.id = "composer-shortcuts";
+    $("hint").prepend(shortcuts);
+  }
+  shortcuts.textContent = left;
 }
+
+const keepAliveMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const keepAliveReasons = {
+  output_cap_unsupported: "This route does not accept an output token cap.",
+  custom_request_unsupported: "This route uses request fields that Keep-Alive cannot safely replay.",
+  cache_miss: "Keep-Alive stopped after a cache miss.", cost_limit: "Keep-Alive reached its cost limit.",
+  duration_limit: "Keep-Alive reached its duration limit.", ping_limit: "Keep-Alive reached its ping limit.",
+  credential_changed: "Keep-Alive stopped because the API key changed or is unavailable.",
+  transport_error: "Keep-Alive request failed.", usage_unavailable: "The provider did not report token usage.",
+};
+let keepAliveAt = 0, keepAliveSnapshot = null, keepAlivePending = null;
+const warmTurn = (state) => state?.arm_turn || state?.turn;
+let warmReminder = null;
+
+function silenceWarmReminder() {
+  if (!warmReminder) return;
+  clearInterval(warmReminder.timer);
+  warmReminder.events?.abort();
+  warmReminder.audio?.close();
+  warmReminder = null;
+}
+
+function prepareWarmReminder(turn) {
+  if (!desktop || view.notify !== "system" || !window.AudioContext) return;
+  // * The arm click supplies the user gesture required for playback after the run finishes.
+  try {
+    const audio = new AudioContext();
+    warmReminder = { turn, audio };
+    void audio.resume().catch(() => {
+      if (warmReminder?.audio === audio) silenceWarmReminder();
+    });
+  } catch {
+    // * An unavailable audio device must not break the warming controls.
+    silenceWarmReminder();
+  }
+}
+
+function remindWhileWarm(state) {
+  if (!warmReminder) return;
+  if (state?.arm_turn === warmReminder.turn && (state.armed || keepAlivePending?.turn === state.arm_turn)) return;
+  if (!state?.active || state.turn !== warmReminder.turn || view.notify !== "system") {
+    silenceWarmReminder();
+    return;
+  }
+  if (warmReminder.timer) return;
+  warmReminder.events = new AbortController();
+  for (const event of ["focus", "pointerdown", "pointermove", "keydown", "wheel"]) {
+    window.addEventListener(event, silenceWarmReminder, { passive: true, signal: warmReminder.events.signal });
+  }
+  warmReminder.timer = setInterval(() => {
+    if (view.notify !== "system") return silenceWarmReminder();
+    const { audio } = warmReminder;
+    if (audio.state !== "running") return;
+    const note = audio.createOscillator(), volume = audio.createGain();
+    note.frequency.value = 660;
+    volume.gain.setValueAtTime(0.04, audio.currentTime);
+    volume.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + 0.35);
+    note.connect(volume).connect(audio.destination);
+    note.start();
+    note.stop(audio.currentTime + 0.35);
+  }, 20000);
+}
+
+function keepAliveSpend(state) {
+  if (state.cost_usd == null) return state.pings ? "Unknown" : "$0.00";
+  return keepAliveMoney.format(state.cost_usd) + (state.unknown_pings ? " + ?" : "");
+}
+
+function tickKeepAlive() {
+  const box = $("keepalive-status");
+  const state = view.state?.keepalive;
+  if (!box || !state) return;
+  const left = (value) => Math.max(0, value - (Date.now() - keepAliveAt) / 1000);
+  const clock = box.querySelector(".keepalive-countdown");
+  if (clock) {
+    const time = clock.querySelector("time");
+    const label = state.auto_stop_in_s == null ? state.expires_in_s : state.auto_stop_in_s;
+    const value = duration(left(label));
+    if (time.textContent !== value) time.textContent = value;
+    const tooltip = `Expires in ${duration(left(state.expires_in_s))}`;
+    if (clock.title !== tooltip) clock.title = tooltip;
+  }
+  const warm = box.querySelector(".keepalive-start");
+  if (warm) warm.hidden = left(Math.min(state.start_window_s ?? state.expires_in_s,
+    state.auto_stop_in_s ?? Infinity)) <= 0;
+}
+
+function leaveKeepAlive() {
+  silenceWarmReminder();
+  const state = view.state?.keepalive, turn = warmTurn(state);
+  const warming = state?.armed || (state?.mode === "idle" && state.active);
+  if (!view.session || !turn || (!warming && keepAlivePending?.turn !== turn)) return;
+  const headers = { ...window.freehandAuthHeaders(), "Content-Type": "application/json" };
+  void fetch(at("keepalive"), { method: "POST", headers, keepalive: true,
+    body: JSON.stringify({ turn, action: "stop" }) }).catch(() => {});
+}
+
+function drawKeepAlive() {
+  const mount = $("session-usage") || $("hint");
+  let box = $("keepalive-status");
+  const state = view.state?.keepalive;
+  remindWhileWarm(state);
+  if (keepAliveSnapshot !== state) {
+    keepAliveSnapshot = state;
+    keepAliveAt = Date.now();
+  }
+  if (!state) { box?.remove(); return; }
+  if (!box) {
+    box = el("div", "keepalive-status");
+    box.id = "keepalive-status";
+  }
+  if (box.parentElement !== mount) mount.append(box);
+  const working = atWork(view.state);
+  const idle = !working && state.mode === "idle" && state.turn;
+  const nodes = [];
+  const turn = warmTurn(state);
+  const action = (label, operation, name = operation) => {
+    const button = el("button", `keepalive-action keepalive-${name}`, label);
+    button.type = "button";
+    if (name === "arm" || name === "disarm") button.title = "Leaving this conversation cancels scheduled warming.";
+    button.disabled = keepAlivePending?.turn === turn;
+    button.addEventListener("click", async () => {
+      const id = view.session;
+      const receipt = { id, turn };
+      silenceWarmReminder();
+      if (name === "arm") prepareWarmReminder(turn);
+      keepAlivePending = receipt;
+      button.disabled = true;
+      const path = at("keepalive");
+      try {
+        const result = await api(path, { turn, action: operation });
+        if (view.session !== id && operation === "start") void api(path, { turn, action: "stop" }).catch(() => {});
+        else if (view.session === id && view.state?.keepalive === state) {
+          view.state = { ...view.state, keepalive: result.keepalive };
+          drawKeepAlive();
+        }
+      } catch (error) {
+        if (warmReminder?.turn === turn) silenceWarmReminder();
+        if (view.session === id) notice(keepAliveReasons[error.code?.replace(/^keepalive_/, "")] || error.message);
+      } finally {
+        if (keepAlivePending === receipt) keepAlivePending = null;
+        if (view.session === id) {
+          const current = $("keepalive-status")?.querySelector("button");
+          if (current) current.disabled = keepAlivePending?.turn === warmTurn(view.state?.keepalive);
+        }
+      }
+    });
+    return button;
+  };
+  const toolWarming = working && state.mode === "tools" && state.active && (state.pings || state.in_flight);
+  if ((idle && state.active) || toolWarming) {
+    const badge = el("span", "keepalive-badge");
+    badge.append(el("span", "", idle ? "Warm" : "Tool cache warming"), " · ",
+      el("span", "", `${state.pings} pings`), " · ", el("span", "", keepAliveSpend(state)));
+    const countdown = el("span", "keepalive-countdown");
+    countdown.append(" · ", el("span", "", state.auto_stop_in_s == null ? "Expires in" : "Auto-stop in"), " ",
+      el("time", ""));
+    badge.append(countdown);
+    nodes.push(badge);
+    if (idle) nodes.push(action("Stop warming", "stop"));
+  } else if (idle && state.eligible) nodes.push(action("Keep warm", "start"));
+  else if ((idle || working && state.mode === "tools") && keepAliveReasons[state.reason]) {
+    nodes.push(el("span", "keepalive-detail", keepAliveReasons[state.reason]));
+  }
+  if (view.state.busy && !view.state.stopping && state.arm_turn) {
+    nodes.push(state.armed ? action("Cancel warm-up", "stop", "disarm")
+      : action("Keep warm after run", "start", "arm"));
+  }
+  if (state.totals?.pings) {
+    const total = el("span", "keepalive-detail", `Keep-Alive ${keepAliveSpend(state.totals)}`);
+    const discount = state.totals.cache_discount_usd;
+    total.title = `${state.totals.pings} pings` + (discount == null ? ""
+      : ` · Estimated cache-read discount on pings ${keepAliveMoney.format(discount)}`);
+    nodes.push(total);
+  }
+  box.replaceChildren(...nodes);
+  tickKeepAlive();
+}
+
+window.addEventListener("pagehide", (event) => { if (!event.persisted) leaveKeepAlive(); });
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 // Projects past the first few dozen, and the sessions of a project past its first few dozen, are asked for when the
@@ -3505,6 +3701,7 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {
+  if (!loading) leaveKeepAlive();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
@@ -3546,6 +3743,7 @@ async function openSession(id, carry = false) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
+    leaveKeepAlive();
     closeDrawer();
     if (carry) {
       const from = draftKey();
@@ -5366,7 +5564,8 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+              ["account", "Models"], ["cache", "Prompt Cache"], ["context", "Context"],
+              ["mcp", "MCP servers"], ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
@@ -5375,6 +5574,7 @@ const SETTINGS_HEADS = {
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
+  cache: ["Prompt Cache", "Measure how long model routes keep a cached prompt and set per-route TTL overrides."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
@@ -5455,6 +5655,414 @@ function toggle(on, change, label) {
   return button;
 }
 
+function renderPromptCache(pane, alive) {
+  const base = "/api/prompt-cache";
+  const root = el("section", "prompt-cache");
+  const profilesBox = el("div", "cache-profiles");
+  const keepAliveBox = el("div", "cache-keepalive-settings");
+  const routesBox = el("div", "cache-routes");
+  const estimateBox = el("div", "cache-estimate");
+  const jobBox = el("div", "cache-job");
+  const errors = el("div", "cache-error");
+  errors.setAttribute("role", "status");
+  const settings = el("div", "cache-options");
+  const actions = el("div", "settings-actions cache-actions");
+  const picked = new Set(), drafts = new Map(), expanded = new Set();
+  const fields = {};
+  let groups = [], profiles = {}, job = null, pending = false, catalogRevision = 0;
+  let estimateRevision = 0, statusRevision = 0, estimateTimer, pollTimer, estimated = false;
+  const active = () => alive() && root.isConnected;
+  const running = () => ["running", "cancelling"].includes(job?.status);
+  const say = (message) => { if (active()) errors.textContent = message; };
+  const button = (label, run, cls = "btn") => {
+    const node = el("button", cls, label);
+    node.type = "button";
+    node.addEventListener("click", run);
+    return node;
+  };
+  const table = (columns) => {
+    const frame = el("div", "cache-table"), tableNode = el("table");
+    const head = tableNode.createTHead().insertRow();
+    for (const title of columns) {
+      const cell = el("th", "", title);
+      cell.scope = "col";
+      head.append(cell);
+    }
+    const body = tableNode.createTBody();
+    frame.append(tableNode);
+    return { frame, body };
+  };
+  const row = (body, ...values) => {
+    const line = body.insertRow();
+    for (const value of values) {
+      const cell = line.insertCell();
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = value ?? "—";
+    }
+  };
+  const count = (n) => n == null ? "—" : new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(n);
+  const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+  const money = (n) => n == null ? "Unknown" : usd.format(n);
+  const display = (model) => model.display_name !== model.model && model.display_name
+    ? model.display_name : modelLabel(model.model);
+  const modelCell = (model) => {
+    const name = el("div", "cache-model");
+    name.append(el("strong", "raw", display(model) || model.model), el("small", "raw", model.label));
+    name.title = model.model;
+    return name;
+  };
+  const words = {
+    queued: "Queued", running: "Running", cancelling: "Stopping", complete: "Complete", cancelled: "Cancelled",
+    no_cache: "No cache hit in sanity check", attempt_limit: "Attempt limit reached", budget_stop: "Budget stop",
+    error: "Probe failed", lower_bound: "Lower bound only", inconclusive: "Inconclusive", unsupported: "Unsupported",
+    output_cap_unsupported: "This route does not accept an output token cap.",
+    endpoint_unavailable: "Configure an endpoint for this connection.",
+    custom_request_unsupported: "This route has custom request parameters the probe cannot safely send.",
+    warm: "Warm-up", sanity: "Sanity check", output_cap: "One-token check", output_fallback: "16-token fallback",
+    effort: "Effort check", search: "TTL search", rewarm: "Rewarm",
+    sliding_warm: "Sliding warm-up", sliding_first: "Sliding first check", sliding_second: "Sliding second check",
+    usage_unavailable: "Token usage unavailable", token_bound_exceeded: "Token bound exceeded",
+    cost_bound_exceeded: "Provider cost exceeded the estimate",
+    credentials_unavailable: "Credentials unavailable", transport: "Transport failed", refused: "Request refused",
+    incomplete: "Incomplete response",
+  };
+  const word = (key) => words[key] || key;
+  const start = button("Start Probe", () => change("start", payload()), "btn primary");
+  const stop = button("Stop", () => change("cancel", { job_id: job?.id }));
+  const apply = button("Apply results", () => change("apply", { job_id: job?.id }));
+  actions.append(start, stop, apply);
+
+  function controls() {
+    start.disabled = pending || running() || !estimated;
+    stop.disabled = pending || job?.status !== "running";
+    apply.disabled = pending || running() || !Object.keys(job?.profiles || {}).length;
+  }
+  function drawKeepAliveSettings(options) {
+    if (!options || keepAliveBox.firstChild) return;
+    const form = el("form", "cache-keepalive-form");
+    const autoLabel = "Auto keep-alive during long agent tool runs";
+    const toggle = el("button", "switch");
+    toggle.type = "button";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", autoLabel);
+    toggle.setAttribute("aria-checked", String(options.auto_tools));
+    toggle.addEventListener("click", () => {
+      toggle.setAttribute("aria-checked", String(toggle.getAttribute("aria-checked") !== "true"));
+    });
+    const auto = el("div", "cache-keepalive-auto");
+    auto.append(el("span", "", autoLabel), toggle);
+    const inputs = el("div", "cache-options");
+    const settings = {};
+    for (const [key, label, ratio, optional] of [
+      ["min_context_tokens", "Min context tokens"], ["ping_interval_ratio", "Ping interval ratio", true],
+      ["idle_cost_ratio", "Idle auto-stop limit (fraction of a cache miss)", true],
+      ["idle_max_duration_s", "Idle max duration (s, optional)", false, true], ["idle_max_pings", "Idle max pings"],
+    ]) {
+      const field = el("input");
+      field.type = "number";
+      field.min = ratio ? "0.000001" : "1";
+      field.max = ratio ? "0.8" : "2147483647";
+      field.step = ratio ? "any" : "1";
+      field.required = !optional;
+      field.value = options[key] ?? "";
+      const row = el("label");
+      row.append(el("span", "", label), field);
+      inputs.append(row);
+      settings[key] = field;
+    }
+    const save = el("button", "btn", "Save Keep-Alive settings");
+    save.type = "submit";
+    const feedback = el("span", "cache-keepalive-feedback");
+    feedback.setAttribute("role", "status");
+    const actions = el("div", "settings-actions cache-actions");
+    actions.append(save, feedback);
+    form.append(auto, inputs, actions);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      feedback.textContent = "";
+      const data = Object.fromEntries(Object.entries(settings).map(([key, field]) =>
+        [key, field.value === "" ? null : Number(field.value)]));
+      data.auto_tools = toggle.getAttribute("aria-checked") === "true";
+      try {
+        await api(`${base}/keepalive`, data);
+        if (active()) feedback.textContent = "Keep-Alive settings saved.";
+      } catch (error) { if (active()) feedback.textContent = error.message; }
+      finally { save.disabled = false; }
+    });
+    keepAliveBox.append(form);
+  }
+  function drawProfiles() {
+    const { frame, body } = table(["Model route", "Effective TTL (s)", "Sliding", "Keep-Alive compatibility",
+      "Measured at", "Manual TTL (s)"]);
+    const entries = new Map();
+    for (const group of groups) {
+      for (const model of group.models) if (!entries.has(model.profile_key)) entries.set(model.profile_key, model);
+    }
+    for (const key of Object.keys(profiles)) {
+      if (!entries.has(key)) {
+        const stored = /^route:([a-f0-9]{64}):(.*)$/.exec(key);
+        entries.set(key, { model: stored?.[2] ?? key, label: stored ? stored[1].slice(0, 12) : "" });
+      }
+    }
+    for (const [key, model] of entries) {
+      const fallback = profiles[model.model] || {};
+      const exact = profiles[key];
+      const profile = exact ? { manual_ttl_s: fallback.manual_ttl_s, ...exact } : fallback;
+      const field = el("input");
+      field.type = "number"; field.min = "1"; field.max = String(Number.MAX_SAFE_INTEGER); field.step = "1";
+      field.value = drafts.get(key) ?? exact?.manual_ttl_s ?? "";
+      field.setAttribute("aria-label", "Manual TTL (s)");
+      const manual = el("form", "cache-manual");
+      const save = el("button", "btn", "Save");
+      save.type = "submit";
+      manual.append(field, save);
+      field.addEventListener("input", () => drafts.set(key, field.value));
+      manual.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!field.reportValidity()) return;
+        save.disabled = field.disabled = true;
+        try {
+          const selector = model.id ? { route_id: model.id } : { profile_key: key };
+          await api(`${base}/manual`, { ...selector, manual_ttl_s: field.value ? +field.value : null });
+          if (!active()) return;
+          drafts.delete(key);
+          // * Re-read the profiles after a write so independent rows can save concurrently.
+          await catalog();
+        } catch (error) { say(error.message); }
+        finally { save.disabled = field.disabled = false; }
+      });
+      const ttl = profile.manual_ttl_s ?? profile.min_ttl_s ?? profile.measured_ttl_s;
+      const sliding = profile.sliding == null ? null : el("span", "", profile.sliding ? "Yes" : "No");
+      const cap = profile.keepalive_max_tokens;
+      const compatibility = cap == null ? null
+        : `${cap} ${cap === 1 ? "token" : "tokens"} · ${profile.keepalive_effort ?? "—"}`;
+      const measuredAt = profile.measured_at ? new Date(profile.measured_at).toLocaleString() : null;
+      row(body, modelCell(model), count(ttl), sliding, compatibility, measuredAt, manual);
+    }
+    profilesBox.replaceChildren(body.rows.length ? frame : el("p", "lede", "No model routes available."));
+  }
+  function drawRoutes() {
+    routesBox.replaceChildren();
+    for (const group of groups) {
+      const section = el("details", "cache-route-group");
+      const summary = el("summary", "raw", group.label);
+      const list = el("div", "cache-route-list");
+      section.open = expanded.has(group.id) || groups.length === 1;
+      section.addEventListener("toggle", () => {
+        if (section.open) expanded.add(group.id); else expanded.delete(group.id);
+      });
+      for (const model of group.models) {
+        const label = el("label", "cache-choice");
+        const selection = el("input");
+        selection.type = "checkbox"; selection.checked = picked.has(model.id);
+        selection.value = model.id;
+        const name = el("span");
+        name.append(el("span", "raw", display(model)), el("small", "raw", model.model));
+        if (model.limitation) name.append(el("small", "", word(model.limitation)));
+        selection.addEventListener("change", () => {
+          if (selection.checked) picked.add(model.id); else picked.delete(model.id);
+          scheduleEstimate();
+        });
+        label.append(selection, name);
+        list.append(label);
+      }
+      section.append(summary, list);
+      if (!group.saved) {
+        const discover = button("Discover models", async () => {
+          discover.disabled = true;
+          try { await catalog(group.id); } finally { discover.disabled = false; }
+        });
+        section.append(discover);
+      }
+      routesBox.append(section);
+    }
+  }
+  function payload() {
+    const options = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, Number(field.value)]));
+    options.budget_usd = fields.budget_usd.value ? options.budget_usd : null;
+    return { route_ids: [...picked], options };
+  }
+  function scheduleEstimate() {
+    clearTimeout(estimateTimer);
+    const revision = ++estimateRevision;
+    estimated = false;
+    controls();
+    estimateBox.replaceChildren();
+    if (!picked.size || Object.values(fields).some((field) => !field.validity.valid)) return;
+    estimateTimer = setTimeout(async () => {
+      if (!active()) return;
+      try {
+        const selection = payload();
+        const result = await api(`${base}/estimate`, selection);
+        if (!active() || revision !== estimateRevision) return;
+        const columns = ["Model route", "Max requests", "Input / output token bounds", "Worst case (USD)"];
+        const { frame, body } = table(columns);
+        for (const model of result.models) {
+          const bounds = model.limitation ? null : `${model.input_tokens_bound} / ${model.max_output_tokens}`;
+          row(body, modelCell(model), model.max_requests, bounds,
+            model.limitation ? el("span", "", word(model.limitation)) : money(model.worst_case_usd));
+        }
+        const explanation = result.models.some((model) => model.source === "openrouter_endpoint_rates")
+          ? "OpenRouter estimates include endpoint rates and request fees. Actual charges can vary."
+          : "Uses available list rates and a conservative token count per request.";
+        const note = el("p", "lede", explanation);
+        estimateBox.replaceChildren(el("h3", "", "Worst-case cost"), frame, note);
+        estimated = selection.options.budget_usd == null
+          || result.models.every((model) => model.limitation || model.worst_case_usd != null);
+        if (!estimated) say("A USD budget requires a known estimate for each supported route.");
+        else say("");
+        controls();
+      } catch (error) { if (revision === estimateRevision) say(error.message); }
+    }, 180);
+  }
+  async function catalog(discover) {
+    const revision = ++catalogRevision;
+    try {
+      const query = discover ? `?discover=${encodeURIComponent(discover)}` : "";
+      const data = await api(`${base}/routes${query}`);
+      if (!active() || revision !== catalogRevision) return;
+      groups = data.connections;
+      profiles = data.profiles;
+      drawKeepAliveSettings(data.keepalive);
+      const offered = new Set(groups.flatMap((group) => group.models.map((model) => model.id)));
+      for (const id of picked) if (!offered.has(id)) picked.delete(id);
+      for (const [key, field] of Object.entries(fields)) {
+        if (field.dataset.loading) {
+          field.value = data.defaults[key] ?? "";
+          delete field.dataset.loading;
+          field.disabled = false;
+        }
+      }
+      drawProfiles();
+      drawRoutes();
+      scheduleEstimate();
+      return true;
+    } catch (error) {
+      if (revision === catalogRevision) say(error.message);
+    }
+  }
+
+  function spendRow(cost) {
+    const spend = el("div", "cache-spend");
+    for (const [label, value] of [["Provider-reported", money(cost.reported_usd)],
+      ["Estimated at list rates", money(cost.estimated_usd)], ["Requests with unknown cost", cost.unknown_requests]]) {
+      const item = el("span");
+      item.append(el("small", "", label), el("strong", "", String(value)));
+      spend.append(item);
+    }
+    return spend;
+  }
+  function drawJob() {
+    if (!job) { jobBox.replaceChildren(); return; }
+    const open = new Set([...jobBox.querySelectorAll("details[open]")].map((node) => node.dataset.instance));
+    const top = el("h3", "", "Probe status");
+    const badge = el("span", "cache-job-state", word(job.status));
+    top.append(badge);
+    jobBox.replaceChildren(top, spendRow(job.spend));
+    for (const model of job.models) {
+      const group = el("section", "cache-job-model");
+      group.append(modelCell(model));
+      if (model.limitation) group.append(el("p", "lede", word(model.limitation)));
+      if (job.models.length > 1) group.append(spendRow(model));
+      for (const instance of model.instances) {
+        const details = el("details", "cache-instance");
+        details.dataset.instance = instance.id;
+        details.open = open.has(instance.id);
+        const summary = el("summary");
+        summary.append(el("strong", "", `#${instance.number}`), el("span", "", word(instance.status)),
+          el("span", "", word(instance.phase)), el("span", "mono", `[${count(instance.lo)}, ${count(instance.hi)}] s`),
+          el("span", "mono", `${instance.attempts} / ${job.options.max_attempts}`));
+        if (instance.wait_s != null) summary.append(el("span", "mono", `${count(Math.ceil(instance.wait_s))} s`));
+        details.append(summary);
+        if (instance.sliding != null) {
+          details.append(el("p", "lede", instance.sliding ? "Sliding TTL" : "Fixed TTL"));
+        }
+        if (instance.logs.length) {
+          const { frame, body } = table(["Check", "Gap (s)", "TTFT (s)", "Latency (s)", "Cached tokens", "Result"]);
+          for (const log of instance.logs) {
+            const result = log.http_status ? `HTTP ${log.http_status}`
+              : word(log.error) || (log.cached_tokens ? "Hit" : "Miss");
+            row(body, el("span", "", word(log.phase)), count(log.gap_s), count(log.ttft_s), count(log.latency_s),
+              count(log.cached_tokens), el("span", "", result));
+          }
+          details.append(frame);
+        }
+        group.append(details);
+      }
+      jobBox.append(group);
+    }
+  }
+  async function change(action, data) {
+    pending = true;
+    ++statusRevision;
+    controls();
+    say("");
+    try {
+      const result = await api(`${base}/${action}`, data);
+      if (!active()) return;
+      if (action === "apply") {
+        if (await catalog()) say("Probe results applied.");
+      } else {
+        job = result.job;
+        drawJob();
+      }
+    } catch (error) { say(error.message); }
+    finally {
+      pending = false;
+      if (active()) { controls(); pollSoon(); }
+    }
+  }
+  function pollSoon() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, running() ? 850 : 2500);
+  }
+  async function poll() {
+    if (!active() || pending) return;
+    const revision = ++statusRevision;
+    try {
+      const result = await api(`${base}/status`);
+      if (!active() || revision !== statusRevision) return;
+      if (job?.id !== result.job?.id || job?.status !== result.job?.status || running()) {
+        job = result.job;
+        drawJob();
+      }
+      controls();
+    } catch (error) { if (revision === statusRevision) say(error.message); }
+    finally { if (active() && revision === statusRevision) pollSoon(); }
+  }
+  const definitions = [["instances", "Instances per model", 1, 12], ["start_s", "Start gap (s)", 1, 86400],
+    ["precision_s", "Precision (s)", 15, 60], ["prefix_tokens", "Approximate prefix tokens", 1024, 32000],
+    ["max_attempts", "Attempts per instance", 1, 100], ["budget_usd", "Optional budget (USD)", .000001, 100000]];
+  for (const [key, label, min, max] of definitions) {
+    const field = el(key === "precision_s" ? "select" : "input");
+    if (key === "precision_s") {
+      for (const n of [15, 30, 60]) {
+        const option = el("option", "", `±${n}`);
+        option.value = String(n);
+        field.append(option);
+      }
+    } else {
+      field.type = "number"; field.min = String(min); field.max = String(max);
+      field.step = key === "budget_usd" ? "any" : "1";
+      field.required = key !== "budget_usd";
+    }
+    field.disabled = true;
+    field.dataset.loading = "1";
+    field.addEventListener("input", scheduleEstimate);
+    fields[key] = field;
+    const control = el("label");
+    control.append(el("span", "", label), field);
+    settings.append(control);
+  }
+  root.append(el("h3", "", "Keep-Alive"), keepAliveBox, el("h3", "", "Cache profiles"), profilesBox,
+    el("h3", "", "TTL Probe"), routesBox, settings, estimateBox, actions, errors, jobBox);
+  pane.append(root);
+  controls();
+  void catalog();
+  void poll();
+}
+
 // *adding*: open Models on adding a connection, to that service ("pick" for the list of them)
 async function openSettings(tab = null, adding = null) {
   // the models page while there is none to talk to; the general one after
@@ -5521,6 +6129,7 @@ async function openSettings(tab = null, adding = null) {
     };
     let modelConnection = null;
     const panes = {
+      cache() { renderPromptCache(pane, () => alive() && tab === "cache"); },
       account() {
         const modelSettings = el("div", "settings-more model-settings");
         pane.append(modelSettings);

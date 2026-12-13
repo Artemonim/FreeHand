@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime import providers
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -197,6 +198,11 @@ class Controller:
     def __init__(self, session_dir: Path, cwd: Path) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.agent = Agent(session_dir)
+        self.agent.keepalive_idle = True
+        self.agent.keepalive.idle_current = self.keepalive_current
+        self._keepalive_stamp: tuple[tuple[int, int, int], ...] | None = None
+        self._warm_turn: str | None = None
+        self._warm_armed = False
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -303,6 +309,7 @@ class Controller:
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
+                "keepalive": self.keepalive_state(),
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -315,6 +322,49 @@ class Controller:
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def keepalive_state(self) -> dict[str, Any]:
+        with self.lock:
+            state = self.agent.keepalive.state()
+            if self.busy and self._warm_turn and not self.stopping:
+                state.update(arm_turn=self._warm_turn, armed=self._warm_armed)
+            return state
+
+    def _context_stamp(self) -> tuple[tuple[int, int, int], ...] | None:
+        try:
+            files = ((self.dir / name).stat() for name in ("transcript.json", "config.json", "prompt.md"))
+            return tuple((stat.st_ino, stat.st_mtime_ns, stat.st_size) for stat in files)
+        except OSError:
+            return None
+
+    def keepalive_current(self) -> bool:
+        try:
+            return (not self.closed and not self.busy and not self.elsewhere and self._keepalive_stamp is not None
+                    and self._keepalive_stamp == self._context_stamp()
+                    and not self.locked_elsewhere())
+        except OSError:
+            return False
+
+    def keep_warm(self, turn: str, *, stop: bool = False) -> dict[str, Any]:
+        with self.lock:
+            if self.closed or self.elsewhere or self.stopping:
+                raise ValueError("session_busy")
+            if self.busy:
+                if not turn or turn != self._warm_turn:
+                    raise ValueError("stale_turn")
+                self._warm_armed = not stop
+                self.observe("keepalive", {})
+                return {"keepalive": self.keepalive_state()}
+            if not stop and not self.keepalive_current():
+                raise ValueError("stale_turn")
+            self.agent.keepalive.idle(turn, stop=stop)
+            return {"keepalive": self.agent.keepalive.state()}
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.agent.keepalive.close()
+            self.suggestions.cancel()
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -389,6 +439,18 @@ class Controller:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
 
+    def _journal_since(self, size: int) -> list[dict[str, Any]]:
+        if size <= self.journal_size:
+            return []
+        try:
+            with (self.dir / "log" / "journal.jsonl").open("rb") as journal:
+                journal.seek(self.journal_size)
+                rows = journal.read(size - self.journal_size).splitlines()
+            entries = [json.loads(line) for line in rows]
+            return [row for row in entries if isinstance(row, dict)]
+        except (OSError, ValueError):
+            return []
+
     def watch(self) -> None:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
@@ -397,6 +459,7 @@ class Controller:
             time.sleep(WATCH_EVERY_S)
             if self.busy:
                 continue
+            self.agent.keepalive.expire()
             size = self._journal_size()
             if size == self.journal_size and not self.elsewhere:
                 continue
@@ -407,11 +470,19 @@ class Controller:
             with self.lock:
                 if self.busy or self.closed:
                     continue
+                rows = self._journal_since(size)
+                metrics_changed = self.agent.keepalive.sync_ledger(rows)
+                if not now and not was and rows and all(row.get("kind") == "keepalive" for row in rows):
+                    self.journal_size = size
+                    if metrics_changed:
+                        self.observe("keepalive", {})
+                    continue
                 try:
                     shown = history(self.dir)
                 except (OSError, ValueError):      # a line half written as it was read: looked at again next time
                     continue
                 self.invalidate_suggestion(persist=False)
+                self.agent.keepalive.invalidate()
                 self.journal_size = size
                 self.elsewhere = now
                 if not now:
@@ -425,6 +496,10 @@ class Controller:
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
+        elif kind == "keepalive":
+            with self.lock:
+                if not self.closed:
+                    self.emit({"type": "keepalive", "keepalive": self.keepalive_state()})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -523,6 +598,7 @@ class Controller:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
         with self.lock:
+            self.agent.keepalive.invalidate()
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
                 attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
@@ -545,9 +621,15 @@ class Controller:
             self.invalidate_suggestion()
             self.agent.reset_cancel()
             self.stopping = False
+            can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
+                       and not plan_signs(self.agent.cfg))
             self.busy = True
+            self._warm_turn = uuid.uuid4().hex if can_arm else None
+            self._warm_armed = False
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        if self._warm_turn:
+            self.observe("keepalive", {})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -603,10 +685,13 @@ class Controller:
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+        completed = False
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                completed = False
+                completed = self.turn(message, images)
+                if not completed:
                     break
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
@@ -630,6 +715,7 @@ class Controller:
                 self.tail.set()
             with self.lock:
                 self.mine()
+                stopped_early = self.stopping
                 self.busy = False
                 self.stopping = False
                 if self.deferred:
@@ -642,6 +728,20 @@ class Controller:
                 self.waiting.clear()
                 self.deferred.clear()
                 problem = self.apply_pending()
+                warm_turn, self._warm_turn = self._warm_turn, None
+                armed, self._warm_armed = self._warm_armed, False
+                if completed and self.suggestion_turn and not stopped_early and not self.closed and not problem:
+                    self._keepalive_stamp = self._context_stamp()
+                    # * A click racing completion still addresses the same run, including its final queued message.
+                    turn = warm_turn or self.suggestion_turn
+                    self.agent.keepalive.complete(turn)
+                    if armed:
+                        try:
+                            self.keep_warm(turn)
+                        except ValueError:
+                            problem = "Keep-Alive is unavailable for this turn."
+                else:
+                    self.agent.keepalive.invalidate()
                 state = self.state()
                 # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
                 stopped, self._interrupted_event = self._interrupted_event, None
@@ -777,6 +877,7 @@ class Controller:
 
     def interrupt(self) -> None:
         with self.lock:
+            self.agent.keepalive.invalidate()
             shell = None if self.shell_proc is None else list(self.shell_proc)
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
@@ -943,6 +1044,7 @@ class Controller:
         restores them). The notes to the model are the terminal interface's."""
         self.idle()
         self.invalidate_suggestion()
+        self.agent.keepalive.invalidate()
         self._wait_snapshot()
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
@@ -1118,6 +1220,8 @@ class Controller:
         elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
+            if key in ("model", "reasoning_effort", "compaction", "progress_updates"):
+                self.agent.keepalive.invalidate()
             if self.busy:
                 self.pending[key] = value
                 return
