@@ -1,0 +1,217 @@
+# FreeHand Fork — TODO и дорожная карта
+
+<!-- routing-audit: untagged items = standard; [route: no-openai] items bypass OpenAI/Codex -->
+
+Рабочий план развития форка `Artemonim/FreeHand` (ветка `dev`, на базе `microsoft/FreeHand` + Windows-форк).
+
+## Принципы и ограничения
+- **Ничего не выпиливаем и не ограничиваем:** не удаляем upstream-провайдеров, настройки и существующие вкладки UI;
+  все новые возможности добавляем аддитивно в выделенных модулях с минимальными швами в core-файлах, чтобы
+  `git merge upstream/main` оставался дешёвым.
+- **Self-hosting через worktree:** `G:\GitHub\FreeHand` (`dev`) — боевой editable-корень установленного `freehand`;
+  разработка кода ведётся в согласованном оператором worktree (под `G:\GitHub\.worktrees\FreeHand\`), релиз в `dev`
+  и `.\run.ps1 update` (`.\run.ps1` без аргументов = `update`; для диагностики использовать `.\run.ps1 status`)
+  выполняет оператор, когда FreeHand свободен (подробнее — `AGENTS.md`).
+- **Стандарты репозитория:** `src/freehand/runtime/` — строго stdlib-only и Python 3.9+ (импорт `winprocess.py`
+  только на Windows `os.name == "nt"`); `src/freehand/web/` — plain JS/CSS без сборки; строки ≤ 120 символов;
+  `pyflakes` чистый; тесты офлайн с временным `FREEHAND_HOME`.
+- **Модельный контракт (`AGENTS.md`):** любые изменения `tool_specs`, `prompt.md` / `_apply_prompt_notes`
+  согласовываются явно и покрываются тестами (`tests/test_tool_descriptions.py`); новые fork-инструменты по
+  умолчанию opt-in, чтобы сохранять обратную совместимость upstream-тестов.
+
+---
+
+## Трек 1. Фоновые `bash`-процессы (opt-in auto-background как в Cursor + `bash_jobs`)
+
+**Цель:** перестать терять долгие живые команды (CI, тестовые наборы, сборки) из-за жёсткого wall-clock kill в
+`bash`, переводя их в фоновый job с контролем прогресса и явной отменой — по аналогии с `subagent_jobs`.
+
+- [ ] **1.1. Менеджер фоновых `bash`-джобов (`src/freehand/runtime/bash_jobs.py`, stdlib Python 3.9+)**
+  - Хранить потоковый лог в `<session>/bash_jobs/<job_id>/output.log` (объединённый stdout+stderr, как сейчас в
+    `agent.py`/`winprocess.py`) и метаданные в `meta.json` через `atomicfile.py`.
+  - Две явные ветки управления деревом процессов: на Windows (`os.name == "nt"`) — `winprocess.py` (Job Object /
+    `WindowsBashProcess`), на POSIX — `subprocess.Popen(..., start_new_session=True)` + `os.killpg` (как в
+    `agent.py`). Никакого безусловного импорта `winprocess` на POSIX.
+  - Передача владения process/job handles, открытым логом и временными скриптами менеджеру **до** выхода из
+    `finally` / `ExitStack` синхронного `tool_bash`, чтобы `cancel` оставался детерминированным на Windows и POSIX.
+  - Различать живой прогресс (поступление байтов в `output.log`) и тишину (`idle_timeout_s`); ограничить размер
+    хвоста вывода в байтах/строках.
+
+- [ ] **1.2. Opt-in конфиг, перевод в фон и инструмент `bash_jobs` (`runtime/agent.py`, `providers.py`, `session.py`)**
+  - Добавить opt-in настройку `"bash_jobs": {"enabled": false, "auto_background": false}` в `agent.DEFAULT_CONFIG`,
+    `session.USER_SETTINGS` / валидацию в `session.read_settings()`, `load_config` / `_refresh_optional_tools` и
+    `docs/config.md`:
+    - при `enabled: false` (дефолт) схема `bash` и поведение kill-on-timeout не меняются ни на байт (сохраняя
+      `tests/test_tool_descriptions.py`, `tests/test_runtime.py::test_bash_timeout_kills_process_group`,
+      `tests/test_windows_headless.py`, `tests/test_windows_command_shells.py`);
+    - при `enabled: true` становятся доступны `background=true` на `bash` (включая Windows-оболочки `powershell`/
+      `cmd`, разделяющие `tool_bash`), парный инструмент `bash_jobs` и при `auto_background: true` — автоматический
+      перевод в фон по достижении `timeout_s` без убийства процесса.
+  - При переходе в фон вернуть `status: "running_in_background"`, `job_id`, путь к `output.log`, длительность и
+    ограниченный хвост вывода.
+  - Инструмент `bash_jobs` (`action: status | wait | tail | cancel`, `job_ids`, `wait_for: all | any`, `timeout_s`,
+    `idle_timeout_s`, `tail_lines`):
+    - различать общий `timeout_s` и `idle_timeout_s` тишины вывода (при `idle_timeout_s` процесс остаётся живым);
+    - явная семантика просмотра (`status`/`tail`) vs подтверждённой доставки результата (`wait` + pending-индекс
+      как в `subagent_jobs.py`: без повторной доставки и без самостоятельных вызовов модели);
+    - `cancel` детерминированно завершает дерево процессов.
+  - Согласовать модельный контракт: `tool_specs`, `providers.py` (`strict: False` для опциональных полей),
+    `REQUIRED_ARGS`, `_run_tool`, условный `_apply_prompt_notes`; в `--no-tools` / `FREEHAND_DISABLE_TOOLS=1` оба
+    инструмента отключены.
+
+- [ ] **1.3. Жизненный цикл сессии, Web API и тесты**
+  - Удерживать session lease на каждый живой `bash_job`; интегрировать с `Hub.busy()`, `Controller.interrupt/close`,
+    `ui.py` (TUI), `server.py`, `rewind`/`fork`, headless `freehand -p` / `--resume`, `hooks` и аудитом
+    пересекающихся операций (аналоги `active`/`drain`/`deliver` из `subagent_jobs`).
+  - Web API (`control.py`, `server.py`): начальный snapshot активных и недавних `bash_jobs` в `Controller.state`/
+    `hello` + SSE-события с resync (`jobs_after`/`jobs_resync`) + REST endpoints `tail`/`cancel` строго с проверкой
+    `(session_id, job_id)` текущей сессии (без произвольных путей файлов). Обновить `docs/web-ui.md`,
+    `docs/workbench.md`.
+  - Покрыть `tests/test_bash_jobs.py` и `tests/test_tool_descriptions.py`: выключенный дефолт, `background=true`,
+    `auto_background=true`, `status`/`wait(any|all)`/`tail`/`cancel`, `idle_timeout_s` без убийства, cleanup дерева
+    процессов (Windows `bash`/`powershell`/`cmd` + POSIX), Ctrl+C / shutdown / reload / `Last-Event-ID` / resume /
+    `Hub.busy()` через реальные `freehand -p` и `freehand web`.
+
+---
+
+## Трек 2. `TODO`-tool (`todos.json` — направляющая сессии и прогресс в UI)
+
+**Цель:** дать агенту (особенно в длинных сессиях DeepSeek-Техлида) устойчивый план работы, который переживает
+сжатие `transcript.json`, а оператору — наглядный прогресс текущей сессии.
+
+- [ ] **2.1. Модуль `src/freehand/runtime/todotool.py` (stdlib Python 3.9+)**
+  - Хранение списка задач сессии в `<session>/todos.json` через `atomicfile.py`.
+  - Строгая схема пункта: `id`, `title`, `status` (`pending | in_progress | completed | blocked`), опционально
+    `note` / `blocked_reason`; явные операции (`read`/`list`, `replace`/`upsert`, `clear`), лимиты размера и
+    отклонение невалидных обновлений без порчи сохранённого файла.
+
+- [ ] **2.2. Подключение инструмента, настройки и восстановление после сжатия**
+  - Opt-in настройка `"todo_tool": {"enabled": false}` во всех швах: `agent.DEFAULT_CONFIG`, `session.USER_SETTINGS`,
+    валидация в `session.read_settings()`, `load_config`/`_refresh_optional_tools`, `tool_specs`, `providers.py`
+    (`strict: False`), `REQUIRED_ARGS`, `_run_tool`, `_apply_prompt_notes`, `docs/config.md` и Settings Web UI. При
+    `enabled: false` или `--no-tools` / `FREEHAND_DISABLE_TOOLS=1` инструмент скрыт и вызов отклонён.
+  - Явная политика при ветвлении и откате: копировать `todos.json` в **обоих** путях ветвления (`session.fork()` и
+    Web/Desktop `Controller.branch()` в `control.py`); при `rewind` сохранять текущий `todos.json` без скрытого
+    сброса (с заметкой в состоянии/UI, чтобы пользователь и агент видели актуальный план) и покрыть оба пути тестами.
+  - **Восстановление после compaction:** `todos.json` сохраняется на диске и **непосредственно** передаётся в
+    следующий model turn после compaction через краткий opt-in `PROMPT_NOTE` с актуальным снимком плана (чтобы тест
+    через scripted provider детерминированно доказывал получение плана моделью на следующем ходе).
+
+- [ ] **2.3. События UI и тесты**
+  - Пробросить `todos` в `control.py` / `server.py` (начальное состояние `hello` + инкрементальные SSE-события).
+  - Покрыть `tests/test_todotool.py`: выключенный дефолт, CRUD/валидация, `--no-tools`, `fork`, персистентность
+    при перезагрузке и сквозной сценарий через scripted provider, доказывающий, что ход модели после compaction
+    получает актуальный план.
+
+---
+
+## Трек 3. Вкладка «Agents / Jobs / TODO» в side panel (по умолчанию)
+
+**Цель:** видеть в одном месте живых и недавних субагентов, фоновые `bash`-команды и `TODO`-прогресс сессии, не
+удаляя существующие вкладки side panel upstream.
+
+- [ ] **3.1. Выделенный фронтенд-модуль (`src/freehand/web/agents_panel.js`, `agents_panel.css`)**
+  - Plain JS/CSS без сборки; минимальный шов подключения в `web/index.html`, `web/app.js`, `web/panels.js`,
+    `web/workbench.js` и `web/i18n.js`.
+  - Сохранить все 4 существующие вкладки side panel (`Changes`, `Files`, `Git`, `Preview` в `panels.js`;
+    отдельный dock Terminal не затрагивается) полностью рабочими.
+  - Упаковка не требует правок: `pyproject.toml` уже включает `web/*`, а `desktop/scripts/bundle-cli.js` собирает
+    весь пакет (`--collect-all freehand`).
+
+- [ ] **3.2. Вкладка по умолчанию и три секции панели**
+  - Добавить настройку вкладки side panel по умолчанию с явным порядком выбора: сохранённая доступная вкладка
+    `freehand.panelTab` → настроенный default (`Agents`) → fallback `Files` (с чистым empty-state без активной
+    сессии и с учётом ожиданий `tests/test_web_layout.py`).
+  - Секция **Subagents**: **все** активные субагенты — и фоновые (`background_jobs`), и текущие foreground-вызовы
+    (единый snapshot + обработка `tool_start`/`tool_end` с восстановлением после reload) + недавние завершённые
+    субагенты из журнала/snapshot с защитой `jobs_after`/`jobs_resync`; `route`, `mode`, длительность, статус,
+    кнопка Cancel только для отменяемых фоновых джобов, просмотр/копирование пути артефакта.
+  - Секция **Background Bash**: активные и недавние `bash_jobs` из snapshot/SSE (команда, длительность, live-хвост
+    вывода, кнопка Stop, путь к логу).
+  - Секция **TODO**: список из `todos.json` со счётчиком `done / total` и подсветкой `in_progress` / `blocked`.
+
+- [ ] **3.3. Документация и тесты Web API / UI**
+  - Обновить `docs/workbench.md` и `docs/web-ui.md`.
+  - Покрыть `tests/test_web_agents_panel.py` (REST/SSE/reload/resync, foreground+background субагенты и загрузка
+    новых JS/CSS ассетов), а также адаптировать `tests/test_web_workbench.py` (сейчас ожидает ровно 4 вкладки
+    `Changes,Files,Git,Preview`), проверить `tests/test_web_layout.py` и `tests/test_web_interactions.py`.
+
+- [ ] **3.4. Отключить отмену активного хода по одиночному `Esc` в Web/Desktop UI**
+  - Убрать мгновенное прерывание выполняющегося хода (и связанных субагентов) по случайному одиночному нажатию
+    `Esc` в Web/Desktop UI (оставив явную кнопку Stop и/или opt-in настройку `cancel_on_escape: false` в UI; при
+    этом `Esc` по-прежнему закрывает модальные окна, меню и подсказки composer).
+  - Покрыть регрессионным тестом в `tests/test_web_interactions.py`: одиночный `Esc` во время активного хода не
+    шлёт cancel, а закрытие модальных окон/подсказок по `Esc` сохранено.
+
+---
+
+## Трек 4. Усиление контракта субагентов (по итогам 3-вендорного аудита Techlead 2.0)
+
+**Цель:** закрыть два runtime-пробела для делегирующих карточек `Leader` / `Leader safe`: гарантированное
+наследование профиля подключения и техническую фильтрацию доступных дочерних маршрутов.
+
+- [ ] **4.1. Явная привязка `provider: "Freehand"` к профилю подключения (`--connection`, опц. `--auth`)**
+  - **Опциональный CLI-флаг `--connection <id-or-name>`** (обязательная часть объёма 4.1; карточка `Leader`
+    передаёт его явно; `src/freehand/cli.py`, `connections.py`, `session.py`):
+    - разрешение id-first, затем уникального имени профиля; неизвестный ID или неуникальное имя → явная ошибка;
+    - применение профиля на копии settings через `connections.py` без изменения глобального `active_connection`,
+      с переносом `auth`, `provider`, `api_base`, `connection_id`, `gateway`, `model_options` (например,
+      `context_window: 420000` из сохранённого профиля ChatGPT вместо кэшированных `272k` на данной машине);
+    - явные CLI-флаги (`--model`, `--effort`, `--provider`, `--api-base`, опц. `--auth`) имеют приоритет поверх
+      профиля и валидируются (`chatgpt` только на официальном Responses endpoint);
+    - **безопасность credentials при смене адреса:** если явный `--api-base` меняет хост/endpoint относительно
+      выбранного `--connection`, **не наследовать неявно `api_key_env` / credentials** этого профиля на другой
+      сервис (отрицательный тест в `tests/test_key_stays_with_its_service.py`).
+  - **Все CLI/runtime-швы:** добавить `--connection` (и `--auth`) в `cli.py::VALUE_OPTIONS` (`first_message`), в
+    список `bound` для resumed-сессий (new-only), в `runtime/subagent.py::_FREEHAND_NEW_ONLY` (удаление пары при
+    `resume_id`), в `docs/usage.md` (CLI-флаги) и `docs/subagents.md` (`provider_args` карточек).
+  - **Синхронизация `AgentRelay`** (строго в `G:\GitHub\.worktrees\AgentRelay` на ветке `dev` с последующим
+    promotion в `main` по правилам `G:\GitHub\AgentRelay\AGENTS.md`): обновить `Get-FreehandOptions`, comment-based
+    help, `README.md`, `AGENTS.md` и `tests/Invoke-Agent.Freehand.Tests.ps1` (new-only принятие, отказ на
+    `-Resume`, отсутствие в `RESUME_HINT`, typed provider args).
+  - **Тесты (новый `tests/test_cli.py` или расширение `tests/test_interactive.py`, `tests/test_subagent.py`,
+    `tests/test_key_stays_with_its_service.py`):** реальный CLI new/resume с другим активным профилем, positional
+    prompt после `--connection`, проверка `auth` + `context_window: 420000`, отсутствие мутации глобального
+    default, запрет утечки `api_key_env` при `--api-base`, срез флагов на `resume_id`.
+  - **Операторский шаг после выката обоих компонентов:** обновить карточку `Leader` в `~/.freehand/config.json`.
+
+- [ ] **4.2. Технический фильтр маршрутов `allowed_models` и fail-closed контроль провайдеров (`runtime/subagent.py`)**
+  - Добавить опциональное поле `allowed_models` (`list[str] | null`) и опциональный `deny_providers` (или
+    классификацию запрещённых провайдеров/подключений) в `subagent.models.<alias>`:
+    - `null` = нет дополнительного ограничения; `[]` = ноль разрешённых маршрутов;
+    - единая эффективная выборка применяется везде: при построении `tool_spec`, выборе `default_model`, одиночном
+      `model`, fan-out `models` (отказ всего недопустимого batch до запуска) и `resume_id`;
+    - fail-closed валидация эффективного провайдера и FreeHand-подключения на каждом вызове (чтобы переназначение
+      разрешённого алиаса на `Codex` или OpenAI/ChatGPT не обходило restricted-изоляцию `Leader safe`, а `Leader`
+      физически не мог вызвать `Leader` / `Leader safe`).
+  - Проброс ограничения дочернему FreeHand-процессу через env-переменную (`_launch_env`) с пересечением по цепочке
+    (повреждённое значение → fail-closed запрет делегирования) и защитой переменной в `runtime/shellenv.py`
+    (`GUARD_ENV`).
+  - Сохранить поддержку поля в Web Settings: `session.SUBAGENT_ROUTE_FIELDS`, `save_subagent_settings`,
+    `tests/test_web_subagents.py`, `docs/subagents.md`.
+  - Покрыть `tests/test_subagent.py`: валидация, фильтрация `tool_specs`, `null` vs `[]`, отказ batch/resume/
+    `default_model`, смена провайдера у разрешённого алиаса, пересечение env по цепочке и битый env.
+
+---
+
+## Трек 5. Эксплуатация, интеграции и дальний горизонт
+
+- [ ] **5.1. Регулярная синхронизация с `upstream/main`**
+  - В выделенном worktree: `git fetch upstream` → `git merge upstream/main` → `uv run pyflakes src tests
+    .github/scripts` → Python 3.9 import check →
+    `uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core`
+    (POSIX; на native Windows — Windows-срез из `.github/workflows/ci.yml` + Windows-тесты `bash_jobs`/subagents)
+    → merge в `dev` → операторский `.\run.ps1 update`.
+
+- [ ] **5.2. Оценка перевода Kimi-карточек субагентов на `provider: "Freehand"` (опционально)**
+  - Живой smoke 2026-12-15 (`api_base = https://api.kimi.ai/coding/v1`, `model = kimi-k3.1-pro` в локальном
+    профиле; примечание: в `model-metadata.json` для `api.kimi.ai` модель указана как `k3.1-pro` — перепроверить
+    при переносе) прошёл без отказа по `User-Agent`.
+  - Сравнить `provider: "Freehand"` против `provider: "Kimi"` (Kimi CLI ACP) на реальных ревью-прогонах с учётом
+    совместимости таймаутов (`idle_timeout_s` и безлимитные фоновые jobs в `subagent.py` сейчас поддерживаются
+    только для `Dsh`/`Kimi` ACP), стабильности, стоимости и удобства транскриптов.
+
+- [ ] **5.3. Эволюция в сторону `G:\GitHub\TechleadBot\docs\DESIGN.md` (без дедлайна)**
+  - Использовать Треки 1–4 как боевой полигон механик оркестрации; к отдельному Windows-демону, очереди
+    `Workspace Slots`, управляемому Chromium per-project и Android-клиенту переходить только при достижении
+    архитектурных границ сессионной модели FreeHand.
