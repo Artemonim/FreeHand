@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
-from freehand import __version__, session
+from freehand import __version__, session, usercommands
 from freehand.runtime import filetools
 from freehand.runtime.agent import image_mime
 
@@ -58,28 +58,9 @@ def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"_truncated": raw}
 
 
-_SKILL_HEADER = re.compile(r'<invoked_skill name="([a-z0-9_-]{1,40})" chars="([0-9]{1,10})">\n(?=Path: )')
-_SKILL_CALL = re.compile(r'(?:^|(?<=\n\n))/([a-zA-Z0-9_-]{1,40})(?=\s|$)')
-
-
 def without_skills(text: str) -> str:
     """Skip only leading instruction blocks, leaving examples in the person's message intact."""
-    # * Markdown can itself contain example closing tags and slash commands.
-    start = 0
-    end = "\n</invoked_skill>\n\n"
-    names = []
-    while match := _SKILL_HEADER.match(text, start):
-        at = match.end() + int(match[2])
-        if not text.startswith(end, at):
-            break
-        names.append(match[1])
-        start = at + len(end)
-    if not names:
-        return text
-    # * Queued calls occur in prefix order, possibly interleaved with ordinary messages.
-    requests = text[start:]
-    calls = (call[1].lower() for call in _SKILL_CALL.finditer(requests))
-    return requests if all(name in calls for name in names) else text
+    return text[usercommands.skill_request_start(text):]
 
 
 def join_messages(messages: list[str]) -> str:
@@ -127,12 +108,12 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, write_file, edit_file,
     finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the
     message it went back before."""
     out: list[dict[str, Any]] = []
-    for e in _timeline(d):
+    for e in _timeline(d, for_rewind=for_rewind):
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -229,7 +210,7 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
     yield from flush(active=True)
 
 
-def _timeline(d: Path) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
     known = _known_calls(d)
     for ev, result in paired_journal(d):
         kind = ev.get("kind")
@@ -238,8 +219,15 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             if ev.get("context_only"):
                 yield {"kind": "shared", "text": text}
             else:
-                yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
-                       "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                display = ev.get("display")
+                entry = {"kind": "user", "text": display if isinstance(display, str) else user_text(text),
+                         "queued": bool(ev.get("queued")), "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                if isinstance(ev.get("source"), str):
+                    entry["source"] = ev["source"]
+                # * The transcript contains the command's expansion, which can omit its typed name entirely.
+                if for_rewind and isinstance(display, str) and not entry["queued"]:
+                    entry["transcript"] = user_text(text)
+                yield entry
         elif kind == "assistant":
             text = str(ev.get("text", ""))
             whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None

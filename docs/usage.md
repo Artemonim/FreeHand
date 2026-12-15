@@ -206,9 +206,12 @@ folder it also checks `.agents/skills/` and `.freehand/skills/` in the repositor
 directory. A later skill with the same name takes precedence.
 
 `freehand skills` and `/skills` list available skills. A new session includes a short catalog of names,
-descriptions and paths. Use `/NAME` with an optional request to include that skill's full path, description
-and Markdown instructions directly in the message to the model. Set `disable-model-invocation: true` in the
-front matter to leave a skill out of the initial catalog while keeping its slash command.
+descriptions and paths. Put `/NAME` anywhere in a message, for example `Use /deploy for staging`. Freehand
+prepends each distinct skill's path, description and Markdown instructions in order of first appearance,
+keeping your request intact. Slash commands inside fenced code blocks and attached text files do not invoke
+skills. File commands, `/init` and `/review` apply to the whole message and must come first. Skills in their
+arguments also apply. Set `disable-model-invocation: true` in the front matter to leave a skill out of the
+initial catalog while keeping its slash command.
 
 ### Your own commands
 
@@ -351,8 +354,8 @@ not start (no credentials, no task) and 130 when interrupted.
   `--resume ID -p TASK` of a given one. The session keeps its provider; `--model` and `--effort` apply to this run.
 - Nobody is asked whether to trust the folder, so a folder you have not trusted runs without its `AGENTS.md` and
   project skills, and stderr says so when it has them.
-- A task or message that is a slash command of the kind that is a message (your own, a trusted project's, a
-  skill, `/init`, `/review`) is sent as the text it stands for, as in the terminal. Freehand's own commands
+- A skill can appear anywhere in a task or message. Personal and trusted project command files, `/init`
+  and `/review` expand only at the start and use the rest as arguments. Freehand's own commands
   (`/model`, `/undo`, ...) are interactive only.
 
 With `--json`, stdout carries one JSON object per line instead:

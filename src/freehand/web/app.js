@@ -4242,6 +4242,7 @@ function bringDraft() {
   hidePopup();
   const key = draftKey();
   backlog.at = -1;
+  view.popupDismissed = null;
   input.value = drafts[key] || "";
   view.images = draftImages[key] || [];
   view.files = draftFiles[key] || [];
@@ -4519,14 +4520,16 @@ function backlogStep(older) {
 }
 // What the page puts in the input, through the editing commands, so Cmd+Z takes it back.
 function setInput(text, caret = text.length) {
+  if (text !== input.value) view.popupDismissed = null;
   window.freehandSuggestions?.editing();
   view.settingInput = true;
   input.focus();
   input.setSelectionRange(0, input.value.length);
   const done = text ? document.execCommand("insertText", false, text) : document.execCommand("delete");
   if (!done) input.value = text;
-  view.settingInput = false;
   input.setSelectionRange(caret, caret);
+  view.popupCaret = input.selectionStart;
+  view.settingInput = false;
 }
 
 function grow() {
@@ -4746,7 +4749,7 @@ function withFiles(text, files) {
     const longest = Math.max(2, ...[...f.text.matchAll(/`+/g)].map((m) => m[0].length));
     const fence = "`".repeat(longest + 1);
     const lang = (f.name.match(/\.(\w+)$/) || [])[1] || "";
-    return `${f.name}:\n${fence}${lang.toLowerCase()}\n${f.text.replace(/\n$/, "")}\n${fence}`;
+    return `${f.name}:\n${fence}${lang.toLowerCase()}\n${f.text.replace(/\r?\n$/, "")}\n${fence}`;
   });
   return [text, ...blocks].filter(Boolean).join("\n\n");
 }
@@ -4927,7 +4930,15 @@ async function send(mode = "steer") {
   view.sending = true;
   view.sentAt = Date.now();
   const images = view.images, files = view.files;
-  const giveBack = () => { input.value = text; view.images = images; view.files = files; drawThumbs(); grow(); };
+  const giveBack = () => {
+    view.popupDismissed = null;
+    input.value = text;
+    view.images = images;
+    view.files = files;
+    drawThumbs();
+    grow();
+  };
+  view.popupDismissed = null;
   input.value = "";
   view.images = [];
   view.files = [];
@@ -4937,7 +4948,8 @@ async function send(mode = "steer") {
     if (!(await ensureSession())) { giveBack(); return; }
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
-    const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
+    const body = { mode, text: withFiles(text, files), prompt: text,
+                   images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
     const { result } = await api(at("message"), body);
     if (view.session !== sentSession) return;
@@ -4976,6 +4988,7 @@ const runShell = async (text) => {
   }
   try {
     if (!(await ensureSession())) return;
+    view.popupDismissed = null;
     input.value = "";
     grow();
     log.querySelector(".welcome")?.remove();
@@ -5019,6 +5032,8 @@ function runCommand(text) {
   const found = COMMANDS.find((c) => c[0] === name);
   if (found) { found[2](); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";
+  const skill = name.match(/^\/([a-z0-9][a-z0-9_-]{0,39})(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_/\\-]|:[/\\])/iu);
+  if (skill && view.commands.some((c) => c.kind === "skill" && c.name === skill[1].toLowerCase())) return "message";
   if (name.slice(1).includes("/") || name === "/") return "message";
   const near = [...COMMANDS.map((c) => c[0]), ...view.commands.map((c) => `/${c.name}`)]
     .find((c) => c.slice(1, 3) === name.slice(1, 3));
@@ -5056,30 +5071,61 @@ function hidePopup() {
   view.popupAt = 0;
 }
 
+const inputCaret = () => input.selectionStart === input.selectionEnd ? input.selectionStart : -1;
+
+function slashToken() {
+  if (inputCaret() < 0 || /^[!\s]/.test(input.value)) return null;
+  const before = input.value.slice(0, input.selectionStart);
+  const slash = before.match(/(?:^|[\s([{'“‘«"])(\/[\w-]*)$/);
+  if (!slash) return null;
+  const after = input.value.slice(input.selectionStart);
+  const suffix = after.match(/^[\w-]*/)[0];
+  if (/^(?:[\p{L}\p{N}_/\\:]|\.[\p{L}\p{N}_/\\-])/u.test(after.slice(suffix.length))) return null;
+  return { start: before.length - slash[1].length, word: slash[1], token: slash[1] + suffix };
+}
+
+function syncSlashPopup() {
+  if (view.popupDismissed === input.value) return;
+  if (view.settingInput || document.activeElement !== input || view.popupCaret === inputCaret()) return;
+  view.popupCaret = inputCaret();
+  if (slashToken()) suggest();
+  else if (view.popupItems.length || fileSuggestPending) hidePopup();
+}
+
 async function suggest() {
   const mine = ++fileQuery, draft = draftKey();
   fileSuggestPending = false;
-  const before = input.value.slice(0, input.selectionStart);
-  if (/^\/[\w-]*$/.test(before)) {
-    const word = before.toLowerCase();
-    const items = [...COMMANDS.filter((c) => c[0].startsWith(word)).map(([key, detail, run]) => ({ key, detail, run })),
-                   ...view.commands.filter((c) => `/${c.name}`.startsWith(word))
+  view.popupCaret = inputCaret();
+  if (view.popupCaret < 0 || input.value.startsWith("!")) { hidePopup(); return; }
+  const slash = slashToken();
+  if (slash) {
+    const rawWord = slash.word, word = rawWord.toLowerCase(), start = slash.start;
+    const page = start ? [] : COMMANDS;
+    const items = [...page.filter((c) => c[0].startsWith(rawWord)).map(([key, detail, run]) => ({ key, detail, run })),
+                   ...view.commands.filter((c) => (!start || c.kind === "skill")
+                     && `/${c.name}`.toLowerCase().startsWith(word))
                      .map((c) => ({ key: `/${c.name}`, detail: c.description, message: true }))];
     showPopup(items, (item) => {
+      const current = slashToken();
       hidePopup();
-      if (item.message) {                             // a command that is a message: written out, for its words
-        const rest = input.value.slice(input.selectionStart).replace(/^\s+/, "");
-        setInput(`${item.key} ${rest}`, item.key.length + 1);
+      if (!current || current.start !== start || current.word !== slash.word || current.token !== slash.token
+          || draft !== draftKey()) return;
+      const rest = input.value.slice(current.start + current.token.length);
+      if (item.message) {
+        const prefix = input.value.slice(0, current.start) + item.key;
+        setInput(prefix + (rest || " "), prefix.length + (!rest || /^\s/.test(rest) ? 1 : 0));
         grow();
         return;
       }
+      if (rest && !/^\s/.test(rest)) return;
       // the command's word goes; what was written after it stays
-      setInput(input.value.slice(input.selectionStart).replace(/^\s+/, ""), 0);
+      setInput(rest.replace(/^\s+/, ""), 0);
       grow();
       item.run();
     });
     return;
   }
+  const before = input.value.slice(0, input.selectionStart);
   const mention = before.match(/(^|\s)@([^\s@]*)$/);
   const workdir = view.state?.cwd || view.cwd;
   if (mention && workdir) {
@@ -6072,7 +6118,8 @@ const tryAgain = guard(async (n, text) => {
   view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
   const sentState = view.state;
   try {
-    await api(at("message"), { text, pictures });
+    const prompt = typeof done.source === "string" ? done.source : splitMessageFiles(text).text;
+    await api(at("message"), { text, prompt, pictures });
   } catch (err) {
     if (!current()) return;
     view.sentPics = null;
@@ -7380,11 +7427,13 @@ const composing = (event) => Boolean(event.isComposing || event.keyCode === 229)
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
 input.addEventListener("input", () => {
   if (view.settingInput) return;
+  view.popupDismissed = null;
   window.freehandSuggestions?.editing();
   backlog.at = -1;
   grow();
   suggest();
 });
+for (const event of ["keyup", "click", "select", "selectionchange"]) input.addEventListener(event, syncSlashPopup);
 input.addEventListener("keydown", (event) => {
   if (composing(event)) return;
   const menu = view.popupItems.length > 0;
@@ -7405,6 +7454,7 @@ input.addEventListener("keydown", (event) => {
     view.popupPick(view.popupItems[view.popupAt]);
   } else if ((menu || fileSuggestPending) && event.key === "Escape") {
     event.stopPropagation();
+    view.popupDismissed = input.value;
     hidePopup();
   } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey
              && !event.metaKey && !event.ctrlKey && input.selectionStart === input.selectionEnd

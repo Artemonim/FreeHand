@@ -631,6 +631,11 @@ def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": parts}
 
 
+def message_origin(display: str | None, source: str | None) -> dict[str, str]:
+    """Keep the original message and its editable prompt separate from the provider's expanded text."""
+    return {k: v for k, v in (("display", display), ("source", source)) if v is not None}
+
+
 def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
@@ -854,6 +859,7 @@ class Agent:
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
+        self._inbox_meta: list[dict[str, str]] = []
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -975,11 +981,14 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
+    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                      meta: dict[str, str] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         self.keepalive.invalidate()
+        origin = message_origin(meta.get("display"), meta.get("source")) if meta else {}
         with self._inbox_lock:
             self._inbox.append((text, list(images or [])))
+            self._inbox_meta.append(origin)
             # Do not let a later text steer overtake an image waiting for the next call.
             steer = self._steer if not any(parts for _, parts in self._inbox) else None
         if steer is not None:
@@ -987,12 +996,18 @@ class Agent:
 
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
+        delivered = []
         with self._inbox_lock:
             for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
-        for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
+                try:
+                    index = self._inbox.index((text, []))
+                except ValueError:
+                    delivered.append((text, {}))
+                else:
+                    del self._inbox[index]
+                    delivered.append((text, self._inbox_meta.pop(index)))
+        for text, meta in delivered:
+            self.journal("user", text=text, queued=True, steered=True, **meta)
             self.observe("delivered", text=text, steered=True)
 
     def unqueue(self, text: str) -> bool:
@@ -1004,14 +1019,22 @@ class Agent:
                     if self._steer is not None and not images:
                         return False
                     del self._inbox[i]
+                    del self._inbox_meta[i]
                     return True
             return False
 
     def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
         """Take queued messages with their image parts, in delivery order."""
+        return [(text, images) for text, images, _ in self.take_pending_with_meta(limit)]
+
+    def take_pending_with_meta(
+        self, limit: int | None = None,
+    ) -> list[tuple[str, list[dict[str, Any]], dict[str, str]]]:
+        """Take each message together with its own origin, even for identical expanded text."""
         with self._inbox_lock:
-            taken = self._inbox[:limit]
+            taken = [(text, images, self._inbox_meta[i]) for i, (text, images) in enumerate(self._inbox[:limit])]
             del self._inbox[:limit]
+            del self._inbox_meta[:limit]
             return taken
 
     def take_inbox(self) -> list[str]:
@@ -2095,7 +2118,7 @@ class Agent:
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False,
-               interactive: bool = True) -> tuple[str, str]:
+               interactive: bool = True, display: str | None = None, source: str | None = None) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -2113,7 +2136,7 @@ class Agent:
                 self.repair_tool_pairs()
                 self.flush_notes()
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self.journal("user", text=text, images=len(images or []))
+                self.journal("user", text=text, images=len(images or []), **message_origin(display, source))
                 self.meta["status"] = "running"
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=interactive)
@@ -2350,9 +2373,9 @@ class Agent:
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
-            for text, images in self.take_pending():
+            for text, images, meta in self.take_pending_with_meta():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
+                self.journal("user", text=text, queued=True, images=len(images), **meta)
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
             if not overflow_compacted:

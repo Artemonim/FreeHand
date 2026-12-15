@@ -45,7 +45,7 @@ from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.selection import PasteMode, SelectionState, SelectionType
 from prompt_toolkit.utils import get_cwidth
 
-from freehand import meter
+from freehand import meter, usercommands
 
 Fragments = list[tuple[str, str]]
 SHORTCUTS = [("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
@@ -739,9 +739,12 @@ class InputArea:
 
     def __init__(self, host: Host, *, commands: dict[str, str], files: Any, history: History, style: Any,
                  needs_arg: set[str] = frozenset(), input: Any = None, output: Any = None,
-                 log: "ScreenLog | None" = None, vim: bool = False) -> None:
+                 log: "ScreenLog | None" = None, vim: bool = False, sensitive: frozenset[str] = frozenset()) -> None:
         self.host, self.commands, self.files, self.needs_arg = host, commands, files, needs_arg
-        self.buffer = InputBuffer(history=history, multiline=True, on_text_changed=lambda _: self._text_changed())
+        self.sensitive = sensitive
+        self.skills: set[str] = set()
+        self.buffer = InputBuffer(history=history, multiline=True, on_text_changed=lambda _: self._text_changed(),
+                                  on_cursor_position_changed=lambda _: self._cursor_changed())
         self.find = Buffer(multiline=False, on_text_changed=lambda _: self._find_changed())   # Ctrl-F's query
         self.finding: str | None = None        # Ctrl-F: "typing" the query, or "moving" between its matches
         self.found = (0, 0)                    # (which match, how many)
@@ -924,12 +927,37 @@ class InputArea:
     def _text_changed(self) -> None:
         self.menu_closed = False
         self.help = False
-        self.menu, self.menu_at = self._suggest(self.buffer.document.text_before_cursor), 0
+        self._cursor_changed()
 
-    def _suggest(self, before: str) -> list[tuple[str, str, str]]:
-        if before.startswith("/") and " " not in before and "\n" not in before:
-            starts = [c for c in self.commands if c.startswith(before)]
-            inside = [c for c in self.commands if before[1:] and before[1:] in c[1:] and c not in starts]
+    def _cursor_changed(self) -> None:
+        if self.menu_closed:
+            return
+        doc = self.buffer.document
+        self.menu, self.menu_at = self._suggest(doc.text_before_cursor, doc.text_after_cursor), 0
+
+    @staticmethod
+    def _slash_token(before: str, after: str = "") -> re.Match[str] | None:
+        if before.startswith("!") or before[:1].isspace():
+            return None
+        slash = re.search(usercommands.SKILL_START + r"[a-zA-Z0-9_-]*\Z", before)
+        if slash and re.match(r"[\w-]*(?:[/\\:]|\.[\w/\\-])", after):
+            return None
+        return slash
+
+    def _suggest(self, before: str, after: str = "") -> list[tuple[str, str, str]]:
+        slash = self._slash_token(before, after)
+        if slash:
+            raw, folded = slash[0], slash[0].lower()
+            starts, inside = [], []
+            for c in self.commands:
+                if slash.start() and c not in self.skills:
+                    continue
+                # * Enter can execute a leading command, so its spelling must match the dispatcher.
+                name, word = (c, raw) if not slash.start() and c in self.sensitive else (c.lower(), folded)
+                if name.startswith(word):
+                    starts.append(c)
+                elif word[1:] and word[1:] in name[1:]:
+                    inside.append(c)
             return [(c, c, self.commands[c]) for c in starts + inside]
         word = before.split()[-1] if before and not before[-1].isspace() else ""
         if word.startswith("@") and self.files is not None:
@@ -943,9 +971,22 @@ class InputArea:
 
     def _accept_menu(self) -> str:
         insert = self.menu[self.menu_at][0]
-        before = self.buffer.document.text_before_cursor
-        token = before if insert.startswith("/") else before.split()[-1]
-        self.buffer.delete_before_cursor(len(token))
+        doc = self.buffer.document
+        before = doc.text_before_cursor
+        if insert.startswith("/"):
+            slash = self._slash_token(before, doc.text_after_cursor)
+            if not slash:
+                self.menu_closed = True
+                return ""
+            prefix = before[:slash.start()] + insert
+            rest = re.sub(r"^[a-zA-Z0-9_-]*", "", doc.text_after_cursor)
+            if slash.start() and not rest:
+                rest = " "
+            caret = len(prefix) + int(rest[:1].isspace())
+            self.buffer.document = Document(prefix + rest, caret)
+            self.menu_closed = True
+            return insert
+        self.buffer.delete_before_cursor(len(before.split()[-1]))
         self.buffer.insert_text(insert)
         self.menu_closed = not insert.endswith("/")
         return insert
@@ -1023,16 +1064,15 @@ class InputArea:
 
         @kb.add("enter", filter=menu & typing)
         def _(event: Any) -> None:
-            insert = self.menu[self.menu_at][0]
-            if insert.startswith("/"):
+            doc = self.buffer.document
+            slash = self._slash_token(doc.text_before_cursor, doc.text_after_cursor)
+            insert = self._accept_menu()
+            if insert.startswith("/") and slash and slash.start() == 0:
                 if insert in self.needs_arg:
-                    self._accept_menu()
-                    self.buffer.insert_text(" ")
-                    return
-                self._accept_menu()
-                self._submit()
-            else:
-                self._accept_menu()
+                    if self.buffer.text == insert:
+                        self.buffer.insert_text(" ")
+                elif not doc.text_after_cursor.strip():
+                    self._submit()
 
         @kb.add("enter", filter=~menu & typing)
         def _(event: Any) -> None:

@@ -296,6 +296,14 @@ def user_item_text(item: Any) -> str:
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
 
 
+def rewind_match(shown: list[dict[str, Any]], n: int) -> tuple[str, int]:
+    """Count repeated turns by their transcript text, since different commands can expand to the same request."""
+    matches = [e.get("transcript", e["text"]) for e in shown]
+    snippet = matches[n].strip()[:200]
+    nth = sum(1 for text in matches[:n] if snippet and snippet in text)
+    return matches[n], nth
+
+
 def short_path(p: Path) -> str:
     home = str(Path.home())
     s = str(p)
@@ -923,7 +931,8 @@ class Renderer:
         elif kind == "transcript_edit":
             self.images_viewed(data) if data.get("viewed") else self.context_edit(data)
         elif kind == "delivered":
-            self.user(export.without_skills(str(data.get("text", ""))))
+            display = data.get("display")
+            self.user(display if isinstance(display, str) else export.without_skills(str(data.get("text", ""))))
 
     def find_title(self, final: bool) -> None:
         """Reasoning summaries arrive as "**Title**" followed by a paragraph. While the step is under way its title is
@@ -1481,11 +1490,12 @@ class Interactive:
         self.turns_started = 0
         self.turn_t0 = 0.0
         # * Identical requests can expand differently if a skill or an attached file changes between submissions.
-        self._queued: list[tuple[str, str]] = []
+        self._queued: list[tuple[str, str, dict[str, str]]] = []
         self.queue_lock = threading.RLock()
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
         self.pastes: dict[int, str] = {}
+        self._paste_id = 0
         self.prefill = ""
         self.model_cache: dict[tuple[Any, Any], list[str]] = {}
         self.resumed = False
@@ -1538,19 +1548,19 @@ class Interactive:
 
     @property
     def queued(self) -> list[str]:
-        return [typed for typed, _ in self._queued]
+        return [origin["display"] for _, _, origin in self._queued]
 
     @queued.setter
     def queued(self, messages: list[str]) -> None:
-        self._queued = [(text, text) for text in messages]
+        self._queued = [(text, text, {"display": text, "source": text}) for text in messages]
 
-    def _pop_queued(self, message: str) -> str:
+    def _pop_queued(self, message: str) -> tuple[str, dict[str, str]]:
         """Shared shell output has no composer entry and must leave the next typed message in place."""
-        for i, (typed, expanded) in enumerate(self._queued):
+        for i, (typed, expanded, origin) in enumerate(self._queued):
             if expanded == message:
                 self._queued.pop(i)
-                return typed
-        return message
+                return typed, origin
+        return message, {}
 
     def session_event(self, source: Agent, kind: str, data: dict[str, Any]) -> None:
         if kind == "subagent_job":
@@ -1564,7 +1574,8 @@ class Interactive:
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
             with self.queue_lock:
-                self._pop_queued(data["text"])
+                _, origin = self._pop_queued(data["text"])
+            data = {**data, **origin}
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
@@ -1725,10 +1736,22 @@ class Interactive:
         self.images[n] = (label, data)
         return f"[Image #{n}]"
 
-    def expand_pastes(self, text: str) -> str:
-        for n, body in self.pastes.items():
-            text = text.replace(f"[Pasted text #{n} +{paste_lines(body)} lines]", body)
-        return text
+    def expand_pastes(self, text: str, *, used: set[int] | None = None) -> str:
+        if not self.pastes:
+            return text
+        # * A placeholder inside a pasted body is literal, even if another paste has the same number.
+        pastes = {f"[Pasted text #{n} +{paste_lines(body)} lines]": (n, body)
+                  for n, body in self.pastes.copy().items()}
+
+        def replace(match: re.Match[str]) -> str:
+            if match[0] not in pastes:
+                return match[0]
+            n, body = pastes[match[0]]
+            if used is not None:
+                used.add(n)
+            return body
+
+        return tui.PLACEHOLDER.sub(replace, text)
 
     def for_history(self, text: str) -> str:
         """What ↑ brings back of a sent message: pasted text whole, an image file by its path (it attaches again);
@@ -1755,9 +1778,10 @@ class Interactive:
                 return token + " "
         lines = paste_lines(data)
         if len(data) > 1500 or lines > 20:
-            n = len(self.pastes) + 1
-            self.pastes[n] = data
-            return f"[Pasted text #{n} +{lines} lines] "
+            # * Retiring a sent paste must not reuse a number still present in a draft or history.
+            self._paste_id += 1
+            self.pastes[self._paste_id] = data
+            return f"[Pasted text #{self._paste_id} +{lines} lines] "
         return data
 
     def expand_last(self) -> None:
@@ -1786,7 +1810,7 @@ class Interactive:
         area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd),
                              history=inputs.ProjectHistory(str(auth.home() / "history"), self.cwd), style=self.style,
                              needs_arg=NEEDS_ARG, input=self.pt_input, output=self.pt_output, log=self.log,
-                             vim=settings.get("editor_mode") == "vim")
+                             vim=settings.get("editor_mode") == "vim", sensitive=frozenset(COMMANDS))
         kind = settings.get("context_bar")
         area.bar_kind = kind if kind in meter.KINDS else "wide"
         return area
@@ -1940,9 +1964,10 @@ class Interactive:
                     continue
                 prefill, self.prefill = self.prefill, ""
                 try:
-                    self.prompt.commands = self.menu_commands()
+                    self.prompt.commands, self.prompt.skills = self._command_menu()
                 except Exception:  # noqa: BLE001  (a command file that cannot be read: the built-ins stay)
                     self.prompt.commands = COMMANDS
+                    self.prompt.skills = set()
                 try:
                     text, self.first = (self.first, None) if self.first else (self.prompt.read(prefill), None)
                 except KeyboardInterrupt:
@@ -1977,10 +2002,11 @@ class Interactive:
             self.renderer.notice("Session saved · freehand -c resumes it here")
         return 0
 
-    def compose(self, text: str) -> tuple[str, list[tuple[str, bytes]], list[str], list[str]]:
+    def compose(self, text: str, *, pastes: bool = True) -> tuple[str, list[tuple[str, bytes]], list[str], list[str]]:
         """What the model receives: pasted text expanded, `[Image #n]` and named image files attached. Returns
         (text, images as (label, bytes), attachment labels to show, problems)."""
-        text = self.expand_pastes(text)
+        if pastes:
+            text = self.expand_pastes(text)
         images: list[tuple[str, bytes]] = []
         labels: list[str] = []
         for n in dict.fromkeys(int(x) for x in re.findall(r"\[Image #(\d+)\]", text)):
@@ -2023,27 +2049,32 @@ class Interactive:
                 self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
                 return None
         model_text: str | None = None
-        if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
-            # a command of your own, a skill by name, /init or /review: its text is the message
-            model_text = usercommands.expand(self.cwd, stripped, project=self.trusted(), taken=COMMANDS)
-        if model_text is None and re.fullmatch(r"/[a-z0-9_-]+", cmd):
-            near = difflib.get_close_matches(cmd, list(self.menu_commands()), n=1)
-            self.renderer.command(stripped)
-            meant = f" Did you mean {near[0]}?" if near else ""
-            self.say(f"No command {cmd}.{meant} /help lists them; a space first sends it to the model.", "warn")
-            self.prefill = stripped                   # to correct: a guess put there, Enter would run it (/quit)
-            return None
+        used_pastes: set[int] = set()
+        user_input = self.expand_pastes(text if literal else stripped, used=used_pastes)
+        if not literal and "/" in user_input:
+            model_text = usercommands.expand(self.cwd, user_input, project=self.trusted(), taken=COMMANDS)
+        # * A later skill must not turn an unknown leading command into a submitted message.
+        if re.fullmatch(r"/[a-z0-9_-]+", cmd, re.IGNORECASE) and cmd not in COMMANDS:
+            names = {c["name"] for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
+            if cmd[1:].lower() not in names:
+                menu = [c.lower() for c in COMMANDS] + ["/" + name for name in names]
+                near = difflib.get_close_matches(cmd.lower(), menu, n=1)
+                self.renderer.command(stripped)
+                meant = f" Did you mean {near[0]}?" if near else ""
+                self.say(f"No command {cmd}.{meant} /help lists them; a space first sends it to the model.", "warn")
+                self.prefill = stripped               # * A suggested correction could execute /quit on Enter.
+                return None
         if not self.busy and session.credentials_problem(self.agent.cfg):
             self.prefill = text                       # the message waits in the input while the person signs in
             if self.login():
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
-        # * Only the person's input may attach files or expand clipboard placeholders from a skill invocation.
-        if model_text and model_text.startswith("<invoked_skill ") and model_text.endswith(stripped):
-            request, images, labels, problems = self.compose(stripped)
-            model_text = model_text.removesuffix(stripped) + request
-        else:
-            model_text, images, labels, problems = self.compose(model_text or text)
+        # * Skill instructions must never attach files or expand clipboard placeholders.
+        start = usercommands.skill_prefix_end(model_text) if model_text else 0
+        payload = model_text or user_input
+        request, images, labels, problems = self.compose(payload[start:], pastes=False)
+        model_text = payload[:start] + request
+        display = user_input
         with self.queue_lock:
             if self.busy:
                 if images:
@@ -2051,13 +2082,14 @@ class Interactive:
                                          "message is back in the input.", "warn")
                     self.prefill = text
                     return None
-                self._queued.append((text, model_text))
-                self.agent.queue_message(model_text)
+                origin = {"display": display, "source": user_input}
+                self._queued.append((text, model_text, origin))
+                self.agent.queue_message(model_text, meta=origin)
                 return None
-        self.renderer.user(stripped, labels)
+        self.renderer.user(display, labels)
         for note in problems:
             self.renderer.info(Text(note, style="warn"))
-        self.start_turn(model_text, images)
+        self.start_turn(model_text, images, display=display, source=user_input, pastes=used_pastes)
         return None
 
     def shell(self, text: str) -> None:
@@ -2124,11 +2156,17 @@ class Interactive:
     def menu_commands(self) -> dict[str, str]:
         """The `/` menu: Freehand's commands, then the ones that are messages (yours, the project's when it is
         trusted, the skills by name, /init and /review)."""
-        mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
-                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
-        return {**COMMANDS, **mine}
+        return self._command_menu()[0]
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def _command_menu(self) -> tuple[dict[str, str], set[str]]:
+        available = usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)
+        skills = {"/" + c["name"] for c in available if c["kind"] == "skill"}
+        mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
+                for c in available}
+        return {**COMMANDS, **mine}, skills
+
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None,
+                   display: str | None = None, source: str | None = None, pastes: set[int] | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -2137,19 +2175,22 @@ class Interactive:
 
         def work() -> None:
             try:
-                message: str | None = text
-                attached = images or []
+                message, shown, original = text, display, source
+                attached, used_pastes = images or [], pastes
                 while message:
-                    if not self.send(message, attached):
+                    if not self.send(message, attached, display=shown, source=original, pastes=used_pastes):
                         break
-                    attached = []
+                    attached, used_pastes = [], None
                     with self.queue_lock:
-                        leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
-                        if leftovers:
-                            self._queued.clear()
-                    message = export.join_messages(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(export.without_skills(message))
+                        # * Messages sent after the last step share a turn but keep their original spelling.
+                        leftovers = self.agent.take_pending_with_meta()
+                        if not leftovers:
+                            break
+                        self._queued.clear()
+                    message = export.join_messages([t for t, _, _ in leftovers])
+                    shown = "\n\n".join(meta.get("display", t) for t, _, meta in leftovers)
+                    original = "\n\n".join(meta.get("source", t) for t, _, meta in leftovers)
+                    self.renderer.user(shown)
             finally:
                 with self.queue_lock:
                     self.return_pending()
@@ -2164,7 +2205,7 @@ class Interactive:
     def return_pending(self) -> None:
         """A failed or stopped turn must leave no invisible messages for the next request."""
         with self.queue_lock:
-            restored = [self._pop_queued(message) for message in self.agent.take_inbox()]
+            restored = [self._pop_queued(message)[0] for message in self.agent.take_inbox()]
             self._queued.clear()
             if restored:
                 self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
@@ -2195,7 +2236,7 @@ class Interactive:
         with self.queue_lock:
             if not self._queued or not self.agent.unqueue(self._queued[-1][1]):
                 return None
-            typed, _ = self._queued.pop()
+            typed, _, _ = self._queued.pop()
             self.refresh()
             return typed
 
@@ -2218,10 +2259,12 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None,
+             display: str | None = None, source: str | None = None, pastes: set[int] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = export.without_skills(text), len(self.agent.items), time.time()
+        asked = display if display is not None else export.without_skills(text)
+        at, sent = len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
             with self.snap_lock:
@@ -2257,7 +2300,8 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                display=display, source=source)
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
@@ -2307,7 +2351,11 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        return status in ("replied", "done")
+        success = status in ("replied", "done")
+        if success and pastes:
+            for n in pastes:
+                self.pastes.pop(n, None)
+        return success
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:
@@ -2391,7 +2439,7 @@ class Interactive:
             self.say("Stop the background subagents with Ctrl-C or wait for them to finish first.", "warn")
             return
         self._wait_snapshot()
-        shown = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+        shown = [e for e in export.timeline(self.dir, for_rewind=True) if e["kind"] == "user" and not e.get("queued")]
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
             return
@@ -2406,7 +2454,7 @@ class Interactive:
             return
         record = records[pick - offset] if 0 <= pick - offset < len(records) else None
         text = shown[pick]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
+        cut = self.cut_point(record, *rewind_match(shown, pick))
         changes: list[tuple[str, str]] = []
         if record and record.get("commit") and not self.snaps.disabled:
             try:
@@ -3621,9 +3669,11 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 return 2, ""
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
+            original = message
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
+            status, summary = agent.submit(message, on_cancel=stopped, interactive=False,
+                                           display=original, source=original)
             if status == "done":
                 status = "replied"
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
