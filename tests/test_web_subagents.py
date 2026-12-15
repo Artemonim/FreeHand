@@ -777,3 +777,160 @@ def test_chrome_foreground_models_displays_each_route_of_one_tool_call(
     page.wait_for(f"document.querySelectorAll('{cards}[data-state=ok]').length === 2 && !view.state.busy && "
                   f"{log}.includes({json.dumps(reply)})")
     assert not page.exceptions and not page.console_errors
+
+
+def test_subagent_role_fields_api_round_trip_partial_edit_clear_and_validation(client):
+    """API storage must keep role fields across partial edits, clear them and reject invalid Unicode."""
+    endpoint = "/api/settings/subagent"
+    route = {
+        "provider": "Pi",
+        "model": "pi/model",
+        "description": "Role route",
+        "prompt_file": "skills/lead/SKILL.md",
+        "prompt_files": ["skills/checks.md", "~/team.md"],
+        "system_prompt": "First line\nSecond line",
+        "allow_delegation": True,
+    }
+    status, response = client.request(endpoint, {"action": "add", "alias": "role", "route": route})
+    assert status == 200, response
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    for field in ("prompt_file", "prompt_files", "system_prompt", "allow_delegation"):
+        assert saved[field] == route[field] and response["subagent"]["models"]["role"][field] == route[field]
+    status, response = client.request(endpoint, {
+        "action": "edit", "alias": "role", "previous_alias": "role",
+        "route": {"description": "Changed description"},
+    })
+    assert status == 200, response
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    assert saved["description"] == "Changed description"
+    for field in ("prompt_file", "prompt_files", "system_prompt", "allow_delegation"):
+        assert saved[field] == route[field] and response["subagent"]["models"]["role"][field] == route[field]
+    cleared = {"prompt_file": None, "prompt_files": None, "system_prompt": None, "allow_delegation": False}
+    status, response = client.request(endpoint, {
+        "action": "edit", "alias": "role", "previous_alias": "role", "route": cleared,
+    })
+    assert status == 200, response
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    for field, value in cleared.items():
+        assert saved[field] == value and response["subagent"]["models"]["role"][field] == value
+    invalid = [
+        {"prompt_file": 42}, {"prompt_file": " "}, {"prompt_file": "x" * 1025},
+        {"prompt_file": "bad\x00path"}, {"prompt_file": "\ud800"},
+        {"prompt_files": "one.md"}, {"prompt_files": ["ok.md", 1]}, {"prompt_files": ["ok.md", " "]},
+        {"prompt_files": ["ok.md", "x" * 1025]}, {"prompt_files": ["ok.md", "\ud800"]},
+        {"system_prompt": 3}, {"system_prompt": "   "}, {"system_prompt": "bad\x00text"},
+        {"system_prompt": "\ud800"},
+        {"allow_delegation": "true"}, {"allow_delegation": 1}, {"allow_delegation": None},
+    ]
+    path = session.settings_path()
+    before = path.read_bytes()
+    for fields in invalid:
+        status, response = client.request(endpoint, {
+            "action": "edit", "alias": "role", "previous_alias": "role", "route": fields,
+        })
+        assert status == 400 and response.get("error"), (fields, response)
+        assert path.read_bytes() == before
+        if "ud800" in json.dumps(fields):
+            assert "ud800" not in response["error"].casefold()
+
+
+def test_chrome_role_route_editor_saves_reloads_partial_edits_clears_and_validates(client, chrome_page):
+    """The Advanced editor must round-trip role fields, preserve them on other edits, clear and validate them."""
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    open_subagents(chrome_page)
+    chrome_page.eval("document.querySelector('.subagent-settings [role=switch]').click()")
+    wait_until(lambda: session.read_settings().get("subagent", {}).get("enabled") is True,
+               what="subagent enablement")
+    chrome_page.wait_for("document.querySelector('.subagent-settings [role=switch]').getAttribute('aria-checked') "
+                         "=== 'true'")
+    click_panel_button(chrome_page, "Add route")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    for name, value in [("alias", "role"), ("model", "role/model")]:
+        fill_route(chrome_page, name, value)
+    chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('provider').value = 'Pi'")
+    open_route_advanced(chrome_page)
+    prompt_file = "skills/review/SKILL.md"
+    prompt_files = ["skills/checks.md", "~/team.md"]
+    encoded_files = json.dumps(prompt_files, separators=(",", ":"))
+    system_prompt = "First line\nSecond line"
+    fill_route(chrome_page, "prompt_file", prompt_file)
+    fill_route(chrome_page, "prompt_files", encoded_files)
+    fill_route(chrome_page, "system_prompt", system_prompt)
+    chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('allow_delegation').click()")
+    assert chrome_page.eval(
+        f"{ROUTE_FORM}.elements.namedItem('allow_delegation').getAttribute('aria-checked')") == "true"
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    wait_until(lambda: "role" in session.read_settings()["subagent"]["models"], what="the role route")
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    assert saved["prompt_file"] == prompt_file and saved["prompt_files"] == prompt_files
+    assert saved["system_prompt"] == system_prompt and saved["allow_delegation"] is True
+
+    chrome_page.call("Page.reload")
+    chrome_page.wait_for(f"document.readyState === 'complete' && view.session === {json.dumps(sid)} "
+                         "&& Boolean(view.state) && Boolean(window.freehandWorkbench)")
+    open_subagents(chrome_page)
+    click_route_button(chrome_page, "role", "Edit")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    open_route_advanced(chrome_page)
+    assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('prompt_file').value") == prompt_file
+    assert json.loads(chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('prompt_files').value")) == prompt_files
+    assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('system_prompt').value") == system_prompt
+    assert chrome_page.eval(
+        f"{ROUTE_FORM}.elements.namedItem('allow_delegation').getAttribute('aria-checked')") == "true"
+
+    fill_route(chrome_page, "description", "Updated description")
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    wait_until(lambda: session.read_settings()["subagent"]["models"]["role"].get("description")
+               == "Updated description", what="the partial route edit")
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    assert saved["prompt_file"] == prompt_file and saved["prompt_files"] == prompt_files
+    assert saved["system_prompt"] == system_prompt and saved["allow_delegation"] is True
+
+    click_route_button(chrome_page, "role", "Edit")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    open_route_advanced(chrome_page)
+    before = session.read_settings()["subagent"]["models"]["role"]
+    for name, bad, restore in [
+        ("prompt_files", "not-json", encoded_files),
+        ("prompt_files", '["ok.md", " "]', encoded_files),
+        ("prompt_file", " ", prompt_file),
+        ("system_prompt", " ", system_prompt),
+    ]:
+        chrome_page.eval("document.getElementById('toasts').replaceChildren()")
+        fill_route(chrome_page, name, bad)
+        save_route(chrome_page)
+        chrome_page.wait_for("Boolean(document.querySelector('#toasts .toast')?.textContent.trim())")
+        assert chrome_page.eval(f"Boolean({ROUTE_FORM})")
+        assert session.read_settings()["subagent"]["models"]["role"] == before
+        fill_route(chrome_page, name, restore)
+
+    fill_route(chrome_page, "prompt_file", "")
+    fill_route(chrome_page, "prompt_files", "")
+    fill_route(chrome_page, "system_prompt", "")
+    chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('allow_delegation').click()")
+    assert chrome_page.eval(
+        f"{ROUTE_FORM}.elements.namedItem('allow_delegation').getAttribute('aria-checked')") == "false"
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    wait_until(lambda: session.read_settings()["subagent"]["models"]["role"].get("allow_delegation") is False
+               and session.read_settings()["subagent"]["models"]["role"].get("prompt_file") is None,
+               what="the cleared role fields")
+    saved = session.read_settings()["subagent"]["models"]["role"]
+    assert saved["prompt_file"] is None and saved["prompt_files"] is None and saved["system_prompt"] is None
+    assert saved["allow_delegation"] is False
+
+    chrome_page.call("Page.reload")
+    chrome_page.wait_for(f"document.readyState === 'complete' && view.session === {json.dumps(sid)} "
+                         "&& Boolean(view.state) && Boolean(window.freehandWorkbench)")
+    open_subagents(chrome_page)
+    click_route_button(chrome_page, "role", "Edit")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    open_route_advanced(chrome_page)
+    for name in ("prompt_file", "prompt_files", "system_prompt"):
+        assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem({json.dumps(name)}).value") == ""
+    assert chrome_page.eval(
+        f"{ROUTE_FORM}.elements.namedItem('allow_delegation').getAttribute('aria-checked')") == "false"
+    assert not chrome_page.exceptions

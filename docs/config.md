@@ -47,8 +47,39 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
-For the fork's optional `subagent` tool, see [Delegating to subagents](subagents.md) for routes, access modes,
-and artifacts. It is off by default.
+### Subagent routes
+
+The optional `subagent` tool is off by default. In `subagent.models`, each alias can supply instructions
+for the child. For example, configure a reviewer with a shared guide and a route-specific checklist.
+
+```json
+{
+  "subagent": {
+    "enabled": true,
+    "models": {
+      "reviewer": {
+        "provider": "Codex",
+        "model": "YOUR_MODEL_ID",
+        "prompt_file": "skills/review/SKILL.md",
+        "prompt_files": ["skills/review/checklist.md"],
+        "system_prompt": "Include the affected file and line for each finding.",
+        "allow_delegation": false
+      }
+    }
+  }
+}
+```
+
+On a new call the child receives `prompt_file`, then `prompt_files` in list order, then `system_prompt`.
+All three are optional and may be `null`. Paths expand `~` and resolve relative to `FREEHAND_HOME`
+(default `~/.freehand`), independent of the project directory. Files must be readable regular UTF-8 files
+with or without a BOM. An invalid or missing file stops the call before AgentRelay starts.
+With `resume_id`, Freehand skips the role files and inline text already in the conversation.
+
+`allow_delegation` defaults to `false`. Turning it on lets the child delegate subject to its access mode
+and provider restrictions. Freehand still enforces `max_depth`, read-only access for nested delegations
+from `read_only`, and the tool ban in `no_tools`. See [Delegating to subagents](subagents.md) for relay
+setup, trust boundaries and artifacts.
 
 ### Native file tools
 

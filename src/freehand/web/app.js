@@ -6412,38 +6412,65 @@ function renderSubagentSettings(pane, config, options, save) {
     const syncIdle = () => { idle.disabled = !["Dsh", "Kimi"].includes(provider.value); };
     provider.addEventListener("change", syncIdle);
     syncIdle();
-    const argsField = (label, name, value) => {
+    const textArea = (label, name, value, placeholder = "") => {
       const area = el("textarea", "subagent-argv");
       area.name = name;
       area.spellcheck = false;
-      area.placeholder = '["--flag", "value"]';
-      area.value = value == null ? "" : JSON.stringify(value);
+      area.placeholder = placeholder;
+      area.value = value ?? "";
       return field(details, label, area);
     };
+    const roleFile = input(details, "Role file", "prompt_file", current.prompt_file);
+    roleFile.placeholder = "skills/review/SKILL.md";
+    const roleFiles = textArea("Additional role files (JSON array)", "prompt_files",
+      current.prompt_files == null ? "" : JSON.stringify(current.prompt_files), '["skills/checks.md", "~/team.md"]');
+    const inline = textArea("Inline role instructions", "system_prompt", current.system_prompt);
+    details.append(el("p", "lede", "Relative paths start at FREEHAND_HOME. Files come first, then inline text."));
+    const delegationLabel = "Allow further delegation";
+    let allowDelegation = current.allow_delegation ?? false;
+    const delegation = toggle(allowDelegation, (value) => { allowDelegation = value; }, delegationLabel);
+    delegation.name = "allow_delegation";
+    details.append(card(delegationLabel, "", delegation));
+    const argsField = (label, name, value) =>
+      textArea(label, name, value == null ? "" : JSON.stringify(value), '["--flag", "value"]');
     const args = argsField("Provider arguments", "provider_args", current.provider_args);
     const modes = options.modes.map((mode) => argsField(mode, mode, current.mode_args?.[mode]));
     details.append(el("p", "lede", "Enter arguments as a JSON array of strings. Leave blank to clear."));
-    const routeChanges = changes([provider, model, effort, description, timeout, idle]);
-    const argvChanges = changes([args, ...modes]);
+    const routeChanges = changes([provider, model, effort, description, timeout, idle, roleFile, inline]);
+    const arrayChanges = changes([roleFiles, args, ...modes]);
+    const invalid = (name, message) => {
+      toast(message);
+      details.open = true;
+      form.elements.namedItem(name).focus();
+    };
+    const validPath = (value) => typeof value === "string" && value.trim()
+      && !value.includes("\0") && [...value].length <= 1024;
     actions(form, "Save route", closeEditor);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const route = routeChanges();
+      if (route.prompt_file != null && !validPath(route.prompt_file)) {
+        return invalid("prompt_file", "Enter a non-blank path of up to 1024 characters without NUL.");
+      }
+      if (route.system_prompt != null && (!route.system_prompt.trim() || route.system_prompt.includes("\0"))) {
+        return invalid("system_prompt", "Enter non-blank instructions without NUL.");
+      }
+      if (allowDelegation !== (current.allow_delegation ?? false)) route.allow_delegation = allowDelegation;
       if (idle.disabled && (current.idle_timeout_s != null || "idle_timeout_s" in route)) route.idle_timeout_s = null;
       if (previous === null) Object.assign(route, { provider: provider.value, model: model.value });
       const modeArgs = { ...current.mode_args };
-      for (const [name, text] of Object.entries(argvChanges())) {
+      for (const [name, text] of Object.entries(arrayChanges())) {
         let value = null;
         if (text?.trim()) {
           try { value = JSON.parse(text); } catch { value = null; }
+          if (name === "prompt_files" && (!Array.isArray(value) || !value.every(validPath))) {
+            return invalid(name, "Enter a JSON array of non-blank paths of up to 1024 characters each without NUL.");
+          }
           if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
-            toast("Enter arguments as a JSON array of strings.");
-            details.open = true;
-            form.elements.namedItem(name).focus();
-            return;
+            return invalid(name, "Enter arguments as a JSON array of strings.");
           }
         }
-        if (name === "provider_args") route.provider_args = value;
+        if (name === "provider_args" || name === "prompt_files") route[name] = value;
         else {
           if (value === null) delete modeArgs[name];
           else modeArgs[name] = value;

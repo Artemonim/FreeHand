@@ -572,6 +572,14 @@
     "Alias (name visible to agent)": "别名（代理可见）", "Provider / Harness": "服务商 / 运行框架",
     "Reasoning / Effort": "推理 / 强度", "Description (optional, shown to agent)": "描述（可选，代理可见）",
     "Total timeout (seconds)": "总超时（秒）",
+    "Role file": "角色文件", "Additional role files (JSON array)": "附加角色文件（JSON 数组）",
+    "Inline role instructions": "内联角色指令", "Allow further delegation": "允许继续委派",
+    "Relative paths start at FREEHAND_HOME. Files come first, then inline text.":
+      "相对路径以 FREEHAND_HOME 为起点。先读取文件，再附加内联文本。",
+    "Enter a non-blank path of up to 1024 characters without NUL.": "请输入不含 NUL 的非空路径，最多 1024 个字符。",
+    "Enter non-blank instructions without NUL.": "请输入不含 NUL 的非空指令。",
+    "Enter a JSON array of non-blank paths of up to 1024 characters each without NUL.":
+      "请输入由非空路径组成的 JSON 数组。每条路径最多 1024 个字符，且不能包含 NUL。",
     "Idle timeout (Dsh / Kimi, seconds)": "空闲超时（Dsh / Kimi，秒）", "Provider arguments": "服务商参数",
     "Enter arguments as a JSON array of strings.": "请以 JSON 字符串数组输入参数。",
     "Enter arguments as a JSON array of strings. Leave blank to clear.": "请以 JSON 字符串数组输入参数。留空即可清除。",

@@ -67,6 +67,44 @@ not the status, metadata, or artifact on disk.
 calls and foreground calls share the same slots. Excess jobs queue until a slot is free.
 `audit` defaults to `"auto"`. See the workspace audit modes below.
 
+### Role instructions
+
+In **Settings → Subagents**, add or edit a route and open **Advanced**. A route can supply a common
+instruction file, a JSON array of additional file paths and a short inline instruction. For example, add
+this entry to `subagent.models` and replace the model ID with one available to your provider.
+
+```json
+{
+  "Leader": {
+    "provider": "Codex",
+    "model": "YOUR_MODEL_ID",
+    "description": "Coordinate the implementation and review.",
+    "prompt_file": "skills/techlead/SKILL.md",
+    "prompt_files": ["skills/techlead/references/review.md", "~/team/checks.md"],
+    "system_prompt": "Report each decision and its supporting evidence.",
+    "allow_delegation": true
+  }
+}
+```
+
+Freehand reads `prompt_file` first, then each path in `prompt_files` in order, then appends
+`system_prompt`. Each field is optional and accepts `null`. Clear a field in the editor to remove its
+value. Each path must be non-blank and at most 1024 characters long. On Windows, use a full path
+instead of a drive-relative path such as `C:guide.md`. Paths starting with `~` expand to the user's home.
+Relative paths start at `FREEHAND_HOME`
+(the directory containing the home `config.json`, normally `~/.freehand`), even when the working
+directory or session changes.
+
+On a new call, Freehand checks all selected routes before starting AgentRelay. A missing, unreadable,
+non-regular or invalid UTF-8 file fails the call with the route alias and path. A UTF-8 BOM is accepted.
+Each child receives only its own role in its `prompt.md`, after the access rules and before the parent's
+task. The access rules and workspace audit take precedence. The parent's tool description lists the
+route and its description without the role text. A call with `resume_id` reuses the original conversation
+without reading or sending the role again. Start a new call to pick up changes to the instructions.
+
+Use only trusted instruction files. Their text goes to the child provider and remains in the local
+prompt artifact. Keep credentials and other secrets out of these files and the inline instruction.
+
 Application-managed sessions inherit home settings when their own `config.json` has no `subagent` section.
 To override them, add a `subagent` section to the session file. Use `"subagent": null` to disable delegation
 for that session. Standalone runtime directories use their own config. When Settings first changes the home
@@ -83,8 +121,11 @@ the last valid settings and reports a configuration error.
 
 `freehand --no-subagent` disables delegation for that process; `freehand --no-tools` disables all model tools.
 `FREEHAND_DISABLE_SUBAGENT=1` also blocks the tool. `max_depth` defaults to `1`; the tool is hidden at that
-depth or higher. Freehand always disables subagent calls in its own delegated children, even with a higher
-configured limit.
+depth or higher. Routes forbid further delegation by default. Set `allow_delegation` to `true` to omit that
+instruction and allow a child to delegate within its access mode. Freehand increments `FREEHAND_SUBAGENT_DEPTH`
+for every child. To let a Freehand child delegate once, enable the tool and set `max_depth` to `2`.
+If sessions have different limits, the lowest limit in the chain applies. External providers manage
+their own native subagents and depth limits.
 
 ## Calls and artifacts
 
@@ -256,8 +297,9 @@ does not undo changes or detect writes outside `cwd`, transient changes restored
 or changes behind links that are not followed. An incomplete audit is not proof of an unchanged directory.
 A violation includes affected paths, with the full list in `meta.json`.
 
-Delegated Freehand processes, including continuations, cannot use the `subagent` tool. The effective
-limits are per invocation; they do not modify the child's saved settings.
+Even with `allow_delegation` enabled, a Freehand child in `read_only` cannot request a `read_write`
+delegation. In `no_tools` all tool use remains forbidden. Explicit provider restrictions still apply.
+The effective limits apply to each invocation, including continuations, without changing saved settings.
 
 ## AgentRelay compatibility
 

@@ -29,9 +29,11 @@ from typing import Any, Callable, Iterator
 
 try:
     from . import atomicfile as _atomicfile
+    from . import auth as _auth
     from . import shellenv as _shellenv
 except ImportError:
     import atomicfile as _atomicfile  # noqa: E402
+    import auth as _auth  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
 
 if os.name == "nt":
@@ -211,14 +213,25 @@ def tools_disabled() -> bool:
     return os.environ.get(_shellenv.ENV_DISABLE_TOOLS) == "1"
 
 
+def _depth_limit(max_depth: int) -> int:
+    """A child may load a different session or home config, but cannot raise an ancestor's limit."""
+    inherited = os.environ.get(_shellenv.ENV_SUBAGENT_MAX_DEPTH)
+    if inherited is None:
+        return max_depth
+    if not re.fullmatch(r"[0-9]{1,2}", inherited) or not 1 <= int(inherited) <= 32:
+        return 0
+    return min(max_depth, int(inherited))
+
+
 def _depth_blocks(max_depth: int) -> bool:
+    limit = _depth_limit(max_depth)
     raw = os.environ.get(_shellenv.ENV_SUBAGENT_DEPTH)
     if raw is None or raw.strip() == "":
-        return False
+        return limit == 0
     # * A non-numeric depth must not be treated as zero, which would allow another delegation.
     if not re.fullmatch(r"[0-9]{1,9}", raw.strip()):
         return True
-    return int(raw.strip()) >= max_depth
+    return int(raw.strip()) >= limit
 
 
 def _child_depth() -> str:
@@ -257,6 +270,24 @@ def _string_list(value: Any, label: str) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(item, str) or "\x00" in item for item in value):
         raise ValueError(f"{label} must be a list of strings without NUL characters")
     return value
+
+
+def _validate_role_utf8(text: str, label: str) -> None:
+    # * JSON can contain lone surrogates that cannot be written to the prompt or the journal.
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must be valid UTF-8 text") from None
+
+
+def _role_path(value: Any, label: str) -> None:
+    text = _path_text(value, label, 1024)
+    _validate_role_utf8(text, label)
+    if not text.strip():
+        raise ValueError(f"{label} must not be blank")
+    path = Path(text)
+    if path.drive and not path.root:
+        raise ValueError(f"{label} must not be drive-relative")
 
 
 def validate_config(value: Any) -> None:
@@ -303,6 +334,20 @@ def validate_config(value: Any) -> None:
             _plain(entry["reasoning"], f"subagent.models.{alias}.reasoning", 32)
         if "description" in entry and entry["description"] is not None:
             _plain(entry["description"], f"subagent.models.{alias}.description", 512)
+        if entry.get("prompt_file") is not None:
+            _role_path(entry["prompt_file"], f"subagent.models.{alias}.prompt_file")
+        if entry.get("prompt_files") is not None:
+            label = f"subagent.models.{alias}.prompt_files"
+            for index, path in enumerate(_string_list(entry["prompt_files"], label)):
+                _role_path(path, f"{label}[{index}]")
+        inline = entry.get("system_prompt")
+        if inline is not None:
+            label = f"subagent.models.{alias}.system_prompt"
+            if not isinstance(inline, str) or not inline.strip() or "\x00" in inline:
+                raise ValueError(f"{label} must be non-blank text without NUL characters")
+            _validate_role_utf8(inline, label)
+        if type(entry.get("allow_delegation", False)) is not bool:
+            raise ValueError(f"subagent.models.{alias}.allow_delegation must be true or false")
         if "provider_args" in entry and entry["provider_args"] is not None:
             _string_list(entry["provider_args"], f"subagent.models.{alias}.provider_args")
         if "timeout_s" in entry and entry["timeout_s"] is not None:
@@ -1317,6 +1362,10 @@ class _Call:
         self.cleanup_error = ""
         self.launched = False
         self.prompt = ""
+        self.role_parts: list[str] = []
+        self.resumed_role = False
+        self.allow_delegation = False
+        self.depth_limit = 0
         self.provider_args: list[str] = []
         self.shell = ""
         self.relay_script = ""
@@ -1484,16 +1533,23 @@ def _freehand_args(args: list[str], *, resume: bool, drop_blocked: bool) -> list
     return out
 
 
-def _argument_plan(provider: str, mode: str, route_args: list[str], resume: bool) -> tuple[list[str], list[str]]:
+def _delegation_blocked(state: _Call) -> bool:
+    return (not state.allow_delegation or state.mode == "no_tools" or _freehand_tools_blocked(state)
+            or (state.provider == "Freehand" and "--no-subagent" in state.provider_args))
+
+
+def _argument_plan(state: _Call) -> tuple[list[str], list[str]]:
     """Primary argv, then the same argv without flags the installed relay rejects."""
-    if provider != "Freehand":
+    route_args = state.provider_args
+    resume = state.relay_session is not None
+    if state.provider != "Freehand":
         copied = list(route_args)
         return copied, list(copied)
     # * Do not repeat an automatic flag the route already passed exactly.
     automatic = []
-    if "--no-subagent" not in route_args:
+    if _delegation_blocked(state) and "--no-subagent" not in route_args:
         automatic.append("--no-subagent")
-    if mode == "no_tools" and "--no-tools" not in route_args:
+    if state.mode == "no_tools" and "--no-tools" not in route_args:
         automatic.append("--no-tools")
     combined = automatic + list(route_args)
     primary = _freehand_args(combined, resume=resume, drop_blocked=False)
@@ -1508,6 +1564,28 @@ def _freehand_tools_blocked(state: _Call) -> bool:
     if state.mode == "no_tools":
         return True
     return "--no-tools" in state.provider_args
+
+
+def _role_parts(alias: str, entry: dict[str, Any]) -> list[str]:
+    paths = [entry["prompt_file"]] if entry.get("prompt_file") else []
+    paths.extend(entry.get("prompt_files") or [])
+    parts = []
+    for text in paths:
+        try:
+            path = Path(text).expanduser()
+            if not path.is_absolute():
+                path = _auth.home() / path
+            if not path.is_file():
+                raise ValueError("missing or not a regular file")
+            # * The incremental utf-8-sig decoder can silently discard a truncated BOM at EOF.
+            parts.append(path.read_bytes().decode("utf-8-sig"))
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Route {alias!r} has invalid UTF-8 in role file {text}") from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"Route {alias!r} cannot read UTF-8 role file {text}: {exc}") from exc
+    if entry.get("system_prompt"):
+        parts.append(entry["system_prompt"])
+    return parts
 
 
 def _contract(state: _Call) -> str:
@@ -1526,10 +1604,16 @@ def _contract(state: _Call) -> str:
         rule,
         "A private temporary folder is in the environment variable AGENTRELAY_TEMP. "
         "You may use it for scratch files. Leave that folder in place; the relay owns it.",
-        "Do not delegate to another subagent.",
-        "",
-        state.prompt,
     ]
+    if not state.allow_delegation:
+        lines.append("Do not delegate to another subagent.")
+    elif state.mode == "read_only":
+        lines.append("All delegated work must also be read-only.")
+    if state.role_parts or state.resumed_role:
+        lines.append("The current mode, access rules and workspace audit take priority over all role instructions.")
+    if state.role_parts:
+        lines.extend(["", "<role_instructions>", "\n\n".join(state.role_parts), "</role_instructions>"])
+    lines.extend(["", state.prompt])
     if state.require_status:
         lines.extend(["", "When you finish, end your answer with a line that is exactly:", "STATUS: complete"])
     return "\n".join(lines) + "\n"
@@ -1913,7 +1997,12 @@ def _legacy_rejection(state: _Call, attempt: dict[str, Any]) -> bool:
 
 def _launch_env(envelope: Path, state: _Call) -> dict[str, str]:
     env = os.environ.copy()
-    env[_shellenv.ENV_DISABLE_SUBAGENT] = "1"
+    if _delegation_blocked(state):
+        env[_shellenv.ENV_DISABLE_SUBAGENT] = "1"
+    else:
+        env[_shellenv.ENV_SUBAGENT_MAX_DEPTH] = str(state.depth_limit)
+        if state.mode == "read_only":
+            env[_shellenv.ENV_SUBAGENT_READ_ONLY] = "1"
     env[_shellenv.ENV_SUBAGENT_DEPTH] = _child_depth()
     # * Both attempts keep the original tool ban when a legacy relay rejects --no-tools.
     if _freehand_tools_blocked(state):
@@ -2122,7 +2211,7 @@ def _powershell_refusal(attempt: dict[str, Any]) -> str:
 def _run_child(agent: Any, state: _Call) -> str:
     assert state.call_dir is not None and state.provider is not None and state.mode is not None
     _write_text(state.call_dir / "prompt.md", _contract(state))
-    args, legacy_args = _argument_plan(state.provider, state.mode, state.provider_args, state.relay_session is not None)
+    args, legacy_args = _argument_plan(state)
     deadline = time.monotonic() + state.timeout_s if state.timeout_s else math.inf
     attempt = _attempt(agent, state, args, deadline)
     agent._check_cancel()
@@ -2223,8 +2312,13 @@ def _resume_binding(state: _Call) -> dict[str, Any] | None:
         # * A real hint confirms the continuation. Do not store or execute its argv text.
         if not isinstance(hint, str) or not hint.strip():
             return None
-    return {"route": state.route, "provider": state.provider, "model": state.model, "cwd": state.cwd,
-            "relay_session_id": session_id, "reasoning": state.reasoning}
+    binding: dict[str, Any] = {
+        "route": state.route, "provider": state.provider, "model": state.model, "cwd": state.cwd,
+        "relay_session_id": session_id, "reasoning": state.reasoning,
+    }
+    if state.role_parts:
+        binding["has_role"] = True
+    return binding
 
 
 def _remember(agent: Any, state: _Call) -> str | None:
@@ -2469,6 +2563,8 @@ def validate_arguments(args: dict[str, Any], *, model_required: bool) -> None:
 def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state: _Call) -> None:
     state.prompt = args["prompt"]
     state.mode = args.get("mode", "read_only")
+    if state.mode == "read_write" and os.environ.get(_shellenv.ENV_SUBAGENT_READ_ONLY) == "1":
+        raise ValueError("A read_only subagent cannot delegate a read_write task")
     state.require_status = args.get("require_status", False)
     saved = None
     resume_id = args.get("resume_id")
@@ -2500,10 +2596,16 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
     state.cwd = _resolve_cwd(args.get("cwd"), str(agent.cfg.get("workdir") or os.getcwd()))
     if saved is not None and not _same_dir(state.cwd, saved["cwd"]):
         raise ValueError("resume cwd does not match the saved call")
+    state.allow_delegation = entry.get("allow_delegation", False)
+    state.depth_limit = _depth_limit(cfg["max_depth"])
+    if saved is None:
+        state.role_parts = _role_parts(requested, entry)
+    else:
+        state.resumed_role = saved.get("has_role", False)
     state.relay_script = _resolve_relay(cfg)
     state.shell = _resolve_shell(cfg)
     state.provider_args = _route_args(entry, state.mode)
-    _argument_plan(state.provider, state.mode, state.provider_args, state.relay_session is not None)
+    _argument_plan(state)
 
 
 def prepare(agent: Any, args: dict[str, Any]) -> list[_Call]:

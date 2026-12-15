@@ -29,7 +29,8 @@ DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
                      "max_output_chars", "max_parallel", "audit")
 SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
-                         "provider_args", "mode_args")
+                         "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
+                         "allow_delegation")
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
 # terminal interface and headless runs keep prompt.md as the paper gives it.
