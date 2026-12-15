@@ -143,6 +143,30 @@
   - Покрыть регрессионным тестом в `tests/test_web_interactions.py`: одиночный `Esc` во время активного хода не
     шлёт cancel, а закрытие модальных окон/подсказок по `Esc` сохранено.
 
+- [ ] **3.5. Убрать спам-напоминания `[harness] The user hasn't heard from you in a while`**
+  - В `src/freehand/runtime/progress.py` и `runtime/agent.py` флаг `progress_updates` сейчас одновременно включает
+    полезную инструкцию `progress.PROMPT` в системном промпте и назойливый silence-инъектор `Reminder()`
+    (`REMINDER`), который на длинных оркестрациях с `subagent_jobs(wait)` замусоривает транскрипт десятками
+    одинаковых сообщений.
+  - Выпилить автоматическую инъекцию `REMINDER` в транскрипт (или вынести её в отдельный opt-in флаг
+    `silence_reminders: false` по умолчанию и подавлять при активных `subagent_jobs`), сохранив `progress.PROMPT`
+    и обратную совместимость `progress_updates`; обновить `tests/test_progress_updates.py` и
+    `tests/test_progress_settings.py`.
+
+- [ ] **3.6. Мягкие уведомления харнесса о размере контекста для ручного compaction (`runtime/agent.py`)**
+  - Начиная с **250k токенов** (или `min(250_000, int(0.6 * context_window))` для моделей с меньшим окном) и далее
+    каждые **+100k токенов** (250k, 350k, 450k…) вставлять одноразовое мягкое `[harness]`-уведомление вида
+    «контекст достиг X / Y токенов; при необходимости очисти `transcript.json` от отработанного мусора».
+  - После успешного compaction счётчик порогов пересчитывается от нового размера контекста, чтобы не спамить на
+    каждом ходе и не сжигать prompt cache на коротких сессиях; покрыть в `tests/test_compaction.py`.
+
+- [ ] **3.7. Полная экономика команды (`runtime/subagent.py`, `control.py`, `web/app.js`)**
+  - Сохранять фактический `usage` (`input_tokens`, `cached_tokens`, `output_tokens`, `reasoning_tokens`) и
+    `cost_usd` дочерних субагентов (`Freehand`, `Dsh`, а также доступные поля `Kimi`/`Codex`) в
+    `subagents/<id>/meta.json` (сейчас дочерний расход там не фиксируется).
+  - Агрегировать и показывать в composer/workbench и сводке сессии отдельно стоимость корневого агента,
+    суммарную стоимость субагентов и общую стоимость команды; покрыть в `tests/test_subagent.py`.
+
 ---
 
 ## Трек 4. Усиление контракта субагентов (по итогам 3-вендорного аудита Techlead 2.0)
