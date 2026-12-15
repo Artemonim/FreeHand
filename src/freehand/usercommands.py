@@ -9,6 +9,8 @@ A file may open with `---` lines holding `description: ...`, shown in the `/` me
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,16 @@ from freehand import session
 from freehand.runtime import auth
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+SKILL_START = r"""(?:^|(?<=[\s([{'“‘«"]))/"""
+SKILL_CALL_BODY = rf"(?P<call>(?ai:{NAME.pattern}))(?![\w/\\-]|\.[\w/\\-]|:[/\\])"
+SKILL_CALL = re.compile(SKILL_START + SKILL_CALL_BODY)
+SKILL_HEADER = re.compile(rf'<invoked_skill name="(?P<name>{NAME.pattern})" chars="(?P<chars>[0-9]{{1,10}})">\n'
+                          r'(?=Path: )')
+SKILL_END = "\n</invoked_skill>\n\n"
+SKILL_FENCE = r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$)"
+SKILL_TOKEN = re.compile("|".join((SKILL_HEADER.pattern, SKILL_CALL.pattern, SKILL_FENCE)))
+# * A template can put an argument next to "=". Only validation of existing blocks accepts that boundary.
+SKILL_TOKEN_LOOSE = re.compile("|".join((SKILL_HEADER.pattern, r"(?<![\w/\\.-])/" + SKILL_CALL_BODY, SKILL_FENCE)))
 BUILTIN = {
     "init": ("write an AGENTS.md for this repository",
              "Look through this repository and write an AGENTS.md at its root for coding agents that work here: "
@@ -65,35 +77,114 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
     return sorted((c for c in found.values() if c["name"] not in gone), key=lambda c: c["name"])
 
 
-def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str | None:
-    """The message a `/name words` stands for, or None when no such command is here."""
+def _skill_end(text: str, header: re.Match[str]) -> int:
+    # * Markdown can itself contain example closing tags and slash commands.
+    at = header.end() + int(header["chars"])
+    return at + len(SKILL_END) if text.startswith(SKILL_END, at) else 0
+
+
+def _skill_prefix(text: str, start: int = 0) -> list[tuple[str, int]]:
+    blocks = []
+    while match := SKILL_HEADER.match(text, start):
+        end = _skill_end(text, match)
+        if not end:
+            break
+        blocks.append((match["name"], end))
+        start = end
+    return blocks
+
+
+def skill_prefix_end(text: str) -> int:
+    """Protect complete leading instructions even when a command template transforms the request."""
+    blocks = _skill_prefix(text)
+    return blocks[-1][1] if blocks else 0
+
+
+def skill_request_start(text: str, start: int = 0) -> int:
+    """Match the longest leading sequence of blocks to distinct calls in request order."""
+    blocks = _skill_prefix(text, start)
+    if not blocks:
+        return 0
+    # * A pasted example can follow generated blocks but precede their calls in the request.
+    calls = _skill_names(text, blocks[-1][1], loose=True)
+    offset = 0
+    for name, end in blocks:
+        if name not in calls:
+            break
+        offset = end
+    return offset
+
+
+def _skill_names(source: str, start: int = 0, *, loose: bool = False) -> Iterator[str]:
+    """Skip fenced text, pasted instructions and one matching call per pasted block."""
+    pending: Counter[str] = Counter()
+    fence = ""
+    tokens = SKILL_TOKEN_LOOSE if loose else SKILL_TOKEN
+    # * Scan in source order so pasted instructions and fenced attachments cannot affect each other's boundaries.
+    while token := tokens.search(source, start):
+        start = token.end()
+        if marker := token["fence"]:
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not token["info"].strip():
+                fence = ""
+            continue
+        if fence:
+            continue
+        if token["name"]:
+            if end := _skill_end(source, token):
+                start = end
+                pending[token["name"]] += 1
+            continue
+        key = token["call"].lower()
+        if pending[key]:
+            pending[key] -= 1
+        else:
+            yield key
+
+
+def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions: str | None = None) -> str | None:
+    """Expand a leading command and prepend skills mentioned by the user, excluding attached text."""
+    if "/" not in text:
+        return None
     parts = text.split(maxsplit=1)
-    if not parts or not parts[0].startswith("/"):
-        return None
-    name = parts[0][1:].lower()
-    args = parts[1].strip() if len(parts) > 1 else ""
-    command = next((c for c in available(cwd, project, taken) if c["name"] == name), None)
-    if command is None:
-        return None
-    if command["kind"] == "builtin":
-        body = BUILTIN[name][1]
-    else:
+    name = parts[0][1:].lower() if parts[0].startswith("/") else ""
+    commands = {c["name"]: c for c in available(cwd, project, taken)}
+    command = commands.get(name)
+    result = None
+    if command and command["kind"] != "skill":
+        args = parts[1].strip() if len(parts) > 1 else ""
+        if command["kind"] == "builtin":
+            body = BUILTIN[name][1]
+        else:
+            try:
+                source = Path(command["path"]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+            body = _without_front_matter(source)
+        if "$ARGUMENTS" in body:
+            body = body.replace("$ARGUMENTS", args)
+        elif args:
+            body = body.rstrip() + "\n\n" + args
+        result = body.strip()
+
+    source = mentions if mentions is not None else text
+    blocks = []
+    for key in dict.fromkeys(_skill_names(source)):
+        skill = commands.get(key)
+        if not skill or skill["kind"] != "skill":
+            continue
         try:
-            encoding = "utf-8-sig" if command["kind"] == "skill" else "utf-8"
-            source = Path(command["path"]).read_text(encoding=encoding, errors="replace")
+            markdown = Path(skill["path"]).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
-            return None
-        body = _without_front_matter(source)
-        if command["kind"] == "skill":
-            description = session.front_matter(source).get("description", "")
-            content = f'Path: {command["path"]}\nDescription: {description}\nInstructions:\n{body}'
-            return (f'<invoked_skill name="{name}" chars="{len(content)}">\n{content}\n</invoked_skill>\n\n'
-                    f'{text.strip()}')
-    if "$ARGUMENTS" in body:
-        body = body.replace("$ARGUMENTS", args)
-    elif args:
-        body = body.rstrip() + "\n\n" + args
-    return body.strip()
+            continue
+        description = session.front_matter(markdown).get("description", "")
+        body = _without_front_matter(markdown)
+        content = f'Path: {skill["path"]}\nDescription: {description}\nInstructions:\n{body}'
+        blocks.append(f'<invoked_skill name="{key}" chars="{len(content)}">\n{content}\n</invoked_skill>')
+    if not blocks:
+        return result
+    return "\n\n".join([*blocks, result if result is not None else text.strip()])
 
 
 def _without_front_matter(text: str) -> str:

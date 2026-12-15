@@ -800,8 +800,16 @@ def first_user_text(d: Path) -> str:
             else:
                 text = ""
             from freehand import export
-            text = export.user_text(text)
-            return clip_title(text.splitlines()[0]) if text else ""
+            shown = export.user_text(text)
+            # * A command template can fence the skill call, leaving its generated header in the fallback title.
+            if shown.startswith("<invoked_skill "):
+                with contextlib.suppress(OSError):
+                    for ev in export.journal(d):
+                        if ev.get("kind") == "user" and not ev.get("context_only") and ev.get("text") == text:
+                            if isinstance(display := ev.get("display"), str):
+                                shown = display.strip()
+                            break
+            return clip_title(shown.splitlines()[0]) if shown else ""
     return ""
 
 
@@ -1029,7 +1037,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     for ev, result in export.paired_journal(d):
         kind = ev.get("kind")
         if kind == "user" and not ev.get("context_only"):
-            text = export.user_text(str(ev.get("text", "")))
+            display = ev.get("display")
+            text = display if isinstance(display, str) else export.user_text(str(ev.get("text", "")))
             out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
         elif kind == "user":
             out += ["## You (shared)", "", f"{fence}text", str(ev.get("text", "")), fence, ""]

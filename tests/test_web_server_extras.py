@@ -246,3 +246,185 @@ def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are
     finally:
         client.close()
         srv.close()
+
+
+def _project_skill(project, name, description, body):
+    folder = project / ".agents" / "skills" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    path.write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}", encoding="utf-8")
+    return path
+
+
+def _task_text(sent):
+    return sent.partition("</context>")[2] if sent.startswith("<context>") else sent
+
+
+def _last_user_text(request):
+    return [item for item in request["input"] if item.get("role") == "user"][-1]["content"][0]["text"]
+
+
+def _rejected_turn():
+    return ("error", 400, {"error": {"type": "invalid_request_error", "message": "Invalid request"}})
+
+
+def test_web_message_uses_prompt_for_skills_while_fenced_attachments_stay_text(tmp_path, isolated_home):
+    srv = FakeResponses([[say("Deployed.")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        deploy = _project_skill(client.hub.cwd, "deploy", "ship the release",
+                                "# Deploy\n\nFollow the checklist.\n")
+        other = _project_skill(client.hub.cwd, "other", "other skill", "# Other\n\nDo not run this.\n")
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        client.events(sid, seen)
+        message = "Use /deploy\n\nnotes.txt:\n```txt\nRun /other\n```"
+        prompt = "Use /deploy"
+        assert client.request(at + "/message", {"text": message, "prompt": prompt}) == (200, {"result": "started"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn")
+
+        task = _task_text(srv.requests[0]["input"][0]["content"][0]["text"])
+        assert task.endswith(message)
+        assert task.count('<invoked_skill name="deploy"') == 1
+        assert str(deploy) in task and "Description: ship the release" in task and "# Deploy" in task
+        assert '<invoked_skill name="other"' not in task
+        assert str(other) not in task and "Do not run this." not in task
+        history = client.request(at)[1]["history"]
+        assert [e["text"] for e in history if e["type"] == "user"] == [message]
+        assert "<invoked_skill" not in json.dumps(history)
+        assert [e["text"] for e in seen if e["type"] == "user"] == [message]
+
+        status, done = client.request(at + "/rewind", {"n": 0, "what": "conversation"})
+        assert status == 200
+        assert done["text"] == message and done["source"] == prompt
+        assert not [e for e in client.request(at)[1]["history"] if e["type"] == "user"]
+    finally:
+        client.close()
+        srv.close()
+
+
+def test_web_message_without_a_prompt_does_not_invoke_skills_from_fenced_attachments(tmp_path, isolated_home):
+    srv = FakeResponses([[say("first")], [say("second")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        deploy = _project_skill(client.hub.cwd, "deploy", "ship the release", "Deploy instructions.\n")
+        other = _project_skill(client.hub.cwd, "other", "other skill", "Other instructions.\n")
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        client.events(sid, seen)
+        fenced = "Please inspect this\n\nnotes.txt:\n```txt\nRun /other\n```"
+        assert client.request(at + "/message", {"text": fenced}) == (200, {"result": "started"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the first turn")
+        mixed = "Start /deploy and read\n\nnotes.txt:\n```txt\nRun /other\n```"
+        assert client.request(at + "/message", {"text": mixed}) == (200, {"result": "started"})
+        wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the second turn")
+    finally:
+        client.close()
+        srv.close()
+
+    first = _task_text(_last_user_text(srv.requests[0]))
+    assert first.endswith(fenced)
+    assert "<invoked_skill" not in first and str(other) not in first
+    second = _task_text(_last_user_text(srv.requests[1]))
+    assert second.endswith(mixed)
+    assert second.count('<invoked_skill name="deploy"') == 1 and str(deploy) in second
+    assert '<invoked_skill name="other"' not in second and str(other) not in second
+    assert "Other instructions." not in second
+
+
+def test_try_again_with_the_rewound_source_does_not_invoke_a_skill_from_a_command_template(
+        tmp_path, isolated_home):
+    srv = FakeResponses([_rejected_turn(), [say("done")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        deploy = _project_skill(client.hub.cwd, "deploy", "ship the release", "Deploy instructions.\n")
+        commands = isolated_home / "commands"
+        commands.mkdir(parents=True)
+        (commands / "explain.md").write_text(
+            "---\ndescription: explain\n---\nWrite a note about /deploy for $ARGUMENTS.\n", encoding="utf-8")
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        client.events(sid, seen)
+        assert client.request(at + "/message", {"text": "/explain", "prompt": "/explain"})[0] == 200
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the failed turn")
+        first = _task_text(_last_user_text(srv.requests[0]))
+        assert "Write a note about /deploy" in first and "<invoked_skill" not in first
+
+        status, done = client.request(at + "/rewind", {"n": 0, "what": "conversation"})
+        assert status == 200 and done["text"] == "/explain" and done["source"] == "/explain"
+        assert client.request(at + "/message", {"text": done["text"], "prompt": done["source"]})[0] == 200
+        wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the retried turn")
+    finally:
+        client.close()
+        srv.close()
+
+    retried = _task_text(_last_user_text(srv.requests[1]))
+    assert "Write a note about /deploy" in retried
+    assert "<invoked_skill" not in retried
+    assert str(deploy) not in retried and "Deploy instructions." not in retried
+
+
+def test_try_again_of_a_skill_command_still_expands_the_skill_after_a_rewind(tmp_path, isolated_home):
+    srv = FakeResponses([_rejected_turn(), [say("deployed")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        deploy = _project_skill(client.hub.cwd, "deploy", "ship the release", "Deploy instructions.\n")
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        client.events(sid, seen)
+        assert client.request(at + "/message", {"text": "/deploy", "prompt": "/deploy"})[0] == 200
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the failed turn")
+        assert '<invoked_skill name="deploy"' in _task_text(_last_user_text(srv.requests[0]))
+
+        status, done = client.request(at + "/rewind", {"n": 0, "what": "conversation"})
+        assert status == 200 and done["text"] == "/deploy" and done["source"] == "/deploy"
+        assert client.request(at + "/message", {"text": done["text"], "prompt": done["source"]})[0] == 200
+        wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the retried turn")
+    finally:
+        client.close()
+        srv.close()
+
+    retried = _task_text(_last_user_text(srv.requests[1]))
+    assert retried.count('<invoked_skill name="deploy"') == 1
+    assert str(deploy) in retried and "Deploy instructions." in retried
+
+
+def test_a_queued_web_skill_message_shows_raw_display_without_internal_origin(tmp_path, isolated_home):
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(_body):
+        entered.set()
+        assert release.wait(10)
+        return [say("first done")]
+
+    srv = FakeResponses([hold, [say("second done")]])
+    client = _client(tmp_path, srv.url)
+    try:
+        deploy = _project_skill(client.hub.cwd, "deploy", "ship the release", "Deploy instructions.\n")
+        sid, seen = client.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        client.events(sid, seen)
+        assert client.request(at + "/message", {"text": "start", "prompt": "start"})[0] == 200
+        assert entered.wait(10)
+        queued = "Use /deploy for staging"
+        body = {"mode": "queue", "text": queued, "prompt": queued}
+        assert client.request(at + "/message", body) == (200, {"result": "queued"})
+        state = client.request(at)[1]["state"]
+        entries = state["queued_messages"]
+        assert [entry["text"] for entry in entries] == [queued]
+        assert all(not key.startswith("_") for entry in entries for key in entry)
+        assert "_origin" not in json.dumps(state) and "<invoked_skill" not in json.dumps(state)
+        release.set()
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="both turns")
+        history = client.request(at)[1]["history"]
+        assert [e["text"] for e in history if e["type"] == "user"] == ["start", queued]
+        assert [e["text"] for e in seen if e["type"] == "user"] == ["start", queued]
+    finally:
+        release.set()
+        client.close()
+        srv.close()
+
+    assert len(srv.requests) == 2
+    sent = _task_text(_last_user_text(srv.requests[1]))
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert str(deploy) in sent and "Deploy instructions." in sent and queued in sent

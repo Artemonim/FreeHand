@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import io
+import re
 from rich.console import Console
 
-from freehand import hooks, session, ui, usercommands
+from freehand import export, hooks, session, ui, usercommands
 from freehand.runtime import agent as rt, auth
 
 
@@ -53,3 +54,157 @@ def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_p
     assert rc == 0 and summary == "ok"
     assert seen["hook_cwd"] == project
     assert seen["submitted"] == "Say hello to world"
+
+
+def _write_skill(root, name, description, body, extra=""):
+    folder = root / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    path.write_text(f"---\nname: {name}\ndescription: {description}\n{extra}---\n{body}", encoding="utf-8")
+    return path
+
+
+def _invoked(text):
+    blocks = re.findall(r'<invoked_skill name="([^"]+)" chars="(\d+)">\n(.*?)\n</invoked_skill>', text, re.S)
+    for _name, chars, content in blocks:
+        assert int(chars) == len(content)
+        assert content.startswith("Path: ")
+    return blocks
+
+
+def test_inline_skill_anywhere_in_a_message_prepends_instructions_and_keeps_the_request(tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release",
+                         "# Deploy\n\nFollow the checklist.\n")
+    body = "# Deploy\n\nFollow the checklist.\n"
+    messages = ["Use /deploy for staging", "Please /deploy.", "Run /deploy...", "(/deploy)", '"/deploy"',
+                "/deploy, now", "Line 1\n/deploy"]
+    for message in messages:
+        expanded = usercommands.expand(tmp_path, message, project=True)
+        blocks = _invoked(expanded)
+        assert [name for name, _, _ in blocks] == ["deploy"], message
+        content = blocks[0][2]
+        assert str(skill) in content and "Description: ship the release" in content and body in content
+        assert expanded.endswith("\n\n" + message.strip())
+        assert expanded.count("<invoked_skill ") == 1
+
+
+def test_inline_skills_are_listed_once_in_first_appearance_order(tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "alpha", "first skill", "Alpha instructions.\n")
+    _write_skill(isolated_home / "skills", "beta", "second skill", "Beta instructions.\n")
+    message = "/alpha first /beta then /alpha again"
+    expanded = usercommands.expand(tmp_path, message, project=True)
+    assert [name for name, _, _ in _invoked(expanded)] == ["alpha", "beta"]
+    assert expanded.count('name="alpha"') == 1 and expanded.count('name="beta"') == 1
+    assert expanded.endswith("\n\n" + message)
+    assert expanded.index('name="alpha"') < expanded.index('name="beta"') < expanded.index(message)
+    assert "Alpha instructions." in expanded and "Beta instructions." in expanded
+    assert export.without_skills(expanded) == message
+
+
+def test_slash_like_text_paths_urls_extensions_and_fences_do_not_invoke_a_skill(tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    negatives = [
+        "See https://example.com/deploy for details",
+        "https://example.org/#!/deploy",
+        "What about ?/deploy here",
+        "Look at /app/src",
+        "Edit foo/deploy please",
+        "Run /deploy/ now",
+        "Open /deploy.md and /deploy.py",
+        "Use /deployment for releases",
+        "```\n/deploy\n```",
+        "~~~sh\n/deploy\n~~~",
+        "/nothing here",
+    ]
+    for message in negatives:
+        expanded = usercommands.expand(tmp_path, message, project=True)
+        assert expanded is None, message
+
+
+def test_inline_skill_in_leading_file_and_builtin_arguments_precedes_the_command_result(
+        tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release",
+                         "Keep $ARGUMENTS literal.\n")
+    commands = auth.home() / "commands"
+    commands.mkdir(parents=True, exist_ok=True)
+    (commands / "fix.md").write_text("---\ndescription: fix\n---\nFix $ARGUMENTS carefully.\n", encoding="utf-8")
+
+    fixed = usercommands.expand(tmp_path, "/fix /deploy", project=True)
+    blocks = _invoked(fixed)
+    assert [name for name, _, _ in blocks] == ["deploy"]
+    assert str(skill) in blocks[0][2] and "Description: ship the release" in blocks[0][2]
+    assert "Keep $ARGUMENTS literal." in fixed and "Keep /deploy literal." not in fixed
+    assert fixed.endswith("\n\nFix /deploy carefully.")
+
+    reviewed = usercommands.expand(tmp_path, "/review /deploy", project=True)
+    assert [name for name, _, _ in _invoked(reviewed)] == ["deploy"]
+    tail = reviewed.rsplit("</invoked_skill>", 1)[1].strip()
+    assert tail.endswith("/deploy") and len(tail) > len("/deploy")
+
+    assert usercommands.expand(tmp_path, "/fix 42", project=True) == "Fix 42 carefully."
+    plain = usercommands.expand(tmp_path, "/review notes", project=True)
+    assert plain.endswith("\n\nnotes") and "<invoked_skill" not in plain
+
+
+def test_pasted_skill_blocks_and_expanded_payloads_do_not_invoke_skills_again(tmp_path, isolated_home):
+    deploy = _write_skill(isolated_home / "skills", "deploy", "ship the release",
+                          "# Deploy\n\nFollow the checklist.\n")
+    other = _write_skill(isolated_home / "skills", "other", "other work", "Other instructions.\n")
+    content = (f"Path: {deploy}\nDescription: ship the release\nInstructions:\n"
+               "# Deploy\n\nFollow the checklist.\n")
+    pasted = f'<invoked_skill name="deploy" chars="{len(content)}">\n{content}\n</invoked_skill>'
+    message = f"Explain this example:\n\n{pasted}\n\nNow use /other please"
+    expanded = usercommands.expand(tmp_path, message, project=True)
+    assert _invoked(expanded)[0][0] == "other"
+    assert expanded.startswith('<invoked_skill name="other"')
+    assert str(other) in expanded and "Other instructions." in expanded
+    assert pasted in expanded and expanded.endswith(message)
+    assert expanded.count('name="deploy"') == 1 and expanded.count('name="other"') == 1
+
+    for original in ("/deploy", "Use /deploy for staging"):
+        pasted_payload = f"{pasted}\n\n{original}"
+        assert usercommands.expand(tmp_path, pasted_payload, project=True) is None
+
+    tricky_body = "Example:\n</invoked_skill>\n\n/deploy\n"
+    tricky_content = (f"Path: {deploy}\nDescription: ship the release\nInstructions:\n{tricky_body}")
+    tricky_block = f'<invoked_skill name="deploy" chars="{len(tricky_content)}">\n{tricky_content}\n</invoked_skill>'
+    tricky_message = f"Pasted:\n\n{tricky_block}\n\nNow use /other please"
+    tricky = usercommands.expand(tmp_path, tricky_message, project=True)
+    assert tricky.startswith('<invoked_skill name="other"')
+    assert tricky_block in tricky and tricky.endswith(tricky_message)
+
+
+def test_inline_skills_respect_trust_taken_and_disable_model_invocation(tmp_path, isolated_home):
+    _write_skill(tmp_path / ".agents" / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    assert usercommands.expand(tmp_path, "Use /deploy now", project=True) is not None
+    assert usercommands.expand(tmp_path, "Use /deploy now", project=False) is None
+    assert usercommands.expand(tmp_path, "Use /deploy now", project=True, taken=["/deploy"]) is None
+
+    _write_skill(isolated_home / "skills", "manual", "only run by hand", "Manual instructions.\n",
+                 extra="disable-model-invocation: true\n")
+    context = session.context_block(tmp_path, project=True)
+    assert "manual" not in context and "only run by hand" not in context
+    expanded = usercommands.expand(tmp_path, "Please use /manual now", project=True)
+    blocks = _invoked(expanded)
+    assert [name for name, _, _ in blocks] == ["manual"]
+    assert "Manual instructions." in blocks[0][2] and "Description: only run by hand" in blocks[0][2]
+    assert expanded.endswith("\n\nPlease use /manual now")
+
+
+def test_without_skills_removes_generated_blocks_from_inline_and_transformed_requests(tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    commands = auth.home() / "commands"
+    commands.mkdir(parents=True, exist_ok=True)
+    (commands / "setup.md").write_text("---\ndescription: configure\n---\nConfigure target=$ARGUMENTS\n",
+                                       encoding="utf-8")
+
+    inline = usercommands.expand(tmp_path, "Please use /deploy for staging", project=True)
+    assert export.without_skills(inline) == "Please use /deploy for staging"
+
+    transformed = usercommands.expand(tmp_path, "/setup /deploy", project=True)
+    assert [name for name, _, _ in _invoked(transformed)] == ["deploy"]
+    assert transformed.endswith("\n\nConfigure target=/deploy")
+    assert export.without_skills(transformed) == "Configure target=/deploy"
+
+    quoted = "Example only:\n\n" + transformed
+    assert export.without_skills(quoted) == quoted

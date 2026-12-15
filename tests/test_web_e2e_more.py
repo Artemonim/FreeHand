@@ -100,6 +100,89 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
         stop(httpd, srv)
 
 
+def test_inline_skill_popup_offers_only_skills_and_sends_the_raw_message(tmp_path, isolated_home, page):
+    srv = FakeResponses([[say("Hello.")], [say("Deployed.")]])
+    skill = tmp_path / ".agents" / "skills" / "deploy" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: deploy\ndescription: ship the release\n---\n# Deploy\n\nFollow the checklist.\n",
+                     encoding="utf-8")
+    commands = tmp_path / ".freehand" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "decide.md").write_text("---\ndescription: decide something\n---\nDecide.\n", encoding="utf-8")
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        page.wait_for("view.commands.some(c => c.name === 'deploy') && "
+                      "view.commands.some(c => c.name === 'decide')")
+        send(page, "hello")
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('Hello.')")
+        _type(page, "Use /de")
+        page.wait_for("JSON.stringify(view.popupItems.map(i => i.key)) === JSON.stringify(['/deploy'])")
+        assert page.eval("!$('popup').hidden")
+        _press(page, "Enter", 13)
+        page.wait_for("$('input').value === 'Use /deploy '")
+        assert page.eval("$('input').selectionStart === $('input').value.length")
+        _type(page, "for staging")
+        assert page.eval("$('input').value") == "Use /deploy for staging"
+        _press(page, "Enter", 13)
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('Deployed.')")
+        logged = page.eval("$('log').innerText")
+        assert "Use /deploy for staging" in logged and "<invoked_skill" not in logged
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+    sent = srv.requests[1]["input"][-1]["content"][0]["text"]
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert str(skill) in sent and "# Deploy" in sent and sent.endswith("Use /deploy for staging")
+    assert str(commands / "decide.md") not in sent
+
+
+def test_slash_popup_ignores_help_shell_paths_and_stays_closed_through_cursor_moves(tmp_path, isolated_home, page):
+    srv = FakeResponses([[say("Hello.")]])
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        send(page, "hello")
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('Hello.')")
+        requests_before = len(srv.requests)
+
+        page.eval("setInput(''); grow(); $('input').focus()")
+        _type(page, "/HELP")
+        assert page.eval("view.popupItems.length === 0 && $('popup').hidden")
+        _press(page, "Enter", 13)
+        page.wait_for("!$('notice').hidden && $('notice').textContent.includes('/HELP')")
+        assert page.eval("$('input').value") == "/HELP" and not page.eval("$('dialog').open")
+        assert len(srv.requests) == requests_before
+
+        page.eval("setInput(''); grow(); $('input').focus()")
+        _type(page, "!echo /de")
+        assert page.eval("view.popupItems.length === 0 && $('popup').hidden")
+
+        page.eval("setInput(''); grow(); $('input').focus()")
+        _type(page, "/app/src")
+        for _ in range(6):
+            key(page, "ArrowLeft", "ArrowLeft", 37)
+        page.wait_for("$('input').selectionStart === 2")
+        assert page.eval("view.popupItems.length === 0 && $('popup').hidden")
+        assert page.eval("$('input').value") == "/app/src"
+        assert not page.eval("Boolean(view.state && view.state.archived)")
+
+        page.eval("setInput(''); grow(); $('input').focus()")
+        _type(page, "/he")
+        page.wait_for("[...document.querySelectorAll('#popup .k')].some(k => k.textContent === '/help')")
+        _press(page, "Escape", 27)
+        page.wait_for("view.popupItems.length === 0 && $('popup').hidden")
+        key(page, "ArrowLeft", "ArrowLeft", 37)
+        key(page, "ArrowRight", "ArrowRight", 39)
+        assert page.eval("view.popupItems.length === 0 && $('popup').hidden")
+        _press(page, "Enter", 13)
+        page.wait_for("!$('notice').hidden && $('notice').textContent.includes('/he')")
+        assert page.eval("$('input').value") == "/he" and not page.eval("$('dialog').open")
+        assert len(srv.requests) == requests_before
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
 NOTIFY = """window.__notes = [];
 window.Notification = class { constructor(title, o) { this.title = title; this.body = o.body; __notes.push(this); }
   close() {} static get permission() { return "granted"; } static requestPermission() { return "granted"; } };"""

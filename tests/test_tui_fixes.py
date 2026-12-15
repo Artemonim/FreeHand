@@ -878,3 +878,67 @@ def test_the_model_list_is_kept_and_fetched_again_behind_it_when_old(monkeypatch
     ui.warm_models(other)
     wait_until(lambda: ui.models_key(other) in ui._models_seen, what="the warm fetch")
     assert len(calls) == 3
+
+
+def _slash_area(inp):
+    commands = {"/help": "keys and commands", "/model": "switch the model", "/debug": "a command of your own",
+                "/deploy": "ship the release", "/describe": "describe a skill"}
+    area = tui.InputArea(host(footer_parts=lambda: ("m", None, "")), commands=commands, files=None,
+                         history=InMemoryHistory(), style=style.pt_style(DARK), input=inp, output=DummyOutput(),
+                         sensitive=frozenset({"/help", "/model"}))
+    area.skills = {"/deploy", "/describe"}
+    return area
+
+
+def test_the_inline_slash_menu_offers_only_skills_replaces_the_token_and_ignores_boundaries():
+    with create_pipe_input() as inp:
+        area = _slash_area(inp)
+        area.buffer.set_document(Document("Use /de", 7))
+        assert area.menu_visible()
+        assert [item[0] for item in area.menu] == ["/deploy", "/describe"]
+
+        area.buffer.set_document(Document("Use /de here", 7))
+        assert area._accept_menu() == "/deploy"
+        assert area.buffer.text == "Use /deploy here"
+        assert area.buffer.cursor_position == len("Use /deploy ")
+
+        area.buffer.set_document(Document("Use /de", 7))
+        area._accept_menu()
+        assert area.buffer.text == "Use /deploy " and area.buffer.cursor_position == len("Use /deploy ")
+
+        area.buffer.set_document(Document("Use /de, now", 7))
+        area._accept_menu()
+        assert area.buffer.text == "Use /deploy, now"
+
+        area.buffer.set_document(Document("/HELP", 5))
+        assert not area.menu_visible() and area.menu == []
+        area.buffer.set_document(Document("/hel", 4))
+        assert "/help" in [item[0] for item in area.menu]
+
+        area.buffer.set_document(Document("/app/src", 2))
+        assert not area.menu_visible()
+        area.buffer.set_document(Document("!echo /de", 9))
+        assert not area.menu_visible()
+        area.buffer.set_document(Document("Use /dep.md", 8))
+        assert not area.menu_visible()
+
+
+def test_escape_closes_the_inline_slash_menu_and_cursor_moves_do_not_reopen_it():
+    with create_pipe_input() as inp:
+        area = _slash_area(inp)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(area.read("Use /de")), daemon=True)
+        thread.start()
+        wait_until(lambda: area.app.is_running, what="the input")
+        wait_until(lambda: area.menu_visible(), what="the slash menu")
+        inp.send_text("\x1b")
+        wait_until(lambda: not area.menu_visible(), what="the dismissed menu")
+        inp.send_text("\x1b[D")
+        wait_until(lambda: area.buffer.cursor_position == 6, what="the cursor moved left")
+        assert not area.menu_visible()
+        inp.send_text("\x1b[C")
+        wait_until(lambda: area.buffer.cursor_position == 7, what="the cursor moved right")
+        assert not area.menu_visible()
+        inp.send_text("\r")
+        thread.join(5)
+        assert result == ["Use /de"]

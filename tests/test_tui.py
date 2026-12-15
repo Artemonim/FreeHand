@@ -198,3 +198,172 @@ def test_replay_keeps_long_replies_and_pasted_context_tags(tmp_path):
     r = ui.Renderer(Console(file=buf, width=100))
     r.replay(cut)
     assert "not kept in the log" in buf.getvalue()
+
+
+def _write_skill(root, name, description, body):
+    folder = root / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    path.write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}", encoding="utf-8")
+    return path
+
+
+def _interactive(tmp_path, srv, out=None):
+    session.save_setting("api_base", srv.url)
+    d = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(d, tmp_path, console=Console(file=out or io.StringIO(), width=100),
+                         pt_output=DummyOutput())
+    return d, app
+
+
+def _finish(app):
+    assert app.worker is not None
+    app.worker.join(10)
+    assert not app.worker.is_alive()
+
+
+def test_a_skill_in_the_middle_of_a_terminal_message_keeps_its_examples_out_of_the_composer(
+        tmp_path, isolated_home):
+    skill = isolated_home / "skills" / "inspect-screen" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    (tmp_path / "example.png").write_bytes(PNG + b"example")
+    shot = tmp_path / "mine.png"
+    shot.write_bytes(PNG + b"actual attachment")
+    pasted = "\n".join(f"Reproduction step {i}" for i in range(30))
+    markdown = ('# Compare the screens\n\nExample reference: "example.png"\n\n'
+                'Template: `[Pasted text #1 +30 lines]` or `</context>`\n')
+    skill.write_text(f"---\ndescription: Check visual changes\n---\n{markdown}", encoding="utf-8")
+
+    srv = FakeResponses([[say("Found the change.")]])
+    try:
+        out = io.StringIO()
+        d, app = _interactive(tmp_path, srv, out)
+        app.handle(f"Please /inspect-screen compare {app.on_paste(pasted)}{app.on_paste(str(shot))}".strip())
+        _finish(app)
+    finally:
+        srv.close()
+
+    content = srv.requests[0]["input"][0]["content"]
+    sent = content[0]["text"]
+    assert markdown in sent
+    assert sent.index(markdown) < sent.index("Please /inspect-screen compare")
+    assert pasted in sent
+    images = [part for part in content if part.get("type") == "input_image"]
+    assert len(images) == 1
+    assert base64.b64decode(images[0]["image_url"].split(",", 1)[1]) == shot.read_bytes()
+    shown = next(event["text"] for event in export.timeline(d) if event["kind"] == "user")
+    assert shown.startswith("Please /inspect-screen compare ") and pasted in shown
+    assert "<invoked_skill" not in shown and "example.png" not in shown
+    assert session.info(d)["title"].startswith("Please /inspect-screen compare ")
+    assert "<invoked_skill" not in out.getvalue() and "Compare the screens" not in out.getvalue()
+
+
+def test_a_long_paste_with_an_inline_skill_invokes_it_once_and_keeps_the_pasted_text(tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release",
+                         "# Deploy\n\nDeploy instructions.\n")
+    body = "Use /deploy for staging\n" + "\n".join(f"paste line {i:02d} " + "x" * 50 for i in range(30))
+    srv = FakeResponses([[say("ok")]])
+    try:
+        d, app = _interactive(tmp_path, srv)
+        token = app.on_paste(body)
+        assert token.startswith("[Pasted text #1")
+        app.handle(token.strip())
+        _finish(app)
+    finally:
+        srv.close()
+
+    sent = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert str(skill) in sent and "Deploy instructions." in sent
+    assert sent.endswith(body)
+    shown = next(event["text"] for event in export.timeline(d) if event["kind"] == "user")
+    assert shown == body and "<invoked_skill" not in shown
+
+
+def test_a_retired_paste_id_is_not_reused_and_a_literal_placeholder_inside_a_later_paste_stays_literal(
+        tmp_path, isolated_home):
+    first_body = "\n".join(f"first-paste-line-{i}" for i in range(30))
+    second_body = "[Pasted text #1 +30 lines]\n" + "\n".join(f"second-paste-line-{i}" for i in range(29))
+    srv = FakeResponses([[say("first answer")], [say("second answer")]])
+    try:
+        d, app = _interactive(tmp_path, srv)
+        first_token = app.on_paste(first_body)
+        assert first_token == "[Pasted text #1 +30 lines] "
+        app.handle(first_token.strip())
+        _finish(app)
+        assert 1 not in app.pastes
+        second_token = app.on_paste(second_body)
+        assert second_token == "[Pasted text #2 +30 lines] "
+        assert app.for_history(second_token.strip()) == second_body
+        assert first_body not in app.for_history(second_token.strip())
+        app.handle(second_token.strip())
+        _finish(app)
+    finally:
+        srv.close()
+
+    last_user = [item for item in srv.requests[1]["input"] if item.get("role") == "user"][-1]
+    sent = last_user["content"][0]["text"]
+    assert sent == second_body and first_body not in sent
+    shown = [event["text"] for event in export.timeline(d) if event["kind"] == "user"]
+    assert shown == [first_body, second_body]
+
+
+def test_an_unknown_leading_command_in_another_case_with_a_late_skill_is_not_sent(tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    srv = FakeResponses([])
+    try:
+        out = io.StringIO()
+        _, app = _interactive(tmp_path, srv, out)
+        for message in ("/Unknown please /deploy", "/QUIT now /deploy", "/HELP /deploy"):
+            result = app.handle(message)
+            assert result is None
+            assert app.worker is None and app.turns_started == 0
+            assert app.prefill == message and not srv.requests
+        assert all(name in out.getvalue() for name in ("/Unknown", "/QUIT", "/HELP"))
+    finally:
+        srv.close()
+
+
+def test_case_variant_leading_skill_and_builtin_commands_still_work(tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    srv = FakeResponses([[say("deployed")], [say("initialized")]])
+    try:
+        d, app = _interactive(tmp_path, srv)
+        for message in ("/Deploy", "/INIT"):
+            app.handle(message)
+            _finish(app)
+    finally:
+        srv.close()
+
+    deployed = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert str(skill) in deployed and "Deploy instructions." in deployed and deployed.endswith("/Deploy")
+    initialized = srv.requests[1]["input"][-1]["content"][0]["text"]
+    assert "AGENTS.md" in initialized and "<invoked_skill" not in initialized
+    shown = [event["text"] for event in export.timeline(d) if event["kind"] == "user"]
+    assert shown == ["/Deploy", "/INIT"]
+
+
+def test_a_fenced_template_with_a_skill_call_keeps_the_raw_display_in_history_and_markdown(
+        tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    (commands / "guide.md").write_text(
+        "---\ndescription: show a snippet\n---\nHere is a snippet:\n\n```sh\n$ARGUMENTS\n```\n", encoding="utf-8")
+    srv = FakeResponses([[say("done")]])
+    try:
+        d, app = _interactive(tmp_path, srv)
+        app.handle("/guide /deploy")
+        _finish(app)
+    finally:
+        srv.close()
+
+    sent = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert "Here is a snippet:" in sent and "```sh\n/deploy\n```" in sent
+    user = next(event for event in export.timeline(d) if event["kind"] == "user")
+    assert user["text"] == "/guide /deploy" and "<invoked_skill" not in user["text"]
+    markdown = session.export_markdown(d)
+    assert "/guide /deploy" in markdown and "<invoked_skill" not in markdown
+    assert "Here is a snippet:" not in markdown
+    assert session.info(d)["title"] == "/guide /deploy"

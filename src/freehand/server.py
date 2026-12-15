@@ -766,13 +766,12 @@ class Hub:
         return [{k: cmd[k] for k in ("name", "description", "kind")}
                 for cmd in usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)]
 
-    def expand(self, c: Controller, text: str) -> str:
-        """A message that starts with the name of a command (`/review this`): the text it stands for. Anything else
-        is sent as it was written."""
-        if not text.lstrip().startswith("/"):
+    def expand(self, c: Controller, text: str, prompt: str | None = None) -> str:
+        """Expand leading message commands and skills anywhere in the session's request."""
+        if "/" not in text:
             return text
         project = c.agent.cfg.get("project_instructions", True) is not False
-        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS) or text
+        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS, mentions=prompt) or text
 
     def pictures(self, c: Controller, names: Any) -> list[tuple[str, bytes]]:
         """Images kept with the session, by name, to send again (a message tried again or edited)."""
@@ -1327,8 +1326,10 @@ class Handler(BaseHTTPRequestHandler):
                 mode = data.get("mode", "steer")
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
-                return {"result": c.send(hub.expand(c, str(data.get("text") or "")),
-                                         images[:IMAGES_MAX], mode=mode)}
+                text = str(data.get("text") or "")
+                prompt = data.get("prompt") if isinstance(data.get("prompt"), str) else None
+                expanded = hub.expand(c, text, prompt)
+                return {"result": c.send(expanded, images[:IMAGES_MAX], mode=mode, display=text, source=prompt)}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":
