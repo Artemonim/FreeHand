@@ -521,6 +521,27 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step.shell::before { border-color: var(--ink); }
 .step .shared { font-size: 12px; color: var(--faint); }
 .step.subagent > summary { flex-wrap: wrap; align-items: center; }
+.step.subagent[data-job-id] > summary { gap: 3px 7px; }
+.step.subagent[data-job-id] .cmd { flex-basis: 9rem; }
+.step.subagent[data-job-id] .badge { max-width: min(16rem, 100%); }
+.step.subagent[data-job-id][open] .model { white-space: normal; overflow-wrap: anywhere; }
+.step.subagent[data-job-id] .status { white-space: normal; overflow-wrap: anywhere; }
+.step.subagent .job-index { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.step.subagent .background, #composer .bar #background-jobs {
+  color: var(--link); background: color-mix(in srgb, var(--link) 9%, transparent); }
+.step.subagent:is([data-state="no_progress"], [data-state="finished"], [data-state="queued"]) .status,
+.step.subagent.detached .status { color: var(--muted); }
+.step.subagent .cancel-job { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px;
+  margin: 4px 0; font-size: 12px; border-radius: 6px; border: 1px solid var(--hair); color: var(--red); }
+.step.subagent .cancel-job:hover { background: var(--hover); }
+.step.subagent .cancel-job:disabled { opacity: .6; cursor: default; }
+.step.subagent .cancel-job .i { width: 15px; height: 15px; fill: currentColor; }
+#composer .bar #background-jobs { display: inline-flex; align-items: center; gap: 4px; flex: none;
+  font-variant-numeric: tabular-nums; padding: 4px 8px; }
+#composer .bar #background-jobs:hover { background: var(--press); }
+.job-menu .job-label { display: grid; gap: 2px; min-width: 0; width: min(20rem, 70vw); }
+.job-menu .job-label > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-menu .job-label > span + span { font-size: 12px; color: var(--muted); }
 .step.file-tool > summary { flex-wrap: wrap; gap: 2px 10px; }
 .step.file-tool .cmd { flex-basis: 12rem; }
 .step.file-tool .file-path { display: block; font: 12px/1.5 var(--mono); color: var(--muted);
@@ -670,6 +691,8 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .keepalive-action:not(:disabled):hover { border-color: var(--warm); }
 .keepalive-disarm { --warm: var(--accent); }
 .keepalive-stop { --warm: #55cf88; }
+.keepalive-repeat { --warm: var(--faint); font-size: 18px; line-height: 1; min-width: 28px; }
+.keepalive-repeat[aria-pressed="true"] { --warm: var(--accent); background: #285dce; color: white; }
 @keyframes warm-pulse {
   50% { background: color-mix(in srgb, var(--warm) 32%, transparent);
     box-shadow: 0 0 8px color-mix(in srgb, var(--warm) 23%, transparent); }
@@ -1041,6 +1064,16 @@ a, .file-open { color: var(--link); }
 .step .cmd > .i { vertical-align: -.2em; margin-right: 7px; color: var(--muted); }
 #latest { box-shadow: var(--shadow); padding: 6px 12px; }
 #sessions .row.current { box-shadow: none; }
+#sessions .row.busy { --activity: #9862ef; }
+#sessions .row[data-warming="armed"] { --activity: var(--accent); }
+#sessions .row[data-warming="active"] { --activity: #20ae70; }
+#sessions .row:is(.busy, [data-warming]) {
+  background-color: color-mix(in srgb, var(--activity) 13%, transparent);
+  box-shadow: inset 3px 0 var(--activity); }
+#sessions .row:is(.busy, [data-warming]):is(:hover, :focus-visible) {
+  background-color: color-mix(in srgb, var(--activity) 20%, var(--hover)); }
+#sessions .row:is(.busy, [data-warming]).current {
+  background-color: color-mix(in srgb, var(--activity) 23%, var(--press)); }
 #sessions .row.unread > .name { font-weight: 600; }
 #sessions .row:focus-visible { outline-offset: -2px; }
 #thumbs .file { height: auto; min-height: 34px; flex-wrap: wrap; max-width: 100%; padding: 4px 5px 4px 8px; }

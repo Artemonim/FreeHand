@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime import filelock, filetools, providers
+from freehand.runtime import filetools, providers
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, estimate_from_sizes, image_part,
                                     plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
@@ -90,7 +90,19 @@ def _subagent_history(entry: dict[str, Any]) -> dict[str, Any]:
     envelope = entry.get("result") if isinstance(entry.get("result"), dict) else {}
     return {"type": "tool", "name": "subagent", "args": args, "done": view["done"], "ok": view["ok"],
             "status": view["status_line"], "output": view["summary"], "subagent": view["card"],
-            "at": envelope.get("ts"), **_tool_history_state(entry)}
+            "at": envelope.get("ts"), "parent_turn": entry.get("parent_turn"),
+            "jobs": [_job_event(job) for job in entry.get("jobs", [])], **_tool_history_state(entry)}
+
+
+def _job_event(job: dict[str, Any]) -> dict[str, Any]:
+    """The same compact child card for journal replay and live notifications."""
+    keys = ("job_id", "parent_call_id", "parent_turn", "call_id", "batch_id", "index", "route", "description",
+            "mode", "cwd", "background", "revision", "state", "status", "elapsed_s", "progress", "idle_s",
+            "audit_pending", "process_status", "journal_error", "delivery_error")
+    event = {key: job[key] for key in keys if key in job}
+    if "result" in job:
+        event["subagent"] = export.job_view(job)["card"]
+    return {"type": "subagent_job", **event}
 
 
 def _tool_history_state(entry: dict[str, Any]) -> dict[str, Any]:
@@ -159,6 +171,11 @@ def history(d: Path) -> list[dict[str, Any]]:
                         "at": (result or {}).get("ts"), **_tool_history_state(e), **view})
         elif k == "subagent":
             out.append(_subagent_history(e))
+        elif k == "subagent_jobs":
+            result = e.get("result")
+            out.append({"type": "tool", "name": k, "args": e["args"], "done": bool(result),
+                        "at": (result or {}).get("ts"), **_tool_history_state(e),
+                        **export.jobs_view(e["args"], result, stopped=bool(e.get("stopped")))})
         elif k in ("bash", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
@@ -289,6 +306,7 @@ class Controller:
         self._keepalive_stamp: tuple[tuple[int, int, int], ...] | None = None
         self._warm_turn: str | None = None
         self._warm_armed = False
+        self._warm_repeat: str | None = None
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -314,6 +332,7 @@ class Controller:
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
         self._active_tools: dict[str, dict[str, Any]] = {}
+        self._journal_jobs: set[str] = set()
         self.transport_notice: dict[str, Any] | None = None
         self.seq = 0
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
@@ -408,6 +427,8 @@ class Controller:
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "keepalive": self.keepalive_state(),
+                "background_jobs": [_job_event(job) for job in self.agent.subagent_jobs.snapshot()
+                                    if job["background"] and job["state"] != "terminal"],
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -432,9 +453,21 @@ class Controller:
     def keepalive_state(self) -> dict[str, Any]:
         with self.lock:
             state = self.agent.keepalive.state()
+            state["repeat"] = self._warm_repeat is not None
+            if self._warm_repeat:
+                state["repeat_id"] = self._warm_repeat
             if self.busy and self._warm_turn and not self.stopping:
                 state.update(arm_turn=self._warm_turn, armed=self._warm_armed)
             return state
+
+    def warming_status(self) -> str | None:
+        """Only manual warming belongs on the conversation row."""
+        state = self.keepalive_state()
+        if state.get("armed"):
+            return "armed"
+        if state.get("mode") == "idle" and state["active"]:
+            return "active"
+        return None
 
     def _context_stamp(self) -> tuple[tuple[int, int, int], ...] | None:
         try:
@@ -447,30 +480,71 @@ class Controller:
         try:
             return (not self.closed and not self.busy and not self.elsewhere and self._keepalive_stamp is not None
                     and self._keepalive_stamp == self._context_stamp()
-                    and not filelock.session_in_use(self.dir))
+                    and not self.agent.session_in_use_elsewhere())
         except OSError:
             return False
 
-    def keep_warm(self, turn: str, *, stop: bool = False) -> dict[str, Any]:
+    def keep_warm(self, turn: str, *, action: str = "start") -> dict[str, Any]:
         with self.lock:
+            # * A repeat selection outlives its prefix. A delayed opt-out cannot clear a newer selection.
+            if action == "once":
+                if self._warm_repeat and turn != self._warm_repeat:
+                    raise ValueError("stale_turn")
+                self._warm_repeat = None
+                self.observe("keepalive", {})
+                return {"keepalive": self.keepalive_state()}
             if self.closed or self.elsewhere or self.stopping:
                 raise ValueError("session_busy")
+            stop = action == "stop"
+            repeat = self._warm_repeat
+            if action == "repeat" and not repeat:
+                repeat = uuid.uuid4().hex
+            elif stop:
+                repeat = None
             if self.busy:
                 if not turn or turn != self._warm_turn:
                     raise ValueError("stale_turn")
+                self._warm_repeat = repeat
                 self._warm_armed = not stop
                 self.observe("keepalive", {})
                 return {"keepalive": self.keepalive_state()}
             if not stop and not self.keepalive_current():
                 raise ValueError("stale_turn")
-            self.agent.keepalive.idle(turn, stop=stop)
-            return {"keepalive": self.agent.keepalive.state()}
+            # * idle publishes synchronously on success, so the event must include the committed selection.
+            previous, self._warm_repeat = self._warm_repeat, repeat
+            try:
+                self.agent.keepalive.idle(turn, stop=stop)
+            except ValueError:
+                self._warm_repeat = previous
+                raise
+            return {"keepalive": self.keepalive_state()}
 
-    def close(self) -> None:
+    def begin_close(self) -> None:
+        """Reject new work and signal cancellation before shutdown waits for any session's worker."""
         with self.lock:
             self.closed = True
+            self.stopping = self.busy
+            if self.shell_cancel is not None:
+                self.shell_cancel.set()
             self.agent.keepalive.close()
             self.suggestions.cancel()
+        self.agent.cancel(wait=False)
+
+    def wait_closed(self) -> None:
+        """The foreground and child observers may need the controller lock while finishing."""
+        with self.lock:
+            worker = self.worker
+            shell = self.shell_proc[0] if self.shell_proc else None
+        if shell is not None:
+            inputs.stop_shell(shell)
+        if worker and worker is not threading.current_thread() and worker.is_alive():
+            # * A blocked provider may outlive the service grace period. Child cleanup still has to finish.
+            worker.join(15)
+        self.agent.drain_subagents(cancel=True)
+
+    def close(self) -> None:
+        self.begin_close()
+        self.wait_closed()
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -517,7 +591,9 @@ class Controller:
     # ---- another process at work on this session ------------------------------------------------------------------ #
     def _journal_size(self) -> int:
         try:
-            return (self.dir / "log" / "journal.jsonl").stat().st_size
+            # * A partially written child record would look like an external edit to the watcher.
+            with self.agent._journal_lock:
+                return (self.dir / "log" / "journal.jsonl").stat().st_size
         except OSError:
             return 0
 
@@ -528,12 +604,14 @@ class Controller:
         if self.busy:
             return False
         try:
-            return filelock.session_in_use(self.agent.h)
+            return self.agent.session_in_use_elsewhere()
         except OSError:
             return True
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
+        self._journal_jobs = {job["job_id"] for job in self.agent.subagent_jobs.snapshot()
+                              if job["background"] and job["state"] != "terminal"}
         self.journal_size = self._journal_size()
 
     def _journal_since(self, size: int) -> list[dict[str, Any]]:
@@ -567,9 +645,17 @@ class Controller:
             with self.lock:
                 if self.busy or self.closed:
                     continue
+                size = self._journal_size()
+                if size == self.journal_size and not self.elsewhere:
+                    continue
                 rows = self._journal_since(size)
                 metrics_changed = self.agent.keepalive.sync_ledger(rows)
-                if not now and not was and rows and all(row.get("kind") == "keepalive" for row in rows):
+                if not now and not was and rows and all(
+                        row.get("kind") == "keepalive"
+                        or row.get("kind") == "subagent_job" and row.get("job_id") in self._journal_jobs
+                        for row in rows):
+                    self._journal_jobs.difference_update(row.get("job_id") for row in rows
+                                                         if row.get("state") == "terminal")
                     self.journal_size = size
                     if metrics_changed:
                         self.observe("keepalive", {})
@@ -610,12 +696,19 @@ class Controller:
                 self.emit({"type": "reasoning", "delta": d.get("delta", "")})
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
+        elif kind == "subagent_job":
+            if data.get("background") and data.get("state") == "queued":
+                with self.lock:
+                    self._journal_jobs.add(data["job_id"])
+            if data.get("background") or data.get("batch_id"):
+                self.emit(_job_event(data))
         elif kind == "tool_start":
             self._turn_tools += 1
             name, args = data["name"], data["args"]
             if name in filetools.NAMES:
                 args = filetools.display_args(name, args)
-            self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id")})
+            parent = {"parent_turn": self.agent.meta.get("turn")} if name == "subagent" else {}
+            self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id"), **parent})
             if data["name"] in COMMAND_TOOLS:
                 self.follow_output(data.get("call_id"))
         elif kind == "tool_end":
@@ -628,7 +721,11 @@ class Controller:
                 # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
                 view = export.subagent_view(data.get("args"), data.get("result"))
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
-                           "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id")})
+                           "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id"),
+                           "parent_turn": self.agent.meta.get("turn")})
+            elif data.get("name") == "subagent_jobs":
+                self.emit({"type": "tool_end", "name": "subagent_jobs", "call_id": data.get("call_id"),
+                           **export.jobs_view(data.get("args"), data.get("result"))})
             else:
                 output, ok, status = str(data["result"]), True, ""
                 if data.get("cancelled"):
@@ -712,6 +809,8 @@ class Controller:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
         with self.lock:
+            if self.closed:
+                raise ControlError("This conversation is closed.")
             self.agent.keepalive.invalidate()
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
@@ -740,15 +839,20 @@ class Controller:
             self.busy = True
             self.agent.meta["run_cost_usd"] = 0.0
             self._warm_turn = uuid.uuid4().hex if can_arm else None
-            self._warm_armed = False
+            self._warm_armed = bool(self._warm_turn and self._warm_repeat)
             self.asked_at = time.time()
         self.emit({"type": "user", "text": export.without_skills(text), "images": len(images or []),
                    "n": len(self.asked())})
         self.observe("usage", {})
         if self._warm_turn:
             self.observe("keepalive", {})
-        self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
-        self.worker.start()
+        with self.lock:
+            if self.closed:
+                self.busy = False
+                raise ControlError("This conversation is closed.")
+            self.worker = threading.Thread(target=self.work, args=(text, images or []),
+                                           name="freehand-turn", daemon=True)
+            self.worker.start()
         return "started"
 
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
@@ -810,13 +914,15 @@ class Controller:
         follow_up = False
         try:
             message: str | None = text
-            while message:
+            while message and not self.closed:
                 completed = False
                 completed = self.turn(message, images, follow_up=follow_up)
                 follow_up = True
                 if not completed:
                     break
                 with self.lock:
+                    if self.closed:
+                        break
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -858,7 +964,7 @@ class Controller:
                     # * A click racing completion still addresses the same run, including its final queued message.
                     turn = warm_turn or self.suggestion_turn
                     self.agent.keepalive.complete(turn)
-                    if armed:
+                    if armed and (not self._warm_repeat or self.keepalive_state()["eligible"]):
                         try:
                             self.keep_warm(turn)
                         except ValueError:
@@ -973,7 +1079,7 @@ class Controller:
                    "elapsed_s": elapsed_s})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
-        if status in ("replied", "done") and not self.titling and session.auto_titles():
+        if not self.closed and status in ("replied", "done") and not self.titling and session.auto_titles():
             self.titling = True                           # one try per session opened: a failed one is not repeated
             threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
         return status in ("replied", "done")
@@ -1001,21 +1107,27 @@ class Controller:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
         session._atomic_write_json(self.dir / "messages.json", records)
 
-    def interrupt(self) -> None:
+    def interrupt(self, *, target: str | None = None) -> None:
+        """Legacy callers stop the user's command first. A targeted stop never falls through to other work."""
+        if target not in (None, "shell", "turn"):
+            raise ControlError("Choose the command or the turn to stop.")
         with self.lock:
-            self.agent.keepalive.invalidate()
-            shell = None if self.shell_proc is None else list(self.shell_proc)
-            if self.shell_cancel is not None:
+            stop_shell = target == "shell" or (target is None and self.shell_proc is not None)
+            shell = self.shell_proc[0] if stop_shell and self.shell_proc else None
+            if stop_shell and self.shell_cancel is not None:
                 self.shell_cancel.set()
-        if shell is not None:
-            if shell:
-                inputs.stop_shell(shell[0])
+            busy = self.busy and not stop_shell
+            first = busy and not self.stopping
+            if busy:
+                self.stopping = True
+        if stop_shell:
+            if shell is not None:
+                inputs.stop_shell(shell)
             return
-        with self.lock:
-            if not self.busy:
-                return
-            first = not self.stopping
-            self.stopping = True
+        if not busy:
+            # * Stopping only children leaves the completed reply's cache prefix valid.
+            self.agent.drain_subagents(cancel=True)
+            return
         if first:
             self.emit({"type": "stopping"})
         self.agent.cancel()
@@ -1028,6 +1140,8 @@ class Controller:
     def idle(self) -> None:
         if self.busy:
             raise ControlError("This waits until the model is done.")
+        if self.agent.subagent_jobs.active():
+            raise ControlError("Stop the background subagents or wait for them to finish first.")
 
     # ---- the person's own commands -------------------------------------------------------------------------------- #
     def shell(self, command: str, share: bool = True) -> dict[str, Any]:
@@ -1039,6 +1153,8 @@ class Controller:
         box: list[Any] = []
         cancel = threading.Event()
         with self.lock:
+            if self.closed:
+                raise ControlError("This conversation is closed.")
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
             self.invalidate_suggestion()
@@ -1052,8 +1168,9 @@ class Controller:
 
         try:
             self.emit({"type": "shell_start", "command": command})
-            rc, output = inputs.run_shell(command, self.cwd, int(self.agent.cfg.get("tool_output_max_chars") or 40000),
-                                          started=started)
+            with self.agent.subagent_activity(self.cwd):
+                limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
+                rc, output = inputs.run_shell(command, self.cwd, limit, started=started)
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None
@@ -1062,7 +1179,9 @@ class Controller:
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
             with self.lock:
-                if self.busy:
+                if self.closed:
+                    share = False
+                elif self.busy:
                     self.agent.queue_message(shared)
                 else:
                     try:
@@ -1206,10 +1325,11 @@ class Controller:
                 raise ControlError(f"The files could not be restored: {exc}") from None
         if talk and cut is not None:
             with self.lock:
-                self.agent.items = self.agent.items[:cut]
-                self.agent.save_transcript()
-                self.agent.journal("rewind", users=n)
-                self.agent.save_meta()
+                self.idle()
+                try:
+                    session.rewind_conversation(self.agent, cut, n)
+                except (SessionBusy, OSError, ValueError) as exc:
+                    raise ControlError(f"The conversation could not be rewound: {exc}") from None
                 self.mine()
             self.save_messages(records[:max(n - offset, 0)])
             self.fresh = self.fresh or cut == 0
@@ -1269,10 +1389,7 @@ class Controller:
         for name in ("images", "snapshots.git"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)
-        (d / "log").mkdir(exist_ok=True)
-        journal = self.dir / "log" / "journal.jsonl"
-        if journal.exists():
-            shutil.copy2(journal, d / "log" / "journal.jsonl")
+        session.copy_journal(self.dir, d)
         if n + 1 < len(shown):                             # what came after, taken back as a rewind takes it back
             with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),

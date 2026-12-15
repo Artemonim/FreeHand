@@ -4,7 +4,11 @@
     "Prompt Cache": "提示缓存", "Cache profiles": "缓存配置", "TTL Probe": "TTL 探测",
     "Keep-Alive": "缓存保活", "Keep warm": "保持缓存", "Warm": "保活中", "Tool cache warming": "工具运行期间缓存保活",
     "Keep warm after run": "完成后保持缓存", "Cancel warm-up": "取消预定保活", "Stop warming": "停止保活",
-    "Leaving this conversation cancels scheduled warming.": "离开此会话会取消预定保活。",
+    "Warming continues in the background. Pings may incur charges.": "保活将在后台继续，请求可能产生费用。",
+    "Keep warm after every eligible reply": "在每次符合条件的回复后保持缓存",
+    "Turn off repeat without stopping this warm-up.": "关闭重复保活，本次保活继续。",
+    "Warm after every eligible reply in this chat. Background pings may incur charges.":
+      "在此会话的每次符合条件的回复后保持缓存。后台请求可能产生费用。",
     "Run cost": "本次费用", "Compacted": "已压缩",
     "Estimated tokens freed by summaries and context edits this session": "本次会话中摘要和上下文编辑预计释放的 Token 数",
     "Model calls since the prompt, including follow-ups and queued messages": "从提问开始的模型调用，包括追问和排队消息",
@@ -294,6 +298,11 @@
     "Created paths": "新建的路径", "Modified paths": "修改的路径", "Deleted paths": "删除的路径",
     "Unreadable paths": "不可读的路径", "Integrity audit incomplete": "完整性检查未完成",
     "More paths were not included": "其余路径未列入",
+    "Background subagents": "后台子代理", "background": "后台", "Subagent jobs": "子代理任务",
+    "Stop subagent": "停止子代理", "Job": "任务", "Process": "进程", "queued": "排队中",
+    "no recent progress": "近期无进展", "process finished · checking": "进程已结束 · 正在检查",
+    "timed out": "已超时", "violation": "违规", "detached": "已断开",
+    "Journal error": "日志错误", "Delivery error": "交付错误",
   });
   Object.assign(zh, {
     "File tools": "文件工具", "Allow write_file and edit_file for UTF-8 text from the next turn.":
@@ -562,7 +571,8 @@
     "Add route": "添加路由", "Edit route": "编辑路由", "Save route": "保存路由", "Delete this route?": "删除此路由？",
     "Alias (name visible to agent)": "别名（代理可见）", "Provider / Harness": "服务商 / 运行框架",
     "Reasoning / Effort": "推理 / 强度", "Description (optional, shown to agent)": "描述（可选，代理可见）",
-    "Route timeout (seconds)": "路由超时（秒）", "Provider arguments": "服务商参数",
+    "Total timeout (seconds)": "总超时（秒）",
+    "Idle timeout (Dsh / Kimi, seconds)": "空闲超时（Dsh / Kimi，秒）", "Provider arguments": "服务商参数",
     "Enter arguments as a JSON array of strings.": "请以 JSON 字符串数组输入参数。",
     "Enter arguments as a JSON array of strings. Leave blank to clear.": "请以 JSON 字符串数组输入参数。留空即可清除。",
     "How the model refers to it": "模型如何称呼它", "Command or address": "命令或地址",

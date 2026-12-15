@@ -1138,7 +1138,7 @@ class InputArea:
         def _(event: Any) -> None:
             if self.finding:
                 self.end_find()
-            elif self.host.busy:
+            elif self.host.busy or getattr(self.host, "background_active", False):
                 self.host.interrupt()
             elif self.buffer.text:
                 self.clear_input()

@@ -239,6 +239,7 @@ class Hub:
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
+        self.closed = False
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
@@ -278,7 +279,8 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return self.cache_probe.busy() or any(c.busy for c in self.controllers.values())
+            return self.cache_probe.busy() or any(c.busy or c.agent.subagent_jobs.active()
+                                                  for c in self.controllers.values())
 
     def warming(self) -> bool:
         """True when a loaded session is sending keep-alive pings to a model."""
@@ -286,11 +288,16 @@ class Hub:
             controllers = list(self.controllers.values())
         return any(c.agent.keepalive.state().get("active") for c in controllers)
 
+    def warming_sessions(self) -> dict[str, str]:
+        with self.lock:
+            controllers = list(self.controllers.items())
+        return {sid: status for sid, c in controllers if (status := c.warming_status())}
+
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
         with self.lock:
             watched = any(c.listeners for c in self.controllers.values())
-        if self.busy() or watched or self.workbench.terminals_running():
+        if self.busy() or watched or self.warming() or self.workbench.terminals_running():
             self.active = time.time()
             return 0.0
         return time.time() - self.active
@@ -311,6 +318,8 @@ class Hub:
 
     def controller(self, sid: str) -> Controller:
         with self.lock:
+            if self.closed:
+                raise ApiError(503, "The server is shutting down.")
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
                 if not sid or any(char in sid for char in ("/", "\\", ":")) or sid in (".", ".."):
@@ -377,6 +386,8 @@ class Hub:
                 "project": Path(folder).name if folder else "No project",
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
+                "background_active": bool(c and c.agent.subagent_jobs.active()),
+                "warming": c.warming_status() if c else None,
                 "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
@@ -693,7 +704,8 @@ class Hub:
                 raise ApiError(404, "No such session.") from None
             for terminal in owned:
                 self.workbench.terminals.pop(terminal.id, None)
-            c.close()
+            c.closed = True
+        c.close()
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
         with self.lock:
             self.controllers.pop(sid, None)
@@ -770,6 +782,8 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
+            if self.closed:
+                raise ApiError(503, "The server is shutting down.")
             self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
             return self.controllers[d.name]
 
@@ -933,6 +947,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(),
                        "warming": hub.warming(), "pid": os.getpid()})
+        elif parts == ["api", "warming"]:
+            self.json(hub.warming_sessions())
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
@@ -982,7 +998,9 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            self.json({"state": c.state(), "history": history(c.dir),
+            with c.lock:
+                job_seq = c.seq
+            self.json({"state": c.state(), "history": history(c.dir), "job_seq": job_seq,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
@@ -1068,17 +1086,29 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "events":
             raw_after = self.headers.get("Last-Event-ID") or query.get("after")
             after = int(raw_after) if raw_after and raw_after.isdigit() else None
-            self.events(hub.controller(parts[2]), after=after)
+            cursor = query.get("jobs_after", "")
+            jobs_after = int(cursor) if cursor.isdigit() and len(cursor) <= 16 else None
+            self.events(hub.controller(parts[2]), after=after, jobs_after=jobs_after)
         else:
             raise ApiError(404, "Not found.")
 
-    def events(self, c: Controller, after: int | None = None) -> None:
+    def events(self, c: Controller, after: int | None = None, jobs_after: int | None = None) -> None:
         """Server-sent events: the session's state first, then any missed buffered events (Last-Event-ID), then live."""
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+        jobs_resync = False
+        jobs = {}
         with c.lock:
             missed = c.replay_after(after) if after is not None else None
+            if after is None and jobs_after is not None:
+                # * Replay only idempotent child revisions over a fresh history. A missing parent needs a reload.
+                gap = c.replay_after(jobs_after)
+                jobs_resync = gap is None or any(
+                    ev["type"] in ("tool_start", "tool_end") and ev.get("name") in ("subagent", "subagent_jobs")
+                    for ev in gap or ())
+                if not jobs_resync:
+                    jobs = {ev["job_id"]: ev for ev in gap if ev["type"] == "subagent_job"}
             c.listeners.append(inbox.put)
-            hello_seq = c.seq
+            hello_seq = after if missed else c.seq
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1088,11 +1118,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             state = c.state()
             pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": state, "resumed": missed is not None, "seq": hello_seq},
+                {"type": "hello", "state": state, "resumed": after is not None and missed is not None,
+                 "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values())},
             ]
             # * Replayed conversation events must keep the current usage and warming state advertised by hello.
             keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
-                    "keepalive")
+                    "keepalive", "background_jobs")
             usage = {key: state[key] for key in keys}
             for event in missed or ():
                 if event.get("type") in ("usage", "keepalive"):
@@ -1249,6 +1280,8 @@ class Handler(BaseHTTPRequestHandler):
             session.save_setting("mcp_servers", {**raw, name: spec})
             return hub.settings(hub.location(data))
         if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
+            if parts[3] == "interrupt" and "target" in data and data["target"] not in ("shell", "turn"):
+                raise ApiError(400, "Choose the command or the turn to stop.")
             c, action = hub.controller(parts[2]), parts[3]
             if action == "file-action":
                 path = linked_file(c, data.get("path", ""))
@@ -1312,8 +1345,18 @@ class Handler(BaseHTTPRequestHandler):
                 hub.remove(parts[2])
                 return {"ok": True}
             if action == "interrupt":
-                c.interrupt()
+                c.interrupt(target=data.get("target"))
                 return {"ok": True}
+            if action == "cancel-subagent":
+                job_id = data.get("job_id")
+                if (set(data) != {"job_id"} or not isinstance(job_id, str)
+                        or not re.fullmatch(r"job_[0-9a-f]{32}", job_id)):
+                    raise ApiError(400, "Choose one background subagent job.")
+                try:
+                    c.agent.subagent_jobs.cancel([job_id])
+                except ValueError:
+                    raise ApiError(404, "No such background job in this session.") from None
+                return {"ok": True, "job_id": job_id}
             if action == "unqueue":
                 c.unqueue(str(data.get("text") or ""), queue_id=str(data.get("queue_id") or ""))
                 return {"state": c.state()}
@@ -1322,10 +1365,10 @@ class Handler(BaseHTTPRequestHandler):
             if action == "keepalive":
                 turn, operation = data.get("turn"), data.get("action")
                 if not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{32}", turn) or operation not in (
-                        "start", "stop") or data.keys() - {"turn", "action"}:
+                        "start", "stop", "repeat", "once") or data.keys() - {"turn", "action"}:
                     raise ApiError(400, "Choose a turn and a Keep-Alive action.")
                 try:
-                    return c.keep_warm(turn, stop=operation == "stop")
+                    return c.keep_warm(turn, action=operation)
                 except ValueError as exc:
                     raise ApiError(409, "Keep-Alive is unavailable for this turn.", code=f"keepalive_{exc}") from None
             if action == "config":
@@ -1358,9 +1401,14 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     close = httpd.server_close
 
     def close_workbench() -> None:
+        with hub.lock:
+            hub.closed = True
+            controllers = list(hub.controllers.values())
+        for controller in controllers:
+            controller.begin_close()
         hub.cache_probe.close()
-        for controller in list(hub.controllers.values()):
-            controller.close()
+        for controller in controllers:
+            controller.wait_closed()
         hub.workbench.close()
         hub.html_previews.close()
         close()

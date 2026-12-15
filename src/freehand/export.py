@@ -24,14 +24,16 @@ MAX_OUTPUT_LINES = 400
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
         # * Unicode line separators inside JSON strings (including diffs) are part of the record.
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").split("\n")
+        with (d / "log" / "journal.jsonl").open("rb") as stream:
+            for raw in stream:
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
     except FileNotFoundError:
         return
-    for raw in lines:
-        try:
-            yield json.loads(raw)
-        except ValueError:
-            continue
 
 
 def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -141,6 +143,42 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
 
 
 def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Keep child updates on their launching call, even across replies, other turns and reused call IDs."""
+    pairs = []
+    parents = {}
+    for ev, result in _paired_tools(d):
+        if ev.get("kind") == "fork":
+            # * The source owns any unfinished workers. A copy cannot receive their future updates.
+            for parent in parents.values():
+                for job in parent.get("jobs", {}).values():
+                    if job.get("state") != "terminal":
+                        job.update(state="terminal", status="detached", result={"status": "detached"})
+            parents.clear()
+            continue
+        if ev.get("kind") == "subagent_job":
+            if not (ev.get("background") or ev.get("batch_id")):
+                continue
+            key = (ev.get("parent_turn"), ev.get("parent_call_id"))
+            job_id, revision = ev.get("job_id"), ev.get("revision")
+            if not (isinstance(job_id, str) and type(revision) is int and type(ev.get("index")) is int
+                    and type(key[0]) is int and isinstance(key[1], str) and key in parents):
+                continue
+            jobs = parents[key].setdefault("jobs", {})
+            if revision > jobs.get(job_id, {}).get("revision", -1):
+                jobs[job_id] = ev
+            continue
+        if (ev.get("kind") == "tool_call" and ev.get("tool") == "subagent"
+                and isinstance(ev.get("call_id"), str) and type(ev.get("turn")) is int):
+            ev.pop("jobs", None)
+            parents[ev.get("turn"), ev["call_id"]] = ev
+        pairs.append((ev, result))
+    for ev, result in pairs:
+        if ev.get("kind") == "tool_call" and isinstance(ev.get("jobs"), dict):
+            ev["jobs"] = sorted(ev["jobs"].values(), key=lambda job: job["index"])
+        yield ev, result
+
+
+def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Attach results at the call's journal position, including when a later call finishes first."""
     batch: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     pending: dict[tuple[Any, Any], int] = {}
@@ -172,7 +210,7 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
             else:
                 legacy = len(batch)
             batch.append((ev, None))
-        elif kind == "tool_result" or (kind == "tool_error" and ev.get("tool") != "subagent"):
+        elif kind == "tool_result" or (kind == "tool_error" and ev.get("tool") not in ("subagent", "subagent_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
                 if kind == "tool_result" or ev.get("tool") in filetools.NAMES:
@@ -220,6 +258,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                          "active": bool(ev.get("active"))}
                 if ev.get("call_id"):
                     entry["call_id"] = ev["call_id"]
+                if ev.get("tool") == "subagent":
+                    entry.update(parent_turn=ev.get("turn"), jobs=ev.get("jobs", []))
                 yield entry
         elif kind == "transcript_edit":
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
@@ -302,7 +342,8 @@ def _integrity(value: Any) -> dict[str, Any]:
             paths[key] = shown
     status = _one_line(raw.get("status"))
     details = {key: _one_line(raw.get(key)) for key in ("strategy", "reason") if raw.get(key)}
-    details.update({key: True for key in ("head_changed", "concurrent_read_write_in_same_cwd")
+    details.update({key: True for key in ("head_changed", "concurrent_read_write_in_same_cwd",
+                                         "concurrent_parent_activity_in_same_cwd")
                     if raw.get(key) is True})
     return {"status": status, "counts": counts, "paths": paths, "truncated": raw.get("truncated") is True,
             "incomplete": raw.get("incomplete") is True, **details}
@@ -366,7 +407,9 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str,
     call = args if isinstance(args, dict) else {}
     payload, fallback = _subagent_payload(result)
     done = not (result is None or result == "")
-    requested = _one_line(call.get("model"))
+    models = call.get("models")
+    requested = (", ".join(_one_line(route) for route in models) if isinstance(models, list)
+                 else _one_line(call.get("model")))
     mode = _one_line((payload or {}).get("mode")) or _one_line(call.get("mode")) or "read_only"
     actual = _one_line((payload or {}).get("model"))
     route = _one_line((payload or {}).get("route")) or requested
@@ -400,7 +443,7 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str,
     elif done:
         status = "error"
         summary = fallback
-    ok = status == "ok"
+    ok = status in ("ok", "started")
     if done:
         status_line = _status_line(status, underlying, exit_code, duration)
         badge = actual or route or requested or "Unknown model"
@@ -417,6 +460,35 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str,
         "integrity": integrity,
     }
     return {**card, "description": description, "prompt": prompt, "card": card}
+
+
+def job_view(job: dict[str, Any]) -> dict[str, Any]:
+    """One child's own route, result and progress, without the parent's prompt."""
+    route = _one_line(job.get("route"))
+    label = "Background" if job.get("background") else "Subagent"
+    args = {"description": f"{label} · {route} · {_one_line(job.get('job_id'))}",
+            "model": route, "mode": job.get("mode"), "cwd": job.get("cwd")}
+    view = subagent_view(args, job.get("result"))
+    if not view["done"]:
+        state = _one_line(job.get("state"))
+        status = "finished · audit pending" if state == "finished" else state.replace("_", " ")
+        view.update(status_line=status, ok=True)
+    return view
+
+
+def jobs_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str, Any]:
+    """A compact receipt for management actions. The full answers belong on the child cards."""
+    action = _one_line(args.get("action")) if isinstance(args, dict) else ""
+    payload, fallback = _subagent_payload(result)
+    payload = payload or {}
+    status = _one_line(payload.get("status")) or ("error" if result else "stopped" if stopped else "no result")
+    rows = [_display(payload.get("reason") or payload.get("summary")) or fallback]
+    for group in ("running", "completed", "cancelled"):
+        entries = payload.get(group)
+        if isinstance(entries, list):
+            rows.extend(" · ".join(_one_line(item.get(key)) for key in ("job_id", "route", "status"))
+                        for item in entries if isinstance(item, dict))
+    return {"action": action, "status": status, "ok": status == "ok", "output": "\n".join(filter(None, rows))}
 
 
 def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
@@ -452,8 +524,11 @@ def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
     if bits:
         add("integrity", " · ".join(bits))
     add("audit_reason", integrity.get("reason", ""))
-    if integrity.get("concurrent_read_write_in_same_cwd"):
-        rows.append("The same directory was shared with a read_write call.")
+    if not integrity.get("reason"):
+        if integrity.get("concurrent_read_write_in_same_cwd"):
+            rows.append("A writable subagent used an overlapping directory.")
+        if integrity.get("concurrent_parent_activity_in_same_cwd"):
+            rows.append("A parent tool used an overlapping directory.")
     for key in _PATH_KEYS:
         paths = integrity["paths"].get(key) or []
         if paths:
@@ -570,6 +645,8 @@ def subagent_markdown_call(args: Any) -> list[str]:
     view = subagent_view(args, None)
     rows = [f"description: {view['description']}", f"mode: {view['mode']}",
             "model: " + (view["requested_model"] or "Pending model")]
+    if isinstance(args, dict) and args.get("background"):
+        rows.append("background: true")
     if view["cwd"]:
         rows.append(f"cwd: {view['cwd']}")
     if view["resume_id"]:
@@ -592,9 +669,20 @@ def subagent_markdown_result(result: Any) -> list[str]:
     return ["", "Result:", "", *_fenced("\n".join(lines)), ""]
 
 
+def job_markdown(job: dict[str, Any]) -> list[str]:
+    view = job_view(job)
+    lines = [view["description"], f"status: {view['status_line']}",
+             *subagent_detail_lines(view, prompt=False, summary_limit=None)]
+    return ["", *_fenced("\n".join(lines)), ""]
+
+
 def subagent_html(entry: dict[str, Any]) -> str:
     """One subagent call. Dynamic text is escaped once and is not passed through Markdown."""
     view = subagent_view(entry.get("args"), entry.get("result"), stopped=bool(entry.get("stopped")))
+    return _subagent_html(view) + "".join(_subagent_html(job_view(job)) for job in entry.get("jobs", []))
+
+
+def _subagent_html(view: dict[str, Any]) -> str:
     title = view["description"] or "Subagent"
     kind = "bad" if not view["ok"] else ""
     if view["status"] == "violation":
@@ -799,6 +887,10 @@ def export_html(d: Path) -> str:
             out.append('<div class="entry">' + file_html(e) + "</div>")
         elif k == "subagent":
             out.append('<div class="entry">' + subagent_html(e) + "</div>")
+        elif k == "subagent_jobs":
+            jobs = jobs_view(e["args"], e.get("result"), stopped=e.get("stopped", False))
+            body = f'<pre class="out">{html.escape(jobs["output"])}</pre>'
+            out.append(_tool("" if jobs["ok"] else "bad", k, jobs["action"], jobs["status"], body))
         elif k == "finish":
             cut = '<p class="note">… the rest of this reply was not kept in the log</p>' if e.get("partial") else ""
             out.append(f'<div class="entry done reply">{_md(e["summary"])}{cut}</div>')

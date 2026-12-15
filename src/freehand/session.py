@@ -19,7 +19,7 @@ from typing import Any, Iterator
 
 from freehand import modelmetadata
 from freehand.runtime import atomicfile, auth, filelock, filetools, prompt_cache, providers, shellenv, subagent
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -28,7 +28,8 @@ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "clau
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
                      "max_output_chars", "max_parallel", "audit")
-SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "provider_args", "mode_args")
+SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
+                         "provider_args", "mode_args")
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
 # terminal interface and headless runs keep prompt.md as the paper gives it.
@@ -831,6 +832,43 @@ def find(prefix: str) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def rewind_conversation(agent: Agent, cut: int, users: int) -> None:
+    """Remove pending notifications by their launch position, not the time they completed."""
+    from freehand import export
+
+    with agent._session_lock():
+        if agent.subagent_jobs.active() or agent.sync():
+            raise ValueError("This conversation changed. Review it before rewinding.")
+        discarded = set()
+        seen = 0
+        for entry in export.timeline(agent.h):
+            if entry["kind"] == "user" and not entry.get("queued"):
+                seen += 1
+            elif seen > users and entry["kind"] == "subagent":
+                discarded.update(job["job_id"] for job in entry["jobs"] if job.get("background"))
+        agent.subagent_jobs.forget(discarded)
+        agent.items = agent.items[:cut]
+        agent.save_transcript()
+        agent.journal("rewind", users=users)
+        agent.save_meta()
+
+
+def copy_journal(d: Path, new: Path) -> None:
+    """Mark a branch boundary so unfinished children remain owned only by the source."""
+    import shutil
+
+    (new / "log").mkdir(exist_ok=True)
+    source, target = d / "log" / "journal.jsonl", new / "log" / "journal.jsonl"
+    if source.exists():
+        shutil.copy2(source, target)
+        with target.open("ab+") as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    stream.write(b"\n")
+            stream.write(b'{"kind":"fork"}\n')
+
+
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
          rewind_users: int | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
@@ -839,7 +877,6 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
     import shutil
 
-    from freehand.runtime.agent import Agent
     if items is None:
         items = _transcript_items(d)
     src = info(d)
@@ -851,9 +888,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("images", "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
-    (new / "log").mkdir(exist_ok=True)
-    if (d / "log" / "journal.jsonl").exists():
-        shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
+    copy_journal(d, new)
     meta = {}
     try:
         meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
@@ -1015,6 +1050,10 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += export.subagent_markdown_call(args)
                 if result is None:
                     out += export.subagent_markdown_pending(stopped=bool(ev.get("stopped")))
+            elif ev.get("tool") == "subagent_jobs":
+                view = export.jobs_view(args, result, stopped=bool(ev.get("stopped")))
+                receipt = f"{view['action']} · {view['status']}\n{view['output']}"
+                out += ["### subagent_jobs", "", *export._fenced(receipt), ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "transcript_edit" and ev.get("viewed"):
@@ -1043,6 +1082,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             payload = result.get("result")
             out += (export.subagent_markdown_pending(stopped=False) if payload is None
                     else export.subagent_markdown_result(payload))
+        for job in ev.get("jobs", []):
+            out += export.job_markdown(job)
     m = meta
     if m:
         cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0

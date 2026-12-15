@@ -1030,11 +1030,6 @@ def cmd_web(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        for c in list(hub.controllers.values()):     # stop what is running so every transcript is left closed
-            c.interrupt()
-        for c in list(hub.controllers.values()):
-            if c.worker:
-                c.worker.join(15)
         httpd.server_close()
     return 0
 

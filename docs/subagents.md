@@ -33,7 +33,10 @@ Use model IDs available on your provider.
           "--api-key-env", "OPENROUTER_API_KEY"
         ]
       },
-      "deepseek-fast": { "provider": "Dsh", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "timeout_s": 300 },
+      "deepseek-fast": {
+        "provider": "Dsh", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "idle_timeout_s": 300, "timeout_s": 4800
+      },
       "pi-review": {
         "provider": "Pi",
         "model": "openrouter/google/gemini-4-neon",
@@ -60,8 +63,9 @@ in `mode_args`. The model sees aliases in name order, the default marker, and ea
 (a non-empty single line of up to 512 characters). Use environment variables and provider sign-in for credentials.
 The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
 not the status, metadata, or artifact on disk.
-`max_parallel` allows 1–16 concurrent delegations and defaults to `16`. It applies only to calls that opt
-into parallel execution. `audit` defaults to `"auto"`; see the workspace audit modes below.
+`max_parallel` allows 1–16 concurrent delegations and defaults to `16`. Background jobs, multi-route
+calls and foreground calls share the same slots. Excess jobs queue until a slot is free.
+`audit` defaults to `"auto"`. See the workspace audit modes below.
 
 Application-managed sessions inherit home settings when their own `config.json` has no `subagent` section.
 To override them, add a `subagent` section to the session file. Use `"subagent": null` to disable delegation
@@ -84,26 +88,118 @@ configured limit.
 
 ## Calls and artifacts
 
-A call supplies `description` and `prompt`, plus the route key `model` if there is no `default_model`.
+A call supplies `description` and `prompt`, plus `model` or `models` if there is no `default_model`.
 `mode` defaults to `read_only`. `cwd` defaults to the parent session's working directory; relative paths
-start there. Omit `timeout_s` to use the route's `timeout_s` or `default_timeout_s`. Pass it only
-to impose a call-specific time limit. Set `require_status` to ask AgentRelay to require the child to end with
+start there. Synchronous calls inherit the route's `timeout_s` or `default_timeout_s` unless the caller
+sets a limit. Set `require_status` to ask AgentRelay to require the child to end with
 `STATUS: complete`.
+
+For synchronous calls the total timeout remains a hard limit, even for active tools. Dsh and Kimi routes also accept
+`idle_timeout_s` (1–86400 seconds) with an AgentRelay version supporting `-IdleTimeoutSec`. To allow five
+minutes of silence and up to 80 minutes of work, use `idle_timeout_s: 300` and `timeout_s: 4800`.
+If the default is already 4800, clear the route's total timeout to inherit it. Omit the idle setting for
+older relays. It is disabled by default. Each ACP request and completed write starts a new idle window.
+Answer and thought text and advancing tool calls renew it. Usage notifications and repeated tool statuses
+do not. A silent command can still reach the idle limit, so allow for the longest expected gap.
+
+AgentRelay enforces the provider limits. Freehand checks the deadline before releasing the request to
+PowerShell. If the deadline has already passed, the provider request never starts. After release, Freehand
+allows up to ten extra seconds for cleanup and the report. Stop can interrupt this grace period.
+A timeout has `exit_code: 124`. The `timeout_kind` field identifies the limit (`idle`, `wall`,
+`relay` for an unspecified relay timeout, or `watchdog` for forced cleanup by Freehand).
+The original process exit code stays in `meta.json`. When available,
+`acp_progress` identifies the phase, method, request ID and whether the local prompt write completed.
 
 `execution: "sequential"` is the default. Consecutive valid calls with `execution: "parallel"` in one model
 turn run together, up to `max_parallel`. Sequential calls, invalid calls, and other tools separate those
 groups. The transcript keeps tool results in the original call order. Use parallel execution for independent
 reviews or disjoint working directories, and sequential execution for dependent steps or edits to the same
-directory.
+directory. Each call's `duration_s` measures its own worker including retries and cleanup. It excludes
+queue time and the shared workspace audit, which can delay publication until siblings finish.
 
 An eligible successful call returns a `resume_id` that is local to the parent session. Pass it with the same
 route and working directory to continue the child's conversation. If a default route is configured, omitting
 `model` on resume keeps the saved route. Access mode is selected afresh on each call.
 
+A timed-out ACP prompt can also return a `resume_id` when the relay confirms the session and model,
+the timeout report and exit marker agree, and the workspace audit completed with `clean` or `observed`.
+The status remains `timed_out`. Check for partial effects before continuing. Freehand never automatically
+repeats a timed-out prompt. If the watchdog interrupts the relay before a report, a session ID recovered
+from the matching run's ACP log is diagnostic only and cannot create a resume binding.
+
 Freehand records the dispatched prompt, tool result and process logs under `<session>/subagents/<call_id>/`.
 The result includes the status, model and mode, a summary, and paths to the full answer and `meta.json`.
 When AgentRelay exposes the raw provider logs, Freehand also copies them here. The terminal, Web/Desktop
 activity, and exports show the call and its result without requiring the raw logs.
+
+### Multiple routes and background jobs
+
+Use `models` to send one prompt to several routes in parallel. The list accepts 1–16 aliases,
+including duplicates for independent runs. Omit `model` and `resume_id` when using `models`.
+More than one target requires `read_only` or `no_tools`. Freehand validates the entire list before
+launching a child. Each child has its own job ID, full output, metadata and eligible continuation.
+The synchronous result lists the children in input order and shares the summary budget among them.
+It includes `count`, `succeeded`, `failed` and the individual `results`. Each result has a zero-based
+`index` and a unique `job_id`. The aggregate status is `partial` when only some children succeed.
+
+```json
+{
+  "description": "Review the test failure",
+  "prompt": "Identify the first failing assertion and explain which condition triggers it.",
+  "models": ["gemini-review", "gemini-review", "deepseek-fast"],
+  "background": true
+}
+```
+
+`background: true` returns `status: "started"` and job IDs immediately. A list also returns a batch ID.
+Each job can be queued or running. The parent can run other tools while the jobs work.
+To collect results before replying, call `subagent_jobs` with
+`action: "wait"`. Use `"status"` to inspect without collecting or `"cancel"` to stop selected jobs.
+`job_ids` accepts job IDs and batch IDs from this session. Omit it to operate on the current set.
+
+```json
+{"action": "wait", "job_ids": ["BATCH_ID"], "wait_for": "any", "timeout_s": 60}
+```
+
+The default wait is for all selected jobs. Use `wait_for: "any"` for the next completion.
+`timeout_s` on a wait accepts 0–86400 seconds. Zero collects ready results immediately. The wait
+returns `completed` and `running` arrays. If the condition is unmet at the deadline, it returns
+`status: "timed_out"` with `reason: "timeout"` and leaves unfinished work running.
+Omitting `job_ids` selects active jobs and uncollected results for status and wait, or all active
+jobs for cancel. A status query leaves ready results available for collection.
+
+Completed results reach the model on its next step unless already collected by a wait.
+A completion never initiates a paid parent request. The session journal stores each child's
+progress and result. An index in `.state/subagent-pending.json` lets a reopened session recover
+uncollected results after a normal shutdown. A crash or disk error between writes can interrupt
+delivery. The child's output and metadata remain in its own artifact directory.
+
+### Working with running jobs
+
+In Web and Desktop, each target has its own card. The prompt appears once per call. Select the
+background count beside the attachment button to find a running job. Open its card and choose
+**Stop subagent** to cancel just that job. You can send another prompt while jobs are still running.
+Stopping a background job leaves an eligible reply's cache warming. In the terminal, Ctrl+C stops
+work in the current session.
+
+Interactive jobs can continue across replies and browser reloads. A branch shows unfinished jobs
+as `detached` because they belong to the original conversation. Wait for the jobs or stop them
+before rewinding. A rewind discards pending notifications from the removed turns.
+Headless commands, including `--resume`, wait for their jobs on normal completion. Stopping a turn,
+closing the service or reaching a run limit cancels outstanding work and reaps the processes.
+A finished process can still be waiting for its workspace audit. Cancellation at this point can
+leave partial effects on disk. Check the files and the artifact before running the task again.
+
+### Background Dsh and Kimi progress
+
+Background Dsh and Kimi calls ignore the route's total and idle timeouts. Only an explicit
+`timeout_s` on the launch sets an overall limit. After five minutes without meaningful ACP progress,
+`wait` returns `status: "timed_out"` with `reason: "no_progress"`. The job stays in `running`, with
+`progress: "no_progress"` and `idle_s`. The caller can wait again or cancel it. Continued silence
+can trigger another warning after five more minutes. New progress restores `progress: "active"`.
+Only a terminal result confirms the outcome. A long tool can be silent, and telemetry can be
+unavailable. Transport activity and repeated status messages alone do not demonstrate progress.
+Synchronous calls retain their configured limits.
 
 ## Trust boundary
 
@@ -129,9 +225,18 @@ restrict them to that directory. Use provider tool restrictions where available.
 
 The Git audit compares `HEAD`, scoped status entries, and fingerprints of dirty files. It also hashes small
 dirty files (up to 8 MiB each) to detect further edits that don't change their status. Git checks tracked and
-non-ignored files; ignored caches and artifacts are not scanned. The filesystem fallback visits at most
-50,000 entries per snapshot. It uses metadata for files over 1 MiB, entries after the 32 MiB hash budget,
-common cache and build trees, and Windows cloud placeholders.
+non-ignored files. Ignored caches and artifacts are not scanned.
+
+On Windows, Git can miss a same-size edit if the writer restores a clean file's modification time.
+For small working directories Freehand also compares SHA-256 hashes of ordinary tracked files that
+Git reports as clean. This extra check applies to at most 512 index entries in scope, with a 512 KiB
+listing limit, 1 MiB per file and 32 MiB per snapshot. It skips UNC paths, links, reparse points,
+offline files and files it cannot read reliably. It compares matching paths only when the Git root
+and `HEAD` stay the same. Outside these limits the normal Git audit still applies. A clean report or
+a returned `resume_id` does not prove that a child made no changes.
+
+The filesystem fallback visits at most 50,000 entries per snapshot. It uses metadata for files over
+1 MiB, entries after the 32 MiB hash budget, common cache and build trees, and Windows cloud placeholders.
 
 Stop or the 10-second snapshot deadline returns an incomplete audit without waiting for a stalled filesystem
 operation. The OS may keep that operation alive. It occupies one of four scan slots until it returns, so a
@@ -141,6 +246,10 @@ reports `incomplete`. A call cancelled in the queue without launching its child 
 Calls in a parallel group that share a `cwd` share snapshots; a change is evidence about the directory, not
 about which child made it. If `read_write` overlaps a restricted call in the same directory, the report marks
 the overlap so it does not treat the shared changes as a violation by the restricted call.
+
+When a parent runs a shell command or edits files, or a writable child runs in an overlapping directory,
+a background restricted job can observe those changes. Freehand reports the overlap and the changed paths
+as `observed`. Without concurrent activity, a restricted child changing files still reports a violation.
 
 The audit excludes the calls' artifact directories and the parent session's journal and resume catalog. It
 does not undo changes or detect writes outside `cwd`, transient changes restored before the second snapshot,

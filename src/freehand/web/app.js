@@ -1022,7 +1022,7 @@ function paintSubagent(tool, fields, running) {
   tool.box.classList.toggle("timed", !running && status === "timed_out");
   tool.box.classList.toggle("stopped", !running && (status === "cancelled" || status === "stopped"
     || fields.status_line === "stopped"));
-  if (!running && fields.ok === false) tool.box.open = true;
+  if (!running && !tool.job && fields.ok === false) tool.box.open = true;
 }
 
 function toolStep(cls = "") {
@@ -1035,9 +1035,8 @@ function toolStep(cls = "") {
   return box;
 }
 
-function addSubagent(args) {
+function addSubagent(args, box = toolStep("subagent")) {
   const fields = subagentFields(args, null);
-  const box = toolStep("subagent");
   const summary = el("summary");
   const cmd = el("span", "cmd description");
   const model = el("span", "badge model");
@@ -1071,9 +1070,181 @@ function addSubagent(args) {
 }
 
 function finishSubagent(tool, data) {
+  if (tool.job) return;
   tool.box.classList.remove("running");
   const fields = subagentFields(tool.args, data);
   paintSubagent(tool, fields, false);
+}
+
+// * A tool call owns the prompt. Its first child takes over the provisional card, even for a one-item batch.
+const parentKey = (turn, call) => JSON.stringify([turn, call]);
+
+function addDelegation(ev) {
+  const key = parentKey(ev.parent_turn, ev.call_id);
+  const tool = addSubagent(ev.args);
+  if (ev.call_id && Number.isInteger(ev.parent_turn)) {
+    tool.children = [];
+    view.jobParents.set(key, tool);
+    for (const job of ev.jobs || []) updateJob(job);
+    if (!view.replaying) {
+      for (const job of view.state?.background_jobs || []) {
+        if (job.parent_turn === ev.parent_turn && job.parent_call_id === ev.call_id) updateJob(job);
+      }
+    }
+  }
+  return tool;
+}
+
+function jobCard(parent, job) {
+  let card = parent;
+  if (parent.children.length) {
+    const box = el("details", "step running subagent");
+    box.dataset.kind = "tool";
+    const before = parent.children.find((other) => other.job.index > job.index);
+    if (before) before.box.before(box);
+    else parent.children.at(-1).box.after(box);
+    card = addSubagent({ ...parent.args, prompt: "" }, box);
+  }
+  card.job = job;
+  parent.children.push(card);
+  parent.children.sort((a, b) => a.job.index - b.job.index);
+  view.jobCards.set(job.job_id, card);
+  card.box.dataset.jobId = job.job_id;
+  if (job.batch_id) card.model.before(el("span", "job-index", `#${job.index + 1}`));
+  if (job.background) {
+    const badge = el("span", "badge background");
+    setChromeText(badge, "background", true);
+    card.status.before(badge);
+    if (job.state !== "terminal") {
+      const button = el("button", "cancel-job");
+      button.type = "button";
+      button.append(icon("stop"), chromeLabel("Stop subagent"));
+      const session = view.session, load = sessionLoad;
+      button.addEventListener("click", async () => {
+        const current = () => load === sessionLoad && view.session === session && button.isConnected;
+        if (!current() || button.disabled) return;
+        button.disabled = true;
+        try {
+          await api(`/api/sessions/${session}/cancel-subagent`, { job_id: job.job_id });
+        } catch (error) {
+          if (!current()) return;
+          button.disabled = false;
+          notice(error.message);
+        }
+      });
+      card.meta.before(button);
+      card.cancel = button;
+    }
+  }
+  card.status.setAttribute("aria-live", "polite");
+  return card;
+}
+
+const jobLabels = new Map([
+  ["queued", "queued"], ["running", "running"], ["no_progress", "no recent progress"],
+  ["finished", "process finished · checking"], ["ok", "ok"], ["error", "error"], ["violation", "violation"],
+  ["timed_out", "timed out"], ["cancelled", "cancelled"], ["detached", "detached"], ["stopped", "stopped"],
+]);
+
+function updateJob(job) {
+  const parent = view.jobParents.get(parentKey(job.parent_turn, job.parent_call_id));
+  if (!parent || !job.job_id) return;
+  const previous = view.jobCards.get(job.job_id);
+  if (previous && (!parent.children.includes(previous) || previous.job.state === "terminal"
+      || previous.job.revision >= job.revision)) return;
+  const stick = !view.replaying && nearBottom();
+  const card = previous || jobCard(parent, job);
+  card.job = job;
+  const done = job.state === "terminal";
+  const state = done ? job.status : job.state;
+  const fields = subagentFields(card.args, job);
+  fields.badge_model = plainText(job.route) || fields.badge_model;
+  fields.badge_pending = false;
+  fields.cwd = plainText(job.cwd) || fields.cwd;
+  fields.mode = plainText(job.mode) || fields.mode;
+  fields.status = state;
+  card.box.dataset.state = state;
+  card.box.classList.toggle("running", !done);
+  card.box.classList.toggle("detached", state === "detached");
+  paintSubagent(card, fields, !done);
+  setChromeText(card.status, jobLabels.get(state) || plainText(state), jobLabels.has(state));
+  if (card.menuStatus?.isConnected) card.menuStatus.textContent = jobLabels.get(state) || "";
+  const detail = (key, value) => {
+    if (!value) return;
+    const row = el("div");
+    row.append(chromeLabel(key), el("span", "v", value));
+    card.meta.append(row);
+  };
+  detail("Job", job.job_id);
+  detail("Process", plainText(job.process_status));
+  detail("Journal error", plainText(job.journal_error));
+  detail("Delivery error", plainText(job.delivery_error));
+  if (done) {
+    if (card.cancel && document.activeElement === card.cancel) card.box.firstChild.focus({ preventScroll: true });
+    card.cancel?.remove();
+    const turn = card.box.closest(".turn");
+    if (turn) updateTurnCounts(turn);
+  }
+  if (job.background) {
+    if (done) view.background.delete(job.job_id);
+    else view.background.set(job.job_id, card);
+    if (!view.replaying) drawBackground();
+  }
+  if (stick) toBottom();
+}
+
+function revealJob(card) {
+  if (!card.box.isConnected) return;
+  for (let node = card.box; node && node !== log; node = node.parentElement) {
+    if (node.tagName === "DETAILS") node.open = true;
+  }
+  card.box.firstChild.focus({ preventScroll: true });
+  card.box.firstChild.scrollIntoView({ block: "center" });
+}
+
+function drawBackground() {
+  let button = $("background-jobs");
+  if (!view.background.size) {
+    if (button && view.menuFrom === button) closeMenus();
+    if (button && document.activeElement === button) input.focus({ preventScroll: true });
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = el("button", "chip");
+    button.id = "background-jobs";
+    button.type = "button";
+    button.title = "Background subagents";
+    button.setAttribute("aria-haspopup", "menu");
+    button.append(icon("branch"), el("span", "sr", button.title), el("span"));
+    button.addEventListener("click", () => {
+      const rows = [...view.background.values()].map((card) => {
+        const label = el("span", "job-label");
+        const name = el("span", "raw", `${card.job.job_id.slice(-8)} · ${card.job.route}`);
+        label.append(name, el("span", "raw", card.cmd.textContent), el("span", "", jobLabels.get(card.job.state)));
+        card.menuStatus = label.lastChild;
+        return [label, () => revealJob(card)];
+      });
+      popMenu(button, rows, "job-menu");
+    });
+    $("attach").after(button);
+  }
+  button.lastChild.textContent = String(view.background.size);
+}
+
+function addJobsTool(ev) {
+  const box = toolStep("subagent-jobs");
+  box.dataset.description = "subagent_jobs";
+  const summary = el("summary");
+  const title = el("span", "cmd description");
+  title.append(chromeLabel("Subagent jobs"), " · ", plainText(ev.action || ev.args?.action));
+  const status = el("span", "status");
+  setChromeText(status, "running", true);
+  summary.append(title, status);
+  const output = el("pre", "tool-output");
+  output.tabIndex = 0;
+  box.append(summary, output);
+  return { box, output, status, jobsTool: true, args: ev.args, command: "", live: "", started: Date.now() };
 }
 
 function addFileTool(name, args) {
@@ -1135,8 +1306,10 @@ function finishFileTool(tool, data) {
   if (data.error && !stopped) box.open = true;
 }
 
-function addTool(name, args) {
-  if (name === "subagent") return addSubagent(args);
+function addTool(ev) {
+  const { name, args } = ev;
+  if (name === "subagent") return addDelegation(ev);
+  if (name === "subagent_jobs") return addJobsTool(ev);
   if (name === "write_file" || name === "edit_file") return addFileTool(name, args);
   const box = toolStep();
   const summary = el("summary");
@@ -1173,6 +1346,14 @@ function endTool(tool, data) {
     return;
   }
   tool.box.classList.remove("running");
+  if (tool.jobsTool) {
+    const state = plainText(data.status) || "incomplete";
+    setChromeText(tool.status, jobLabels.get(state) || state, jobLabels.has(state));
+    tool.box.classList.toggle("stopped", ["stopped", "cancelled"].includes(state));
+    tool.box.classList.toggle("failed", state === "error");
+    tool.output.textContent = plainText(data.output);
+    return;
+  }
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
@@ -1233,13 +1414,20 @@ function foldRun(nodes, took, live = false) {
     label.classList.toggle("model-status", Boolean(liveDescription() && !view.state?.stopping));
   }
   head.replaceChildren(label);
+  updateTurnCounts(box);
+  if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
+  if (live) drawRetry();
+}
+
+function updateTurnCounts(box) {
+  const head = box.firstChild;
+  const live = box.classList.contains("live");
+  head.querySelectorAll(".n").forEach((node) => node.remove());
   const failed = box.querySelectorAll('[data-kind="tool"].failed').length;
   const stopped = box.querySelectorAll('[data-kind="tool"].stopped').length;
   // Failed checks are steps along the way: keep the aggregate quiet until the turn is over.
   if (failed && !live) head.append(el("span", "n", `${failed} failed`));
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
-  if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
-  if (live) drawRetry();
 }
 
 // While the model works: the stretch since the person's latest message folds as it grows.
@@ -1403,6 +1591,7 @@ function tick() {
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   for (const tool of view.tools.values()) {
+    if (tool.job) continue;
     tool.status.textContent = `running · ${duration((Date.now() - tool.started) / 1000)}`;
   }
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
@@ -1873,6 +2062,10 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "subagent_job") {
+    updateJob(ev);
+    return;
+  }
   if (ev.type === "keepalive") {
     if (!view.replaying && view.state) {
       view.state = { ...view.state, keepalive: ev.keepalive };
@@ -1929,6 +2122,7 @@ function showEvent(ev) {
     case "hello":
     case "idle":
       setState(ev.state);
+      for (const job of ev.jobs || []) updateJob(job);
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
@@ -2004,7 +2198,7 @@ function showEvent(ev) {
     case "shell": {
       if (view.shelling) { view.shelling = null; notice(""); }
       closeBlocks();
-      const tool = addTool("bash", { command: ev.command });
+      const tool = addTool({ name: "bash", args: { command: ev.command } });
       tool.box.classList.add("shell");
       endTool(tool, { ok: ev.rc === 0, status: ev.rc === 0 ? "you ran this" : `you ran this · exit ${ev.rc}`,
                       output: ev.output });
@@ -2056,7 +2250,7 @@ function showEvent(ev) {
     case "tool_start": {
       view.callNodes = new Set();
       closeBlocks();
-      const tool = addTool(ev.name, ev.args);
+      const tool = addTool(ev);
       if (ev.call_id) view.tools.set(ev.call_id, tool);
       else view.tool = tool;
       // Fast commands finish before the next status tick; keep their purpose through the following model call.
@@ -2085,6 +2279,8 @@ function showEvent(ev) {
     }
     case "tool_end": {
       const tool = ev.call_id ? view.tools.get(ev.call_id) : view.tool;
+      if (ev.name === "subagent" && ev.call_id && Number.isInteger(ev.parent_turn)
+          && tool !== view.jobParents.get(parentKey(ev.parent_turn, ev.call_id))) break;
       if (tool) endTool(tool, ev);
       if (ev.call_id) view.tools.delete(ev.call_id);
       else view.tool = null;
@@ -2096,7 +2292,7 @@ function showEvent(ev) {
     case "tool":
       closeBlocks();
       view.workDescription = toolDescription(ev.args, ev.name) || view.workDescription;
-      endTool(addTool(ev.name, ev.args), ev);
+      endTool(addTool(ev), ev);
       break;
     case "compaction_start":
       closeBlocks();
@@ -2277,6 +2473,7 @@ function withLinks(node, text) {
 }
 
 function drawHistory(history, busy = false) {
+  resetJobCards();
   clearTimeout(view.retryTimer);
   view.retry = null;
   view.callNodes = new Set();
@@ -2306,6 +2503,7 @@ function drawHistory(history, busy = false) {
   closeBlocks();
   if (!busy) { endGroup(); foldTurn(); }
   view.replaying = false;
+  if (view.background.size) drawBackground();
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
   toBottom();
@@ -2887,6 +3085,7 @@ function setStopping(on) {
 }
 function setState(state) {
   view.state = state;
+  for (const job of state?.background_jobs || []) updateJob(job);
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
@@ -3111,7 +3310,8 @@ const keepAliveReasons = {
   credential_changed: "Keep-Alive stopped because the API key changed or is unavailable.",
   transport_error: "Keep-Alive request failed.", usage_unavailable: "The provider did not report token usage.",
 };
-let keepAliveAt = 0, keepAliveSnapshot = null, keepAlivePending = null;
+let keepAliveAt = 0, keepAliveSnapshot = null;
+const keepAlivePending = new Set();
 const warmTurn = (state) => state?.arm_turn || state?.turn;
 let warmReminder = null;
 
@@ -3140,7 +3340,7 @@ function prepareWarmReminder(turn) {
 
 function remindWhileWarm(state) {
   if (!warmReminder) return;
-  if (state?.arm_turn === warmReminder.turn && (state.armed || keepAlivePending?.turn === state.arm_turn)) return;
+  if (state?.arm_turn === warmReminder.turn && (state.armed || keepAlivePending.has(state.arm_turn))) return;
   if (!state?.active || state.turn !== warmReminder.turn || view.notify !== "system") {
     silenceWarmReminder();
     return;
@@ -3184,18 +3384,11 @@ function tickKeepAlive() {
     if (clock.title !== tooltip) clock.title = tooltip;
   }
   const warm = box.querySelector(".keepalive-start");
-  if (warm) warm.hidden = left(Math.min(state.start_window_s ?? state.expires_in_s,
-    state.auto_stop_in_s ?? Infinity)) <= 0;
-}
-
-function leaveKeepAlive() {
-  silenceWarmReminder();
-  const state = view.state?.keepalive, turn = warmTurn(state);
-  const warming = state?.armed || (state?.mode === "idle" && state.active);
-  if (!view.session || !turn || (!warming && keepAlivePending?.turn !== turn)) return;
-  const headers = { ...window.freehandAuthHeaders(), "Content-Type": "application/json" };
-  void fetch(at("keepalive"), { method: "POST", headers, keepalive: true,
-    body: JSON.stringify({ turn, action: "stop" }) }).catch(() => {});
+  if (warm) {
+    warm.hidden = left(Math.min(state.start_window_s ?? state.expires_in_s, state.auto_stop_in_s ?? Infinity)) <= 0;
+    const repeat = box.querySelector(".keepalive-repeat");
+    if (repeat && !state.repeat) repeat.hidden = warm.hidden;
+  }
 }
 
 function drawKeepAlive() {
@@ -3208,6 +3401,16 @@ function drawKeepAlive() {
     keepAliveAt = Date.now();
   }
   if (!state) { box?.remove(); return; }
+  const id = view.session;
+  const status = state.armed ? "armed" : state.mode === "idle" && state.active ? "active" : null;
+  if (warmRows.get(id) !== status) {
+    // * A poll started before this event could undo it just after navigation.
+    warmingRequest = null;
+    warmRows.set(id, status);
+    for (const row of $("sessions").querySelectorAll(".row[data-session]")) {
+      if (row.dataset.session === id) markWarming(row, status);
+    }
+  }
   if (!box) {
     box = el("div", "keepalive-status");
     box.id = "keepalive-status";
@@ -3217,35 +3420,34 @@ function drawKeepAlive() {
   const idle = !working && state.mode === "idle" && state.turn;
   const nodes = [];
   const turn = warmTurn(state);
+  const requestKey = turn || state.repeat_id;
   const action = (label, operation, name = operation) => {
     const button = el("button", `keepalive-action keepalive-${name}`, label);
     button.type = "button";
-    if (name === "arm" || name === "disarm") button.title = "Leaving this conversation cancels scheduled warming.";
-    button.disabled = keepAlivePending?.turn === turn;
+    if (operation === "start") button.title = "Warming continues in the background. Pings may incur charges.";
+    button.disabled = keepAlivePending.has(requestKey);
     button.addEventListener("click", async () => {
-      const id = view.session;
-      const receipt = { id, turn };
-      silenceWarmReminder();
-      if (name === "arm") prepareWarmReminder(turn);
-      keepAlivePending = receipt;
-      button.disabled = true;
-      const path = at("keepalive");
+      if (view.session !== id || keepAlivePending.has(requestKey)) return;
+      if (operation !== "once") {
+        silenceWarmReminder();
+        if (state.arm_turn && operation !== "stop") prepareWarmReminder(turn);
+      }
+      keepAlivePending.add(requestKey);
+      for (const control of box.querySelectorAll("button")) control.disabled = true;
       try {
-        const result = await api(path, { turn, action: operation });
-        if (view.session !== id && operation === "start") void api(path, { turn, action: "stop" }).catch(() => {});
-        else if (view.session === id && view.state?.keepalive === state) {
+        const result = await api(at("keepalive"), {
+          turn: operation === "once" ? state.repeat_id : turn, action: operation,
+        });
+        if (view.session !== id) refreshWarming();
+        else if (view.state?.keepalive === state) {
           view.state = { ...view.state, keepalive: result.keepalive };
-          drawKeepAlive();
         }
       } catch (error) {
         if (warmReminder?.turn === turn) silenceWarmReminder();
         if (view.session === id) notice(keepAliveReasons[error.code?.replace(/^keepalive_/, "")] || error.message);
       } finally {
-        if (keepAlivePending === receipt) keepAlivePending = null;
-        if (view.session === id) {
-          const current = $("keepalive-status")?.querySelector("button");
-          if (current) current.disabled = keepAlivePending?.turn === warmTurn(view.state?.keepalive);
-        }
+        keepAlivePending.delete(requestKey);
+        if (view.session === id) drawKeepAlive();
       }
     });
     return button;
@@ -3269,6 +3471,14 @@ function drawKeepAlive() {
     nodes.push(state.armed ? action("Cancel warm-up", "stop", "disarm")
       : action("Keep warm after run", "start", "arm"));
   }
+  if (state.repeat || nodes.some((node) => node.tagName === "BUTTON")) {
+    const repeat = action("∞", state.repeat ? "once" : "repeat", "repeat");
+    repeat.setAttribute("aria-pressed", String(Boolean(state.repeat)));
+    repeat.setAttribute("aria-label", "Keep warm after every eligible reply");
+    repeat.title = state.repeat ? "Turn off repeat without stopping this warm-up."
+      : "Warm after every eligible reply in this chat. Background pings may incur charges.";
+    nodes.push(repeat);
+  }
   if (state.totals?.pings) {
     const total = el("span", "keepalive-detail", `Keep-Alive ${keepAliveSpend(state.totals)}`);
     const discount = state.totals.cache_discount_usd;
@@ -3280,7 +3490,7 @@ function drawKeepAlive() {
   tickKeepAlive();
 }
 
-window.addEventListener("pagehide", (event) => { if (!event.persisted) leaveKeepAlive(); });
+window.addEventListener("pagehide", silenceWarmReminder);
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 // Projects past the first few dozen, and the sessions of a project past its first few dozen, are asked for when the
@@ -3378,6 +3588,38 @@ function orderSessions(sessions) {
   return [...sessions].sort((a, b) => rank(a) - rank(b) || Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 }
 
+let warmRows = new Map(), warmingRequest = null, warmingLoaded = false;
+
+function markWarming(row, status) {
+  const label = status === "armed" ? "Keep warm after run" : status === "active" ? "Warm" : "";
+  row.title = [row.dataset.sessionTitle, label].filter(Boolean).join(" · ");
+  if (label) {
+    row.dataset.warming = status;
+    row.setAttribute("aria-description", label);
+  } else {
+    delete row.dataset.warming;
+    row.removeAttribute("aria-description");
+  }
+}
+
+async function refreshWarming() {
+  // * Background sessions have no event stream here. Update their rows without replacing focused controls
+  // * or competing with a project change for the overview request.
+  const request = warmingRequest = api("/api/warming").catch(() => null);
+  const data = await request;
+  if (request !== warmingRequest) return;
+  warmingRequest = null;
+  if (!data) return;
+  warmingLoaded = true;
+  const next = new Map(Object.entries(data));
+  if (view.session && view.state?.keepalive) next.set(view.session, warmRows.get(view.session));
+  warmRows = next;
+  for (const row of $("sessions").querySelectorAll(".row[data-session]")) {
+    const status = warmRows.get(row.dataset.session);
+    if (row.dataset.warming !== (status || undefined)) markWarming(row, status);
+  }
+}
+
 function sessionRow(s, meta) {
   if (!(s.id in seen) || (s.id === view.session && !document.hidden)) markSeen(s.id, s.updated);
   const unread = !s.busy && s.updated > seen[s.id] + 1;
@@ -3432,7 +3674,9 @@ function sessionRow(s, meta) {
     closeMenus();
     popMenu(more, sessionMenu(s.id, s.title, s, more));
   });
-  row.title = s.title || "";                          // the whole name, where the row cuts it
+  row.dataset.session = s.id;
+  row.dataset.sessionTitle = s.title || "";
+  markWarming(row, warmingLoaded || warmRows.has(s.id) ? warmRows.get(s.id) : s.warming);
   row.addEventListener("keydown", (event) => {
     if (event.target !== row) return;
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
@@ -3920,6 +4164,16 @@ function pickProject(anchor) {
 let sessionLoad = 0;
 let sessionReady = null;
 
+function resetJobCards() {
+  if (view.background?.size) {
+    view.background.clear();
+    drawBackground();
+  }
+  view.jobParents = new Map();
+  view.jobCards = new Map();
+  view.background = new Map();
+}
+
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
   clearTimeout(view.assetTimer);
@@ -4007,7 +4261,8 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {
-  if (!loading) leaveKeepAlive();
+  resetJobCards();
+  if (!loading) silenceWarmReminder();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
@@ -4049,7 +4304,7 @@ async function openSession(id, carry = false) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
-    leaveKeepAlive();
+    silenceWarmReminder();
     closeDrawer();
     if (carry) {
       const from = draftKey();
@@ -4085,21 +4340,23 @@ async function openSession(id, carry = false) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(authURL(`/api/sessions/${id}/events`));
+    const cursor = Number.isSafeInteger(data.job_seq) ? `?jobs_after=${data.job_seq}` : "";
+    const stream = new EventSource(authURL(`/api/sessions/${id}/events${cursor}`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;
       resolve();
     };
     sessionReady = ready;
-    let greeted = false;
-    stream.onmessage = (message) => {
+    let greeted = false, pending = null;
+    stream.onmessage = async (message) => {
       if (!current() || view.session !== id || view.stream !== stream) {
         stream.close();
         ready();
         return;
       }
       const ev = JSON.parse(message.data);
+      if (pending) { pending.push(ev); return; }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
       if (ev.type === "hello" && greeted) {
         if (ev.resumed) {                             // server replayed missed events via Last-Event-ID
@@ -4111,6 +4368,34 @@ async function openSession(id, carry = false) {
         return;
       }
       if (ev.type === "hello") greeted = true;
+      if (ev.type === "hello" && ev.jobs_resync) {
+        // * Stay subscribed during the second snapshot. Opening another stream would recreate the same gap.
+        pending = [];
+        let snapshot;
+        try {
+          snapshot = await api(`/api/sessions/${id}`);
+        } catch (error) {
+          if (current()) notice(error.message);
+        }
+        if (!current() || view.stream !== stream) return;
+        if (snapshot) {
+          const top = log.scrollTop, stick = nearBottom();
+          drawHistory(snapshot.history, atWork(snapshot.state));
+          setState(snapshot.state);
+          if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }
+        } else show(ev);
+        for (const event of pending) {
+          if (!current()) break;
+          if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) continue;
+          // * The cursor precedes the journal read, so a newly started delegation may already have a card.
+          if (snapshot && event.type === "tool_start" && event.name === "subagent"
+              && view.jobParents.has(parentKey(event.parent_turn, event.call_id))) continue;
+          show(event);
+        }
+        pending = null;
+        ready();
+        return;
+      }
       show(ev);
       ready();
     };
@@ -6120,7 +6405,13 @@ function renderSubagentSettings(pane, config, options, save) {
     const description = input(form, "Description (optional, shown to agent)", "description", current.description);
     const details = advanced(form);
     details.addEventListener("invalid", () => { details.open = true; }, true);
-    const timeout = input(details, "Route timeout (seconds)", "timeout_s", current.timeout_s, { min: 1, max: 86400 });
+    const timeout = input(details, "Total timeout (seconds)", "timeout_s", current.timeout_s, { min: 1, max: 86400 });
+    timeout.placeholder = String(config.default_timeout_s);
+    const idle = input(details, "Idle timeout (Dsh / Kimi, seconds)", "idle_timeout_s", current.idle_timeout_s,
+      { min: 1, max: 86400 });
+    const syncIdle = () => { idle.disabled = !["Dsh", "Kimi"].includes(provider.value); };
+    provider.addEventListener("change", syncIdle);
+    syncIdle();
     const argsField = (label, name, value) => {
       const area = el("textarea", "subagent-argv");
       area.name = name;
@@ -6132,12 +6423,13 @@ function renderSubagentSettings(pane, config, options, save) {
     const args = argsField("Provider arguments", "provider_args", current.provider_args);
     const modes = options.modes.map((mode) => argsField(mode, mode, current.mode_args?.[mode]));
     details.append(el("p", "lede", "Enter arguments as a JSON array of strings. Leave blank to clear."));
-    const routeChanges = changes([provider, model, effort, description, timeout]);
+    const routeChanges = changes([provider, model, effort, description, timeout, idle]);
     const argvChanges = changes([args, ...modes]);
     actions(form, "Save route", closeEditor);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const route = routeChanges();
+      if (idle.disabled && (current.idle_timeout_s != null || "idle_timeout_s" in route)) route.idle_timeout_s = null;
       if (previous === null) Object.assign(route, { provider: provider.value, model: model.value });
       const modeArgs = { ...current.mode_args };
       for (const [name, text] of Object.entries(argvChanges())) {
@@ -7139,7 +7431,7 @@ const stop = () => {
   if (!view.state || !view.state.busy || view.state.stopping) return;
   const load = sessionLoad;
   setStopping(true);
-  api(at("interrupt"), {}).catch((err) => {
+  api(at("interrupt"), { target: "turn" }).catch((err) => {
     if (load !== sessionLoad) return;
     setStopping(false);
     notice(err.message);
@@ -7386,7 +7678,7 @@ document.addEventListener("keydown", (event) => {
     else if (!$("findbar").hidden) closeFind();
     else if (app.classList.contains("nav") && sideOver()) { app.classList.remove("nav"); drawSideButtons(); }
     else if (view.drawer) closeDrawer();
-    else if (view.shelling) api(at("interrupt"), {}).catch(() => {});
+    else if (view.shelling) api(at("interrupt"), { target: "shell" }).catch(() => {});
     else if (view.state && view.state.busy) stop();
   } else if (dialog.open) {
     // ⌘N or ⌘K behind Settings changed the page under it
@@ -7555,6 +7847,7 @@ window.addEventListener("hashchange", () => {
   // (and, while one works, in a tab out of sight too: its end is what a notification says)
   let last = Date.now();
   setInterval(() => {
+    if (!document.hidden && !warmingRequest) refreshWarming();
     const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;

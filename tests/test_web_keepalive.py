@@ -8,13 +8,15 @@ import threading
 
 import pytest
 
-from browser_ui import click, key
+from browser_ui import click, key, review_screenshots
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
 from fakes import FakeResponses, TEST_PRICING, call, say
 from freehand import session
 from freehand.runtime import auth, providers
+from repl_driver import wait_until
 from test_cache_probe import OPENROUTER, VirtualClock
 from test_keepalive import (ANTHROPIC_USAGE, CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical)
+import test_subagent as delegation
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_web_workbench import start
@@ -22,6 +24,8 @@ from test_web_workbench import start
 
 client = wb.client
 chrome_page = e2e.chrome_page
+relay = delegation.relay
+relay_gate = delegation.relay_gate
 ENV = "FREEHAND_KEEPALIVE_TEST_KEY"
 
 
@@ -157,6 +161,67 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         assert client.request("/api/ping")[1]["warming"] is False
         clock.advance(1000)
         assert len(srv.requests) == 2
+    finally:
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_idle_warming_keeps_daemon_alive_without_subscribers(client):
+    """The idle shutdown clock must pause for warming even after every browser has disconnected."""
+    srv = FakeResponses([[say("Ready to keep warm")]], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock)
+    try:
+        turn = complete_turn(client, events, sid, "Prepare background warming")["keepalive"]["turn"]
+        controller.listeners.remove(events.emit)
+        status, started = warm(client, sid, turn)
+        assert status == 200 and started["keepalive"]["active"]
+        client.hub.active -= 60
+        assert client.hub.idle_for() == 0.0
+
+        status, stopped = warm(client, sid, turn, "stop")
+        assert status == 200 and not stopped["keepalive"]["active"]
+        client.hub.active -= 60
+        assert client.hub.idle_for() >= 60
+    finally:
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+@pytest.mark.parametrize("resolution", ["completion", "stop"])
+def test_background_resolution_preserves_warming_of_the_parent_reply(client, relay, relay_gate, resolution):
+    """A child's journal update or Stop after the reply must leave the same cache prefix warm."""
+    models = {"review": {"provider": "Pi", "model": "test/review"}}
+    session.save_setting("subagent", delegation.relay_config(relay.script, models, audit="off"))
+    srv = FakeResponses([
+        [call("subagent", 1, description="Background review", prompt="Read later", model="review", background=True)],
+        [say("Warmable parent reply")],
+        [say("Discard this ping")],
+    ], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, options={"auto_tools": False})
+    try:
+        state = complete_turn(client, events, sid, "Send an eligible reply with background work")
+        child = relay_gate.next()
+        job, = state["background_jobs"]
+        turn = state["keepalive"]["turn"]
+        status, started = warm(client, sid, turn)
+        assert status == 200 and started["keepalive"]["active"]
+        after = events.mark()
+        if resolution == "stop":
+            assert client.request(f"/api/sessions/{sid}/interrupt", {"target": "turn"}) == (200, {"ok": True})
+        else:
+            relay_gate.release(child["pid"])
+        done = events.wait("subagent_job", after=after, predicate=lambda event: event["state"] == "terminal")
+        assert done["job_id"] == job["job_id"] and done["status"] == ("cancelled" if resolution == "stop" else "ok")
+        size = (controller.dir / "log" / "journal.jsonl").stat().st_size
+        wait_until(lambda: controller.journal_size >= size, what="the controller to account for the child journal")
+        clock.advance(started["keepalive"]["next_in_s"])
+        warmed = wait_ping(events, 1, after=after, active=True)
+        assert warmed["turn"] == turn and len(srv.requests) == 3
+        assert_wire_prefix(srv.requests[1], srv.requests[2], providers.RESPONSES)
     finally:
         stop_if_active(client, controller, sid)
         close_keepalive(controller, clock)
@@ -572,14 +637,14 @@ def test_chrome_settings_keep_warm_stop_and_tool_indicator(client, chrome_page):
         click(page, ".keepalive-start")
         page.wait_for("view.state.keepalive.active === true")
         other = wb.create(client)
-        switched = events.mark()
         page.eval(f"void openSession({json.dumps(other)})")
         page.wait_for(f"view.session === {json.dumps(other)}")
-        events.wait("keepalive", after=switched, predicate=lambda event: not event["keepalive"]["active"])
-        clock.advance(1000)
-        assert len(srv.requests) == 2
+        assert controller.keepalive_state()["active"] is True
         page.eval(f"void openSession({json.dumps(sid)})")
         page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.stream)")
+        page.wait_for("document.querySelector('.keepalive-stop')?.checkVisibility()")
+        clock.advance(1000)
+        assert len(srv.requests) == 2
 
         complete = events.mark()
         e2e._type(page, "second browser turn")
@@ -712,20 +777,144 @@ def test_chrome_armed_warming_respects_cancellation_and_eligibility(client, chro
             click(page, ".keepalive-disarm")
             page.wait_for("document.querySelector('.keepalive-arm:not(:disabled)')?.checkVisibility()")
         if outcome == "leave":
-            switched = events.mark()
             page.eval(f"location.hash = {json.dumps(other)}")
             page.wait_for(f"view.session === {json.dumps(other)}")
-            events.wait("keepalive", after=switched, predicate=lambda event: event["keepalive"].get("armed") is False
-                        and event["keepalive"].get("arm_turn"))
+            assert controller.keepalive_state()["armed"] is True
 
         reply.set()
         idle = events.wait("idle", after=after)["state"]
-        assert idle["keepalive"]["active"] is False
+        assert idle["keepalive"]["active"] is (outcome == "leave")
         if outcome == "below_threshold":
             page.wait_for("!view.state.busy && $('notice').textContent.trim().length > 0")
             assert idle["keepalive"]["eligible"] is False
         clock.advance(1000)
         assert len(srv.requests) == 1
+    finally:
+        reply.set()
+        if controller.worker is not None:
+            controller.worker.join(timeout=10)
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_chrome_repeat_warms_current_and_later_replies_across_navigation(client, chrome_page):
+    """A chat's repeat choice and its visible sidebar status must survive switching and reloading."""
+    first, second = threading.Event(), threading.Event()
+    srv = FakeResponses([
+        hold_response(first, "First eligible reply"),
+        [say("Discard the background ping")],
+        hold_response(second, "Second eligible reply"),
+        [say("Reply after disabling repeat")],
+    ], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, options={"auto_tools": False})
+    page = chrome_page
+    try:
+        other = wb.create(client)
+        session_row = f"#sessions .row[data-session={json.dumps(sid)}]"
+        row = f"document.querySelector({json.dumps(session_row)})"
+        color = f"getComputedStyle({row}).backgroundColor"
+        repeat_on = "document.querySelector('.keepalive-repeat[aria-pressed=true]:not(:disabled)')?.checkVisibility()"
+        repeat_off = "document.querySelector('.keepalive-repeat[aria-pressed=false]:not(:disabled)')?.checkVisibility()"
+        stop = "document.querySelector('.keepalive-stop:not(:disabled)')?.checkVisibility()"
+
+        start(page, client, sid)
+        after = events.mark()
+        e2e._type(page, "Start the first warmable turn")
+        key(page, "Enter")
+        page.wait_for(f"{row}?.checkVisibility() && {repeat_off}")
+        working_color = page.eval(color)
+        click(page, ".keepalive-repeat")
+        page.wait_for(f"{row}?.dataset.warming === 'armed' && {repeat_on}")
+        assert page.eval(color) != working_color
+
+        page.eval(f"location.hash = {json.dumps(other)}")
+        page.wait_for(f"view.session === {json.dumps(other)} && {row}?.dataset.warming === 'armed'")
+        assert not page.eval(repeat_on)
+        scheduled_color = page.eval(color)
+
+        first.set()
+        idle = events.wait("idle", after=after)["state"]["keepalive"]
+        assert idle["mode"] == "idle" and idle["active"] and idle["repeat"]
+        before_ping = events.mark()
+        clock.advance(80)
+        wait_ping(events, 1, after=before_ping, active=True)
+        assert len(srv.requests) == 2
+        assert_wire_prefix(srv.requests[0], srv.requests[1], providers.RESPONSES)
+        page.wait_for(f"view.session === {json.dumps(other)} && {row}?.dataset.warming === 'active'")
+        assert page.eval(color) != scheduled_color
+
+        click(page, session_row)
+        page.wait_for(f"view.session === {json.dumps(sid)} && {stop} && {repeat_on}")
+        review_screenshots(page, "warm-repeat")
+        document_started = page.eval("performance.timeOrigin")
+        page.call("Page.reload")
+        page.wait_for(f"performance.timeOrigin !== {document_started} && {stop} && {repeat_on}")
+
+        after = events.mark()
+        e2e._type(page, "Start another turn without touching the warming controls")
+        key(page, "Enter")
+        page.wait_for(f"{row}?.dataset.warming === 'armed' && {repeat_on}")
+        second.set()
+        events.wait("idle", after=after)
+        page.wait_for(f"{stop} && {repeat_on}")
+
+        click(page, ".keepalive-repeat")
+        page.wait_for(f"{stop} && {repeat_off}")
+        assert page.eval(f"{row}?.dataset.warming") == "active"
+        idle = complete_turn(client, events, sid, "Only warm again when explicitly asked")["keepalive"]
+        assert idle["eligible"] and not idle["active"] and not idle["repeat"]
+        page.wait_for(f"{row} && !{row}.dataset.warming && {repeat_off}")
+        assert len(srv.requests) == 4
+    finally:
+        first.set()
+        second.set()
+        if controller.worker is not None:
+            controller.worker.join(timeout=10)
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+@pytest.mark.parametrize("action", ["stop", "cancel", "expire"])
+def test_chrome_repeat_can_be_cleared_before_or_after_warming(client, chrome_page, action):
+    """Stop and cancel clear future warming, and expiration still lets the user opt out."""
+    reply = threading.Event()
+    first = hold_response(reply, "Eligible reply") if action == "cancel" else [say("Eligible reply")]
+    srv = FakeResponses([first, [say("A later eligible reply")]], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock, options={"idle_max_duration_s": 20})
+    page = chrome_page
+    repeat_on = "document.querySelector('.keepalive-repeat[aria-pressed=true]:not(:disabled)')?.checkVisibility()"
+    try:
+        start(page, client, sid)
+        after = events.mark()
+        e2e._type(page, "Choose repeat warming")
+        key(page, "Enter")
+        button = ".keepalive-arm" if action == "cancel" else ".keepalive-start"
+        page.wait_for(f"document.querySelector('{button}')?.checkVisibility() && !view.sending")
+        click(page, ".keepalive-repeat")
+        page.wait_for(repeat_on)
+
+        if action == "cancel":
+            click(page, ".keepalive-disarm")
+            page.wait_for("document.querySelector('.keepalive-arm:not(:disabled)')?.checkVisibility()")
+            reply.set()
+            keepalive = events.wait("idle", after=after)["state"]["keepalive"]
+            assert not keepalive["active"] and not keepalive["repeat"]
+        elif action == "stop":
+            click(page, ".keepalive-stop")
+            page.wait_for("document.querySelector('.keepalive-start:not(:disabled)')?.checkVisibility()")
+        else:
+            clock.advance(20)
+            page.wait_for(f"!document.querySelector('.keepalive-stop') && {repeat_on}")
+            click(page, ".keepalive-repeat")
+
+        page.wait_for("!document.querySelector('.keepalive-repeat[aria-pressed=true]')")
+        keepalive = complete_turn(client, events, sid, "Check that future warming stays off")["keepalive"]
+        assert keepalive["eligible"] and not keepalive["active"] and not keepalive["repeat"]
+        assert len(srv.requests) == 2
     finally:
         reply.set()
         if controller.worker is not None:

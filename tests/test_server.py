@@ -668,8 +668,11 @@ def test_subagent_settings_crud_preserves_siblings_unknown_fields_and_default_li
     {"action": "update", "values": {"max_depth": 0}},
     {"action": "add", "alias": "new",
      "route": {"provider": "Pi", "model": "new/model", "timeout_s": 86401}},
+    {"action": "edit", "alias": "route", "previous_alias": "route", "route": {"idle_timeout_s": 10}},
+    {"action": "add", "alias": "new",
+     "route": {"provider": "Kimi", "model": "new/model", "idle_timeout_s": True}},
     {"action": "update", "values": {"relay_script": "bad\x00path"}},
-], ids=["body", "route", "description", "default", "duplicate", "depth", "timeout", "runner"])
+], ids=["body", "route", "description", "default", "duplicate", "depth", "timeout", "idle-provider", "idle", "runner"])
 def test_invalid_subagent_settings_return_400_without_touching_config_bytes(client, payload):
     """Malformed requests and invalid values must not partially save a route, default, or legacy baseline."""
     session.write_settings({"subagent": {"enabled": True, "default_model": "route",

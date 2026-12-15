@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,10 +26,10 @@ from markdown_it import MarkdownIt
 from rich.console import Console
 
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
-from fakes import FakeResponses, call, make_session, say, transcript
+from fakes import FakeResponses, call, developer_texts, make_session, say, transcript
 from repl_driver import wait_until
 from test_server import Client
-from freehand import cli, control, export, session, ui
+from freehand import cli, control, export, session, tui, ui
 from freehand.runtime import providers, shellenv, subagent
 from freehand.runtime.agent import Agent, Cancelled
 
@@ -48,6 +49,7 @@ param(
     [string]$Cwd,
     [string[]]$ProviderArgs = @(),
     [string]$TimeoutSec = '0',
+    [string]$IdleTimeoutSec,
     [switch]$RequireStatus,
     [switch]$Json,
     [switch]$KeepRun,
@@ -88,6 +90,7 @@ $trace = [ordered]@{
     provider_args = [string[]]@($ProviderArgs)
     unexpected_args = $remaining
     timeout_s = $TimeoutSec
+    idle_timeout_s = $IdleTimeoutSec
     require_status = [bool]$RequireStatus
     json = [bool]$Json
     keep_run = [bool]$KeepRun
@@ -128,7 +131,7 @@ if ($scenario -eq 'mixed-access') {
     if ($trace.prompt -match '(?m)^writer$') {
         [IO.File]::WriteAllText((Join-Path $Cwd 'created.txt'), 'created', $utf8)
     }
-} elseif ($scenario -in @('create', 'legacy-create')) {
+} elseif ($scenario -in @('create', 'legacy-create', 'hold-create')) {
     [IO.File]::WriteAllText((Join-Path $Cwd 'created.txt'), 'created', $utf8)
 } elseif ($scenario -eq 'modify') {
     $target = Join-Path $Cwd 'existing.txt'
@@ -169,10 +172,30 @@ if ($scenario -eq 'mixed-access') {
     [IO.File]::WriteAllText((Join-Path $Cwd $name), 'written', $utf8)
 }
 
-$hold = $scenario -in @('hold', 'mixed-access', 'cursor-wave')
+$acpPhase = @{ phase = 'await_response'; method = 'session/prompt'; request_id = 5; prompt_written = $true
+               updated_utc = '2026-12-14T16:34:05.1441383Z' }
+if (($scenario -eq 'hang' -and $Provider -eq 'Dsh') -or $scenario -eq 'acp-hold') {
+    # * An interrupted ACP run has a PID, a phase snapshot and the beginning of stdout, without a report.
+    $root = Join-Path ([IO.Path]::GetDirectoryName($traceDir)) 'agent-runs'
+    $runName = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $runDir = Join-Path $root $runName
+    [IO.Directory]::CreateDirectory($runDir) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $runDir 'owner.pid'), [string]$PID, $utf8)
+    Write-JsonFile (Join-Path $runDir 'acp-progress.json') $acpPhase
+    $acpLines = @(
+        '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',
+        '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}'
+    )
+    if ($scenario -eq 'hang') {
+        $acpLines += '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":'
+    }
+    [IO.File]::WriteAllLines((Join-Path $runDir 'stdout.txt'), [string[]]$acpLines, $utf8)
+}
+$hold = $scenario -in @('hold', 'mixed-access', 'cursor-wave', 'relay-wall', 'long-hold', 'hold-create',
+                       'hold-tree', 'acp-hold')
 if ($scenario -in @('hang', 'mutate-hang') -or $hold) {
     $grandchildId = 0
-    if (-not $hold) {
+    if (-not $hold -or $scenario -eq 'hold-tree') {
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = $env:FREEHAND_TEST_PYTHON
         $start.UseShellExecute = $false
@@ -183,6 +206,7 @@ if ($scenario -in @('hang', 'mutate-hang') -or $hold) {
         $grandchildId = $grandchild.Id
     }
     $ready = [ordered]@{pid = $PID; grandchild_pid = $grandchildId}
+    if ($scenario -eq 'acp-hold') { $ready.acp_stdout = Join-Path $runDir 'stdout.txt' }
     $client = [Net.Sockets.TcpClient]::new()
     $client.Connect('127.0.0.1', [int]$env:FREEHAND_TEST_READY_PORT)
     $bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $ready -Compress) + "`n")
@@ -197,8 +221,9 @@ if ($scenario -in @('hang', 'mutate-hang') -or $hold) {
     }
 }
 
-$sessionId = if ($Resume) { $Resume } else { "relay-$PID" }
-$answer = if ($scenario -eq 'long-write') { [string]::new('x', 25000) } else { 'offline answer' }
+$sessionId = if ($Resume) { $Resume } elseif ($scenario -eq 'acp-hold') { 'fixture-session' } else { "relay-$PID" }
+$answer = if ($scenario -in @('long-write', 'long-hold')) { [string]::new('x', 25000) } else { 'offline answer' }
+if ($env:FREEHAND_TEST_STUB_ANSWER) { $answer = $env:FREEHAND_TEST_STUB_ANSWER }
 if ($RequireStatus) { $answer += "`nSTATUS: complete" }
 $report = [ordered]@{
     status = 'ok'
@@ -217,11 +242,30 @@ $report = [ordered]@{
     answer = $answer
 }
 if ($scenario -eq 'mismatch-provider') { $report.provider = 'DifferentProvider' }
-if ($scenario -eq 'mismatch-model') { $report.model = 'different-model' }
+if ($scenario -eq 'mismatch-model' -or ($scenario -eq 'partial-fanout' -and $Model -eq 'test/error')) {
+    $report.model = 'different-model'
+}
 if ($scenario -eq 'mismatch-cwd') { $report.cwd = Join-Path $Cwd 'different' }
 if ($scenario -eq 'mismatch-check') { $report.model_check = 'mismatch' }
 if ($scenario -eq 'mismatch-session' -and $Resume) { $report.session_id = "different-$Resume" }
 if ($scenario -eq 'ephemeral') { $report.resume_hint = '' }
+if ($scenario -in 'relay-wall', 'relay-idle', 'relay-wrong-cwd', 'relay-pre-prompt', 'relay-wrong-marker',
+                 'relay-violation') {
+    $report.status = 'failed'
+    $report.timeout_kind = if ($scenario -eq 'relay-wall') { 'wall' } else { 'idle' }
+    $report.acp_progress = $acpPhase
+    if ($scenario -eq 'relay-wrong-cwd') { $report.cwd = Join-Path $Cwd 'other' }
+    if ($scenario -eq 'relay-pre-prompt') { $acpPhase.prompt_written = $false; $acpPhase.phase = 'write' }
+    if ($scenario -eq 'relay-violation') {
+        [IO.File]::WriteAllText((Join-Path $Cwd 'during-timeout.txt'), 'written', $utf8)
+    }
+    $report.reason = 'ACP phase={0} method=session/prompt request_id=5' -f $acpPhase.phase
+    $report.answer = 'partial answer'
+    Write-JsonFile $OutputFile $report
+    $marker = if ($scenario -eq 'relay-wrong-marker') { '1' } else { '124' }
+    [IO.File]::WriteAllText($OutputFile + '.exit_code', $marker, $utf8)
+    exit 124
+}
 if ($cursorCollision) {
     $root = Join-Path ([IO.Path]::GetDirectoryName($traceDir)) 'agent-runs'
     $runName = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -277,10 +321,18 @@ def relay_config(script: Path, models: dict, **overrides) -> dict:
     return config
 
 
+def _parent_environment(monkeypatch):
+    """Simulate a top-level parent even when the offline suite runs inside a delegated session."""
+    for key in shellenv.GUARD_ENV:
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def relay(tmp_path, monkeypatch):
     if PWSH is None:
         pytest.skip("PowerShell 7 (pwsh) is not installed")
+    _parent_environment(monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     traces = tmp_path / "relay-traces"
     traces.mkdir()
     script = write_relay_stub(tmp_path / "relay[1] scripts")
@@ -289,10 +341,8 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_TEST_STUB_TRACE", str(traces))
     monkeypatch.setenv("FREEHAND_TEST_PYTHON", sys.executable)
     monkeypatch.delenv("FREEHAND_TEST_STUB_SCENARIO", raising=False)
+    monkeypatch.delenv("FREEHAND_TEST_STUB_ANSWER", raising=False)
     monkeypatch.delenv("FREEHAND_TEST_READY_PORT", raising=False)
-    monkeypatch.delenv(shellenv.ENV_DISABLE_TOOLS, raising=False)
-    monkeypatch.delenv(shellenv.ENV_DISABLE_SUBAGENT, raising=False)
-    monkeypatch.delenv(shellenv.ENV_SUBAGENT_DEPTH, raising=False)
     monkeypatch.delenv(subagent.ENV_RELAY, raising=False)
     return SimpleNamespace(script=script, traces=traces)
 
@@ -368,6 +418,7 @@ def test_default_off_rejects_a_hallucinated_call_without_creating_artifacts(tmp_
 ])
 def test_gating_and_recursion_guards_fail_closed(tmp_path, monkeypatch, enabled, environment, expected):
     """Default-on exposure, ignored disable flags, or malformed depth treated as zero would permit recursion."""
+    _parent_environment(monkeypatch)
     config = {"enabled": enabled, "max_depth": 2,
               "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
     for key, value in environment.items():
@@ -375,6 +426,7 @@ def test_gating_and_recursion_guards_fail_closed(tmp_path, monkeypatch, enabled,
     agent = make_agent(tmp_path, config)
     names = [tool["name"] for tool in agent.tools]
     assert ("subagent" in names) is expected
+    assert ("subagent_jobs" in names) is expected
     assert subagent.available(agent) is expected
     if not expected:
         result = invoke(agent, {"description": "Blocked", "prompt": "Blocked", "model": "route"})
@@ -449,9 +501,27 @@ def provider_schema_case(kind: str, tmp_path: Path, monkeypatch, config: dict):
     return srv, make_agent(tmp_path, config, url=url, **extra)
 
 
+def assert_background_tool_schemas(delegation, jobs):
+    assert delegation["properties"]["models"]["type"] == "array"
+    assert delegation["properties"]["models"]["items"]["type"] == "string"
+    assert delegation["properties"]["background"]["type"] == "boolean"
+    assert jobs["required"] == ["action"]
+    assert jobs["properties"]["action"]["type"] == "string"
+    assert set(jobs["properties"]["action"]["enum"]) == {"wait", "status", "cancel"}
+    assert jobs["properties"]["job_ids"]["type"] == "array"
+    assert jobs["properties"]["job_ids"]["items"]["type"] == "string"
+    assert jobs["properties"]["wait_for"]["type"] == "string"
+    assert set(jobs["properties"]["wait_for"]["enum"]) == {"all", "any"}
+    assert jobs["properties"]["timeout_s"]["type"] == "integer"
+    for schema in (delegation, jobs):
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+        assert not any(contains_key(schema, keyword) for keyword in ("default", "oneOf", "anyOf"))
+
+
 @pytest.mark.parametrize("kind", ["responses", "chat", "anthropic"])
 def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkeypatch, kind):
     """Provider conversion must retain route help without exposing relay arguments or changing field requirements."""
+    _parent_environment(monkeypatch)
     config = {
         "enabled": True,
         "default_model": "alpha" if kind == "responses" else None,
@@ -472,23 +542,28 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
     if kind == "anthropic":
         spec = next(tool for tool in body["tools"] if tool["name"] == "subagent")
         schema = spec["input_schema"]
+        jobs = next(tool["input_schema"] for tool in body["tools"] if tool["name"] == "subagent_jobs")
         assert spec["eager_input_streaming"] is True
     elif kind == "chat":
         wrapper = next(tool for tool in body["tools"] if tool["function"]["name"] == "subagent")
         assert wrapper["type"] == "function"
         spec = wrapper["function"]
         schema = spec["parameters"]
+        jobs = next(tool["function"]["parameters"] for tool in body["tools"]
+                    if tool["function"]["name"] == "subagent_jobs")
     else:
         spec = next(tool for tool in body["tools"] if tool["name"] == "subagent")
         schema = spec["parameters"]
         assert spec["strict"] is False
-    expected_required = ["description", "prompt"] if kind == "responses" else ["description", "prompt", "model"]
-    assert schema["required"] == expected_required
+        jobs_spec = next(tool for tool in body["tools"] if tool["name"] == "subagent_jobs")
+        assert jobs_spec["strict"] is False
+        jobs = jobs_spec["parameters"]
+    assert_background_tool_schemas(schema, jobs)
+    assert schema["required"] == ["description", "prompt"]
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["mode"]["enum"]) == {"read_only", "read_write", "no_tools"}
     assert schema["properties"]["execution"]["type"] == "string"
     assert schema["properties"]["execution"]["enum"] == ["sequential", "parallel"]
-    assert not contains_key(schema, "default")
 
     route_help = schema["properties"]["model"]["description"]
     alpha_line = route_help_line(route_help, "alpha")
@@ -510,8 +585,9 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
         assert "default" in route_help_line(optional_help, "alpha").casefold()
 
 
-def test_copilot_provider_forwards_subagent_to_the_external_sdk_boundary(tmp_path):
+def test_copilot_provider_forwards_subagent_to_the_external_sdk_boundary(tmp_path, monkeypatch):
     """Copilot must pass the same real Agent tool list to its SDK bridge instead of silently dropping delegation."""
+    _parent_environment(monkeypatch)
     config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
     agent = make_agent(tmp_path, config, url=providers.Copilot.api_base, provider=providers.COPILOT)
     requests = []
@@ -525,7 +601,9 @@ def test_copilot_provider_forwards_subagent_to_the_external_sdk_boundary(tmp_pat
     assert agent.submit("hello") == ("replied", "done")
     assert len(requests) == 1
     spec = next(tool for tool in requests[0]["tools"] if tool["name"] == "subagent")
-    assert spec["parameters"]["required"] == ["description", "prompt", "model"]
+    assert spec["parameters"]["required"] == ["description", "prompt"]
+    jobs = next(tool["parameters"] for tool in requests[0]["tools"] if tool["name"] == "subagent_jobs")
+    assert_background_tool_schemas(spec["parameters"], jobs)
 
 
 @pytest.mark.parametrize("kind", ["chat", "anthropic"])
@@ -1100,7 +1178,8 @@ def ready_message(listener: socket.socket) -> dict:
         return json.loads(connection.makefile("rb").readline())
 
 
-def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monkeypatch):
+@pytest.mark.parametrize("provider", ["Pi", "Dsh"])
+def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monkeypatch, provider):
     """A timed-out relay must return exit 124 without leaving its pwsh or grandchild process alive."""
     listener = socket.socket()
     listener.settimeout(20)
@@ -1108,7 +1187,11 @@ def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monke
     listener.listen()
     monkeypatch.setenv("FREEHAND_TEST_READY_PORT", str(listener.getsockname()[1]))
     monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hang")
-    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    now = 0
+    clock = SimpleNamespace(monotonic=lambda: now, time_ns=time.time_ns, sleep=time.sleep)
+    monkeypatch.setattr(subagent, "time", clock)
+    models = {"route": {"provider": provider, "model": "test/model"}}
     agent = make_agent(tmp_path, relay_config(relay.script, models))
     handles = []
     try:
@@ -1120,6 +1203,7 @@ def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monke
                 ready = ready_message(listener)
                 pids = [ready["pid"], ready["grandchild_pid"]]
                 handles = open_process_handles(pids)
+                now = 60
                 result = running.result(timeout=20)
             finally:
                 if not running.done():
@@ -1127,6 +1211,14 @@ def test_timeout_terminates_the_hung_relay_and_grandchild(tmp_path, relay, monke
         assert result["status"] == "timed_out" and result["exit_code"] == 124
         assert_processes_stopped(pids, handles)
         assert Path(result["metadata"]).is_file()
+        assert result["timeout_kind"] == "watchdog" and result["resume_id"] is None
+        if provider == "Dsh":
+            meta = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+            assert meta["relay_session_id"] == "fixture-session"
+            assert meta["process_exit_code"] != 124
+            assert result["acp_progress"]["method"] == "session/prompt"
+            assert "await_response" in Path(result["artifact"]).read_text(encoding="utf-8")
+            assert not (agent.h / "subagents" / "sessions.json").exists()
     finally:
         listener.close()
         if os.name == "nt":
@@ -1483,6 +1575,991 @@ class _HoldGate:
             connection.close()
         self.listener.close()
         self.thread.join(timeout=2)
+
+
+@pytest.fixture
+def relay_gate(relay, monkeypatch):
+    gate = _HoldGate(monkeypatch)
+    try:
+        yield gate
+    finally:
+        gate.close()
+
+
+@pytest.fixture
+def job_session(tmp_path, relay):
+    with ExitStack() as resources:
+        def create(script, models=None, *, settings=None, clock=None, **config):
+            server = FakeResponses(script)
+            resources.callback(server.close)
+            pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            if models is None:
+                models = {"route": {"provider": "Pi", "model": "pi/model"}}
+            delegation = relay_config(relay.script, models, **(settings or {}))
+            root = make_session(tmp_path, server.url, subagent=delegation, auth="none", **config)
+            agent = Agent(root, subagent_clock=clock)
+            agent.log_to_stderr = False
+            resources.callback(agent.cancel)
+            agent.start()
+            return agent, server, pool
+
+        yield create
+
+
+class _SubagentClock:
+    """Advance seconds after a clock read at an observed tool boundary."""
+
+    def __init__(self):
+        self.seconds = 0
+        self.lock = threading.Lock()
+        self.signals = {}
+
+    def monotonic(self):
+        with self.lock:
+            signal = self.signals.pop(threading.get_ident(), None)
+            if signal is not None:
+                signal.set()
+            return self.seconds
+
+    def signal_next_read(self, signal):
+        with self.lock:
+            self.signals[threading.get_ident()] = signal
+
+    def advance(self, seconds):
+        with self.lock:
+            self.seconds += seconds
+
+
+@contextmanager
+def process_handles(pids):
+    handles = open_process_handles(pids)
+    try:
+        yield handles
+    finally:
+        if os.name == "nt":
+            import _winapi
+            for handle in handles:
+                _winapi.CloseHandle(handle)
+
+
+def job_call_result(items, name, number):
+    output, = [item["output"] for item in items if item.get("type") == "function_call_output"
+               and item["call_id"] == f"call_{name}_{number}"]
+    return json.loads(output)
+
+
+def job_notices(request):
+    notices = []
+    for note in developer_texts(request["input"]):
+        _, _, payload = note.partition("\n")
+        if payload.lstrip().startswith("["):
+            notices.extend(row for row in json.loads(payload) if isinstance(row, dict) and "job_id" in row)
+    return notices
+
+
+def job_journal(agent):
+    path = agent.h / "log" / "journal.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_fanout_shares_one_prompt_and_budget_across_independent_children(job_session, relay, relay_gate, monkeypatch):
+    """A capped fan-out must queue excess children, preserve duplicate routes and keep all full outputs."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "long-hold")
+    model_names = ["review", "inspect", "review"]
+    routes = {"review": {"provider": "Pi", "model": "test/review"},
+              "inspect": {"provider": "Pi", "model": "test/inspect"}}
+    prompt = "Find the source of the failure."
+    budget = 2003
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Review", prompt=prompt, models=model_names)],
+        [say("finished")],
+    ], routes, settings={"max_parallel": 2, "max_output_chars": budget})
+
+    running = pool.submit(agent.submit, "Delegate one prompt")
+    first, second = relay_gate.next(), relay_gate.next()
+    relay_gate.release(first["pid"])
+    third = relay_gate.next()
+    relay_gate.release(second["pid"])
+    relay_gate.release(third["pid"])
+    assert running.result(timeout=20) == ("replied", "finished")
+
+    assert relay_gate.max_active == 2
+    attempts = traces(relay)
+    assert sorted(attempt["model"] for attempt in attempts) == ["test/inspect", "test/review", "test/review"]
+    assert all(attempt["prompt"].endswith(prompt + "\n") for attempt in attempts)
+    batch = job_call_result(server.requests[1]["input"], "subagent", 1)
+    assert (batch["status"], batch["count"], batch["succeeded"], batch["failed"]) == ("ok", 3, 3, 0)
+    assert batch["cwd"] == str(Path(agent.cfg["workdir"]).resolve()) and batch["mode"] == "read_only"
+    results = batch["results"]
+    assert [result["route"] for result in results] == model_names
+    assert [result["index"] for result in results] == [0, 1, 2]
+    assert len({result["job_id"] for result in results}) == 3
+    summaries = [result["summary"] for result in results]
+    assert all(summaries) and sum(map(len, summaries)) <= budget
+    assert len({Path(result["artifact"]).parent for result in results}) == 3
+    catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+    assert set(catalog) == {result["resume_id"] for result in results} and len(catalog) == 3
+    for result in results:
+        assert result["status"] == "ok" and result["integrity"]["status"] == "clean"
+        assert Path(result["artifact"]).read_text(encoding="utf-8") == "x" * 25000
+        metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+        assert metadata["job_id"] == result["job_id"] and catalog[result["resume_id"]]["route"] == result["route"]
+
+
+def test_invalid_fanout_never_starts_a_valid_subset(job_session, relay):
+    """Exclusive selectors, unsafe modes and invalid lists must be rejected before launching any target."""
+    base = {"description": "Review", "prompt": "Check this"}
+
+    def invalid_batches(request):
+        prior = job_call_result(request["input"], "subagent", 1)
+        cases = [
+            {"models": ["route"], "model": "route"},
+            {"models": ["route"], "resume_id": prior["resume_id"]},
+            {"models": ["route", "route"], "mode": "read_write"},
+            {"models": ["route", "unconfigured"], "background": True},
+            {"models": []},
+            {"models": ["route"] * 17},
+            {"models": ["route"], "background": "false"},
+            {},
+        ]
+        return [call("subagent", i, **base, **args) for i, args in enumerate(cases, 2)]
+
+    agent, server, pool = job_session([
+        [call("subagent", 1, **base, model="route")],
+        invalid_batches,
+        [say("finished")],
+    ])
+    assert pool.submit(agent.submit, "Try invalid batches").result(timeout=20) == ("replied", "finished")
+
+    items = server.requests[2]["input"]
+    valid = job_call_result(items, "subagent", 1)
+    assert valid["status"] == "ok" and valid["resume_id"]
+    for number in range(2, 10):
+        result = job_call_result(items, "subagent", number)
+        assert result["status"] == "error" and result["artifact"] is None
+    assert len(traces(relay)) == 1
+    assert {path for path in (agent.h / "subagents").iterdir() if path.is_dir()} == {Path(valid["artifact"]).parent}
+
+
+def test_fanout_preserves_success_when_a_peer_fails(job_session, monkeypatch):
+    """A failed identity check for one target must not discard the other child's result or resume binding."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "partial-fanout")
+    models = {"first": {"provider": "Pi", "model": "test/success"},
+              "second": {"provider": "Pi", "model": "test/error"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Review", prompt="Review together", models=["first", "second"])],
+        [say("finished")],
+    ], models)
+    assert pool.submit(agent.submit, "Collect both outcomes").result(timeout=20) == ("replied", "finished")
+
+    batch = job_call_result(server.requests[1]["input"], "subagent", 1)
+    assert (batch["status"], batch["count"], batch["succeeded"], batch["failed"]) == ("partial", 2, 1, 1)
+    first, second = batch["results"]
+    assert first["route"] == "first" and first["status"] == "ok" and first["resume_id"]
+    assert second["route"] == "second" and second["status"] == "error" and second["resume_id"] is None
+
+
+def test_two_background_calls_leave_parent_free_to_write_and_to_wait(job_session, relay_gate):
+    """Starting, peeking, timing out, waiting for either, and draining both must operate on the same jobs."""
+    clock = _SubagentClock()
+    waiting = {number: threading.Event() for number in (5, 6, 7)}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="One", prompt="first task", model="route", background=True),
+         call("subagent", 2, description="Two", prompt="second task", model="route", background=True),
+         call("write_file", 3, description="Write marker", path="parent.txt", content="written")],
+        [call("subagent_jobs", 4, action="status")],
+        [call("subagent_jobs", 5, action="wait", wait_for="all", timeout_s=5)],
+        [call("subagent_jobs", 6, action="wait", wait_for="any", timeout_s=30)],
+        [call("subagent_jobs", 7, action="wait", wait_for="all", timeout_s=30)],
+        [say("finished")],
+    ], settings={"max_parallel": 2, "audit": "off"}, clock=clock, file_tools={"enabled": True})
+
+    def observe(kind, event):
+        if kind == "tool_start":
+            for number, signal in waiting.items():
+                if event["call_id"] == f"call_subagent_jobs_{number}":
+                    clock.signal_next_read(signal)
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Launch two jobs and write while they run")
+    first, second = relay_gate.next(), relay_gate.next()
+    assert waiting[5].wait(20)
+    assert (Path(agent.cfg["workdir"]) / "parent.txt").read_text(encoding="utf-8") == "written"
+    first_request = server.requests[1]["input"]
+    started = [job_call_result(first_request, "subagent", number) for number in (1, 2)]
+    jobs = {result["job_id"] for result in started}
+    assert len(jobs) == 2 and all(jobs)
+    assert all(result["status"] == "started" and result["background"] for result in started)
+    status = job_call_result(server.requests[2]["input"], "subagent_jobs", 4)
+    assert {row["job_id"] for row in status["running"]} == jobs
+    assert not status["completed"] and not status["cancelled"]
+
+    clock.advance(5)
+    assert waiting[6].wait(20)
+    timeout = job_call_result(server.requests[3]["input"], "subagent_jobs", 5)
+    assert timeout["status"] == "timed_out" and not timeout["completed"]
+    assert {row["job_id"] for row in timeout["running"]} == jobs
+    relay_gate.release(first["pid"])
+    assert waiting[7].wait(20)
+    first_done = job_call_result(server.requests[4]["input"], "subagent_jobs", 6)
+    assert first_done["status"] == "ok"
+    completed, = first_done["completed"]
+    other, = first_done["running"]
+    assert completed["status"] == "ok" and jobs == {completed["job_id"], other["job_id"]}
+    relay_gate.release(second["pid"])
+    assert running.result(timeout=20) == ("replied", "finished")
+    last = job_call_result(server.requests[5]["input"], "subagent_jobs", 7)
+    assert last["status"] == "ok" and last["running"] == []
+    assert [(result["job_id"], result["status"]) for result in last["completed"]] == [(other["job_id"], "ok")]
+
+
+def test_foreground_and_background_share_the_same_slot(job_session, relay, relay_gate):
+    """A synchronous delegation must queue while a background child holds the only relay slot."""
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Background", prompt="background task", model="route", background=True),
+         call("subagent", 2, description="Foreground", prompt="foreground task", model="route")],
+        [say("finished")],
+    ], settings={"max_parallel": 1, "audit": "off"})
+    queued = threading.Event()
+
+    def observe(kind, event):
+        if kind == "subagent_job" and event["parent_call_id"] == "call_subagent_2" and event["state"] == "queued":
+            queued.set()
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Use one slot across both tools")
+    first = relay_gate.next()
+    assert queued.wait(20)
+    trace, = traces(relay)
+    assert trace["pid"] == first["pid"] and trace["prompt"].endswith("background task\n")
+    relay_gate.release(first["pid"])
+    second = relay_gate.next()
+    relay_gate.release(second["pid"])
+    assert running.result(timeout=20) == ("replied", "finished")
+
+    assert relay_gate.max_active == 1
+    assert job_call_result(server.requests[1]["input"], "subagent", 2)["status"] == "ok"
+
+
+@pytest.mark.parametrize("delivery", ["automatic", "wait"])
+def test_background_completion_reaches_the_model_once(job_session, relay_gate, delivery):
+    """A completion during a parent tool reaches the next model request once unless wait collected it."""
+    if delivery == "automatic":
+        other_tool = call("write_file", 2, description="Write marker", path="parent.txt", content="parent tool")
+        tools = [other_tool]
+        boundary = "tool_end"
+    else:
+        other_tool = call("subagent_jobs", 2, action="status")
+        tools = [other_tool, call("subagent_jobs", 3, action="wait", timeout_s=0)]
+        boundary = "tool_start"
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Child", prompt="report result", model="route", background=True), *tools],
+        [call("subagent_jobs", 4, action="status")],
+        [say("finished")],
+    ], settings={"audit": "off"}, file_tools={"enabled": True})
+    parent_tool, allow_parent, terminal = threading.Event(), threading.Event(), threading.Event()
+
+    def observe(kind, event):
+        if kind == boundary and event["call_id"] == other_tool["call_id"]:
+            parent_tool.set()
+            allow_parent.wait(20)
+        if kind == "subagent_job" and event["state"] == "terminal":
+            terminal.set()
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Finish a job during the parent tool")
+    try:
+        child = relay_gate.next()
+        assert parent_tool.wait(20)
+        relay_gate.release(child["pid"])
+        assert terminal.wait(20)
+    finally:
+        allow_parent.set()
+    assert running.result(timeout=20) == ("replied", "finished")
+
+    job_id = job_call_result(server.requests[1]["input"], "subagent", 1)["job_id"]
+    if delivery == "automatic":
+        notice, = job_notices(server.requests[1])
+        assert notice["job_id"] == job_id and notice["route"] == "route" and notice["status"] == "ok"
+        assert notice["summary"] == "offline answer" and notice["resume_id"]
+        assert notice["duration_s"] >= 0 and notice["integrity"]["status"] == "skipped"
+        assert Path(notice["artifact"]).is_file() and Path(notice["metadata"]).is_file()
+        assert job_notices(server.requests[2]) == [notice]
+    else:
+        peeked = job_call_result(server.requests[1]["input"], "subagent_jobs", 2)
+        waited = job_call_result(server.requests[1]["input"], "subagent_jobs", 3)
+        assert waited["status"] == "ok"
+        result, = waited["completed"]
+        assert result["job_id"] == job_id and result["status"] == "ok"
+        assert [row["job_id"] for row in peeked["completed"]] == [job_id]
+        assert not job_notices(server.requests[1]) and not job_notices(server.requests[2])
+
+
+@pytest.mark.parametrize("writer", ["parent", "child", "writable-peer"])
+def test_background_read_only_audit_distinguishes_overlapping_writes_from_child_writes(
+        job_session, relay_gate, monkeypatch, writer):
+    """Report overlapping parent or peer activity while treating an isolated restricted write as a violation."""
+    tools = [call("subagent", 1, description="Read", prompt="Inspect files", model="route",
+                  background=True, mode="read_only")]
+    if writer == "parent":
+        tools.append(call("write_file", 2, description="Write marker", path="parent.txt", content="parent"))
+    elif writer == "child":
+        monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold-create")
+    else:
+        monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "mixed-access")
+        tools.append(call("subagent", 2, description="Write under the reader's cwd", prompt="writer", model="route",
+                          background=True, mode="read_write", cwd="nested"))
+    tools.append(call("subagent_jobs", 3, action="wait"))
+    agent, server, pool = job_session([tools, [say("finished")]], file_tools={"enabled": True})
+    work = Path(agent.cfg["workdir"])
+    if writer == "writable-peer":
+        (work / "nested").mkdir()
+    allow_write, waiting = threading.Event(), threading.Event()
+    writer_call = tools[1]["call_id"] if writer != "child" else None
+
+    def observe(kind, event):
+        if kind == "tool_start" and event["call_id"] == writer_call:
+            allow_write.wait(20)
+        if kind == "tool_start" and event["name"] == "subagent_jobs":
+            waiting.set()
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Test overlap during a restricted audit")
+    try:
+        child = relay_gate.next()
+    finally:
+        allow_write.set()
+    if writer == "writable-peer":
+        peer = relay_gate.next()
+        relay_gate.release(peer["pid"])
+    assert waiting.wait(20)
+    relative = {"parent": "parent.txt", "child": "created.txt", "writable-peer": "nested/created.txt"}
+    changed = work / relative[writer]
+    assert changed.read_text(encoding="utf-8") == ("parent" if writer == "parent" else "created")
+    relay_gate.release(child["pid"])
+    assert running.result(timeout=20) == ("replied", "finished")
+
+    items = server.requests[1]["input"]
+    reader_id = job_call_result(items, "subagent", 1)["job_id"]
+    waited = job_call_result(items, "subagent_jobs", 3)
+    result, = [row for row in waited["completed"] if row["job_id"] == reader_id]
+    audit = result["integrity"]
+    assert str(changed.resolve()) in audit["created"] and not audit["incomplete"]
+    if writer == "parent":
+        assert result["status"] == "ok" and audit["status"] == "observed"
+        assert audit["concurrent_parent_activity_in_same_cwd"] is True and audit["reason"]
+    elif writer == "writable-peer":
+        assert result["status"] == "ok" and audit["status"] == "observed"
+        assert audit["concurrent_read_write_in_same_cwd"] is True and audit["reason"]
+        assert not audit.get("concurrent_parent_activity_in_same_cwd")
+    else:
+        assert result["status"] == "violation" and result["resume_id"] is None
+        assert not audit.get("concurrent_parent_activity_in_same_cwd")
+
+
+@pytest.mark.parametrize("edited_transcript,stop_before_request", [
+    (False, False), (True, False), (True, True),
+], ids=["unmodified", "rejected-edit", "rejected-edit-after-stop"])
+def test_uncollected_background_result_reaches_the_next_turn_after_reopening(
+        job_session, relay, relay_gate, edited_transcript, stop_before_request):
+    """Reopening and recovering from a rejected transcript edit must retain the child's result once."""
+    orphan = "orphan"
+
+    def receive(request):
+        if any(item.get("call_id") == orphan for item in request["input"]):
+            error = {"code": "validation_error",
+                     "message": f"No tool call found for function call output with call_id {orphan}."}
+            return "error", 400, {"error": error}
+        return [say("received")]
+
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Child", prompt="Finish after my answer", model="route", background=True)],
+        [say("started")],
+        *([receive, receive] if edited_transcript else [receive]),
+        [say("already received")],
+    ])
+    launch = pool.submit(agent.submit, "Continue in the background")
+    child = relay_gate.next()
+    assert launch.result(timeout=20) == ("replied", "started")
+    job_id = job_call_result(server.requests[1]["input"], "subagent", 1)["job_id"]
+    assert not job_notices(server.requests[1])
+    relay_gate.release(child["pid"])
+    pool.submit(agent.drain_subagents).result(timeout=20)
+
+    terminal, = [event for event in job_journal(agent)
+                 if event.get("job_id") == job_id and event["state"] == "terminal"]
+    assert terminal["result"]["status"] == "ok" and Path(terminal["result"]["artifact"]).is_file()
+    assert len(server.requests) == 2
+    reopened = Agent(agent.h)
+    assert reopened.start()
+    if edited_transcript:
+        path = reopened.h / "transcript.json"
+        items = transcript(reopened.h)
+        items.append({"type": "function_call_output", "call_id": orphan, "output": "invalid edit"})
+        path.write_text(json.dumps({"items": items}), encoding="utf-8")
+    if stop_before_request:
+        about_to_send, proceed = threading.Event(), threading.Event()
+
+        def observe(kind, _event):
+            if kind == "model_call":
+                about_to_send.set()
+                proceed.wait(20)
+
+        reopened.observer = observe
+        interrupted = pool.submit(reopened.submit, "Stop this turn")
+        try:
+            assert about_to_send.wait(20)
+            reopened.cancel()
+        finally:
+            proceed.set()
+        with pytest.raises(Cancelled):
+            interrupted.result(timeout=20)
+        reopened.observer = None
+        assert len(server.requests) == 2
+        reopened = Agent(agent.h)
+        assert reopened.start()
+    assert pool.submit(reopened.submit, "Collect the result").result(timeout=20) == ("replied", "received")
+    accepted = 3 if edited_transcript else 2
+    assert len(server.requests) == accepted + 1
+    if edited_transcript:
+        assert any(item.get("call_id") == orphan for item in server.requests[2]["input"])
+        assert all(item.get("call_id") != orphan for item in server.requests[accepted]["input"])
+    notices = job_notices(server.requests[accepted])
+    assert len(notices) == 1, "The next model request must receive the uncollected result from the journal"
+    notice, = notices
+    assert notice["job_id"] == job_id and notice["status"] == "ok"
+
+    reopened_again = Agent(agent.h)
+    assert reopened_again.start()
+    assert pool.submit(reopened_again.submit, "Continue").result(timeout=20) == ("replied", "already received")
+    assert job_notices(server.requests[accepted + 1]) == [notice]
+    assert len(traces(relay)) == 1
+
+
+def test_background_resume_continues_the_bound_route(job_session, relay):
+    """A background continuation must pass the saved session to the relay instead of starting a new one."""
+    routes = {"original": {"provider": "Pi", "model": "test/original"},
+              "other": {"provider": "Pi", "model": "test/default"}}
+
+    def resume(request):
+        prior = job_call_result(request["input"], "subagent", 1)
+        return [call("subagent", 2, description="Continue", prompt="continue task", background=True,
+                     resume_id=prior["resume_id"]),
+                call("subagent_jobs", 3, action="wait")]
+
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Start", prompt="initial task", model="original")],
+        resume,
+        [say("finished")],
+    ], routes, settings={"default_model": "other"})
+    running = pool.submit(agent.submit, "Start and continue in the background")
+    assert running.result(timeout=20) == ("replied", "finished")
+
+    items = server.requests[2]["input"]
+    initial = job_call_result(items, "subagent", 1)
+    started = job_call_result(items, "subagent", 2)
+    resumed, = job_call_result(items, "subagent_jobs", 3)["completed"]
+    assert started["status"] == "started" and started["route"] == "original"
+    assert resumed["status"] == "ok" and resumed["job_id"] == started["job_id"]
+    assert initial["resume_id"] and resumed["resume_id"] == initial["resume_id"]
+    traced = traces(relay)
+    assert len(traced) == 2
+    attempts = {attempt["prompt"].splitlines()[-1]: attempt for attempt in traced}
+    new, continued = attempts["initial task"], attempts["continue task"]
+    report = json.loads(Path(initial["report"]).read_text(encoding="utf-8"))
+    assert new["new"] is True and continued["new"] is False
+    assert continued["model"] == "test/original" and continued["resume"] == report["session_id"]
+
+
+def test_background_batch_wait_and_selective_cancel_reap_one_tree(job_session, relay, relay_gate, monkeypatch):
+    """Cancelling one job ID must reap only that process tree and leave the batch collectable."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold-tree")
+    routes = {"first": {"provider": "Pi", "model": "test/first"},
+              "second": {"provider": "Pi", "model": "test/second"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Batch", prompt="Run both", models=["first", "second"], background=True)],
+        [say("started")],
+    ], routes, settings={"max_parallel": 2, "audit": "off"})
+    running = pool.submit(agent.submit, "Start an independent batch")
+    children = {ready["pid"]: ready for ready in (relay_gate.next(), relay_gate.next())}
+    by_model = {attempt["model"]: children[attempt["pid"]] for attempt in traces(relay)}
+    assert running.result(timeout=20) == ("replied", "started")
+    start = job_call_result(server.requests[1]["input"], "subagent", 1)
+    assert start["status"] == "started" and start["background"] and start["count"] == 2
+    assert [job["route"] for job in start["jobs"]] == ["first", "second"]
+    stopped, kept = [job["job_id"] for job in start["jobs"]]
+    assert stopped and kept and stopped != kept
+    batch = start["batch_id"]
+    waiting = threading.Event()
+
+    def observe(kind, event):
+        if kind == "tool_start" and event["call_id"] == "call_subagent_jobs_4":
+            waiting.set()
+
+    agent.observer = observe
+    server.script.extend([
+        [call("subagent_jobs", 2, action="cancel", job_ids=[stopped]),
+         call("subagent_jobs", 3, action="status", job_ids=[batch]),
+         call("subagent_jobs", 4, action="wait", job_ids=[batch], timeout_s=30)],
+        [say("finished")],
+    ])
+    first, second = by_model["test/first"], by_model["test/second"]
+    stopped_pids = [first["pid"], first["grandchild_pid"]]
+    kept_pids = [second["pid"], second["grandchild_pid"]]
+    with process_handles(stopped_pids) as stopped_handles, process_handles(kept_pids) as kept_handles:
+        running = pool.submit(agent.submit, "Cancel only one child")
+        assert waiting.wait(20)
+        assert_processes_stopped(stopped_pids, stopped_handles)
+        relay_gate.release(second["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+        assert_processes_stopped(kept_pids, kept_handles)
+
+    items = server.requests[3]["input"]
+    cancel = job_call_result(items, "subagent_jobs", 2)
+    assert cancel["status"] == "ok" and not cancel["running"]
+    assert [(result["job_id"], result["status"]) for result in cancel["cancelled"]] == [(stopped, "cancelled")]
+    status = job_call_result(items, "subagent_jobs", 3)
+    assert [row["job_id"] for row in status["running"]] == [kept]
+    assert [result["job_id"] for result in status["cancelled"]] == [stopped]
+    waited = job_call_result(items, "subagent_jobs", 4)
+    assert waited["status"] == "ok" and not waited["running"]
+    assert {result["job_id"]: result["status"] for result in waited["completed"]} == {stopped: "cancelled", kept: "ok"}
+
+
+def test_stop_interrupts_background_wait_and_reaps_active_trees_without_launching_the_queue(
+        job_session, relay, relay_gate, monkeypatch):
+    """Stop must interrupt a model wait, reap every started tree and cancel the queued child."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold-tree")
+    clock = _SubagentClock()
+    waiting = threading.Event()
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Batch", prompt="Hold every child", models=["route"] * 3, background=True),
+         call("subagent_jobs", 2, action="wait", timeout_s=3600)],
+    ], settings={"max_parallel": 2, "audit": "off"}, clock=clock)
+
+    def observe(kind, event):
+        if kind == "tool_start" and event["name"] == "subagent_jobs":
+            clock.signal_next_read(waiting)
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Stop a batch while waiting")
+    children = [relay_gate.next(), relay_gate.next()]
+    pids = [child[key] for child in children for key in ("pid", "grandchild_pid")]
+    with process_handles(pids) as handles:
+        assert waiting.wait(20)
+        agent.cancel()
+        assert_processes_stopped(pids, handles)
+        with pytest.raises(Cancelled):
+            running.result(timeout=20)
+
+    items = transcript(agent.h)
+    batch = job_call_result(items, "subagent", 1)
+    status = job_call_result(items, "subagent_jobs", 2)
+    assert status["status"] == "cancelled"
+    expected = {job["job_id"]: "cancelled" for job in batch["jobs"]}
+    terminals = {event["job_id"]: event["result"]["status"] for event in job_journal(agent)
+                 if event["kind"] == "subagent_job" and event["state"] == "terminal"}
+    assert len(expected) == 3 and terminals == expected
+    assert len(traces(relay)) == 2 and len(server.requests) == 1
+
+
+@pytest.mark.parametrize("max_turns", [None, 1], ids=["normal", "turn-limit"])
+def test_headless_returns_after_background_results_are_persisted_and_trees_reaped(
+        job_session, relay_gate, monkeypatch, max_turns):
+    """Headless completion must collect a live child, and the turn limit must cancel before returning."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold-tree")
+    launch_done, allow_run, final_reply = threading.Event(), threading.Event(), threading.Event()
+
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Child", prompt="Keep running", model="route", background=True)],
+        [say("finished")],
+    ], max_turns=max_turns)
+
+    def observe(kind, event):
+        if kind == "tool_end" and event["name"] == "subagent":
+            launch_done.set()
+            allow_run.wait(20)
+
+    def stream(kind, event):
+        if kind == "response.completed" and event["response"]["id"] == "resp1":
+            final_reply.set()
+
+    agent.observer = observe
+    agent.stream_listener = stream
+    running = pool.submit(agent.run)
+    try:
+        child = relay_gate.next()
+        assert launch_done.wait(20)
+        pids = [child["pid"], child["grandchild_pid"]]
+        with process_handles(pids) as handles:
+            allow_run.set()
+            if max_turns is None:
+                assert final_reply.wait(20)
+                relay_gate.release(child["pid"])
+            assert running.result(timeout=20) == 0
+            assert_processes_stopped(pids, handles)
+    finally:
+        allow_run.set()
+
+    start = job_call_result(transcript(agent.h), "subagent", 1)
+    journal = job_journal(agent)
+    terminal, = [idx for idx, event in enumerate(journal)
+                 if event.get("job_id") == start["job_id"] and event["state"] == "terminal"]
+    finish, = [idx for idx, event in enumerate(journal) if event["kind"] == "finish"]
+    assert terminal < finish
+    status = journal[terminal]["result"]["status"]
+    if max_turns is None:
+        assert status == "ok" and journal[finish]["status"] == "done"
+        assert len(server.requests) == 2
+    else:
+        assert status == "cancelled" and journal[finish]["status"] == "stopped_max_turns"
+        assert len(server.requests) == 1
+
+
+def test_cli_headless_resume_reaps_and_publishes_background_results_before_exit(
+        tmp_path, relay, relay_gate, monkeypatch):
+    """The resumed CLI must finish its own child and keep the public JSON reply receipt."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "hold-tree")
+    work = tmp_path / "resume"
+    work.mkdir()
+    session.set_trust(work, True)
+    answer = "Resumed reply"
+    reply_ready = threading.Event()
+
+    def respond(_request):
+        assert reply_ready.wait(20)
+        return [say(answer)]
+
+    srv = FakeResponses([
+        [say("First reply")],
+        [call("subagent", 1, description="Background review", prompt="Inspect files", model="review", background=True)],
+        respond,
+    ])
+    models = {"review": {"provider": "Pi", "model": "test/review"}}
+    for key, value in {
+        "api_base": srv.url, "model": "fake", "auth": "none",
+        "subagent": relay_config(relay.script, models, audit="off"),
+    }.items():
+        session.save_setting(key, value)
+    command = [sys.executable, "-m", "freehand", "--json", "-p"]
+    try:
+        seed = subprocess.run([*command, "Open the session"], cwd=work, capture_output=True, timeout=20)
+        assert seed.returncode == 0, seed.stderr
+        first = json.loads(seed.stdout.splitlines()[0])
+        assert first["type"] == "session"
+        root = Path(first["path"])
+        args = [*command, "Resume the session and delegate", "--resume", first["id"]]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(subprocess.run, args, cwd=work, capture_output=True, timeout=45)
+            try:
+                child = relay_gate.next()
+                pids = [child["pid"], child["grandchild_pid"]]
+                with process_handles(pids) as handles:
+                    reply_ready.set()
+                    wait_until(lambda: any(row.get("text") == answer for row in export.journal(root)),
+                               what="the resumed CLI's answer before releasing its child")
+                    relay_gate.release(child["pid"])
+                    resumed = running.result(timeout=20)
+                    assert_processes_stopped(pids, handles)
+            finally:
+                reply_ready.set()
+        assert resumed.returncode == 0, resumed.stderr
+        events = [json.loads(line) for line in resumed.stdout.splitlines()]
+        assert events[0]["id"] == first["id"] and events[0]["resumed"] is True
+        terminal, = [event for event in events if event["type"] == "subagent_job" and event["state"] == "terminal"]
+        assert terminal["status"] == "ok" and Path(terminal["result"]["artifact"]).is_file()
+        assert events[-1]["type"] == "result" and events[-1]["status"] == "replied"
+        assert events[-1]["summary"] == answer and len(srv.requests) == 3
+        persisted, = [row for row in export.journal(root)
+                      if row["kind"] == "subagent_job" and row["state"] == "terminal"]
+        assert persisted["job_id"] == terminal["job_id"] and persisted["status"] == "ok"
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("during_redraw", [False, True], ids=["while-idle", "during-redraw"])
+def test_tui_updates_background_cards_after_the_parent_reply_and_can_stop_a_remaining_job(
+        tmp_path, relay, relay_gate, during_redraw):
+    """The full-screen TUI must update the original child rows and Stop must work without a foreground turn."""
+    work = tmp_path / "terminal-project"
+    work.mkdir()
+    session.set_trust(work, True)
+    routes = {route: {"provider": "Pi", "model": f"test/{route}"} for route in ("review", "verify")}
+
+    def inspect_jobs(request):
+        return [call("subagent_jobs", 2, action="status",
+                     job_ids=[note["job_id"] for note in job_notices(request)])]
+
+    srv = FakeResponses([
+        [call("subagent", 1, description="Review twice", prompt="Inspect files",
+              models=["review", "verify"], background=True)],
+        [say("I started the background review.")],
+        inspect_jobs, [say("I checked both outcomes.")],
+    ])
+    settings = {"model": "fake", "api_base": srv.url, "auth": "none",
+                "subagent": relay_config(relay.script, routes, audit="off")}
+    root = session.create(work, interactive=True, overrides=settings)
+    screen = tui.ScreenLog()
+    console = Console(file=screen, force_terminal=True, width=160, color_system=None)
+    app = ui.Interactive(root, work, console=console)
+    app.log, app.logc = screen, tui.LogConsole(console, screen)
+    app.renderer.logc, app.renderer.live_blocks = app.logc, True
+
+    def shown():
+        return "\n".join("".join(text for _, text in line) for line in screen.view(120))
+
+    try:
+        app.handle("Review in the background")
+        relay_gate.next()
+        relay_gate.next()
+        app.worker.join(timeout=20)
+        assert not app.worker.is_alive() and not app.busy and app.background_active
+        batch = job_call_result(srv.requests[1]["input"], "subagent", 1)
+        review, verify = [job["job_id"] for job in batch["jobs"]]
+        initial = shown()
+        assert review in initial and verify in initial and "offline answer" not in initial
+
+        pid = next(attempt["pid"] for attempt in traces(relay) if attempt["model"] == "test/review")
+        if during_redraw:
+            on_change = screen.on_change
+            redraw = threading.current_thread()
+            jobs = app.agent.subagent_jobs
+
+            def finish_during_redraw():
+                if threading.current_thread() is not redraw or screen.mark() == 0:
+                    return
+                screen.on_change = on_change
+                relay_gate.release(pid)
+                # * The worker persists the result before publishing it to the live renderer.
+                with jobs.changed:
+                    assert jobs.changed.wait_for(lambda: any(job["job_id"] == review and job["state"] == "terminal"
+                                                             for job in jobs.snapshot()), timeout=15)
+
+            screen.on_change = finish_during_redraw
+            try:
+                app.redraw_conversation(every=True)
+            finally:
+                screen.on_change = on_change
+        else:
+            relay_gate.release(pid)
+        wait_until(lambda: "offline answer" in shown(), what="the completed child's terminal card")
+        assert app.background_active and len(srv.requests) == 2
+        app.interrupt()
+        assert not app.background_active
+        updated = shown()
+        # * Copying the log joins wraps. Job IDs in artifact paths are not standalone fields.
+        screen.sel = ((0, 0), (len(screen.lines) - 1, console.width))
+        rows = [line.split() for line in screen.selected().splitlines()]
+        screen.sel = None
+        for job_id, route, status in [(review, "review", "ok"), (verify, "verify", "cancelled")]:
+            header, = [row for row in rows if job_id in row]
+            assert {route, "read_only", status}.issubset(header), header
+        assert updated.count("offline answer") == 1 and "I started the background review." in updated
+
+        app.handle("Check what happened to both jobs")
+        app.worker.join(timeout=20)
+        assert not app.worker.is_alive()
+        displayed = shown().splitlines()
+        assert any("subagent_jobs" in row and "status" in row for row in displayed)
+        assert any(review in row and "ok" in row for row in displayed)
+        assert any(verify in row and "cancelled" in row for row in displayed)
+    finally:
+        if app.busy:
+            app.interrupt()
+        app.agent.drain_subagents(cancel=True)
+        srv.close()
+
+
+def write_acp_updates(path, *updates):
+    with path.open("a", encoding="utf-8", newline="\n") as stdout:
+        for session_id, update in updates:
+            params = {"sessionId": session_id, "update": update}
+            stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": params}) + "\n")
+
+
+@pytest.mark.parametrize("provider", ["Dsh", "Kimi"])
+def test_background_acp_wait_returns_on_silence_and_recovers_on_meaningful_progress(
+        job_session, relay, relay_gate, monkeypatch, provider):
+    """An ACP job can stay alive through silence, resume progress, and later return its real result."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "acp-hold")
+    clock = _SubagentClock()
+    routes = {"route": {"provider": provider, "model": "test/model", "timeout_s": 30, "idle_timeout_s": 10}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Background ACP", prompt="Stay available", model="route", background=True),
+         call("subagent_jobs", 2, action="wait")],
+        [say("first return")],
+        [call("subagent_jobs", 3, action="status"), call("subagent_jobs", 4, action="wait")],
+        [say("second return")],
+        [call("subagent_jobs", 5, action="wait")],
+        [say("complete")],
+    ], routes, clock=clock, settings={"audit": "off"})
+    silent, active = threading.Event(), threading.Event()
+    waiting = {f"call_subagent_jobs_{number}": threading.Event() for number in (4, 5)}
+
+    def observe(kind, event):
+        if kind == "subagent_job":
+            if event["state"] == "no_progress":
+                silent.set()
+            elif silent.is_set() and event["state"] == "running" and event.get("progress") == "active":
+                active.set()
+        if kind == "tool_start" and event["call_id"] in waiting:
+            waiting[event["call_id"]].set()
+
+    agent.observer = observe
+    initial = pool.submit(agent.submit, "Start ACP and wait")
+    child = relay_gate.next()
+    trace, = traces(relay)
+    assert trace["timeout_s"] == "0" and not trace["idle_timeout_s"]
+
+    clock.advance(300)
+    assert initial.result(timeout=20) == ("replied", "first return")
+    start = job_call_result(server.requests[1]["input"], "subagent", 1)
+    first = job_call_result(server.requests[1]["input"], "subagent_jobs", 2)
+    pending, = first["running"]
+    assert first["status"] == "timed_out" and first["reason"] == "no_progress" and not first["completed"]
+    assert pending["job_id"] == start["job_id"] and pending["progress"] == "no_progress"
+
+    stdout = Path(child["acp_stdout"])
+    tool = {"sessionUpdate": "tool_call", "toolCallId": "fixture-tool", "title": "Read files", "status": "pending"}
+    write_acp_updates(stdout, ("fixture-session", tool))
+    assert active.wait(20)
+    clock.advance(299)
+    write_acp_updates(stdout,
+                      ("fixture-session", dict(tool, sessionUpdate="tool_call_update")),
+                      ("fixture-session", {"sessionUpdate": "usage_update", "used": 100, "size": 200}),
+                      ("other-session", {"sessionUpdate": "agent_message_chunk",
+                                         "content": {"type": "text", "text": "foreign activity"}}))
+    again = pool.submit(agent.submit, "Inspect and keep waiting")
+    assert waiting["call_subagent_jobs_4"].wait(20)
+    clock.advance(1)
+    assert again.result(timeout=20) == ("replied", "second return")
+    running = job_call_result(server.requests[3]["input"], "subagent_jobs", 3)
+    row, = running["running"]
+    assert row["job_id"] == start["job_id"] and row["progress"] == "active"
+    second = job_call_result(server.requests[3]["input"], "subagent_jobs", 4)
+    assert second["status"] == "timed_out" and second["reason"] == "no_progress"
+    assert [row["job_id"] for row in second["running"]] == [start["job_id"]] and not second["completed"]
+
+    finish = pool.submit(agent.submit, "Collect the final result")
+    assert waiting["call_subagent_jobs_5"].wait(20)
+    relay_gate.release(child["pid"])
+    assert finish.result(timeout=20) == ("replied", "complete")
+    waited = job_call_result(server.requests[5]["input"], "subagent_jobs", 5)
+    result, = waited["completed"]
+    assert waited["status"] == "ok" and not waited["running"]
+    assert result["job_id"] == start["job_id"] and result["status"] == "ok"
+
+
+def test_background_acp_passes_an_explicit_hard_limit_to_the_relay(job_session, relay):
+    """A caller's explicit cap on background ACP work must survive dispatch without the route's idle kill switch."""
+    routes = {"route": {"provider": "Kimi", "model": "test/model", "timeout_s": 30, "idle_timeout_s": 10}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Bounded ACP", prompt="Finish soon", model="route",
+              background=True, timeout_s=80),
+         call("subagent_jobs", 2, action="wait")],
+        [say("finished")],
+    ], routes, settings={"audit": "off"})
+    assert pool.submit(agent.submit, "Set a limit").result(timeout=20) == ("replied", "finished")
+    result, = job_call_result(server.requests[1]["input"], "subagent_jobs", 2)["completed"]
+    assert result["status"] == "ok"
+    trace, = traces(relay)
+    assert trace["timeout_s"] == "80" and not trace["idle_timeout_s"]
+
+
+@pytest.mark.parametrize("scenario", [
+    "relay-wall", "relay-idle", "relay-wrong-cwd", "relay-pre-prompt", "relay-wrong-marker", "relay-violation",
+])
+def test_acp_timeout_preserves_report_and_only_resumes_verified_turns(tmp_path, relay, monkeypatch, scenario):
+    """Publish exit 124 without binding a mismatched, unsent, or workspace-changing turn."""
+    gate = _HoldGate(monkeypatch)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+    now = 0
+    past_limit = threading.Event()
+
+    def monotonic():
+        if now > 30:
+            past_limit.set()
+        return now
+
+    monkeypatch.setattr(subagent, "time", SimpleNamespace(monotonic=monotonic, time_ns=time.time_ns, sleep=time.sleep))
+    models = {"route": {"provider": "Dsh", "model": "fixture/model", "idle_timeout_s": 5}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models, default_model="route"))
+    args = {"description": "Audit", "prompt": "inspect"}
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(invoke, agent, args)
+            try:
+                if scenario == "relay-wall":
+                    ready = gate.next()
+                    now = 31
+                    assert past_limit.wait(5)
+                    gate.release(ready["pid"])
+                result = running.result(timeout=10)
+            finally:
+                if not running.done():
+                    agent.cancel()
+    finally:
+        gate.close()
+    trace, = traces(relay)
+    assert (trace["timeout_s"], trace["idle_timeout_s"]) == ("30", "5")
+    assert result["exit_code"] == 124
+    if scenario == "relay-violation":
+        assert result["status"] == "violation" and result["underlying_status"] == "timed_out"
+        assert "during-timeout.txt" in {Path(path).name for path in result["integrity"]["created"]}
+    else:
+        assert result["status"] == "timed_out"
+    assert result["timeout_kind"] == ("wall" if scenario == "relay-wall" else "idle")
+    report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
+    meta = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert meta["process_exit_code"] == 124 and meta["relay_session_id"] == report["session_id"]
+    assert result["acp_progress"]["request_id"] == 5
+    output = Path(result["artifact"]).read_text(encoding="utf-8")
+    assert "session/prompt" in result["summary"] and "session/prompt" in output and report["answer"] in output
+    if scenario in ("relay-wall", "relay-idle"):
+        assert result["resume_id"]
+        monkeypatch.delenv("FREEHAND_TEST_STUB_SCENARIO")
+        resumed = invoke(agent, {**args, "resume_id": result["resume_id"]}, "resume")
+        assert resumed["status"] == "ok"
+        assert next(t for t in traces(relay) if not t["new"])["resume"] == report["session_id"]
+    else:
+        assert result["resume_id"] is None
+        assert not (agent.h / "subagents" / "sessions.json").exists()
+
+
+def test_parallel_shared_audit_excludes_queue_and_sibling_wait_from_duration(tmp_path, relay, monkeypatch):
+    """An early exit and a queued child must retain their own run times when the shared audit releases all results."""
+    gate = _HoldGate(monkeypatch)
+    now = 0
+    clock = SimpleNamespace(monotonic=lambda: now, time_ns=time.time_ns, sleep=time.sleep)
+    monkeypatch.setattr(subagent, "time", clock)
+    models = {"route": {"provider": "Dsh", "model": "fixture/model"}}
+    srv = FakeResponses([[call("subagent", i, description="Audit", prompt="inspect", model="route",
+                               execution="parallel") for i in range(1, 4)], [say("finished")]])
+    try:
+        agent = make_agent(tmp_path, relay_config(relay.script, models, max_parallel=2), url=srv.url)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(agent.submit, "delegate")
+            try:
+                first, second = gate.next(), gate.next()
+                now = 3
+                gate.release(first["pid"])
+                third = gate.next()
+                now = 11
+                gate.release(second["pid"])
+                gate.release(third["pid"])
+                assert running.result(timeout=20) == ("replied", "finished")
+            finally:
+                if not running.done():
+                    agent.cancel()
+    finally:
+        gate.close()
+        srv.close()
+    durations = {}
+    for result in tool_outputs(agent):
+        meta = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+        assert result["duration_s"] == meta["duration_s"] and result["integrity"]["status"] == "clean"
+        durations[meta["logs"]["attempts"][0]["pid"]] = result["duration_s"]
+    assert durations == {first["pid"]: 3, second["pid"]: 11, third["pid"]: 8}
 
 
 def test_subagent_parallel_and_audit_config_bounds_and_legacy_defaults(isolated_home):
@@ -1879,14 +2956,17 @@ def test_parallel_cancel_reaps_active_children_and_pairs_queued_work(tmp_path, r
     assert outputs[2]["integrity"]["status"] == "skipped"
 
 
-def test_same_cwd_wave_uses_one_shared_git_snapshot_pair(tmp_path, relay, monkeypatch):
-    """Equivalent cwd spellings in one wave must produce one before/after Git status pair, not two pairs."""
+@pytest.mark.parametrize("fanout", [False, True], ids=["parallel-calls", "models"])
+def test_same_cwd_wave_uses_one_shared_git_snapshot_pair(tmp_path, relay, monkeypatch, fanout):
+    """A wave targeting the same workspace must produce one before/after Git status pair."""
     gate = _HoldGate(monkeypatch)
     models = {"route": {"provider": "Pi", "model": "pi/model"}}
-    srv = FakeResponses([[call("subagent", 1, description="One", prompt="one", model="route",
-                               execution="parallel"),
-                          call("subagent", 2, description="Two", prompt="two", model="route",
-                               execution="parallel")], [say("finished")]])
+    if fanout:
+        wave = [call("subagent", 1, description="Review", prompt="one", models=["route", "route"])]
+    else:
+        wave = [call("subagent", 1, description="One", prompt="one", model="route", execution="parallel"),
+                call("subagent", 2, description="Two", prompt="two", model="route", execution="parallel")]
+    srv = FakeResponses([wave, [say("finished")]])
     pool = ThreadPoolExecutor(max_workers=1)
     running = None
     commands = []
@@ -1920,7 +3000,9 @@ def test_same_cwd_wave_uses_one_shared_git_snapshot_pair(tmp_path, relay, monkey
         gate.close()
         pool.shutdown(wait=True)
         srv.close()
-    assert [result["status"] for result in tool_outputs(agent)] == ["ok", "ok"]
+    outputs = tool_outputs(agent)
+    children = outputs[0]["results"] if fanout else outputs
+    assert [result["status"] for result in children] == ["ok", "ok"]
     status = [command for command in commands if "status" in command]
     roots = [command for command in commands if "--show-toplevel" in command]
     assert len(status) == len(roots) == 2

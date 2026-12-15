@@ -34,13 +34,30 @@ while a tool runs. This is automatic unless you turn it off under
 **Keep warm after run** while the agent works. You can cancel this choice
 before the run ends. Warming starts only after the final successful reply,
 including follow-ups and queued messages, if the resulting cache is eligible.
-It applies to that run only. Sending a new prompt, changing the model or
-effort, rewinding, compacting, or leaving the session ends idle warming.
-Leaving the session also cancels a scheduled start.
+The regular button applies to that run only. Sending a new prompt ends
+warming for the previous reply. Changing the model or effort, rewinding,
+or compacting also invalidates the old cache.
 
-Yellow marks an available action, blue marks a scheduled start, and green
-means idle warming is active. With system notifications enabled, Desktop
-plays a soft tone every 20 seconds after a scheduled start until you return
+Select **∞** beside the button to warm this conversation after each
+eligible reply. It starts or schedules warming for the current run too.
+Select **∞** again to keep only the current run. **Stop warming** and
+**Cancel warm-up** also turn off repeat. Repeat is off by default and
+belongs to the conversation in the running service. It is not restored
+after a service restart.
+
+Switching conversations, opening a new one, reloading the page or closing
+the window leaves scheduled and active warming on the server. Pings can
+still incur charges in the background. The limits below apply separately
+to each run in each conversation.
+
+Yellow marks an available action. The sidebar and the controls use blue
+for a scheduled start and green for active idle warming. A working chat
+has a violet highlight and a moving dot. When warming is scheduled, the
+highlight turns blue and the dot stays visible. Finishing or stopping a
+background subagent leaves the current reply warm.
+
+With system notifications enabled, Desktop plays a soft tone every
+20 seconds after a scheduled start until you return
 to the window, interact with it, or warming stops.
 
 Pings reuse the provider's cached prefix but do not add to the conversation.

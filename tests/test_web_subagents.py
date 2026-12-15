@@ -1,16 +1,32 @@
 """Real Chrome workflow for persisted subagent routes and recoverable Settings drafts."""
 from __future__ import annotations
 
+import html
 import json
+import shlex
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import pytest
+from markdown_it import MarkdownIt
+
+from browser_ui import click, key, review_screenshots
+from fakes import FakeResponses, call, say
 from repl_driver import wait_until
 from freehand import session
+from freehand.runtime import filelock
+import test_subagent as delegation
 import test_web_e2e as e2e
 import test_workbench as wb
+from test_web_keepalive import SessionEvents
 from test_web_workbench import start
 
 client = wb.client
 chrome_page = e2e.chrome_page
+relay = delegation.relay
+relay_gate = delegation.relay_gate
 
 ROUTE_FORM = "[...document.querySelectorAll('.subagent-settings form')].find(f => f.elements.namedItem('alias'))"
 
@@ -214,6 +230,24 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
         assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem({json.dumps(name)}).value") == ""
     assert json.loads(chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('provider_args').value")) == updated_args
     assert json.loads(chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('no_tools').value")) == no_tools_args
+    # * A provider change must expose the ACP idle limit and clear it on a switch back to a raw provider.
+    assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled")
+    chrome_page.eval(f"(() => {{const p = {ROUTE_FORM}.elements.namedItem('provider'); "
+                     "p.value = 'Dsh'; p.dispatchEvent(new Event('change'));})()")
+    assert not chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled")
+    fill_route(chrome_page, "idle_timeout_s", "300")
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    click_route_button(chrome_page, "renamed", "Edit")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').value") == "300"
+    chrome_page.eval(f"(() => {{const p = {ROUTE_FORM}.elements.namedItem('provider'); "
+                     "p.value = 'Pi'; p.dispatchEvent(new Event('change'));})()")
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    assert session.read_settings()["subagent"]["models"]["renamed"]["idle_timeout_s"] is None
+    click_route_button(chrome_page, "renamed", "Edit")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
     chrome_page.eval(f"[...{ROUTE_FORM}.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click()")
     wait_route_editor_closed(chrome_page)
 
@@ -227,20 +261,11 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     assert not chrome_page.exceptions
 
 
-def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_page, monkeypatch, tmp_path):
+def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_page, monkeypatch, relay):
     """Real relay completion order and mid-wave reload must preserve each card's identity and working state."""
-    import pytest
-    from fakes import FakeResponses, call, say
     from freehand import control
-    from test_subagent import PWSH, _HoldGate, relay_config, traces, write_relay_stub
-    from types import SimpleNamespace
+    from test_subagent import _HoldGate, relay_config, traces
 
-    if PWSH is None:
-        pytest.skip("PowerShell 7 (pwsh) is not installed")
-    trace_dir = tmp_path / "browser-relay-traces"
-    trace_dir.mkdir()
-    script = write_relay_stub(tmp_path / "browser-relay scripts")
-    monkeypatch.setenv("FREEHAND_TEST_STUB_TRACE", str(trace_dir))
     gate = _HoldGate(monkeypatch)
     models = {"route": {"provider": "Pi", "model": "pi/model"}}
     srv = FakeResponses([
@@ -258,7 +283,7 @@ def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_p
         session.save_setting("model", "fake")
         session.save_setting("auth", "none")
         session.save_setting("api_base", srv.url)
-        session.save_setting("subagent", relay_config(script, models))
+        session.save_setting("subagent", relay_config(relay.script, models))
         project = client.hub.cwd
         first_cwd, second_cwd = project / "first", project / "second"
         first_cwd.mkdir()
@@ -277,7 +302,7 @@ def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_p
         e2e._type(chrome_page, "run two children")
         e2e._press(chrome_page, "Enter", 13)
         [gate.next(), gate.next()]
-        attempts = {trace["pid"]: trace for trace in traces(SimpleNamespace(script=script, traces=trace_dir))}
+        attempts = {trace["pid"]: trace for trace in traces(relay)}
         by_prompt = {trace["prompt"].rsplit("\n", 2)[-2]: pid for pid, trace in attempts.items()}
         assert set(by_prompt) == {"browser one", "browser two"}
         one, two = subagent_card("Browser one"), subagent_card("Browser two")
@@ -338,3 +363,417 @@ def test_parallel_cards_out_of_order_reload_and_observed_writer(client, chrome_p
             client.hub.controller(sid).agent.cancel()
         gate.close()
         srv.close()
+
+
+@pytest.fixture
+def delegating_model(relay):
+    def configure(script):
+        srv = FakeResponses(script)
+        servers.append(srv)
+        routes = {name: {"provider": "Pi", "model": f"test/{name}"} for name in ("review", "verify")}
+        session.write_settings({**session.read_settings(), "api_base": srv.url, "model": "fake", "auth": "none",
+                                "subagent": delegation.relay_config(relay.script, routes, audit="off")})
+        return srv
+
+    servers = []
+    yield configure
+    for srv in servers:
+        srv.close()
+
+
+def background_call(number=1, **args):
+    return call("subagent", number, **{"description": "Review files", "prompt": "Inspect the workspace",
+                                       "background": True, **args})
+
+
+def read_conversation(client, path):
+    status, data = client.request(path)
+    assert status == 200, data
+    return data
+
+
+def send_and_finish(client, path, text):
+    assert client.request(f"{path}/message", {"text": text}) == (200, {"result": "started"})
+    controller = client.hub.controller(path.rsplit("/", 1)[1])
+    controller.worker.join(timeout=20)
+    assert not controller.worker.is_alive()
+    data = read_conversation(client, path)
+    assert data["state"]["busy"] is False
+    return data
+
+
+def history_jobs(data):
+    return [job for event in data["history"] if event.get("name") == "subagent" for job in event["jobs"]]
+
+
+def test_background_job_keeps_hub_awake_after_reply_without_a_subscriber(client, delegating_model, relay_gate):
+    """A completed parent turn must not make the daemon eligible to quit while its child is running."""
+    srv = delegating_model([[background_call(model="review")], [say("Parent reply")]])
+    sid = wb.create(client)
+    path = f"/api/sessions/{sid}"
+    controller = client.hub.controller(sid)
+    data = send_and_finish(client, path, "Continue the review in the background")
+    child = relay_gate.next()
+    job, = data["state"]["background_jobs"]
+    assert job["state"] in ("queued", "running")
+    assert any(entry.get("text") == "Parent reply" for entry in data["history"])
+    assert filelock.session_in_use(controller.dir) and data["state"]["elsewhere"] is False
+    assert not controller.listeners
+    assert not client.hub.warming() and not client.hub.workbench.terminals_running()
+    client.hub.active -= 60
+    assert client.hub.busy() and client.hub.idle_for() == 0.0
+    status, ping = client.request("/api/ping")
+    assert status == 200 and ping["busy"] is True and ping["warming"] is False
+
+    relay_gate.release(child["pid"])
+    controller.agent.drain_subagents()
+    data = read_conversation(client, path)
+    completed, = history_jobs(data)
+    assert completed["job_id"] == job["job_id"] and completed["status"] == "ok"
+    assert data["state"]["background_jobs"] == []
+    assert not filelock.session_in_use(controller.dir)
+    assert not controller.listeners and not client.hub.busy()
+    client.hub.active -= 60
+    assert client.hub.idle_for() >= 60
+    assert len(srv.requests) == 2
+
+
+def test_http_cancel_subagent_scopes_selection_to_the_session(client, delegating_model, relay_gate):
+    """The REST cancellation selects one child and leaves the batch sibling alive until a global Stop."""
+    srv = delegating_model([[background_call(models=["review", "verify"])], [say("Both jobs started")]])
+    path = f"/api/sessions/{wb.create(client)}"
+    data = send_and_finish(client, path, "Start two independent jobs")
+    relay_gate.next()
+    relay_gate.next()
+    review, verify = history_jobs(data)
+    assert [review["route"], verify["route"]] == ["review", "verify"]
+    chosen = {"job_id": review["job_id"]}
+
+    other = f"/api/sessions/{wb.create(client)}"
+    assert client.request(f"{other}/cancel-subagent", chosen)[0] == 404
+    assert client.request(f"{path}/cancel-subagent", {"job_id": review["batch_id"]})[0] == 400
+    active = read_conversation(client, path)["state"]["background_jobs"]
+    assert {job["job_id"] for job in active} == {review["job_id"], verify["job_id"]}
+
+    for _ in range(2):
+        assert client.request(f"{path}/cancel-subagent", chosen) == (200, {"ok": True, **chosen})
+    data = read_conversation(client, path)
+    remaining, = data["state"]["background_jobs"]
+    assert remaining["job_id"] == verify["job_id"]
+    assert {job["job_id"]: job["status"] for job in history_jobs(data)} == {
+        review["job_id"]: "cancelled", verify["job_id"]: "running",
+    }
+    assert client.request(f"{path}/interrupt", {"target": "turn"}) == (200, {"ok": True})
+    data = read_conversation(client, path)
+    assert data["state"]["background_jobs"] == []
+    assert {job["job_id"]: job["status"] for job in history_jobs(data)} == {
+        review["job_id"]: "cancelled", verify["job_id"]: "cancelled",
+    }
+    assert len(srv.requests) == 2
+
+
+@pytest.mark.parametrize("shell_stop", [{}, {"target": "shell"}], ids=["legacy", "shell"])
+def test_http_interrupt_keeps_shell_and_turn_cancellation_separate(
+        client, delegating_model, relay_gate, shell_stop):
+    """Stopping a user command leaves the model wait and its child intact, and stopping the turn leaves the shell."""
+    srv = delegating_model([[
+        background_call(model="review"),
+        call("subagent_jobs", 2, action="wait"),
+    ]])
+    sid = wb.create(client)
+    path = f"/api/sessions/{sid}"
+    controller = client.hub.controller(sid)
+    events = SessionEvents(controller)
+    assert client.request(f"{path}/message", {"text": "Wait for my background review"})[0] == 200
+    child = relay_gate.next()
+    events.wait("tool_start", predicate=lambda event: event["name"] == "subagent_jobs")
+    port = relay_gate.listener.getsockname()[1]
+    script = ("import json, os, socket\n"
+              f"with socket.create_connection(('127.0.0.1', {port}), timeout=20) as ready:\n"
+              "    ready.sendall((json.dumps({'pid': os.getpid()}) + '\\n').encode())\n"
+              "    if ready.recv(16):\n"
+              "        print('command completed', end='')\n")
+    command = f"{shlex.quote(Path(sys.executable).as_posix())} -c {shlex.quote(script)}"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(client.request, f"{path}/shell", {"command": command, "share": False})
+        relay_gate.next()
+        assert client.request(f"{path}/interrupt", shell_stop) == (200, {"ok": True})
+        status, stopped = first.result(timeout=20)
+        assert status == 200 and stopped["rc"] != 0 and "command completed" not in stopped["output"]
+        assert client.request(f"{path}/interrupt", {"target": "shell"}) == (200, {"ok": True})
+        assert client.request(f"{path}/interrupt", {"target": "all"})[0] == 400
+        state = read_conversation(client, path)["state"]
+        job, = state["background_jobs"]
+        assert state["busy"] and job["state"] == "running"
+
+        second = pool.submit(client.request, f"{path}/shell", {"command": command, "share": False})
+        shell = relay_gate.next()
+        assert shell["pid"] != child["pid"]
+        assert client.request(f"{path}/interrupt", {"target": "turn"}) == (200, {"ok": True})
+        events.wait("turn_end", predicate=lambda event: event["status"] == "interrupted")
+        relay_gate.release(shell["pid"])
+        status, finished = second.result(timeout=20)
+        assert status == 200 and finished["rc"] == 0 and finished["output"] == "command completed"
+
+    data = read_conversation(client, path)
+    assert data["state"]["busy"] is False and data["state"]["background_jobs"] == []
+    cancelled, = history_jobs(data)
+    assert cancelled["job_id"] == job["job_id"] and cancelled["status"] == "cancelled"
+    assert len(srv.requests) == 1
+
+
+def test_web_branch_and_rewind_keep_background_delivery_with_the_launching_turn(
+        client, delegating_model, relay_gate):
+    """A branch cannot claim the source's live jobs, and rewinding forgets only jobs from removed turns."""
+    first, second = "Keep this turn", "Remove this turn"
+    srv = delegating_model([
+        [background_call(model="review")], [say("First reply")],
+        [background_call(2, model="verify")], [say("Second reply")],
+        [say("Branch follow-up")], [say("Source follow-up")],
+    ])
+    sid = wb.create(client)
+    path = f"/api/sessions/{sid}"
+    send_and_finish(client, path, first)
+    first_child = relay_gate.next()
+    data = send_and_finish(client, path, second)
+    second_child = relay_gate.next()
+    kept, dropped = history_jobs(data)
+    assert {job["job_id"] for job in data["state"]["background_jobs"]} == {kept["job_id"], dropped["job_id"]}
+    rewind = {"n": 1, "what": "conversation"}
+    assert client.request(f"{path}/rewind", rewind)[0] == 409
+
+    status, branch = client.request(f"{path}/branch", {"n": 1})
+    assert status == 200, branch
+    fork_path = f"/api/sessions/{branch['id']}"
+    fork = read_conversation(client, fork_path)
+    assert fork["state"]["background_jobs"] == []
+    assert [(job["job_id"], job["status"]) for job in history_jobs(fork)] == [
+        (kept["job_id"], "detached"), (dropped["job_id"], "detached"),
+    ]
+    assert client.request(f"{fork_path}/cancel-subagent", {"job_id": kept["job_id"]})[0] == 404
+
+    relay_gate.release(second_child["pid"])
+    relay_gate.release(first_child["pid"])
+    client.hub.controller(sid).agent.drain_subagents()
+    assert len(srv.requests) == 4
+    assert all(job["status"] == "ok" for job in history_jobs(read_conversation(client, path)))
+    assert all(job["status"] == "detached" for job in history_jobs(read_conversation(client, fork_path)))
+    status, rewound = client.request(f"{path}/rewind", rewind)
+    assert status == 200 and rewound["text"] == second and rewound["conversation"] is True
+    assert [job["job_id"] for job in history_jobs(rewound)] == [kept["job_id"]]
+
+    send_and_finish(client, fork_path, "Continue the branch")
+    assert delegation.job_notices(srv.requests[4]) == []
+    send_and_finish(client, path, "Collect the retained result")
+    notice, = delegation.job_notices(srv.requests[5])
+    assert notice["job_id"] == kept["job_id"] and notice["status"] == "ok"
+
+
+def open_job_events(client, path, after):
+    req = urllib.request.Request(f"{client.base}{path}/events?jobs_after={after}",
+                                 headers={"Authorization": f"Bearer {client.hub.token}"})
+    return urllib.request.urlopen(req, timeout=5)
+
+
+def sse_data(stream):
+    return (json.loads(line[6:]) for line in stream if line.startswith(b"data: "))
+
+
+def test_background_fanout_pairs_live_and_late_results_in_history_and_exports(
+        client, delegating_model, relay_gate, monkeypatch):
+    """A fresh history/SSE connection must preserve both children and exports must escape their late results."""
+    tag = '<em data-status="fixture">Child result</em>'
+    fence = "````"
+    monkeypatch.setenv("FREEHAND_TEST_STUB_ANSWER", f"\x1b[31m{tag}\n{fence}\n\x1b[0m")
+
+    def inspect_jobs(request):
+        ids = [result["job_id"] for result in delegation.job_notices(request)]
+        return [call("subagent_jobs", 2, action="status", job_ids=ids)]
+
+    delegating_model([[background_call(models=["review", "review"])], [say("Both jobs started")],
+                      inspect_jobs, [say("Reviewed both results")]])
+    sid = wb.create(client)
+    path = f"/api/sessions/{sid}"
+    controller = client.hub.controller(sid)
+    before_launch = read_conversation(client, path)["job_seq"]
+    send_and_finish(client, path, "Review twice with the same route")
+    first, second = relay_gate.next(), relay_gate.next()
+    current = read_conversation(client, path)
+    parent, = [entry for entry in current["history"] if entry.get("name") == "subagent"]
+    jobs = parent["jobs"]
+    ids = {job["job_id"] for job in jobs}
+    assert len(ids) == 2 and [job["route"] for job in jobs] == ["review", "review"]
+    assert all(job["parent_call_id"] == parent["call_id"] and job["state"] == "running" for job in jobs)
+
+    with open_job_events(client, path, before_launch) as stream:
+        hello = next(sse_data(stream))
+        assert hello["type"] == "hello" and hello["jobs_resync"] is True
+
+    with open_job_events(client, path, current["job_seq"]) as stream:
+        events = sse_data(stream)
+        assert next(events)["type"] == "hello"
+        relay_gate.release(first["pid"])
+        done = next(event for event in events if event["type"] == "subagent_job" and event["state"] == "terminal")
+        assert done["job_id"] in ids and done["status"] == "ok"
+
+    mid = read_conversation(client, path)
+    mid_jobs = {job["job_id"]: job for job in history_jobs(mid)}
+    assert mid_jobs.pop(done["job_id"])["state"] == "terminal"
+    running, = mid_jobs.values()
+    assert running["state"] == "running"
+    relay_gate.release(second["pid"])
+    controller.agent.drain_subagents()
+
+    with open_job_events(client, path, mid["job_seq"]) as stream:
+        hello = next(sse_data(stream))
+        assert hello["type"] == "hello" and hello["jobs_resync"] is False
+        late, = hello["jobs"]
+        assert (late["job_id"], late["state"], late["status"]) == (running["job_id"], "terminal", "ok")
+        assert late["revision"] > running["revision"] and late["parent_turn"] == parent["parent_turn"]
+
+    saved = send_and_finish(client, path, "Inspect the two outcomes")
+    assert [(job["job_id"], job["status"]) for job in history_jobs(saved)] == [
+        (job["job_id"], "ok") for job in jobs
+    ]
+    receipt, = [entry for entry in saved["history"] if entry.get("name") == "subagent_jobs"]
+    assert receipt["action"] == "status" and receipt["status"] == "ok"
+    assert all(job_id in receipt["output"] for job_id in ids)
+
+    headers, raw = client.raw(f"{path}/export")
+    exported = raw.decode("utf-8")
+    assert headers["Content-Security-Policy"] == "sandbox"
+    assert tag not in exported and exported.count(html.escape(tag)) == 2 and "\x1b" not in exported
+    _, raw = client.raw(f"{path}/export?format=md")
+    blocks = [token.content for token in MarkdownIt().parse(raw.decode("utf-8")) if token.type == "fence"]
+    child_blocks = [block for block in blocks if tag in block]
+    assert len(child_blocks) == 2 and all(fence in block and "\x1b" not in block for block in child_blocks)
+    assert all(any(job_id in block for block in child_blocks) for job_id in ids)
+
+
+def test_chrome_background_fanout_restores_and_stops_one_of_two_identical_routes(
+        client, chrome_page, delegating_model, relay, relay_gate, monkeypatch):
+    """Repeated routes must retain independent cards and controls across a reply and page reload."""
+    child_result = '<em data-relay-fixture>Workspace reviewed</em>'
+    monkeypatch.setenv("FREEHAND_TEST_STUB_ANSWER", child_result)
+    prompt = "Check the files for gaps"
+    parent_reply = "The reviews are running in the background."
+    next_reply = "The remaining review is still running."
+    routes = ["review", "review", "verify"]
+    srv = delegating_model([
+        [background_call(models=routes, prompt=prompt, timeout_s=120)], [say(parent_reply)],
+        [call("subagent_jobs", 2, action="status")], [say(next_reply)],
+    ])
+    sid = wb.create(client)
+    page = chrome_page
+    cards = ".step.subagent[data-job-id]"
+    chip = "document.querySelector('#background-jobs')"
+    log = "document.querySelector('#log').innerText"
+
+    def card_selector(job_id):
+        return f"{cards}[data-job-id={json.dumps(job_id)}]"
+
+    def state(job_id):
+        return f"document.querySelector({json.dumps(card_selector(job_id))})?.dataset.state"
+
+    start(page, client, sid)
+    e2e._type(page, "Run a review twice and a verification once")
+    key(page, "Enter")
+    ready = {relay_gate.next()["pid"] for _ in routes}
+    processes = {Path(attempt["prompt_file"]).parent.name: attempt["pid"] for attempt in delegation.traces(relay)}
+    assert set(processes.values()) == ready
+    page.wait_for(f"document.querySelectorAll('{cards}[data-state=running]').length === 3 && !view.state.busy && "
+                  f"{log}.includes({json.dumps(parent_reply)})")
+    jobs = page.eval(f"[...document.querySelectorAll('{cards}')].map(card => "
+                     "[card.dataset.jobId, card.querySelector('.badge.model').textContent, "
+                     "Boolean(card.querySelector('.badge.background'))])")
+    assert [route for _, route, _ in jobs] == routes
+    assert all(background for _, _, background in jobs)
+    stopped, retained, completed = [job_id for job_id, _, _ in jobs]
+    assert {stopped, retained, completed} == set(processes) and len(processes) == 3
+    assert page.eval(f"{chip}?.checkVisibility() && Number({chip}.lastChild.textContent)") == 3
+    assert page.eval(f"[...document.querySelectorAll('{cards} .prompt pre')].map(node => node.textContent)") == [prompt]
+
+    relay_gate.release(processes[completed])
+    mid_batch = f"{state(completed)} === 'ok' && {state(stopped)} === 'running' && {state(retained)} === 'running'"
+    page.wait_for(f"{mid_batch} && Number({chip}?.lastChild.textContent) === 2")
+    output = json.dumps(f"{card_selector(completed)} .tool-output")
+    assert page.eval(f"document.querySelector({output}).textContent") == child_result
+    assert not page.eval(f"Boolean(document.querySelector('{cards} [data-relay-fixture]'))")
+    assert len(srv.requests) == 2
+
+    before_reload = page.eval("performance.timeOrigin")
+    page.call("Page.reload")
+    page.wait_for(f"performance.timeOrigin !== {before_reload} && {mid_batch} && !view.state.busy && "
+                  f"Number({chip}?.lastChild.textContent) === 2")
+    assert page.eval(f"document.querySelectorAll('{cards}').length") == 3
+    assert page.eval(f"document.querySelector({output}).textContent") == child_result
+
+    click(page, "#background-jobs")
+    items = ".job-menu [role=menuitem]"
+    labels = page.eval(f"[...document.querySelectorAll('{items}')].map(item => item.textContent)")
+    assert len(labels) == 2 and all(completed[-8:] not in label for label in labels)
+    row = next(i for i, label in enumerate(labels, 1) if stopped[-8:] in label)
+    assert any(retained[-8:] in label for label in labels)
+    click(page, f"{items}:nth-child({row})")
+    target = f"{card_selector(stopped)} .cancel-job"
+    page.wait_for(f"document.querySelector({json.dumps(target)})?.checkVisibility()")
+    review_screenshots(page, "subagent-fanout")
+    stopped_pids = [processes[stopped]]
+    with delegation.process_handles(stopped_pids) as handles:
+        click(page, target)
+        page.wait_for(f"{state(stopped)} === 'cancelled' && {state(retained)} === 'running' && "
+                      f"{state(completed)} === 'ok' && Number({chip}?.lastChild.textContent) === 1")
+        delegation.assert_processes_stopped(stopped_pids, handles)
+
+    click(page, "#new")
+    page.wait_for(f"!view.session && !{chip} && !document.querySelector('{cards}')")
+    click(page, f"#sessions .row[data-session={json.dumps(sid)}]")
+    page.wait_for(f"{state(stopped)} === 'cancelled' && {state(retained)} === 'running' && {state(completed)} === 'ok'")
+    assert len(srv.requests) == 2
+    e2e._type(page, "Check the remaining review")
+    key(page, "Enter")
+    receipt = "document.querySelector('.step.subagent-jobs .tool-output')"
+    page.wait_for(f"{receipt}?.textContent.includes({json.dumps(retained)}) && !view.state.busy && "
+                  f"{log}.includes({json.dumps(next_reply)})")
+    assert page.eval(state(retained)) == "running"
+    relay_gate.release(processes[retained])
+    page.wait_for(f"{state(retained)} === 'ok' && !{chip}")
+    assert page.eval(f"document.querySelectorAll('{cards}').length") == 3
+    assert not page.exceptions and not page.console_errors
+
+
+def test_chrome_foreground_models_displays_each_route_of_one_tool_call(
+        client, chrome_page, delegating_model, relay, relay_gate):
+    """A blocking models call must render the faster child while it still waits for another."""
+    routes = ["review", "verify"]
+    prompt = "Inspect the same input using both routes"
+    reply = "Both routes completed the review."
+    delegating_model([
+        [call("subagent", 1, description="Compare the routes", prompt=prompt, models=routes, timeout_s=120)],
+        [say(reply)],
+    ])
+    sid = wb.create(client)
+    page = chrome_page
+    cards = ".step.subagent[data-job-id]"
+    log = "document.querySelector('#log').innerText"
+    start(page, client, sid)
+    e2e._type(page, "Compare two routes before replying")
+    key(page, "Enter")
+    ready = {relay_gate.next()["pid"] for _ in routes}
+    processes = {attempt["model"]: attempt["pid"] for attempt in delegation.traces(relay)}
+    assert set(processes.values()) == ready
+    page.wait_for(f"document.querySelectorAll('{cards}[data-state=running]').length === 2")
+    summaries = (f"[...document.querySelectorAll('{cards}')].map(card => "
+                 "[card.querySelector('.badge.model').textContent, card.dataset.state])")
+    assert page.eval(summaries) == [[route, "running"] for route in routes]
+    relay_gate.release(processes["test/verify"])
+    page.wait_for(f"document.querySelectorAll('{cards}[data-state=ok]').length === 1 && view.state.busy")
+    assert page.eval(summaries) == [["review", "running"], ["verify", "ok"]]
+    assert reply not in page.eval(log)
+    assert not page.eval(f"Boolean(document.querySelector('#background-jobs, {cards} .badge.background'))")
+    assert page.eval(f"[...document.querySelectorAll('{cards} .prompt pre')].map(node => node.textContent)") == [prompt]
+    relay_gate.release(processes["test/review"])
+    page.wait_for(f"document.querySelectorAll('{cards}[data-state=ok]').length === 2 && !view.state.busy && "
+                  f"{log}.includes({json.dumps(reply)})")
+    assert not page.exceptions and not page.console_errors

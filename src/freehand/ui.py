@@ -633,6 +633,8 @@ class Renderer:
         self.last_output: tuple[Any, Any] | tuple[Any, Any, Any] | None = None
         self.group: Commands | None = None      # the shell commands under way (live)
         self.live_blocks = False             # the console can draw a printed block again (the full screen)
+        self.job_blocks: dict[str, tuple[dict[str, Any], Deferred]] = {}
+        self.job_revisions: dict[str, int | None] = {}
         self.expanded = False                # ctrl+o on the full screen: every command with its whole output
         self.stream_chars = 0                # streamed this turn, for the status line's token count
         self.retrying: str | None = None     # why the model call is being tried again, for the activity line
@@ -859,7 +861,10 @@ class Renderer:
         self.spinner.start("thinking")
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "model_call":
+        if kind == "subagent_job":
+            if data.get("background") or data.get("batch_id"):
+                self.show_job(data)
+        elif kind == "model_call":
             self.settle()
             self.in_reply = False
             self.retrying, self.heard = None, False
@@ -1096,6 +1101,34 @@ class Renderer:
         self._subagent_gap_drew = False
         self.spinner.start("running")
 
+    def reset_jobs(self) -> None:
+        self.job_blocks.clear()
+        self.job_revisions.clear()
+
+    def show_job(self, job: dict[str, Any]) -> None:
+        """Refresh only this child. The foreground spinner and any streamed reply have their own lifetimes."""
+        key = job["job_id"]
+        revision = job.get("revision", 0)
+        terminal = job.get("state") == "terminal"
+        # * The journal may already contain a worker's next callback. None seals the card without keeping its result.
+        previous = self.job_revisions.get(key, -1)
+        if previous is None or (not terminal and revision <= previous):
+            return
+        view = export.job_view(job)
+        if key in self.job_blocks:
+            current, block = self.job_blocks[key]
+            current.update(view)
+            block.changed()
+        else:
+            block = Deferred(lambda: self._subagent_block(
+                view, prompt=False, summary_limit=24 if self.live and not self.expanded else None))
+            self.c.print(block)
+            if self.live_blocks:
+                self.job_blocks[key] = view, block
+        self.job_revisions[key] = None if terminal else revision
+        if terminal:
+            self.job_blocks.pop(key, None)
+
     def _show_subagent(self, args: Any, result: Any) -> None:
         stopped = result == STOPPED
         view = export.subagent_view(args if isinstance(args, dict) else {}, None if stopped or result == "" else result,
@@ -1157,6 +1190,15 @@ class Renderer:
             return
         if name == "subagent":
             self._show_subagent(args, result)
+            return
+        if name == "subagent_jobs":
+            view = export.jobs_view(args, None if result == STOPPED else result, stopped=result == STOPPED)
+            if self.live:
+                self.gap("tool")
+            title = Text(f"subagent_jobs · {view['action']} · {view['status']}", style="dim" if view["ok"] else "err")
+            self.c.print(self.threaded(title))
+            if view["output"]:
+                self.c.print(self.threaded(Text(view["output"], style="dim")))
             return
         if name in COMMAND_TOOLS and self.live and self.group:
             g = self.group
@@ -1361,6 +1403,11 @@ class Renderer:
                 self.tool_end("subagent", args, STOPPED if entry.get("stopped") else "")
             else:
                 self.tool_end("subagent", args, result)
+            for job in entry.get("jobs", []):
+                self.show_job(job)
+        elif k == "subagent_jobs":
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], STOPPED if entry.get("stopped") else entry.get("result"))
         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
@@ -1449,6 +1496,7 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self.background_sessions: dict[Path, Agent] = {}
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1457,14 +1505,30 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
-        self.dir = session_dir
-        self.agent = Agent(session_dir)
-        self.agent.log_to_stderr = False
-        self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
-        self.agent.observer = self.observe
-        self.agent.steerable = True                # someone types here: a message can steer a running response
-        hooks.attach(self.agent, session_dir, self.cwd)
-        self.resumed = bool(self.agent.start())
+        with self.hold_lock:
+            previous = getattr(self, "agent", None)
+            if previous and previous.subagent_jobs.active():
+                self.background_sessions[self.dir] = previous
+            self.dir = session_dir
+            self.renderer.reset_jobs()
+            if self.held is not None:
+                self.held = [(kind, data) for kind, data in self.held if kind != "subagent_job"]
+            saved = self.background_sessions.pop(session_dir, None)
+            # * A resumed worker can publish before start_over replaces the previous conversation's screen.
+            self.awaiting_replay = saved is not None
+            self.agent = saved or Agent(session_dir)
+            self.background_sessions = {path: agent for path, agent in self.background_sessions.items()
+                                        if agent.subagent_jobs.active()}
+        if saved:
+            self.agent.sync()
+            self.resumed = True
+        else:
+            self.agent.log_to_stderr = False
+            self.agent.login_hint = "/login"
+            self.agent.observer = lambda kind, data, source=self.agent: self.session_event(source, kind, data)
+            self.agent.steerable = True
+            hooks.attach(self.agent, session_dir, self.cwd)
+            self.resumed = bool(self.agent.start())
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
@@ -1487,6 +1551,15 @@ class Interactive:
                 self._queued.pop(i)
                 return typed
         return message
+
+    def session_event(self, source: Agent, kind: str, data: dict[str, Any]) -> None:
+        if kind == "subagent_job":
+            with self.hold_lock:
+                if source is self.agent and not self.awaiting_replay:
+                    self.observe(kind, data)
+            return
+        if source is self.agent:
+            self.observe(kind, data)
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -1619,13 +1692,21 @@ class Interactive:
 
     def footer_parts(self) -> tuple[str, float | None, str]:
         head, tail = footer_parts(self.agent)
+        if self.background_active:
+            head = f"Background · Ctrl-C stops · {head}"
         return head, self.context_level(), tail
+
+    @property
+    def background_active(self) -> bool:
+        return self.agent.subagent_jobs.active()
 
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
             self.refresh()
-            self.agent.cancel()
+            self.agent.cancel(wait=False)
+        elif self.background_active:
+            self.agent.drain_subagents(cancel=True)
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -1815,6 +1896,10 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            if self.busy:
+                self.interrupt()
+            for agent in [self.agent, *self.background_sessions.values()]:
+                agent.drain_subagents(cancel=True)
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1861,6 +1946,7 @@ class Interactive:
                 try:
                     text, self.first = (self.first, None) if self.first else (self.prompt.read(prefill), None)
                 except KeyboardInterrupt:
+                    self.interrupt()
                     continue
                 except EOFError:                        # (while the model works the input asked first, in a flash)
                     break
@@ -1982,9 +2068,15 @@ class Interactive:
             return
         limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
         procs: list[Any] = []
+        agent, cwd = self.agent, self.cwd
+
+        def run(**kwargs: Any) -> tuple[int, str]:
+            with agent.subagent_activity(cwd):
+                return inputs.run_shell(command, cwd, limit, **kwargs)
+
         try:
             if self.prompt is None:                       # no screen to keep alive (a test, a pipe)
-                rc, output = inputs.run_shell(command, self.cwd, limit)
+                rc, output = run()
             else:
                 # in a thread, with a line saying it runs: the screen froze, and Esc could not stop it
                 # (it has no keyboard: an editor or a password prompt waits until Esc)
@@ -1997,8 +2089,7 @@ class Interactive:
                         inputs.stop_shell(proc)
 
                 done, got = self.wait(f"Running {command.splitlines()[0][:48]}",
-                                      lambda: inputs.run_shell(command, self.cwd, limit, started=started,
-                                                               output=chunks),
+                                      lambda: run(started=started, output=chunks),
                                       tail=lambda: inputs.shown_so_far(chunks))
                 if not done:
                     cancelled.set()
@@ -2296,6 +2387,9 @@ class Interactive:
     def rewind(self) -> None:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
+        if self.background_active:
+            self.say("Stop the background subagents with Ctrl-C or wait for them to finish first.", "warn")
+            return
         self._wait_snapshot()
         shown = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
         if not shown:
@@ -2346,10 +2440,11 @@ class Interactive:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
         if "conversation" in what and cut is not None:
-            self.agent.items = self.agent.items[:cut]
-            self.agent.save_transcript()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
+            try:
+                session.rewind_conversation(self.agent, cut, pick)
+            except (SessionBusy, OSError, ValueError) as exc:
+                self.say(f"The conversation could not be rewound: {exc}", "err")
+                return
             self.save_messages(records[:max(pick - offset, 0)])
             self.fresh = self.fresh or cut == 0
             self.context_estimate = None
@@ -2370,14 +2465,16 @@ class Interactive:
         """After a rewind, the full screen shows the conversation as it now is (*every*: all of its steps)."""
         if self.logc is None:
             return
-        self.logc.clear()
-        r = self.renderer
-        r.printed, r.in_turn, r.in_reply, r.group, r.last_kind = False, False, False, None, None
-        self.c.print()
-        self.print_banner(self.c)
-        r.printed, r.last_kind = True, "banner"
-        if self.agent.items:
-            self.replay(resumed=False, every=every)
+        with self.hold_lock:
+            self.logc.clear()
+            r = self.renderer
+            r.reset_jobs()
+            r.printed, r.in_turn, r.in_reply, r.group, r.last_kind = False, False, False, None, None
+            self.c.print()
+            self.print_banner(self.c)
+            r.printed, r.last_kind = True, "banner"
+            if self.agent.items:
+                self.replay(resumed=False, every=every)
 
     def finish_snapshot(self) -> None:
         """The turn's end, as the browser records it: undo and rewind then take back only the turn's own edits."""
@@ -2416,6 +2513,9 @@ class Interactive:
         return True
 
     def undo(self) -> None:
+        if self.background_active:
+            self.say("Stop the background subagents with Ctrl-C or wait for them to finish first.", "warn")
+            return
         self._wait_snapshot()
         if self.snaps.disabled:
             self.say(self.snaps.disabled, "warn")
@@ -3091,23 +3191,26 @@ class Interactive:
         """Another session on the screen (/new, /resume, /fork): the last one's conversation goes; this one's welcome
         and, when it has one, its conversation. Inline (no full screen) the terminal keeps what it printed, so a
         rule sets the new one apart."""
-        r = self.renderer
-        r.close_line()
-        r.end_group()
-        r.in_turn = r.in_reply = False
-        r.last_output = None
-        self.context_estimate = None
-        if self.logc is not None:
-            self.logc.clear()
-            r.printed, r.last_kind = False, None
-            self.c.print()
-        else:
-            self.c.print()
-            self.c.print(Text("─" * max(self.c.width - 1, 10), style="rule"))
-        self.print_banner(self.c)
-        r.printed, r.last_kind = True, "banner"
-        if self.resumed and self.agent.items:
-            self.replay()
+        with self.hold_lock:
+            r = self.renderer
+            r.close_line()
+            r.end_group()
+            r.in_turn = r.in_reply = False
+            r.last_output = None
+            self.context_estimate = None
+            r.reset_jobs()
+            self.awaiting_replay = False
+            if self.logc is not None:
+                self.logc.clear()
+                r.printed, r.last_kind = False, None
+                self.c.print()
+            else:
+                self.c.print()
+                self.c.print(Text("─" * max(self.c.width - 1, 10), style="rule"))
+            self.print_banner(self.c)
+            r.printed, r.last_kind = True, "banner"
+            if self.resumed and self.agent.items:
+                self.replay()
 
     def fork(self) -> None:
         """/fork (/branch): this conversation, up to now, copied into a new session that goes on from here; this
@@ -3432,13 +3535,17 @@ class JsonEvents:
 
     def __init__(self, out: Any) -> None:
         self.out = out
+        self.lock = threading.Lock()
 
     def emit(self, obj: dict[str, Any]) -> None:
-        self.out.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        self.out.flush()
+        with self.lock:
+            self.out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self.out.flush()
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "stream":
+        if kind == "subagent_job" and (data.get("background") or data.get("batch_id")):
+            self.emit({"type": kind, **data})
+        elif kind == "stream":
             name = self.STREAM.get(data["event"])
             if name:
                 self.emit({"type": name, "delta": data["data"].get("delta", "")})
@@ -3516,7 +3623,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped)
+            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
+            if status == "done":
+                status = "replied"
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except SessionBusy as exc:
         console.print(Text(str(exc)))

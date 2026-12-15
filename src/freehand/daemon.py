@@ -171,11 +171,6 @@ def serve(cwd: Path) -> int:
     try:
         httpd.serve_forever()
     finally:
-        for c in list(hub.controllers.values()):         # stop what is running so every transcript is left closed
-            c.interrupt()
-        for c in list(hub.controllers.values()):
-            if c.worker:
-                c.worker.join(15)
         httpd.server_close()
         with filelock.hold(state_lock):
             current = read_state()

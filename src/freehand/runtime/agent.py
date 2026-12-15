@@ -42,9 +42,9 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.agent
@@ -62,6 +62,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import winshell as _winshell
     from . import calltrace as _trace
     from . import subagent as _subagent
+    from . import subagent_jobs as _subagent_jobs
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
@@ -78,6 +79,7 @@ except ImportError:                    # run as a script (container mode): its o
     import winshell as _winshell  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import subagent as _subagent  # noqa: E402
+    import subagent_jobs as _subagent_jobs
 
 if os.name == "nt":
     if __package__:
@@ -441,6 +443,11 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
             _subagent.validate_arguments(args, model_required=subagent_model_required)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
+    if name == "subagent_jobs":
+        try:
+            _subagent.validate_jobs(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
     t = args.get("timeout_s") if name in COMMAND_TOOLS else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return f"{name}: timeout_s must be a number of seconds; nothing was run"
@@ -454,7 +461,7 @@ class _ToolCall:
     name: str | None
     args: Any
     error: str | None
-    prepared: _subagent._Call | None = None
+    prepared: list[_subagent._Call] | None = None
 
     @property
     def display_args(self) -> dict[str, Any]:
@@ -794,10 +801,11 @@ class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
 
-    def __init__(self, root: Path = H, *, keepalive_clock: Any = None) -> None:
+    def __init__(self, root: Path = H, *, keepalive_clock: Any = None, subagent_clock: Any = None) -> None:
         self.h = root
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
+        self._last_good = self.state_dir / "transcript.last_good.json"
         self.out_dir = self.log_dir / "outputs"
         local_windows = os.name == "nt" and root.parent.resolve() == _auth.home().resolve() / "sessions"
         if local_windows and not (root / "session.json").is_file():
@@ -836,7 +844,11 @@ class Agent:
         self._proc: subprocess.Popen | _winprocess.WindowsBashProcess | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._network_abort: Callable[[], None] | None = None
-        self._aborts: set[Callable[[], None]] = set()
+        self._foreground = threading.Lock()
+        self._session_guard = threading.Lock()
+        self._session_refs = 0
+        self._session_stack = contextlib.ExitStack()
+        self.subagent_jobs = _subagent_jobs.Manager(self, Cancelled, subagent_clock)
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
@@ -882,6 +894,7 @@ class Agent:
         specs = tool_specs(self.user, self.command_shell)
         if _subagent.available(self):
             specs.append(_subagent.tool_spec(self))
+            specs.append(_subagent.jobs_spec())
         if self.cfg["file_tools"]["enabled"]:
             specs.extend(_filetools.tool_specs())
         return specs
@@ -914,17 +927,6 @@ class Agent:
         if fn is not None and cancelled:
             self._notify_abort(fn)
 
-    def _add_abort(self, fn: Callable[[], None]) -> None:
-        with self._cancel_lock:
-            self._aborts.add(fn)
-            cancelled = self._cancel.is_set()
-        if cancelled:
-            self._notify_abort(fn)
-
-    def _remove_abort(self, fn: Callable[[], None]) -> None:
-        with self._cancel_lock:
-            self._aborts.discard(fn)
-
     @staticmethod
     def _notify_abort(fn: Callable[[], None]) -> None:
         try:
@@ -932,14 +934,12 @@ class Agent:
         except Exception:  # noqa: BLE001
             pass
 
-    def cancel(self) -> None:
+    def cancel(self, *, wait: bool = True) -> None:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
             proc, resp, network_abort = self._proc, self._resp, self._network_abort
-            aborts = tuple(self._aborts)
-        for abort in aborts:
-            self._notify_abort(abort)
+        self.subagent_jobs.stop()
         self.keepalive.invalidate()
         if proc is not None:
             try:
@@ -956,6 +956,16 @@ class Agent:
                     resp.close()
                 except Exception:  # noqa: BLE001
                     pass
+        if wait:
+            self.drain_subagents()
+
+    def drain_subagents(self, *, cancel: bool = False) -> None:
+        """Wait outside UI locks until every background child has reaped and published its result."""
+        self.subagent_jobs.drain(cancel=cancel)
+
+    def subagent_activity(self, path: Path) -> Any:
+        """Mark an interval in which a parent command or edit can affect a concurrent audit."""
+        return self.subagent_jobs.workspace.parent(path)
 
     def _check_cancel(self) -> None:
         if self._cancel.is_set():
@@ -1023,11 +1033,13 @@ class Agent:
             self.stream_listener(kind, data)
         self.observe("stream", event=kind, data=data)
 
-    def journal(self, kind: str, **fields: Any) -> None:
+    def journal(self, kind: str, **fields: Any) -> int:
         with self._journal_lock:
             rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
             with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
+                offset = f.tell()
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            return offset
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1160,6 +1172,10 @@ class Agent:
         items = _providers.convert(self.items, old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
+        # * Switching formats cannot validate an edit. Keep the rollback transcript in the same format as the draft.
+        rollback = self._pending_rollback()
+        if rollback is not None:
+            rollback["items"] = _providers.convert(rollback["items"], old, provider)
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
         self.cfg.update(model=model, provider=provider, **settings)
@@ -1168,7 +1184,6 @@ class Agent:
         self.provider = _providers.get(provider)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
-        self.edited_pending = False
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -1176,6 +1191,9 @@ class Agent:
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
+        if before or self.edited_pending:
+            if rollback is not None:
+                write_json(self._last_good, rollback)
             self.save_transcript()
             self.save_meta()
 
@@ -1183,6 +1201,19 @@ class Agent:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
         model takes one (else user text), on Chat Completions user text."""
         self.provider.add_note(self, text)
+
+    def _pending_rollback(self) -> dict[str, Any] | None:
+        return read_json(self._last_good, None) if self.edited_pending else None
+
+    def save_job_note(self, text: str) -> None:
+        """Persist a background delivery in both possible histories before acknowledging the jobs."""
+        self.append_note(text)
+        self.save_transcript()
+        # * An unvalidated edit can outlive the turn and process. Only the generated note belongs in both histories.
+        rollback = self._pending_rollback()
+        if rollback is not None:
+            self.provider.add_note(SimpleNamespace(cfg=self.cfg, items=rollback["items"]), text)
+            write_json(self._last_good, rollback)
 
     def flush_notes(self) -> None:
         if self.notes:
@@ -1231,7 +1262,7 @@ class Agent:
         self.meta["transcript_sha"] = self.transcript_sha
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
-            shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
+            shutil.copyfile(self.h / "transcript.json", self._last_good)
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
@@ -1315,8 +1346,7 @@ class Agent:
                 self.items = json.loads(raw.decode("utf-8"))["items"]
                 self.transcript_sha = sha(raw)
             except Exception:  # noqa: BLE001
-                good = self.state_dir / "transcript.last_good.json"
-                self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
+                self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
         return True
@@ -1864,7 +1894,10 @@ class Agent:
             if blocked:
                 return reject(f"{tool_name}: blocked by hook: {blocked}")
         t1 = now()
-        with contextlib.ExitStack() as shell_args, open(outfile, "wb") as f:
+        with contextlib.ExitStack() as shell_args:
+            shell_args.enter_context(self.subagent_activity(Path(cwd)))
+            shell_args.enter_context(self.subagent_jobs.workspace.artifact(outfile))
+            f = shell_args.enter_context(open(outfile, "wb"))
             f.write(f"$ {cmd}\n".encode())
             f.flush()
             raw_tail = None
@@ -1955,20 +1988,48 @@ class Agent:
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
+    def _retain_session(self) -> None:
+        # * The last child can outlive its submitting thread. Keep the same OS lock across that handoff.
+        with self._session_guard:
+            if not self._session_refs:
+                path = _filelock.session_lock_path(self.h)
+                if os.name != "nt":
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                with contextlib.ExitStack() as lease:
+                    try:
+                        lease.enter_context(_filelock.hold(path, blocking=False))
+                    except BlockingIOError:
+                        message = f"session {self.h.name} is already running in another Freehand process"
+                        raise SessionBusy(message) from None
+                    if os.name == "nt" and not self.h.is_dir():
+                        raise FileNotFoundError(self.h)
+                    self._session_stack = lease.pop_all()
+            self._session_refs += 1
+
+    def _release_session(self) -> None:
+        with self._session_guard:
+            self._session_refs -= 1
+            if not self._session_refs:
+                self._session_stack.close()
+
+    def session_in_use_elsewhere(self) -> bool:
+        """Probe for another owner without mistaking this Agent's background work for an external process."""
+        with self._session_guard:
+            return not self._session_refs and _filelock.session_in_use(self.h)
+
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
-        """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        path = _filelock.session_lock_path(self.h)
-        if os.name != "nt":
-            path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.ExitStack() as stack:
+        """Only one foreground writer may share the lease retained by this Agent's background jobs."""
+        if not self._foreground.acquire(blocking=False):
+            raise SessionBusy(f"session {self.h.name} is already running in this Freehand process")
+        try:
+            self._retain_session()
             try:
-                stack.enter_context(_filelock.hold(path, blocking=False))
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
-            if os.name == "nt" and not self.h.is_dir():
-                raise FileNotFoundError(self.h)
-            yield
+                yield
+            finally:
+                self._release_session()
+        finally:
+            self._foreground.release()
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
@@ -2033,7 +2094,8 @@ class Agent:
             self.save_meta()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False,
+               interactive: bool = True) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -2054,8 +2116,9 @@ class Agent:
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
-                status, summary = self.run_turn(interactive=True)
+                status, summary = self.run_turn(interactive=interactive)
             except (Cancelled, KeyboardInterrupt):
+                self.drain_subagents(cancel=True)
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
@@ -2091,11 +2154,12 @@ class Agent:
         return _ToolCall(number, call.get("call_id"), name, args, error)
 
     def _parallel_subagent(self, call: _ToolCall) -> bool:
-        if call.name != "subagent" or call.error or call.args.get("execution") != "parallel":
+        if (call.name != "subagent" or call.error or call.args.get("background")
+                or call.args.get("execution") != "parallel"):
             return False
         self._check_cancel()
         call.prepared = _subagent.prepare(self, call.args)
-        return not call.prepared.reason
+        return not call.prepared[0].reason
 
     def _tool_start(self, call: _ToolCall) -> None:
         self.meta["tool_calls"] += 1
@@ -2107,7 +2171,7 @@ class Agent:
 
     def _tool_end(self, call: _ToolCall, result: str, *, cancelled: bool = False,
                   append_result: bool = True, **metadata: Any) -> str:
-        if call.name == "subagent":
+        if call.name in ("subagent", "subagent_jobs"):
             result, structured = _subagent.pair_result(result)
             self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
         if append_result:
@@ -2131,7 +2195,8 @@ class Agent:
                     self._check_cancel()
                 self._check_cancel()
                 cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
-                details = _filetools.run(call.name, call.args, Path(cwd), self._check_cancel)
+                with self.subagent_activity(Path(cwd) / call.args["path"]):
+                    details = _filetools.run(call.name, call.args, Path(cwd), self._check_cancel)
             except (Cancelled, KeyboardInterrupt) as exc:
                 error, stop = f"{call.name}: interrupted", exc
             except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
@@ -2144,7 +2209,8 @@ class Agent:
             limit = max(1, limit - len(details["summary"]) - 1)
             output = self.out_dir / f"edit-{uuid.uuid4().hex}.txt"
             try:
-                _atomicfile.write_bytes(output, (details["summary"] + "\n" + details["diff"]).encode("utf-8"))
+                with self.subagent_jobs.workspace.artifact(output):
+                    _atomicfile.write_bytes(output, (details["summary"] + "\n" + details["diff"]).encode("utf-8"))
             except OSError:
                 # * The edit has already committed. A logging failure must not invite a retry.
                 details["summary"] += " (could not save full diff)"
@@ -2165,7 +2231,7 @@ class Agent:
         if result is None:
             warming = None
             try:
-                if _subagent.tools_disabled() and call.name != "subagent":
+                if _subagent.tools_disabled() and call.name not in ("subagent", "subagent_jobs"):
                     result = error = f"{call.name}: tools are disabled for this process; nothing was run"
                 elif call.name == self.command_tool:
                     warming = self.keepalive.start_tools()
@@ -2175,8 +2241,15 @@ class Agent:
                     finally:
                         self._shell_call.id = None
                 elif call.name == "subagent":
-                    warming = self.keepalive.start_tools()
+                    if not call.args.get("background"):
+                        warming = self.keepalive.start_tools()
                     result = _subagent.run(self, call.args, call.call_id, Cancelled, prepared=call.prepared)
+                elif call.name == "subagent_jobs":
+                    if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
+                        warming = self.keepalive.start_tools()
+                    result = self.subagent_jobs.tool(call.args)
+                    if self._cancel.is_set():
+                        stop = Cancelled()
                 else:
                     result = error = f"unknown tool {call.name}"
             except _subagent.Interrupted as exc:
@@ -2188,113 +2261,26 @@ class Agent:
                 result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
             finally:
                 self.keepalive.stop_tools(warming)
-        if error is not None and call.name != "subagent":
+        if error is not None and call.name not in ("subagent", "subagent_jobs"):
             self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
         self._tool_end(call, result, cancelled=stop is not None)
         return stop
 
-    def _run_subagent_children(self, states: list[_subagent._Call], workers: int,
-                               on_done: Callable[[int], None]) -> tuple[list[int], BaseException | None]:
-        finished: list[int] = []
-        pending = {}
-        stop = None
-        stopped_queue = False
-
-        def execute(state: _subagent._Call) -> tuple[int, BaseException | None]:
-            interrupted = _subagent.execute(self, state, Cancelled)
-            return time.monotonic_ns(), interrupted
-
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            try:
-                for i, state in enumerate(states):
-                    self._check_cancel()
-                    pending[pool.submit(execute, state)] = i
-            except (Cancelled, KeyboardInterrupt) as exc:
-                stop = exc
-            while pending:
-                try:
-                    if stop is None:
-                        self._check_cancel()
-                    elif not stopped_queue:
-                        # * Only queued futures can be cancelled here. Running children reap in their own threads.
-                        if not self._cancel.is_set():
-                            self.cancel()
-                        for future in tuple(pending):
-                            if future.cancel():
-                                pending.pop(future)
-                        stopped_queue = True
-                    done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
-                    for future in sorted(done, key=lambda f: f.result()[0]):
-                        _, interrupted = future.result()
-                        index = pending.pop(future)
-                        finished.append(index)
-                        stop = stop or interrupted
-                        if stop is None:
-                            on_done(index)
-                except (Cancelled, KeyboardInterrupt) as exc:
-                    stop = stop or exc
-        finally:
-            if stop is not None and not self._cancel.is_set():
-                self.cancel()
-            pool.shutdown(wait=True, cancel_futures=True)
-        return finished, stop
-
-    def _run_subagent_wave(self, wave: list[_ToolCall], workers: int) -> BaseException | None:
+    def _run_subagent_wave(self, wave: list[_ToolCall]) -> BaseException | None:
         for call in wave:
             self._tool_start(call)
-        prepared = [(call.call_id, call.prepared) for call in wave if call.prepared is not None]
-        assert len(prepared) == len(wave)
-        states = [state for _, state in prepared]
+        requests = [(call.call_id, call.args, call.prepared) for call in wave if call.prepared is not None]
+        assert len(requests) == len(wave)
         results: dict[int, str] = {}
-        remaining: dict[_subagent._AuditGroup, int] = {}
-        completed: dict[_subagent._AuditGroup, list[int]] = {}
-        order: list[int] = []
-        stop = None
-        started_workers = False
 
-        def publish(index: int) -> None:
-            state = states[index]
-            results[index] = self._tool_end(wave[index], _subagent.compose(self, state),
-                                            cancelled=state.status == "cancelled", append_result=False)
-
-        def on_done(index: int) -> None:
-            audit = states[index].audit
-            if audit is None or (audit.before and audit.before.strategy == "none"):
-                publish(index)
-                return
-            completed.setdefault(audit, []).append(index)
-            remaining[audit] -= 1
-            if remaining[audit] == 0:
-                _subagent.audit_after(self, audit.states, exclude)
-                for i in completed[audit]:
-                    publish(i)
+        def publish(index: int, result: str, cancelled: bool) -> None:
+            results[index] = self._tool_end(wave[index], result, cancelled=cancelled, append_result=False)
 
         warming = self.keepalive.start_tools()
         try:
-            try:
-                exclude = _subagent.begin(self, prepared)
-                remaining = {state.audit: len(state.audit.states) for state in states if state.audit is not None}
-                _subagent.audit_before(self, states, exclude)
-                started_workers = True
-                order, stop = self._run_subagent_children(states, workers, on_done)
-                self._check_cancel()
-            except (Cancelled, KeyboardInterrupt) as exc:
-                stop = stop or exc
-                if not self._cancel.is_set():
-                    self.cancel()
+            stop = self.subagent_jobs.foreground(requests, publish)
         finally:
             self.keepalive.stop_tools(warming)
-        unfinished = [i for i in range(len(wave)) if i not in results]
-        if unfinished:
-            _subagent.abandon_audit([states[i] for i in unfinished])
-            for i in unfinished:
-                state = states[i]
-                if i not in order or (state.audit and state.audit.error and state.mode in _subagent.AUDITED):
-                    _subagent.mark_cancelled(state)
-                if started_workers and state.status == "cancelled" and not state.released:
-                    state.audit = None
-                publish(i)
         # * Live ends can arrive in completion order. Provider tool results follow the request order.
         for i, call in enumerate(wave):
             self.items.append(self.provider.tool_result(call.provider_id, results[i]))
@@ -2319,8 +2305,7 @@ class Agent:
             if len(wave) == 1:
                 stop = self._run_tool(first)
             else:
-                config = _subagent.configuration(self)
-                stop = self._run_subagent_wave(wave, min(len(wave), config["max_parallel"]))
+                stop = self._run_subagent_wave(wave)
             if stop is not None:
                 self.load_transcript_if_edited(when="mid-turn")
                 self.flush_notes()
@@ -2336,8 +2321,14 @@ class Agent:
         self._keepalive_in_turn = True
         try:
             status, summary = self._run_turn(interactive)
+            if status != "replied":
+                self.drain_subagents(cancel=status != "done")
+                self._check_cancel()
             completed = status == "replied" and self.keepalive_idle
             return status, summary
+        except BaseException:
+            self.drain_subagents(cancel=True)
+            raise
         finally:
             self._keepalive_in_turn = False
             self._keepalive_reply = self._keepalive_wire = self._keepalive_policy = None
@@ -2374,6 +2365,7 @@ class Agent:
                     self.append_note(note)
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
+            self.subagent_jobs.deliver(reopen=m["turn"] == start_turn + 1)
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
@@ -2389,9 +2381,8 @@ class Agent:
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                last_good = self.state_dir / "transcript.last_good.json"
-                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                if self.edited_pending and exc.rejects_transcript_edit() and self._last_good.is_file():
+                    self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
