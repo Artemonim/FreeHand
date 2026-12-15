@@ -242,7 +242,10 @@ class Hub:
         self.closed = False
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
-        self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
+        # * Settings shows the last selected service, but switching services must not orphan a pending sign-in.
+        self.signin: dict[str, Any] = {}
+        self._chatgpt_signin: tuple[dict[str, Any], threading.Event] | None = None
+        self._copilot_signin: dict[str, Any] = {}
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
@@ -545,7 +548,7 @@ class Hub:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
 
-    def settings(self, cwd: Path | None) -> dict[str, Any]:
+    def settings(self, cwd: Path | None, *, signin_service: str | None = None) -> dict[str, Any]:
         """What the settings panel shows: credentials, the defaults of new sessions, MCP servers, skills."""
         from freehand import connections
         s = session.load_settings()
@@ -555,8 +558,17 @@ class Hub:
         sources = {shared: "shared", managed: "freehand"}
         for skill in skills:
             skill["source"] = sources.get(Path(skill["path"]).parent.parent, "project")
+        with self._signin_lock:
+            if signin_service is None:
+                signin = self.signin.copy()
+            elif signin_service == "chatgpt" and self._chatgpt_signin:
+                signin = self._chatgpt_signin[0].copy()
+            elif signin_service == "copilot":
+                signin = self._copilot_signin.copy()
+            else:
+                signin = {}
         return {"credentials": self.credentials(),
-                "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service")},
+                "signin": {k: signin.get(k) for k in ("url", "error", "done", "code", "service")},
                 "provider": s.get("provider") or providers.RESPONSES,
                 "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
                 "current": self.current_service(s),
@@ -657,35 +669,47 @@ class Hub:
             finally:
                 ready.set()
         with self._signin_lock:
-            if self.signin.get("service") == "copilot" and not (self.signin.get("done") or self.signin.get("error")):
-                return dict(self.signin)
-            self.signin = state
-        threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
+            pending = self._copilot_signin
+            if pending and not (pending["done"] or pending["error"]):
+                self.signin = pending
+                return dict(pending)
+            threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
+            self._copilot_signin = self.signin = state
         ready.wait(1)
         return dict(state)
 
     def sign_in(self) -> dict[str, Any]:
         """Start the ChatGPT sign-in: the browser part happens at the address returned, and settings() says when
         it is done."""
-        state: dict[str, Any] = {"url": None, "error": None, "done": False}
-        ready = threading.Event()
-
         def opened(url: str) -> None:
             state["url"] = url
             ready.set()
 
+        def redirect_ended() -> None:
+            # * The listener stops accepting redirects before the token exchange completes.
+            state["url"] = None
+
         def run() -> None:
             try:
-                auth.login(auth.Store(), open_browser=opened, notify=lambda text: None)
+                auth.login(auth.Store(), open_browser=opened, notify=lambda text: None, on_redirect_end=redirect_ended)
                 state["done"] = True
             except Exception as exc:  # noqa: BLE001  (AuthError, a port in use, no network: all are told to the person)
                 state["error"] = str(exc) or exc.__class__.__name__
-            ready.set()
+            finally:
+                ready.set()
 
-        self.signin = state
-        threading.Thread(target=run, name="freehand-signin", daemon=True).start()
+        with self._signin_lock:
+            pending = self._chatgpt_signin
+            if pending and not (pending[0]["done"] or pending[0]["error"]):
+                state, ready = pending
+            else:
+                state = {"url": None, "error": None, "done": False, "code": None, "service": None}
+                ready = threading.Event()
+                threading.Thread(target=run, name="freehand-signin", daemon=True).start()
+                self._chatgpt_signin = state, ready
+            self.signin = state
         ready.wait(20)
-        return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
+        return dict(state)
 
     def remove(self, sid: str) -> None:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
@@ -974,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
             sid = str(query.get("session") or "")
             self.json({"commands": hub.commands(hub.location(query), hub.controller(sid) if sid else None)})
         elif parts == ["api", "settings"]:
-            self.json(hub.settings(hub.location(query)))
+            self.json(hub.settings(hub.location(query), signin_service=query.get("signin_service")))
         elif parts == ["api", "prompt-cache", "routes"]:
             self.json(cache_action(hub.cache_probe.catalog, query.get("discover")))
         elif parts == ["api", "prompt-cache", "status"]:

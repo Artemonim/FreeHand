@@ -34,6 +34,14 @@ ChatGPT, paste an OpenAI or an Anthropic API key, or how to set up a gateway or 
 until one is there; a pasted key is typed unseen and kept in `~/.freehand/auth.json` only. `/login` brings the same
 list back at any time.
 
+In Web and Desktop, choosing **Sign in with ChatGPT** again while a sign-in is pending reuses that
+attempt. You can finish it in the browser tab you already opened. Once the browser returns, the link
+disappears while Freehand finishes signing in. After success, failure or timeout, the next request starts
+a fresh sign-in. ChatGPT and GitHub Copilot each track their own progress.
+
+For ChatGPT, the browser returns to a listener on `127.0.0.1`. Freehand tries port `1455` first and asks
+the OS for a free port if it is occupied.
+
 ## Native Windows
 
 Install [Git for Windows](https://gitforwindows.org/) and use native Windows Python 3.10 or later. From a checkout

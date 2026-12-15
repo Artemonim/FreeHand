@@ -5,7 +5,10 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import stat
+import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -86,6 +89,56 @@ def test_cli_login_and_logout_use_the_offline_oauth_flow(fake_auth, monkeypatch,
     assert "Signed out" in capsys.readouterr().out
 
 
+def test_live_sign_ins_on_the_same_requested_port_use_separate_loopback_listeners(fake_auth, tmp_path):
+    opened, release = threading.Event(), threading.Event()
+    seen_first: dict = {}
+    finish_first = browser(fake_auth)
+
+    def first_browser(url):
+        seen_first.update({k: v[0] for k, v in urllib.parse.parse_qs(
+            urllib.parse.urlsplit(url).query).items()})
+        opened.set()
+        assert release.wait(10)
+        finish_first(url)
+
+    first_store, second_store = auth.Store(tmp_path / "first"), auth.Store(tmp_path / "second")
+    outcome: dict = {}
+
+    def sign_in_first():
+        try:
+            outcome["account"] = auth.login(first_store, port=0, timeout=10, open_browser=first_browser,
+                                            notify=lambda _: None)
+        except Exception as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=sign_in_first, daemon=True)
+    thread.start()
+    try:
+        assert opened.wait(10)
+        first_port = urllib.parse.urlsplit(seen_first["redirect_uri"]).port
+        assert first_port and seen_first["redirect_uri"].startswith("http://127.0.0.1:")
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # * A socket asking to share the port must not be able to take redirects meant for this sign-in.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                with pytest.raises(OSError):
+                    probe.bind(("127.0.0.1", first_port))
+        seen_second: dict = {}
+        account, _ = auth.login(second_store, port=first_port, timeout=10,
+                                open_browser=browser(fake_auth, seen=seen_second), notify=lambda _: None)
+        second_port = urllib.parse.urlsplit(seen_second["redirect_uri"]).port
+        assert second_port and second_port != first_port
+        assert seen_second["redirect_uri"].startswith("http://127.0.0.1:")
+        assert seen_second["state"] != seen_first["state"] and account["client_id"] == "oaiapp_test"
+        assert second_store.has_login()
+    finally:
+        release.set()
+        thread.join(15)
+    assert not thread.is_alive()
+    assert "error" not in outcome and outcome["account"][0]["client_id"] == "oaiapp_test"
+    assert first_store.has_login()
+
+
 def test_wrong_state_is_ignored_and_the_real_callback_still_completes(fake_auth):
     store = auth.Store()
     real = browser(fake_auth)
@@ -95,6 +148,29 @@ def test_wrong_state_is_ignored_and_the_real_callback_still_completes(fake_auth)
         real(url)
     acct, _ = auth.login(store, port=0, open_browser=open_browser, notify=lambda s: None)
     assert acct["client_id"] == "oaiapp_test" and len(fake_auth.forms) == 1
+
+
+def test_repeated_callback_for_the_accepted_state_is_rejected_and_keeps_the_first_result(fake_auth):
+    """A second tab repeating the accepted state gets 409 and does not replace the first callback result."""
+    store = auth.Store()
+
+    def open_browser(url):
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
+        fake_auth.nonce = query["nonce"]
+        first = urllib.parse.urlencode({"code": "code-1", "state": query["state"], "client_id": "oaiapp_test"})
+        with urllib.request.urlopen(f"{query['redirect_uri']}?{first}", timeout=10) as response:
+            assert response.status == 200
+            response.read()
+        # * open_browser is still running, so the loopback listener is alive for this second request.
+        second = urllib.parse.urlencode({"error": "access_denied", "state": query["state"]})
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            urllib.request.urlopen(f"{query['redirect_uri']}?{second}", timeout=10)
+        assert rejected.value.code == 409
+        rejected.value.close()
+
+    account, _ = auth.login(store, port=0, timeout=10, open_browser=open_browser, notify=lambda _: None)
+    assert account["client_id"] == "oaiapp_test" and store.has_login()
+    assert [form["grant_type"] for form in fake_auth.forms] == ["authorization_code"]
 
 
 def test_registration_without_issued_client_id_is_incomplete(fake_auth):

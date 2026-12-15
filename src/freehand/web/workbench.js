@@ -1852,7 +1852,23 @@
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
       const signIn = async (then, service = "chatgpt", agreed = false) => {
-        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service });
+        // * The current form owns the pending sign-in until a redraw removes its notice.
+        if (body.querySelector(".signin-notice")) return;
+        body.querySelector(".signin-consent")?.remove();
+        const notice = el("div", "card signin-notice", tr("Starting sign-in…", "正在启动登录…"));
+        notice.setAttribute("role", "status");
+        body.prepend(notice);
+        const current = () => active(body) && body.contains(notice);
+        let signin;
+        try {
+          ({ signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service }));
+        } catch (error) {
+          const report = current();
+          notice.remove();
+          if (report) throw error;
+          return;
+        }
+        if (!current()) { notice.remove(); return; }
         if (signin?.consent) {
           // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
           // code is issued, instead of authorizing on GitHub and being refused afterwards.
@@ -1863,17 +1879,16 @@
             + `${signin.consent} 下的文件中，而不是钥匙串里。`));
           ask.setAttribute("role", "group");
           ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
-            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
-          body.querySelector(".signin-consent")?.remove();
-          body.prepend(ask);
+            button(tr("Continue", "继续"), () => {
+              if (active(body) && body.contains(ask)) return signIn(then, service, true);
+            }, "ink")));
+          notice.replaceWith(ask);
           return;
         }
         let opened = false;
-        const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
-        notice.setAttribute("role", "status");
-        body.prepend(notice);
+        const statusPath = `/api/settings?signin_service=${encodeURIComponent(service)}`;
         try {
-          for (let i = 0; i < 400 && active(body); i++) {
+          for (let i = 0; i < 400 && current(); i++) {
             if (signin?.error) throw new Error(signin.error);
             if (signin?.url && !opened) {
               opened = true;
@@ -1884,12 +1899,17 @@
                 ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
                 : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
             }
+            if (service === "chatgpt" && !signin?.url && notice.querySelector("a")) {
+              notice.replaceChildren(text(tr("Finishing sign-in…", "正在完成登录…")));
+            }
             if (signin?.done) { await then(); return; }
             await new Promise((r) => setTimeout(r, 1500));
-            const next = await api(withCwd("/api/settings")).catch(() => null);
+            if (!current()) return;
+            const next = await api(withCwd(statusPath)).catch(() => null);
+            if (!current()) return;
             if (next?.signin) signin = next.signin;
           }
-          if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
+          if (current()) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
         } finally { notice.remove(); }
       };
       draw();

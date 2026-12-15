@@ -5,11 +5,15 @@ import base64
 import json
 import os
 from pathlib import Path
+import threading
 
 import pytest
 
+from fakes import FakeAuth
 from freehand import session, ui
-from freehand.runtime import auth
+from freehand.runtime import auth, copilot
+from repl_driver import wait_until
+from test_server import deliver_chatgpt_callback
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_web_workbench import start
@@ -540,3 +544,133 @@ def test_models_page_lists_each_connection_with_its_model_and_key_and_edits_the_
     assert chrome_page.eval("document.querySelector('[data-section=models] [aria-label=\"API key\"]').placeholder") \
         == "Leave empty to keep the saved key"
     assert not chrome_page.exceptions
+
+
+@pytest.mark.parametrize("exchange_schedule", ["poll_during_exchange", "done_between_polls"])
+def test_chatgpt_signin_after_redraw_keeps_one_connection_during_another_service_signin(
+        client, chrome_page, monkeypatch, exchange_schedule):
+    srv = FakeAuth()
+    monkeypatch.setenv("FREEHAND_AUTH_BASE", srv.url)
+    exchange_started, release_exchange = threading.Event(), threading.Event()
+    copilot_done = threading.Event()
+    started = []
+
+    def invoke(operation, *, notify=None, timeout=300, data=None):
+        status = {"authenticated": True, "login": "octocat"}
+        if operation == "login":
+            started.append(data)
+            notify({"login": {"url": "https://github.com/login/device", "code": "DEVICE-CODE"}})
+            assert copilot_done.wait(15)
+            return status
+        return {"status": status, "models": []}
+
+    monkeypatch.setattr(copilot, "available", lambda: True)
+    monkeypatch.setattr(copilot, "invoke", invoke)
+    srv.before_token_response = lambda form: (exchange_started.set(), release_exchange.wait(10))
+    try:
+        start(chrome_page, client, wb.create(client))
+        chrome_page.eval("window.open = (url) => { window.openedSignin = url; return null; }")
+        chrome_page.eval("""(() => {
+          window.originalApi = api;
+          window.heldSigninPolls = [];
+          window.heldConnectionPosts = [];
+          api = (path, body) => {
+            if (path.startsWith('/api/settings?signin_service=chatgpt')) {
+              return new Promise((resolve, reject) => {
+                window.heldSigninPolls.push({
+                  release: () => window.originalApi(path, body).then(resolve, reject)});
+              });
+            }
+            if (path === '/api/workbench/connection' && body && body.config) {
+              return new Promise((resolve, reject) => {
+                window.heldConnectionPosts.push({
+                  release: () => window.originalApi(path, body).then(resolve, reject)});
+              });
+            }
+            return window.originalApi(path, body);
+          };
+        })()""")
+        chrome_page.eval("void openSettings('account', 'pick')")
+        chrome_page.wait_for("Boolean(document.querySelector('#dialog .service-tile[data-service=chatgpt]'))")
+        chrome_page.eval("document.querySelector('#dialog .service-tile[data-service=chatgpt]').click()")
+        chrome_page.wait_for("[...document.querySelectorAll('#dialog button')]"
+                             ".some(b => b.textContent === 'Sign in with ChatGPT')")
+        sign_in = "[...document.querySelectorAll('#dialog button')].find(b => b.textContent === 'Sign in with ChatGPT')"
+        chrome_page.eval(sign_in + ".click()")
+        chrome_page.wait_for("window.heldSigninPolls.length === 1 && Boolean(window.openedSignin)")
+        first_url = chrome_page.eval("window.openedSignin")
+        chrome_page.eval("window.heldOldSigninPoll = window.heldSigninPolls.shift()")
+
+        chrome_page.eval("[...document.querySelectorAll('#dialog button')]"
+                         ".find(b => b.textContent === 'Other services').click()")
+        chrome_page.wait_for("Boolean(document.querySelector('#dialog .service-tile[data-service=chatgpt]'))")
+        chrome_page.eval("document.querySelector('#dialog .service-tile[data-service=chatgpt]').click()")
+        chrome_page.wait_for("[...document.querySelectorAll('#dialog button')]"
+                             ".some(b => b.textContent === 'Sign in with ChatGPT')")
+        chrome_page.eval("window.openedSignin = null")
+        chrome_page.eval(sign_in + ".click()")
+        chrome_page.wait_for(f"window.heldSigninPolls.length === 1 && window.openedSignin === {json.dumps(first_url)}")
+        # * The reopened form must show the pending URL in its own notice before the callback arrives.
+        reopened_link = chrome_page.eval("""(() => {
+          const link = document.querySelector('#dialog .signin-notice a');
+          if (!link) return null;
+          const box = link.getBoundingClientRect();
+          const style = getComputedStyle(link);
+          return {href: link.href, visible: box.width > 0 && box.height > 0
+                  && style.display !== 'none' && style.visibility !== 'hidden'};
+        })()""")
+        assert reopened_link == {"href": first_url, "visible": True}
+
+        deliver_chatgpt_callback(srv, first_url)
+        assert exchange_started.wait(10)
+        status, result = client.request("/api/login", {"service": "copilot", "allow_plaintext": True})
+        assert status == 200 and result["signin"]["code"] == "DEVICE-CODE"
+        latest = client.request("/api/settings")[1]["signin"]
+        assert latest["service"] == "copilot" and latest["code"] == "DEVICE-CODE"
+
+        if exchange_schedule == "poll_during_exchange":
+            chrome_page.eval("""(async () => {
+              await window.heldSigninPolls.shift().release();
+              await new Promise(r => setTimeout(r, 0));
+            })()""")
+            assert chrome_page.eval("window.heldSigninPolls.length === 0 && Boolean(window.heldOldSigninPoll)")
+            assert chrome_page.eval("window.heldConnectionPosts.length") == 0
+            chrome_page.wait_for("Boolean(document.querySelector('#dialog .signin-notice')) "
+                                 "&& !document.querySelector('#dialog .signin-notice a')")
+        else:
+            assert chrome_page.eval("window.heldSigninPolls.length === 1")
+            assert chrome_page.eval("window.heldConnectionPosts.length") == 0
+        release_exchange.set()
+        wait_until(lambda: client.request("/api/settings?signin_service=chatgpt")[1]["signin"]["done"],
+                   what="the ChatGPT sign-in to finish")
+        latest = client.request("/api/settings")[1]["signin"]
+        assert latest["service"] == "copilot" and latest["code"] == "DEVICE-CODE"
+        if exchange_schedule == "poll_during_exchange":
+            chrome_page.wait_for("window.heldSigninPolls.length === 1")
+        attempts = chrome_page.eval("""(async () => {
+          const polls = [window.heldOldSigninPoll, ...window.heldSigninPolls.splice(0)];
+          window.heldOldSigninPoll = null;
+          await Promise.all(polls.map(p => p.release()));
+          await new Promise(r => setTimeout(r, 0));
+          return window.heldConnectionPosts.length;
+        })()""")
+        assert attempts == 1
+        # * A terminal poll clears the link before the held connection save can finish.
+        assert not chrome_page.eval("Boolean(document.querySelector('#dialog .signin-notice a'))")
+        chrome_page.eval("""(async () => {
+          const posts = window.heldConnectionPosts.splice(0);
+          await Promise.all(posts.map(p => p.release()));
+        })()""")
+        chrome_page.wait_for("[...document.querySelectorAll('#dialog .model-conn')]"
+                             ".some(row => row.textContent.includes('ChatGPT')) "
+                             "&& !document.querySelector('#dialog .signin-notice')")
+        connections = client.request("/api/workbench/connections")[1]
+        saved = [item for item in connections["items"] if item["config"].get("auth") == "chatgpt"]
+        assert len(saved) == 1 and connections["active"] == saved[0]["id"]
+        assert client.request("/api/settings")[1]["current"] == "chatgpt"
+        assert started == [{"allow_plaintext": True}]
+        assert not chrome_page.exceptions
+    finally:
+        release_exchange.set()
+        copilot_done.set()
+        srv.close()

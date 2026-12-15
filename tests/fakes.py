@@ -183,6 +183,8 @@ class FakeAuth:
         self.nonce = None                     # set by the test from the authorize URL
         self.client_id = "oaiapp_test"
         self.refresh_error = None             # e.g. "invalid_grant" to make refreshes fail terminally
+        # * Tests can hold the exchange open while the client polls the pending sign-in.
+        self.before_token_response = None
         self.issued = 0
         # Optional slow-token-endpoint knobs, off by default: rotate_refresh_tokens retires each refresh token
         # when it accepts it (reuse then answers refresh_token_reused, as the real endpoint does) and
@@ -228,6 +230,8 @@ class FakeAuth:
                     srv.valid_refresh = f"refresh-{srv.issued}"    # retired before the answer leaves the server
                 if form.get("grant_type") == "refresh_token":
                     time.sleep(srv.refresh_delay)
+                if srv.before_token_response is not None:
+                    srv.before_token_response(form)
                 send_json(self, 200, {
                     "access_token": f"access-{srv.issued}", "refresh_token": f"refresh-{srv.issued}",
                     "id_token": fake_jwt({"iss": srv.url, "aud": srv.client_id, "sub": "user-1",

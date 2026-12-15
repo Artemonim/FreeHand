@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace as NS
 
 import pytest
@@ -381,6 +382,59 @@ def test_web_device_login_exposes_only_verification_fields(monkeypatch, tmp_path
         assert client.request("/api/logout", {"service": "copilot"})[0] == 200
         assert not copilot.ready()
     finally:
+        client.close()
+
+
+def test_chatgpt_and_copilot_web_signins_keep_separate_states(monkeypatch, tmp_path):
+    from fakes import FakeAuth
+    from repl_driver import wait_until
+    from test_server import Client, chatgpt_signin_settings, deliver_chatgpt_callback
+
+    srv = FakeAuth()
+    monkeypatch.setenv("FREEHAND_AUTH_BASE", srv.url)
+    finished = threading.Event()
+    started = []
+
+    def invoke(operation, *, notify=None, timeout=300, data=None):
+        status = {"authenticated": True, "login": "octocat"}
+        if operation == "login":
+            started.append(data)
+            notify({"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}})
+            assert finished.wait(15)
+            return status
+        return {"status": status, "models": []}
+
+    monkeypatch.setattr(copilot, "invoke", invoke)
+    client = Client(tmp_path / "project")
+
+    def polls(service):
+        return chatgpt_signin_settings(client, service)
+
+    try:
+        status, result = client.request("/api/login", {"service": "chatgpt"})
+        assert status == 200 and result["signin"]["service"] is None and result["signin"]["url"]
+        chatgpt = result["signin"]
+        status, result = client.request("/api/login", {"service": "copilot", "allow_plaintext": True})
+        assert status == 200 and result["signin"]["service"] == "copilot"
+        assert result["signin"]["code"] == "TEST-CODE" and result["signin"]["done"] is False
+        status, again = client.request("/api/login", {"service": "copilot", "allow_plaintext": True})
+        assert status == 200 and again["signin"]["code"] == "TEST-CODE" and started == [{"allow_plaintext": True}]
+        latest = polls(None)
+        assert latest["service"] == "copilot" and latest["code"] == "TEST-CODE"
+        assert polls("chatgpt")["url"] == chatgpt["url"] and polls("chatgpt")["service"] is None
+        assert polls("chatgpt")["code"] is None and polls("chatgpt")["done"] is False
+        deliver_chatgpt_callback(srv, chatgpt["url"])
+        wait_until(lambda: polls("chatgpt")["done"], what="the ChatGPT web sign-in")
+        assert polls("chatgpt")["url"] is None and polls("chatgpt")["service"] is None
+        assert polls("copilot")["code"] == "TEST-CODE" and polls("copilot")["done"] is False
+        assert polls(None)["service"] == "copilot" and polls(None)["code"] == "TEST-CODE"
+        finished.set()
+        wait_until(lambda: polls("copilot")["done"], what="the Copilot web sign-in")
+        assert polls("chatgpt")["done"] is True and polls("copilot")["service"] == "copilot"
+        assert polls(None)["service"] == "copilot" and polls(None)["done"] is True
+    finally:
+        finished.set()
+        srv.close()
         client.close()
 
 

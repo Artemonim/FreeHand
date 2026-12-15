@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import urllib.error
@@ -259,6 +260,16 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+class _CallbackServer(ThreadingHTTPServer):
+    # * Each redirect must reach the listener that issued its OAuth state.
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 class _Callback:
     """Loopback listener for the browser redirect. It is started before the browser opens."""
 
@@ -266,6 +277,7 @@ class _Callback:
         self.state = state
         self.result: dict[str, str] = {}
         self.done = threading.Event()
+        result_lock = threading.Lock()
         cb = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -291,24 +303,34 @@ class _Callback:
                     self._page(400, "This sign-in link does not match the pending Freehand sign-in.")
                     return
                 if q.get("error"):
-                    self._page(400, "ChatGPT was not connected. You can close this window.")
+                    status, message = 400, "ChatGPT was not connected. You can close this window."
                 elif not q.get("code"):
-                    self._page(400, "The callback did not contain an authorization code.")
+                    status, message = 400, "The callback did not contain an authorization code."
                     q = {"error": "missing_code"}
                 else:
-                    self._page(200, "Signed in. You can close this window and return to the terminal.")
-                cb.result = q
-                cb.done.set()
+                    status, message = 200, "Signed in. You can close this window and return to the terminal."
+                # * Tabs can share a sign-in link. Commit once even if the browser disconnects before the reply.
+                with result_lock:
+                    if cb.done.is_set():
+                        status, message = 409, "Sign-in response already received. You can close this window."
+                    else:
+                        cb.result = q
+                        cb.done.set()
+                self._page(status, message)
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self.server = _CallbackServer(("127.0.0.1", port), Handler)
         except OSError:
             if port == 0:
                 raise
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)   # only the port may vary
+            self.server = _CallbackServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        try:
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        except Exception:
+            self.server.server_close()
+            raise
 
     @property
     def redirect_uri(self) -> str:
@@ -339,7 +361,7 @@ def check_id_token(id_token: str, client_id: str, nonce: str) -> dict[str, Any]:
 
 def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
           open_browser: Callable[[str], Any] | None = None, notify: Callable[[str], Any] = print,
-          timeout: float = 600) -> tuple[dict[str, Any], bool]:
+          timeout: float = 600, on_redirect_end: Callable[[], None] | None = None) -> tuple[dict[str, Any], bool]:
     """Run the browser sign-in. Returns (account record, first_sign_in)."""
     host_id = store.host_id()
     existing = None if new_account else store.active()
@@ -368,7 +390,11 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
             raise AuthError("timed out waiting for the browser sign-in")
         result = cb.result
     finally:
-        cb.close()
+        try:
+            if on_redirect_end is not None:
+                on_redirect_end()
+        finally:
+            cb.close()
     if result.get("error"):
         raise AuthError(f"ChatGPT sign-in was not completed ({result['error']})")
     issued = result.get("client_id")

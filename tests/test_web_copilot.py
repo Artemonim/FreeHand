@@ -49,6 +49,13 @@ def test_copilot_device_login_adds_connection_in_browser(client, chrome_page, mo
         href = page.eval("document.querySelector('.models-simple [role=status] a').href")
         assert href == "https://github.com/login/device"
         assert started == [{"allow_plaintext": True}] and not page.eval(f"Boolean({consent})")
+        # * The original button stays enabled while the device code is active.
+        page.eval(sign_in + ".click()")
+        page.wait_for("[...document.querySelectorAll('.models-simple button')]"
+                      ".some(b => b.textContent.includes('Sign in with GitHub') && !b.disabled)")
+        assert not page.eval("Boolean(document.querySelector('.models-simple .signin-consent'))")
+        assert "TEST-CODE" in page.eval("document.querySelector('.models-simple [role=status]')?.textContent || ''")
+        assert started == [{"allow_plaintext": True}]
     finally:
         finish.set()
     page.wait_for("[...document.querySelectorAll('.model-conn')].some(e => e.textContent.includes('GitHub Copilot'))")

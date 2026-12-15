@@ -2,22 +2,26 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
+import socket
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
 from fake_providers import FakeChat
-from fakes import FakeResponses, call, say
+from fakes import FakeAuth, FakeResponses, call, say
 from repl_driver import wait_until
 from freehand import server, session, ui
-from freehand.runtime import subagent
+from freehand.runtime import auth, subagent
 
 
 class Client:
@@ -571,6 +575,118 @@ def test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back(c
     status, shown = client.request("/api/logout", {"service": "openai"})
     assert not next(c for c in shown["credentials"] if c["id"] == "openai")["present"]
     assert client.request("/api/logout", {"service": "elsewhere"})[0] == 400
+
+
+@pytest.fixture()
+def fake_auth(monkeypatch):
+    srv = FakeAuth()
+    monkeypatch.setenv("FREEHAND_AUTH_BASE", srv.url)
+    yield srv
+    srv.close()
+
+
+def start_chatgpt_signin(client):
+    status, data = client.request("/api/login", {"service": "chatgpt"})
+    assert status == 200
+    return data["signin"]
+
+
+def chatgpt_signin_settings(client, service=None):
+    path = "/api/settings" if service is None else f"/api/settings?signin_service={service}"
+    status, data = client.request(path)
+    assert status == 200
+    return data["signin"]
+
+
+def deliver_chatgpt_callback(fake_auth, authorize_url, *, error=None):
+    """Complete a local browser redirect, allowing HTTP 400 only for a simulated denial."""
+    query = {k: v[0] for k, v in urllib.parse.parse_qs(
+        urllib.parse.urlsplit(authorize_url).query).items()}
+    fake_auth.nonce = query["nonce"]
+    params = {"state": query["state"]}
+    if error:
+        params["error"] = error
+    else:
+        params.update(code="code-1", client_id="oaiapp_test")
+    try:
+        with urllib.request.urlopen(f"{query['redirect_uri']}?{urllib.parse.urlencode(params)}", timeout=10) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        if not error or exc.code != 400:
+            raise
+        exc.close()
+
+
+def test_chatgpt_signin_reuses_pending_attempt_and_clears_the_link_during_exchange(
+        client, fake_auth, monkeypatch):
+    exchange_started, exchange_release = threading.Event(), threading.Event()
+    fake_auth.before_token_response = lambda form: (exchange_started.set(), exchange_release.wait(10))
+    bind_started, bind_release = threading.Event(), threading.Event()
+    real_bind = socket.socket.bind
+
+    def hold_standard_port_bind(sock, address):
+        if address == ("127.0.0.1", auth.DEFAULT_PORT) and not bind_started.is_set():
+            bind_started.set()
+            assert bind_release.wait(10)
+        return real_bind(sock, address)
+
+    monkeypatch.setattr(socket.socket, "bind", hold_standard_port_bind)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = pool.submit(start_chatgpt_signin, client)
+        with closing(http.client.HTTPConnection("127.0.0.1", client.httpd.server_address[1], timeout=20)) as conn:
+            try:
+                assert bind_started.wait(10)
+                conn.request("POST", "/api/login", json.dumps({"service": "chatgpt"}), {
+                    "Authorization": f"Bearer {client.hub.token}", "Content-Type": "application/json"})
+            finally:
+                # * The second POST is sent before URL publication. The OS still schedules the two handlers.
+                bind_release.set()
+            response = conn.getresponse()
+            assert response.status == 200
+            second = json.loads(response.read())["signin"]
+        first = initial.result(timeout=20)
+    assert first == second
+    assert set(first) == {"url", "error", "done", "code", "service"}
+    assert first["url"] and first["done"] is False and first["error"] is None and first["service"] is None
+    assert start_chatgpt_signin(client)["url"] == first["url"]
+    assert chatgpt_signin_settings(client, "chatgpt") == first
+    assert chatgpt_signin_settings(client) == first
+    assert chatgpt_signin_settings(client, "copilot") == dict.fromkeys(first)
+
+    try:
+        deliver_chatgpt_callback(fake_auth, first["url"])
+        assert exchange_started.wait(10)
+        during = chatgpt_signin_settings(client, "chatgpt")
+        assert during["url"] is None and during["done"] is False and during["error"] is None
+        duplicate = start_chatgpt_signin(client)
+        assert duplicate["url"] is None and duplicate["done"] is False and duplicate["error"] is None
+        assert len(fake_auth.forms) == 1
+    finally:
+        exchange_release.set()
+    wait_until(lambda: chatgpt_signin_settings(client, "chatgpt")["done"], what="the ChatGPT sign-in")
+    assert chatgpt_signin_settings(client, "chatgpt") == {
+        "url": None, "error": None, "done": True, "code": None, "service": None}
+    assert auth.Store().has_login()
+
+
+def test_chatgpt_signin_starts_a_fresh_attempt_after_failure_and_success(client, fake_auth):
+    failed = start_chatgpt_signin(client)
+    deliver_chatgpt_callback(fake_auth, failed["url"], error="access_denied")
+    wait_until(lambda: chatgpt_signin_settings(client, "chatgpt")["error"], what="the failed ChatGPT sign-in")
+    error_state = chatgpt_signin_settings(client, "chatgpt")
+    assert error_state["error"] and error_state["url"] is None and error_state["done"] is False
+
+    second = start_chatgpt_signin(client)
+    assert second["url"] and second["url"] != failed["url"]
+    assert second["error"] is None and second["done"] is False
+    deliver_chatgpt_callback(fake_auth, second["url"])
+    wait_until(lambda: chatgpt_signin_settings(client, "chatgpt")["done"], what="the successful ChatGPT sign-in")
+    assert auth.Store().has_login()
+
+    third = start_chatgpt_signin(client)
+    assert third["url"] and third["url"] != second["url"] and third["done"] is False
+    deliver_chatgpt_callback(fake_auth, third["url"], error="access_denied")
+    wait_until(lambda: chatgpt_signin_settings(client, "chatgpt")["error"], what="the last ChatGPT sign-in")
 
 
 def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(client):
