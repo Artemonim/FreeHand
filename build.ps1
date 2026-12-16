@@ -388,17 +388,47 @@ function Register-HarnessAutostart {
 function Start-HarnessApp {
     $exe = Get-AppExe
     if (-not (Test-Path -LiteralPath $exe)) { throw ('Cannot start missing {0}' -f $exe) }
-    $started = Start-Process -FilePath $exe -WorkingDirectory $InstallRoot -PassThru
-    Write-Field 'STARTED_PID' $started.Id
-    $deadline = (Get-Date).AddSeconds($StartTimeoutSec)
-    $report = $null
+    # * The Schedule service launches Desktop outside the updater's job so its daemon survives updater exit.
+    $launchName = '{0}-Launch-{1}' -f $TaskName, [guid]::NewGuid().ToString('N')
+    $task = $null
+    try {
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallRoot
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -DontStopOnIdleEnd -ExecutionTimeLimit ([TimeSpan]::Zero)
+        $task = Register-ScheduledTask -TaskName $launchName -Action $action -Principal $principal -Settings $settings
+        Start-ScheduledTask -InputObject $task
+        Write-Field 'LAUNCH_MODE' 'scheduled_task'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        # * Start-ScheduledTask only queues the action. Keep the definition until the app actually appears.
+        do {
+            Start-Sleep -Milliseconds 500
+            $apps = @(Get-MainApps)
+        } while ($apps.Count -eq 0 -and $timer.Elapsed.TotalSeconds -lt $StartTimeoutSec)
+        if ($apps.Count -eq 0) { throw ('Desktop did not appear within {0}s' -f $StartTimeoutSec) }
+        if ($apps.Count -gt 1) { throw 'Cannot identify the launched Desktop process among multiple instances' }
+        $startedPid = [string]$apps[0].ProcessId
+        Write-Field 'STARTED_PID' $startedPid
+    } catch {
+        throw ('Desktop launch via scheduled task {0} failed. {1}' -f $launchName, $_.Exception.Message)
+    } finally {
+        if ($null -ne $task) {
+            try {
+                Unregister-ScheduledTask -InputObject $task -Confirm:$false
+            } catch {
+                throw ('Cannot remove launch task {0}. {1}' -f $launchName, $_.Exception.Message)
+            }
+        }
+    }
+
     do {
-        Start-Sleep -Milliseconds 500
         $report = Get-ServiceReport
-    } while (($report.AppRunning -eq 0 -or $report.Ping -ne 'ok') -and (Get-Date) -lt $deadline)
-    if ($report.AppRunning -eq 0) { throw 'Desktop app did not restart' }
-    if ($report.Ping -ne 'ok') { throw 'New server did not answer /api/ping' }
-    return $report
+        if ($report.AppPid -ne $startedPid) { throw ('Desktop PID {0} did not stay running' -f $startedPid) }
+        if ($report.Ping -eq 'ok') { return $report }
+        Start-Sleep -Milliseconds 500
+    } while ($timer.Elapsed.TotalSeconds -lt $StartTimeoutSec)
+    throw ('New server did not answer /api/ping within {0}s' -f $StartTimeoutSec)
 }
 
 function Write-AutostartReport {

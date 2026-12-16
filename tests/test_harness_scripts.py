@@ -1,15 +1,18 @@
 """Local desktop harness scripts: idle checks, install replace, and logon autostart."""
 from __future__ import annotations
 
+import ctypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -17,6 +20,56 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PWSH = shutil.which("pwsh")
 WINDOWS = sys.platform == "win32"
+
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_WAIT_TIMEOUT = 0x102
+_ASSIGN_ACCESS = (
+    _PROCESS_SET_QUOTA | _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE
+)
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimitInformation),
+        ("IoInfo", _JobIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+_WIN32 = None
 
 
 def fields(text: str) -> dict[str, str]:
@@ -124,7 +177,7 @@ def test_idle_update_replaces_the_install_without_launching(tmp_path):
         daemon = tmp_path / "install" / "resources" / "freehand" / "freehand.exe"
         assert daemon.is_file()
     finally:
-        _remove_task(env["FREEHAND_HARNESS_TASK"])
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
 
 
 @pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
@@ -145,7 +198,7 @@ def test_dry_run_does_not_copy_or_register_a_task(tmp_path):
         assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
         assert not _task_exists(env["FREEHAND_HARNESS_TASK"])
     finally:
-        _remove_task(env["FREEHAND_HARNESS_TASK"])
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
 
 
 @pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
@@ -201,7 +254,7 @@ def test_autostart_leaves_an_existing_startup_shortcut_alone(tmp_path):
         assert parsed["TASK_OTHER"] == "startup_folder"
         assert not _task_exists(name)
     finally:
-        _remove_task(name)
+        _cleanup_tasks(name)
 
 
 @pytest.mark.skipif(not PWSH or not WINDOWS, reason="Scheduled tasks are a Windows logon feature")
@@ -211,7 +264,7 @@ def test_autostart_creates_the_logon_task_when_missing(tmp_path):
     env["FREEHAND_HARNESS_TASK"] = name
     _write_install(tmp_path, marker="live")
     try:
-        _remove_task(name)
+        _cleanup_tasks(name)
         result = _run("autostart", env=env)
         parsed = fields(result.stdout)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -224,7 +277,184 @@ def test_autostart_creates_the_logon_task_when_missing(tmp_path):
         again = _run("autostart", env=env)
         assert fields(again.stdout)["AUTOSTART"] == "updated"
     finally:
-        _remove_task(name)
+        _cleanup_tasks(name)
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_update_launches_desktop_outside_the_callers_job_object(tmp_path):
+    env = _harness_env(tmp_path)
+    task_prefix = env["FREEHAND_HARNESS_TASK"]
+    ping = {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
+    _write_unpacked(tmp_path, marker="new", app_exe=_long_lived_stub_exe(tmp_path))
+    _write_install(tmp_path, marker="old")
+    app_exe = tmp_path / "install" / "Freehand.exe"
+    shutil.copy2(_ping_exe(), app_exe)
+    (tmp_path / "startup" / "Freehand.lnk").write_bytes(b"")
+    stub = None
+    sentinel = None
+    update = None
+    job = None
+    pwsh_handle = None
+    app_handle = None
+    started_pid = ""
+    try:
+        with _FakeService(ping=ping) as svc:
+            _write_web_json(tmp_path, svc.url)
+            stub = subprocess.Popen(
+                [str(app_exe), "-t", "127.0.0.1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            probe = _run("status", env=env)
+            probe_fields = fields(probe.stdout)
+            assert probe.returncode == 0, probe.stdout + probe.stderr
+            assert probe_fields["APP_RUNNING"] == "1"
+            assert probe_fields["APP_PID"] == str(stub.pid)
+            assert probe_fields["PING"] == "ok"
+            job = _JobObject()
+            sentinel = subprocess.Popen(
+                [str(_ping_exe()), "-t", "127.0.0.1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            sentinel_handle = _open_verified_process(sentinel.pid, _ASSIGN_ACCESS, _ping_exe())
+            try:
+                job.assign(sentinel_handle)
+                assert job.contains(sentinel_handle) is True
+            finally:
+                _close_handle(sentinel_handle)
+            update = subprocess.Popen(
+                [PWSH, "-NoProfile", "-File", str(ROOT / "run.ps1"), "update", "-SkipBuild"],
+                cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            pwsh_handle = _open_verified_process(update.pid, _ASSIGN_ACCESS, Path(PWSH))
+            job.assign(pwsh_handle)
+            assert job.contains(pwsh_handle) is True
+            stdout, stderr = update.communicate(timeout=120)
+        assert update.returncode == 0, stdout + stderr
+        parsed = fields(stdout)
+        assert parsed["STATUS"] == "ok"
+        assert parsed["RESTART"] == "ok"
+        assert parsed["WAS_RUNNING"] == "1"
+        assert parsed["APP_RUNNING"] == "1"
+        assert parsed["DAEMON_RUNNING"] == "0"
+        assert parsed["DAEMON_PID"] == ""
+        assert parsed["PING"] == "ok"
+        assert parsed["AUTOSTART"] == "present"
+        assert parsed["LAUNCH_MODE"] == "scheduled_task"
+        started_pid = parsed["STARTED_PID"]
+        assert started_pid.isdigit()
+        assert int(started_pid) != stub.pid
+        assert parsed["APP_PID"] == started_pid
+        assert _task_names(task_prefix) == []
+
+        app_handle = _open_verified_process(
+            int(started_pid),
+            _PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE | _PROCESS_TERMINATE,
+            app_exe,
+        )
+        assert job.contains(app_handle) is False
+        assert sentinel.poll() is None
+        job.close()
+        assert sentinel.wait(timeout=10) is not None
+        assert _win32().WaitForSingleObject(app_handle, 500) == _WAIT_TIMEOUT
+    finally:
+        try:
+            if job is not None and job.handle:
+                try:
+                    job.terminate()
+                finally:
+                    job.close()
+            if app_handle:
+                try:
+                    _terminate_verified_handle(app_handle, app_exe)
+                finally:
+                    _close_handle(app_handle)
+            _close_handle(pwsh_handle)
+            for proc in (update, sentinel, stub):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            try:
+                _kill_processes_at(app_exe)
+            finally:
+                _cleanup_tasks(task_prefix)
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_failed_launch_removes_launch_task_and_keeps_autostart(tmp_path):
+    env = _harness_env(tmp_path)
+    task_name = env["FREEHAND_HARNESS_TASK"]
+    ping = {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
+    # * where.exe exits immediately with no arguments, so the launched app never appears.
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    app_exe = tmp_path / "install" / "Freehand.exe"
+    shutil.copy2(_ping_exe(), app_exe)
+    stub = None
+    update = None
+    observer = None
+    try:
+        auto = _run("autostart", env=env)
+        assert auto.returncode == 0, auto.stdout + auto.stderr
+        assert fields(auto.stdout)["AUTOSTART"] == "created"
+        assert _task_exists(task_name)
+        with _FakeService(ping=ping) as svc:
+            _write_web_json(tmp_path, svc.url)
+            stub = subprocess.Popen(
+                [str(app_exe), "-t", "127.0.0.1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            status = _run("status", env=env)
+            status_fields = fields(status.stdout)
+            assert status.returncode == 0, status.stdout + status.stderr
+            assert status_fields["APP_RUNNING"] == "1"
+            assert status_fields["APP_PID"] == str(stub.pid)
+            observer = _start_launch_task_observer(task_name)
+            update = subprocess.Popen(
+                [PWSH, "-NoProfile", "-File", str(ROOT / "run.ps1"), "update", "-SkipBuild"],
+                cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            observed, _ = observer.communicate(timeout=35)
+            stdout, stderr = update.communicate(timeout=120)
+        parsed = fields(stdout)
+        assert update.returncode != 0, stdout + stderr
+        assert parsed["STATUS"] == "failed"
+        assert parsed["REASON"].strip() != ""
+        remaining = _task_names(task_name)
+        assert [name for name in remaining if name != task_name] == []
+        assert task_name in remaining
+        assert _task_exists(task_name)
+        auto_xml = ET.fromstring(_task_xml(task_name))
+        assert any(_local(el.tag) == "LogonTrigger" for el in auto_xml.iter())
+        auto_execs = [el for el in auto_xml.iter() if _local(el.tag) == "Exec"]
+        assert len(auto_execs) == 1
+        assert _norm_path(_child_text(auto_execs[0], "Command")) == _norm_path(str(app_exe))
+
+        observed_fields = fields(observed)
+        launch_name = observed_fields.get("TASK_NAME", "")
+        assert re.fullmatch(re.escape(task_name) + r"-Launch-[0-9a-fA-F]{8,}", launch_name), launch_name
+        assert launch_name != task_name
+        assert observed_fields.get("PRINCIPAL_LOGON_TYPE") == "Interactive"
+        assert observed_fields.get("PRINCIPAL_RUN_LEVEL") == "Limited"
+        launch_xml = _extract_marked_block(observed, "TASK_XML_BEGIN", "TASK_XML_END")
+        _assert_launch_task_definition(launch_xml, tmp_path / "install")
+    finally:
+        try:
+            for proc in (observer, update, stub):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            try:
+                _kill_processes_at(app_exe)
+            finally:
+                _cleanup_tasks(task_name)
 
 
 def _harness_env(tmp_path: Path) -> dict[str, str]:
@@ -248,30 +478,71 @@ def _run(*args: str, env: dict[str, str], timeout: int = 60) -> subprocess.Compl
 
 
 def _stub_exe() -> Path:
-    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    for name in ("where.exe", "cmd.exe"):
-        candidate = system / name
+    # * where.exe exits immediately without arguments and never loads cmd.exe AutoRun commands.
+    candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "where.exe"
+    if not candidate.is_file():
+        raise FileNotFoundError("where.exe is required as the inert short-lived test stub")
+    return candidate
+
+
+def _ping_exe() -> Path:
+    path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
+    if not path.is_file():
+        raise FileNotFoundError("no ping executable")
+    return path
+
+
+def _long_lived_stub_exe(tmp_path: Path) -> Path:
+    # * Compile an inert stub so the scheduled task never launches cmd.exe and runs user AutoRun commands.
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    source = stub_dir / "FreehandStub.cs"
+    exe = stub_dir / "FreehandStub.exe"
+    source.write_text(
+        "public static class Program {\n"
+        "    public static void Main() {\n"
+        "        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);\n"
+        "    }\n"
+        "}\n",
+        encoding="ascii",
+    )
+    result = subprocess.run(
+        [
+            str(_csharp_compiler()), "/nologo", "/target:exe",
+            "/out:FreehandStub.exe", "FreehandStub.cs",
+        ],
+        cwd=str(stub_dir), capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert exe.is_file()
+    return exe
+
+
+def _csharp_compiler() -> Path:
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    for framework in ("Framework64", "Framework"):
+        candidate = system / "Microsoft.NET" / framework / "v4.0.30319" / "csc.exe"
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError("no stub executable")
+    raise FileNotFoundError("no C# compiler for the inert desktop stub")
 
 
-def _write_layout(root: Path, marker: str) -> None:
+def _write_layout(root: Path, marker: str, app_exe: Path | None = None) -> None:
     root.mkdir(parents=True, exist_ok=True)
     stub = _stub_exe()
-    shutil.copy2(stub, root / "Freehand.exe")
+    shutil.copy2(app_exe or stub, root / "Freehand.exe")
     daemon_dir = root / "resources" / "freehand"
     daemon_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(stub, daemon_dir / "freehand.exe")
     (root / "marker.txt").write_text(marker, encoding="utf-8")
 
 
-def _write_unpacked(tmp_path: Path, marker: str) -> None:
-    _write_layout(tmp_path / "unpacked", marker)
+def _write_unpacked(tmp_path: Path, marker: str, app_exe: Path | None = None) -> None:
+    _write_layout(tmp_path / "unpacked", marker, app_exe)
 
 
-def _write_install(tmp_path: Path, marker: str) -> None:
-    _write_layout(tmp_path / "install", marker)
+def _write_install(tmp_path: Path, marker: str, app_exe: Path | None = None) -> None:
+    _write_layout(tmp_path / "install", marker, app_exe)
 
 
 class _FakeService:
@@ -340,15 +611,37 @@ def _write_web_json(tmp_path: Path, url: str) -> None:
     (home / "web.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _task_exists(name: str) -> bool:
     if not WINDOWS or not PWSH:
         return False
+    guard = _ps_quote(name)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"try {{ $task = Get-ScheduledTask -TaskName {guard} -ErrorAction Stop; "
+        "if ($null -ne $task) { Write-Output 'yes' } else { Write-Output 'no' } } "
+        "catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { Write-Output 'no' } "
+        "else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }"
+    )
     result = subprocess.run(
-        [PWSH, "-NoProfile", "-Command",
-         f"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) {{ 'yes' }} else {{ 'no' }}"],
+        [PWSH, "-NoProfile", "-Command", script],
         capture_output=True, text=True, timeout=30,
     )
-    return result.stdout.strip() == "yes"
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Get-ScheduledTask failed for {name!r}: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+    answer = result.stdout.strip()
+    if answer not in ("yes", "no"):
+        raise RuntimeError(
+            f"Get-ScheduledTask returned an unexpected answer for {name!r}: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+    return answer == "yes"
 
 
 def _task_info(name: str) -> str:
@@ -362,8 +655,324 @@ def _task_info(name: str) -> str:
 def _remove_task(name: str) -> None:
     if not WINDOWS or not PWSH or not name.startswith("FreehandHarnessTest"):
         return
-    subprocess.run(
-        [PWSH, "-NoProfile", "-Command",
-         f"Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false -ErrorAction SilentlyContinue"],
+    guard = _ps_quote(name)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"try {{ $task = Get-ScheduledTask -TaskName {guard} -ErrorAction Stop; "
+        "if ($null -ne $task) { "
+        "Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop } } "
+        "catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { exit 0 } "
+        "else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }"
+    )
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", script],
         capture_output=True, text=True, timeout=30,
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Unregister-ScheduledTask failed for {name!r}: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+
+
+def _task_names(prefix: str) -> list[str]:
+    if not WINDOWS or not PWSH:
+        return []
+    guard = _ps_quote(prefix)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"try {{ $tasks = @(Get-ScheduledTask -TaskName ({guard} + '*') -ErrorAction Stop); "
+        "foreach ($task in $tasks) { Write-Output $task.TaskName } } "
+        "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+    )
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Get-ScheduledTask enumeration failed for {prefix!r}: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _remove_tasks_with_prefix(prefix: str) -> None:
+    if not WINDOWS or not PWSH or not prefix.startswith("FreehandHarnessTest"):
+        return
+    guard = _ps_quote(prefix)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$tasks = @(Get-ScheduledTask -TaskName ({guard} + '*') -ErrorAction Stop); "
+        "foreach ($task in $tasks) { "
+        "Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop }; "
+        "exit 0"
+    )
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Scheduled task prefix cleanup failed for {prefix!r}: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+
+
+def _cleanup_tasks(prefix: str) -> None:
+    if not WINDOWS or not PWSH or not prefix.startswith("FreehandHarnessTest"):
+        return
+    try:
+        names = _task_names(prefix)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        _remove_tasks_with_prefix(prefix)
+        raise
+    errors: list[str] = []
+    for name in names:
+        try:
+            _remove_task(name)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{name}: {exc}")
+    remaining = _task_names(prefix)
+    if errors or remaining:
+        details = []
+        if errors:
+            details.append("removal failed: " + "; ".join(errors))
+        if remaining:
+            details.append(f"tasks remain after cleanup: {remaining!r}")
+        raise RuntimeError(f"Cleanup failed for prefix {prefix!r}: " + ", ".join(details))
+
+
+def _task_xml(name: str) -> str:
+    escaped = name.replace("'", "''")
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", f"Export-ScheduledTask -TaskName '{escaped}'"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout.strip()
+
+
+def _start_launch_task_observer(task_prefix: str, timeout_seconds: float = 25) -> subprocess.Popen[str]:
+    prefix = task_prefix.replace("'", "''")
+    script = (
+        "$prefix = '%s'; "
+        "$deadline = (Get-Date).AddSeconds(%s); "
+        "$name = $null; "
+        "while (-not $name -and (Get-Date) -lt $deadline) { "
+        "$task = Get-ScheduledTask -TaskName ($prefix + '-Launch-*') -ErrorAction SilentlyContinue | "
+        "Select-Object -First 1; "
+        "if ($task) { $name = $task.TaskName } else { Start-Sleep -Milliseconds 100 } }; "
+        "if ($name) { Write-Output ('TASK_NAME=' + $name); "
+        "$task = Get-ScheduledTask -TaskName $name; "
+        "Write-Output ('PRINCIPAL_LOGON_TYPE=' + $task.Principal.LogonType); "
+        "Write-Output ('PRINCIPAL_RUN_LEVEL=' + $task.Principal.RunLevel); "
+        "Write-Output 'TASK_XML_BEGIN'; Export-ScheduledTask -TaskName $name; "
+        "Write-Output 'TASK_XML_END' }"
+    ) % (prefix, timeout_seconds)
+    return subprocess.Popen(
+        [PWSH, "-NoProfile", "-Command", script],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _extract_marked_block(text: str, start: str, end: str) -> str:
+    _, found, rest = text.partition(start)
+    assert found, f"missing marker {start}"
+    block, closed, _ = rest.partition(end)
+    assert closed, f"missing marker {end}"
+    return block.strip()
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child_text(parent: ET.Element, name: str) -> str | None:
+    for child in parent:
+        if _local(child.tag) == name:
+            return (child.text or "").strip()
+    return None
+
+
+def _norm_path(value: str | None) -> str:
+    assert value is not None, "missing path value"
+    cleaned = value.strip().strip('"')
+    assert cleaned, "empty path value"
+    return os.path.normcase(os.path.normpath(cleaned))
+
+
+def _assert_launch_task_definition(xml_text: str, install_root: Path) -> None:
+    root = ET.fromstring(xml_text)
+    trigger_nodes = [el for el in root.iter() if _local(el.tag).endswith("Trigger")]
+    assert trigger_nodes == []
+    principals = [el for el in root.iter() if _local(el.tag) == "Principal"]
+    assert len(principals) == 1
+    assert _child_text(principals[0], "LogonType") == "InteractiveToken"
+    assert _child_text(principals[0], "RunLevel") in (None, "LeastPrivilege")
+    setting_names = (
+        "ExecutionTimeLimit", "DisallowStartIfOnBatteries", "StopIfGoingOnBatteries", "StopOnIdleEnd"
+    )
+    settings = {}
+    for el in root.iter():
+        local = _local(el.tag)
+        if local in setting_names:
+            settings[local] = (el.text or "").strip()
+    assert settings.get("ExecutionTimeLimit") == "PT0S"
+    assert settings.get("DisallowStartIfOnBatteries") == "false"
+    assert settings.get("StopIfGoingOnBatteries") == "false"
+    assert settings.get("StopOnIdleEnd") == "false"
+    execs = [el for el in root.iter() if _local(el.tag) == "Exec"]
+    assert len(execs) == 1
+    expected = install_root / "Freehand.exe"
+    assert _norm_path(_child_text(execs[0], "Command")) == _norm_path(str(expected))
+    assert _norm_path(_child_text(execs[0], "WorkingDirectory")) == _norm_path(str(install_root))
+
+
+def _win32():
+    global _WIN32
+    if _WIN32 is None:
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        dll.CreateJobObjectW.restype = ctypes.c_void_p
+        dll.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        dll.SetInformationJobObject.restype = ctypes.c_int
+        dll.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        dll.AssignProcessToJobObject.restype = ctypes.c_int
+        dll.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        dll.IsProcessInJob.restype = ctypes.c_int
+        dll.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.TerminateJobObject.restype = ctypes.c_int
+        dll.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        dll.OpenProcess.restype = ctypes.c_void_p
+        dll.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_wchar), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        dll.QueryFullProcessImageNameW.restype = ctypes.c_int
+        dll.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.TerminateProcess.restype = ctypes.c_int
+        dll.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.WaitForSingleObject.restype = ctypes.c_uint32
+        dll.CloseHandle.argtypes = [ctypes.c_void_p]
+        dll.CloseHandle.restype = ctypes.c_int
+        _WIN32 = dll
+    return _WIN32
+
+
+class _JobObject:
+    def __init__(self):
+        self._api = _win32()
+        self.handle = self._api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _JobExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = self._api.SetInformationJobObject(
+            self.handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if not ok:
+            error = ctypes.get_last_error()
+            self.close()
+            raise ctypes.WinError(error)
+
+    def assign(self, process_handle) -> None:
+        if not self._api.AssignProcessToJobObject(self.handle, process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def contains(self, process_handle) -> bool:
+        result = ctypes.c_int(0)
+        if not self._api.IsProcessInJob(process_handle, self.handle, ctypes.byref(result)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return bool(result.value)
+
+    def terminate(self, exit_code: int = 1) -> None:
+        if self.handle and not self._api.TerminateJobObject(self.handle, exit_code):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        if self.handle:
+            self._api.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _open_process(pid: int, access: int) -> int:
+    handle = _win32().OpenProcess(access, False, int(pid))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _close_handle(handle) -> None:
+    if handle:
+        _win32().CloseHandle(handle)
+
+
+def _process_image_path(handle) -> str | None:
+    if not WINDOWS or not handle:
+        return None
+    size = ctypes.c_uint32(32768)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    ok = _win32().QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size))
+    if not ok:
+        return None
+    return buffer.value or None
+
+
+def _process_image_matches(handle, expected_exe: Path) -> bool:
+    actual = _process_image_path(handle)
+    return actual is not None and _norm_path(actual) == _norm_path(str(expected_exe))
+
+
+def _open_verified_process(pid: int, access: int, expected_exe: Path) -> int:
+    handle = _open_process(pid, access | _PROCESS_QUERY_LIMITED_INFORMATION)
+    actual = _process_image_path(handle)
+    if actual is None or _norm_path(actual) != _norm_path(str(expected_exe)):
+        _close_handle(handle)
+        raise AssertionError(f"process {pid} image {actual!r} does not match {expected_exe}")
+    return handle
+
+
+def _terminate_verified_handle(handle, expected_exe: Path) -> None:
+    if not WINDOWS or not handle or not _process_image_matches(handle, expected_exe):
+        return
+    _win32().TerminateProcess(handle, 1)
+
+
+def _terminate_verified_pid(pid: int, expected_exe: Path) -> None:
+    if not WINDOWS or pid <= 0:
+        return
+    api = _win32()
+    handle = api.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE, False, int(pid)
+    )
+    if not handle:
+        return
+    try:
+        _terminate_verified_handle(handle, expected_exe)
+    finally:
+        api.CloseHandle(handle)
+
+
+def _kill_processes_at(exe_path: Path) -> None:
+    if not WINDOWS or not PWSH:
+        return
+    wanted = str(exe_path).replace("'", "''")
+    script = (
+        "$wanted = [System.IO.Path]::GetFullPath('%s'); "
+        "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
+        "([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $wanted) } | "
+        "ForEach-Object { $_.ProcessId }"
+    ) % wanted
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        return
+    for line in result.stdout.splitlines():
+        pid = line.strip()
+        if pid.isdigit():
+            _terminate_verified_pid(int(pid), exe_path)
