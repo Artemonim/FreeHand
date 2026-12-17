@@ -286,7 +286,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
-        "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
+        "status_line": "append turn, context, tokens, cost, local clock, run/session times and subagents each turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "override cost with USD rates for input, cached_input, output and optionally cache_write "
@@ -390,6 +390,10 @@ TOOLS: list[dict[str, Any]] = tool_specs("root")
 # ----------------------------------------------------------------------------------------------------------------- #
 def now() -> float:
     return time.time()
+
+
+def monotonic() -> float:
+    return time.monotonic()
 
 
 def sha(data: bytes) -> str:
@@ -844,6 +848,7 @@ class Agent:
 
     def __init__(self, root: Path = H, *, keepalive_clock: Any = None, subagent_clock: Any = None) -> None:
         self.h = root
+        self._run_started: float | None = None
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
         self._last_good = self.state_dir / "transcript.last_good.json"
@@ -2334,9 +2339,22 @@ class Agent:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-        return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens | total in {m['input_tokens']:,} "
-                f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+        wall = now()
+        hhmm = time.strftime("%H:%M", time.localtime(wall))
+        run_min = max(0.0, monotonic() - self._run_started) / 60.0 if self._run_started is not None else 0.0
+        session_min = max(0.0, wall - m["t0"]) / 60.0
+        line = (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens"
+                f" | total in {m['input_tokens']:,} (cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost}"
+                f" | {hhmm} | run {run_min:.1f}m (session {session_min:.1f}m)")
+        count = m.get("subagents_count") or 0
+        if count > 0:
+            duration_min = (m.get("subagents_duration_s") or 0.0) / 60.0
+            amount = m.get("subagents_cost_usd")
+            known = (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                     and m.get("subagents_cost_known", True) is True)
+            price = f"${amount:.6g}" if known else "cost unknown"
+            line += f" | subagents {count} ({duration_min:.1f}m, {price})"
+        return line
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -2668,6 +2686,8 @@ class Agent:
                 self.keepalive.invalidate()
 
     def _run_turn(self, interactive: bool) -> tuple[str, str]:
+        if self._run_started is None:
+            self._run_started = monotonic()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

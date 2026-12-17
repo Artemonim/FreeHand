@@ -187,6 +187,12 @@ The result includes the status, model and mode, a summary, and paths to the full
 When AgentRelay exposes the raw provider logs, Freehand also copies them here. The terminal, Web/Desktop
 activity, and exports show the call and its result without requiring the raw logs.
 
+The parent session's `meta.json` tracks completed jobs (`subagents_count`) and sums their worker time
+(`subagents_duration_s`), including overlapping work. The `subagents_cost_known` and `subagents_tokens_known`
+flags indicate whether `subagents_cost_usd` and `subagents_tokens` are complete. These totals survive transcript
+compaction. The [status line](config.md#status-line) omits the suffix at zero jobs and otherwise shows
+`subagents N (Z.Zm, $C)`, using `cost unknown` when any price is missing.
+
 ### Multiple routes and background jobs
 
 Use `models` to send one prompt to several routes in parallel. The list accepts 1–16 aliases,

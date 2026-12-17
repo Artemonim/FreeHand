@@ -283,6 +283,17 @@ upgrade or downgrade levels to fit a model. An unsupported level can return a pr
 level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
 have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
 
+### Status line
+
+By default, `"status_line": true` adds one `[harness]` line to the model's context after each model step.
+It shows the turn, context size, token totals, cost when known and local time (`HH:MM`).
+`run` measures minutes on a monotonic clock from the first step of this run, across user turns.
+Each new agent instance starts a new run, for example when you launch a new CLI or headless process.
+Reusing a live agent or controller continues the current run.
+`session` measures minutes since the original start (`t0`), including idle time between runs.
+Once a subagent finishes, the line also shows cumulative usage as `subagents N (Z.Zm, $C)`,
+with `cost unknown` for partial or missing prices. Set `"status_line": false` to omit the line from model context.
+
 ### Progress updates
 
 Interactive sessions (terminal, browser and desktop) give brief progress updates by default: one short sentence

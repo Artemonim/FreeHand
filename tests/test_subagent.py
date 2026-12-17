@@ -4466,6 +4466,9 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
         parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
         assert parent["subagents_count"] == 2 and parent["subagents_tokens"] == 170
         assert parent["subagents_cost_known"] is False and parent["subagents_cost_usd"] == 0.10
+        line = agent.status_line()
+        assert re.search(r"subagents 2 \(\d+\.\d+m, cost unknown\)", line)
+        assert "$" not in line[line.index("subagents 2"):]
 
         session.rewind_conversation(agent, len(agent.items) - 1, 1)
         parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
@@ -4480,6 +4483,9 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
         assert parent["subagents_count"] == 2 and parent["subagents_duration_s"] >= 0
         assert parent["subagents_cost_usd"] == 0.10 and parent["subagents_cost_known"] is False
         assert parent["subagents_tokens"] == 170 and parent["subagents_tokens_known"] is True
+        line = reopened.status_line()
+        assert re.search(r"subagents 2 \(\d+\.\d+m, cost unknown\)", line)
+        assert "$" not in line[line.index("subagents 2"):]
 
         client = Client(tmp_path / "server")
         try:
@@ -4508,6 +4514,29 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
     finally:
         srv.close()
         agent.cancel()
+
+
+def test_status_line_shows_a_subagent_finished_in_the_same_model_step(tmp_path, relay, monkeypatch):
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    known_meta = {"input_tokens": 100, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 20,
+                  "reasoning_tokens": 0, "cost_usd": 0.10, "cost_known": True}
+    monkeypatch.setenv("FREEHAND_TEST_STUB_FREEHAND_META", json.dumps({"new": known_meta}))
+    routes = {"known": {"provider": "Freehand", "model": "test/freehand"}}
+    srv = FakeResponses([
+        [call("subagent", 1, description="Known", prompt="known task", model="known")],
+        [say("done")],
+    ])
+    agent = None
+    try:
+        agent = make_agent(tmp_path / "run", relay_config(relay.script, routes, audit="off"), url=srv.url)
+        assert agent.submit("delegate") == ("replied", "done")
+        statuses = [t for t in developer_texts(transcript(agent.h)) if t.startswith("[harness] turn ")]
+        assert len(statuses) == 2
+        assert re.search(r"subagents 1 \(\d+\.\d+m, \$0\.1\)", statuses[0])
+    finally:
+        srv.close()
+        if agent is not None:
+            agent.cancel()
 
 
 def test_running_meta_exists_before_process_and_final_keeps_it(job_session, relay_gate):

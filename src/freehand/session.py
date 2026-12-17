@@ -14,6 +14,7 @@ import subprocess
 import time
 import urllib.parse
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1302,11 +1303,13 @@ def project_files(cwd: Path) -> list[Path]:
 
 
 def environment(cwd: Path) -> str:
+    now = datetime.now().astimezone()
+    offset = now.strftime("%z")
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = Path(os.environ.get("SHELL") or "sh").name
     lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
-             f"date: {time.strftime('%Y-%m-%d')}"]
+             f"date: {now:%Y-%m-%d}", f"time: {now:%H:%M} {offset[:3]}:{offset[3:5]}"]
     root = git_root(cwd)
     if root:
         lines.append(f"git repository: {root}")
