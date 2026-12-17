@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const installed = new WeakSet();
 const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml" };
+  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".wav": "audio/wav" };
 
 function install(session, root, origin) {
   if (installed.has(session) || !fs.existsSync(path.join(root, "index.html"))) return;

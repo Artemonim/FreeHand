@@ -1,5 +1,6 @@
 // Exercise the builder's actual glob consumers: a security override must not silently change packaged files.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 const root = path.resolve(__dirname, "..", "desktop");
@@ -18,6 +19,14 @@ for (const name of config.build.files) {
 }
 for (const name of [".env", "README.md", "package-lock.json", "node_modules/electron/index.js"]) {
   assert.equal(files(path.join(root, name), stat), false, `Unexpected packaged file: ${name}`);
+}
+const sounds = fs.readdirSync(path.join(root, "sounds")).filter((name) => name.endsWith(".wav")).sort();
+assert.ok(sounds.includes("done.wav") && sounds.includes("question.wav"), "Expected both notice recordings");
+const unpacked = new FileMatcher(root, "/unused-output", (value) => value, config.build.asarUnpack).createFilter();
+for (const name of sounds) {
+  const file = path.join(root, "sounds", name);
+  assert.equal(files(file, stat), true, `Missing packaged sound: sounds/${name}`);
+  assert.equal(unpacked(file, stat), true, `Sound is not unpacked: sounds/${name}`);
 }
 const resources = new FileMatcher(root, "/unused-output", (value) => value,
   ["**/*", "!**/*.tmp"]).createFilter();

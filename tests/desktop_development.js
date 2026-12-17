@@ -12,6 +12,8 @@ async function check() {
   fs.writeFileSync(path.join(root, "app.js"), "current script");
   fs.writeFileSync(path.join(root, "private.json"), "not a UI asset");
   fs.writeFileSync(path.join(root, "splash.js"), "new script");
+  const wavBytes = Buffer.from("RIFF\0\0\0\0WAVEfmt current notice recording");
+  fs.writeFileSync(path.join(root, "notify-done.wav"), wavBytes);
   let handler, registrations = 0, forwarded, upstream;
   const session = {
     protocol: { handle(scheme, fn) { assert.equal(scheme, "http"); handler = fn; registrations++; } },
@@ -64,6 +66,17 @@ async function check() {
   assert.match(await signedIn.text(), /current page/);      // auth.js reads the token from the address
   upstream = old();
   assert.equal(await handler(request("/private.json")), upstream);
+  upstream = new Response("not found", { status: 404, headers: { "content-type": "text/plain" } });
+  const wavAdded = await handler(request("/notify-done.wav"));
+  assert.equal(wavAdded.status, 200);
+  assert.equal(wavAdded.headers.get("content-type"), "audio/wav");
+  assert.deepEqual(Buffer.from(await wavAdded.arrayBuffer()), wavBytes);
+  upstream = old();
+  const wavCurrent = await handler(request("/notify-done.wav"));
+  assert.equal(wavCurrent.status, 200);
+  assert.equal(wavCurrent.headers.get("content-type"), "audio/wav");
+  assert.deepEqual(Buffer.from(await wavCurrent.arrayBuffer()), wavBytes);
+  upstream = old();
   assert.equal(await handler(new Request("http://localhost:9000/app.js")), upstream);
   const post = request("/api/workbench/state", { method: "POST", body: '{"changes":{}}' });
   assert.equal(await handler(post), upstream);
@@ -76,7 +89,10 @@ async function check() {
   assert.equal(await upstream.text(), "data: hi\n");
 
   const main = fs.readFileSync(path.join(__dirname, "..", "desktop", "main.js"), "utf8");
-  const accessible = new Set(["/repo/.venv/bin/freehand", "/resources/freehand/freehand", "/installed/freehand"]);
+  const repoCli = path.join("/repo", ".venv", "bin", "freehand");
+  const resourcesCli = path.join("/resources", "freehand", "freehand");
+  const installedCli = path.join("/installed", "freehand");
+  const accessible = new Set([repoCli, resourcesCli, installedCli]);
   const context = vm.createContext({ __dirname: "/repo/desktop", path, os, app: { isPackaged: false },
     process: { env: { PATH: "/installed" }, platform: "darwin", resourcesPath: "/resources" },
     fs: { constants: { X_OK: 1 }, accessSync(file) { if (!accessible.has(file)) throw new Error("missing"); } },
@@ -84,16 +100,16 @@ async function check() {
   });
   vm.runInContext(main.slice(main.indexOf("function findFreehand()"), main.indexOf("const statePath =")), context);
   const cli = () => vm.runInContext("findFreehand()", context);
-  assert.equal(cli(), "/repo/.venv/bin/freehand");
+  assert.equal(cli(), repoCli);
   context.process.env.FREEHAND_BIN = "/explicit/freehand";
   assert.equal(cli(), "/explicit/freehand");
   delete context.process.env.FREEHAND_BIN;
   context.app.isPackaged = true;
-  assert.equal(cli(), "/resources/freehand/freehand");
+  assert.equal(cli(), resourcesCli);
   context.app.isPackaged = false;
-  accessible.delete("/repo/.venv/bin/freehand");
-  accessible.delete("/resources/freehand/freehand");
-  assert.equal(cli(), "/installed/freehand");
+  accessible.delete(repoCli);
+  accessible.delete(resourcesCli);
+  assert.equal(cli(), installedCli);
 
   context.path = path.win32;
   context.__dirname = "C:\\repo\\desktop";

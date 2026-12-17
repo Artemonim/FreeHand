@@ -92,7 +92,8 @@ npm run app        # desktop/dist/mac-arm64/Freehand.app (or the unpacked app fo
 frameworks can load without a Developer ID team. Do not distribute this build as a signed release.
 A reply that finishes while the app is in the background is announced by Freehand's own card in the top right
 corner (`notice.js`, `notice.html`), not a system notification: macOS delivers none to a build without an Apple
-team signature. A click on the card opens its session.
+team signature. The card plays `done.wav` for success or `question.wav` for failure, with a synthesized chime
+as a fallback if playback fails. A click on the card opens its session.
 
 ## Build installers
 

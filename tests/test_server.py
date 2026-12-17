@@ -917,6 +917,19 @@ def test_every_file_of_the_page_is_served_and_the_page_names_them(client):
     assert missing.value.code == 404
 
 
+def test_the_page_serves_both_notification_recordings_as_wav(client):
+    for name in ("notify-done.wav", "notify-question.wav"):
+        request = urllib.request.Request(client.base + "/" + name,
+                                         headers={"Authorization": f"Bearer {client.hub.token}"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "audio/wav"
+            body = response.read()
+        expected = (server.WEB / name).read_bytes()
+        assert body == expected
+        assert body[:4] == b"RIFF" and body[8:12] == b"WAVE" and len(body) > 44
+
+
 def test_a_turn_is_stopped_and_a_message_sent_meanwhile_is_given_back(project):
     srv = FakeResponses([[call("bash", 1, command="echo begun; sleep 30")], [say("never said")]])
     try:

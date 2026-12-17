@@ -40,8 +40,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
-                      usercommands)
+from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, notify_sound, session,
+                      style, tui, usercommands)
 from freehand.runtime import auth, filetools, providers
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError, image_mime,
                                     image_part, plan_signs)
@@ -2309,7 +2309,7 @@ class Interactive:
             return typed
 
     def notify(self, elapsed: float, status: str) -> None:
-        """After a turn longer than 30 s: the terminal bell, or a macOS notification with "notify": "system"."""
+        """Notify after turns lasting at least 30 seconds, falling back to the terminal bell."""
         mode = str(session.load_settings().get("notify", "bell"))
         if elapsed < 30 or mode == "off":
             return
@@ -2317,9 +2317,11 @@ class Interactive:
             message = "Turn finished" if status in ("replied", "done") else f"Turn ended: {status}"
             subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Freehand"'],
                            capture_output=True, timeout=5)
-        else:
-            sys.stdout.write("\a")
-            sys.stdout.flush()
+            return
+        if mode == "system" and sys.platform == "win32" and notify_sound.play_turn_end(status in ("replied", "done")):
+            return
+        sys.stdout.write("\a")
+        sys.stdout.flush()
 
     def refresh(self) -> None:
         app = getattr(self.prompt, "app", None)

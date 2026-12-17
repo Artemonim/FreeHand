@@ -33,9 +33,12 @@
       "notice.html",
       "notice-preload.js",
       "notice-sound.js",
+      "sounds/done.wav",
+      "sounds/question.wav",
       "build/icon-mac.png",
       "updates.js"
     ],
+    "asarUnpack": ["sounds/*.wav"],
     "mac": {
       "category": "public.app-category.developer-tools",
       "target": [

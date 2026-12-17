@@ -183,8 +183,11 @@ def test_slash_popup_ignores_help_shell_paths_and_stays_closed_through_cursor_mo
         stop(httpd, srv)
 
 
-NOTIFY = """window.__notes = [];
-window.Notification = class { constructor(title, o) { this.title = title; this.body = o.body; __notes.push(this); }
+NOTIFY = """window.__notes = []; window.__sounds = [];
+window.Audio = class { constructor(src) { this.src = String(src); this.played = 0; __sounds.push(this); }
+  play() { this.played++; return Promise.resolve(); } pause() {} };
+window.Notification = class { constructor(title, o) { this.title = title; this.body = o.body; this.options = o;
+  __notes.push(this); }
   close() {} static get permission() { return "granted"; } static requestPermission() { return "granted"; } };"""
 
 
@@ -207,6 +210,9 @@ def test_a_session_that_finishes_in_the_background_notifies_and_its_notification
         page.eval("loadOverview()")
         page.wait_for("__notes.length === 1")
         assert page.eval("[__notes[0].title, __notes[0].body]") == ["work on it", "The model is done."]
+        assert page.eval("__notes[0].options.silent !== true")
+        page.wait_for("__sounds.length === 1 && __sounds[0].played === 1")
+        assert page.eval("__sounds[0].src") == "/notify-done.wav"
         assert page.eval("document.title").startswith("✓ ")                 # finished, not seen yet
         page.eval("__notes[0].onclick()")
         page.wait_for(f"view.session === {c.dir.name!r} && document.body.innerText.includes('done in the background')")
@@ -260,6 +266,214 @@ def test_in_the_desktop_app_a_finished_session_notifies_through_the_app(tmp_path
         assert page.eval("__notes.length") == 0                  # not the page's own, which the app would lose
         page.eval(f"__command('session', {c.dir.name!r})")       # its notification was clicked
         page.wait_for(f"view.session === {c.dir.name!r} && document.body.innerText.includes('done in the background')")
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+NOTIFY_SOUND = """window.__notes = []; window.__sounds = []; window.__noteAttempts = 0;
+window.__throwNotification = false; window.__notificationPermission = "granted";
+window.Audio = class { constructor(src) { this.src = String(src); this.played = 0; __sounds.push(this); }
+  play() { this.played++; return Promise.resolve(); } pause() {} };
+window.Notification = class {
+  constructor(title, o) {
+    __noteAttempts++;
+    if (window.__throwNotification) throw new Error("no notifications");
+    this.title = title; this.body = o.body; this.options = o; __notes.push(this);
+  }
+  close() {}
+  static get permission() { return window.__notificationPermission; }
+  static requestPermission() { return window.__notificationPermission; }
+};"""
+
+
+DESKTOP_SOUND = """window.__notes = []; window.__desk = []; window.__sounds = [];
+window.Audio = class { constructor(src) { this.src = String(src); this.played = 0; __sounds.push(this); }
+  play() { this.played++; return Promise.resolve(); } pause() {} };
+window.Notification = class { constructor(title, o) { this.body = o.body; this.options = o; __notes.push(this); }
+  close() {} static get permission() { return "granted"; } static requestPermission() { return "granted"; } };
+window.freehandDesktop = { platform: 'darwin', attention() {}, focus() {},
+  notify: (title, body, id, look) => __desk.push([title, body, id, look]),
+  onCommand: (fn) => { window.__command = fn; } };"""
+
+
+def settle(page):
+    return page.eval("(async () => { await new Promise(r => setTimeout(r, 0)); "
+                     "return [__notes.length, __sounds.length, __sounds.filter(a => a.played).length]; })()")
+
+
+def wait_idle(hub, timeout=15.0):
+    deadline = time.time() + timeout
+    while hub.busy() and time.time() < deadline:
+        time.sleep(0.03)
+    assert not hub.busy(), f"the hub stayed busy for {timeout}s"
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("replied", "/notify-done.wav"),
+                                                ("error", "/notify-question.wav")])
+def test_browser_notification_plays_outcome_sound_after_notification_is_created(
+        tmp_path, isolated_home, page, kind, expected):
+    script = [[say("done in the background")]] if kind == "replied" else [
+        ("error", 400, {"error": {"type": "invalid_request_error", "message": "bad input"}})]
+    srv = FakeResponses(script)
+    session.save_setting("notify", "system")
+    httpd, hub = serve(tmp_path, srv.url, page, before=NOTIFY_SOUND)
+    try:
+        page.eval("document.hasFocus = () => false")
+        send(page, "work on it")
+        page.wait_for(f"{IDLE} && __notes.length === 1")
+        assert page.eval("__notes[0].options.silent !== true")
+        assert page.eval("Boolean(__notes[0].body)")
+        page.wait_for("__sounds.length === 1 && __sounds[0].played === 1")
+        assert page.eval("__sounds[0].src") == expected
+        assert settle(page) == [1, 1, 1]
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+def test_browser_notification_skips_audio_when_notification_construction_fails(
+        tmp_path, isolated_home, page):
+    srv = FakeResponses([[say("done in the background")]])
+    session.save_setting("notify", "system")
+    httpd, hub = serve(tmp_path, srv.url, page, before=NOTIFY_SOUND)
+    try:
+        page.eval("window.__throwNotification = true; document.hasFocus = () => false")
+        send(page, "work on it")
+        page.wait_for(f"{IDLE} && __noteAttempts === 1")
+        assert settle(page) == [0, 0, 0]
+        assert page.eval("__noteAttempts") == 1
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+@pytest.mark.parametrize("case", ["default", "off", "denied", "focused", "desktop", "replay"])
+def test_browser_sound_is_gated_to_permitted_away_nonsystem_notifications(
+        tmp_path, isolated_home, page, case):
+    if case == "off":
+        session.save_setting("notify", "off")
+    elif case in ("denied", "focused", "desktop", "replay"):
+        session.save_setting("notify", "system")
+    release = None
+    if case == "focused":
+        entered = threading.Event()
+        release = threading.Event()
+
+        def held(body):
+            entered.set()
+            assert release.wait(10)
+            return [say("done in the background")]
+        script = [held]
+    elif case in ("default", "off", "denied", "desktop"):
+        script = [[say("done in the background")]]
+    else:
+        script = [[say("old finished turn")]]
+    srv = FakeResponses(script)
+    before = DESKTOP_SOUND if case == "desktop" else NOTIFY_SOUND
+    httpd, hub = serve(tmp_path, srv.url, page, before=before)
+    try:
+        if case in ("default", "off", "denied", "desktop"):
+            page.eval("document.hasFocus = () => false")
+            if case == "denied":
+                page.eval("window.__notificationPermission = 'denied'")
+            send(page, "work on it")
+            page.wait_for(f"{IDLE} && document.body.innerText.includes('done in the background')")
+            if case == "desktop":
+                page.wait_for("__desk.length === 1")
+                assert page.eval("__sounds.length === 0 && __notes.length === 0")
+            else:
+                assert settle(page) == [0, 0, 0]
+        elif case == "focused":
+            page.eval("document.hasFocus = () => true; "
+                      "Object.defineProperty(document, 'hidden', {value: false, configurable: true})")
+            assert not page.eval("document.hidden || !document.hasFocus()")
+            c = hub.create(tmp_path)
+            c.send("background work")
+            assert entered.wait(10)
+            page.eval("loadOverview()")
+            page.wait_for(f"view.busyIds.has({c.dir.name!r})")
+            release.set()
+            wait_idle(hub)
+            page.eval("loadOverview()")
+            page.wait_for("Boolean(document.querySelector('#toasts .toast'))")
+            assert settle(page) == [0, 0, 0]
+        else:
+            c = hub.create(tmp_path)
+            c.send("old finished turn")
+            wait_idle(hub)
+            page.eval("document.hasFocus = () => false; view.notify = 'system'")
+            page.eval(f"openSession({c.dir.name!r})")
+            page.wait_for(f"view.session === {c.dir.name!r} && !view.replaying "
+                          "&& document.body.innerText.includes('old finished turn')")
+            assert settle(page) == [0, 0, 0]
+            assert page.eval("__noteAttempts") == 0
+        assert not page.exceptions, page.exceptions
+    finally:
+        if release is not None:
+            release.set()
+        stop(httpd, srv)
+
+
+@pytest.mark.parametrize(("kind", "expected_ok"), [("replied", True), ("error", False)])
+def test_desktop_payload_and_sound_use_explicit_failure_outcome_not_body_text(
+        tmp_path, isolated_home, page, kind, expected_ok):
+    script = [[say("done in the background")]] if kind == "replied" else [
+        ("error", 400, {"error": {"type": "invalid_request_error", "message": "The model is done."}})]
+    srv = FakeResponses(script)
+    session.save_setting("notify", "system")
+    httpd, hub = serve(tmp_path, srv.url, page, before=DESKTOP_SOUND)
+    try:
+        page.wait_for("view.notify === 'system'")
+        page.eval("document.hasFocus = () => false")
+        send(page, "work on it")
+        page.wait_for("__desk.length === 1")
+        look = page.eval("__desk[0][3]")
+        assert look["ok"] is expected_ok
+        assert set(look) == {"ok", "dark", "lang"}
+        assert settle(page) == [0, 0, 0]
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+def test_ended_uses_explicit_outcome_when_body_matches_success_text(tmp_path, isolated_home, page):
+    srv = FakeResponses([])
+    session.save_setting("notify", "system")
+    httpd, hub = serve(tmp_path, srv.url, page, before=DESKTOP_SOUND)
+    try:
+        page.wait_for("view.notify === 'system'")
+        page.eval("document.hasFocus = () => false")
+        page.eval("ended('s-other', 'Fix the build', 'The model is done.', false)")
+        page.wait_for("__desk.length === 1")
+        assert page.eval("__desk[0][3].ok") is False
+        assert settle(page) == [0, 0, 0]
+        page.eval("delete window.freehandDesktop.notify")
+        page.eval("ended('s-other', 'Fix the build', 'The model is done.', false)")
+        page.wait_for("__notes.length === 1 && __sounds.length === 1 && __sounds[0].played === 1")
+        assert page.eval("__sounds[0].src") == "/notify-question.wav"
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+def test_browser_interrupted_turn_plays_question_sound_with_visual_notification(
+        tmp_path, isolated_home, page):
+    srv = Stalls()
+    session.save_setting("notify", "system")
+    httpd, hub = serve(tmp_path, srv.url, page, before=NOTIFY_SOUND)
+    try:
+        page.eval("document.hasFocus = () => false")
+        page.wait_for("view.notify === 'system'")
+        send(page, "tell me")
+        page.wait_for("document.body.innerText.includes('Half of a reply') && view.state && view.state.busy")
+        _press(page, "Escape", 27)
+        page.wait_for(f"{IDLE} && __notes.length === 1", timeout=20)
+        assert page.eval("__notes[0].options.silent !== true")
+        assert page.eval("Boolean(__notes[0].body)")
+        page.wait_for("__sounds.length === 1 && __sounds[0].played === 1")
+        assert page.eval("__sounds[0].src") == "/notify-question.wav"
+        assert settle(page) == [1, 1, 1]
         assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)
@@ -426,7 +640,13 @@ class Stalls:
                     ev = {"type": "response.output_text.delta", "output_index": 0, "delta": delta}
                     self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
                 self.wfile.flush()
-                outer.stop.wait(30)
+                deadline = time.time() + 30
+                while not outer.stop.wait(0.05) and time.time() < deadline:
+                    try:
+                        self.wfile.write(b": waiting\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        break
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"

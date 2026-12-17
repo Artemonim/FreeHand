@@ -447,8 +447,15 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `web_theme` | `dark`, `light`, `system` | `dark` | the colours of `freehand web` and the desktop app |
 | `web_projects` | lists `added`, `hidden` | none | folders added to, and taken off, the page's projects |
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
-| `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
+| `notify` | `bell`, `system`, `off` | `bell` | end-of-turn notifications (see below) |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+
+The terminal rings its bell after turns lasting at least 30 seconds by default. With `notify` set to `system`,
+Windows plays a WAV sound and macOS shows a notification after the same interval. Other terminals use the bell.
+While you are away, `system` also shows a Desktop card or a permitted browser notification and plays a WAV sound
+(`done` for success, `question` for failure) if playback is allowed; a background session noticed through the
+overview uses `done` because its result is not known. Windows uses the same sounds.
+Choose `off` to disable turn notifications.
 
 ## A session's own `config.json`
 

@@ -2357,7 +2357,7 @@ function showEvent(ev) {
       loadOverview().catch(() => {});
       if (ev.done) {
         announce("The model is done.");
-        ended(view.session, view.state && view.state.title, "The model is done.");
+        ended(view.session, view.state && view.state.title, "The model is done.", true);
       }
       break;
     }
@@ -2433,7 +2433,7 @@ function showEvent(ev) {
       }
       if (!view.replaying) {
         announce(good ? "The model is done." : text);
-        ended(view.session, view.state && view.state.title, good ? "The model is done." : text);
+        ended(view.session, view.state && view.state.title, good ? "The model is done." : text, good);
       }
       break;
     }
@@ -2442,9 +2442,21 @@ function showEvent(ev) {
   }
 }
 
+let noticeAudio = null, lastNoticeSound = 0;
+async function playNoticeSound(ok) {
+  const now = Date.now();
+  if (now - lastNoticeSound < 400) return;
+  lastNoticeSound = now;
+  try {
+    noticeAudio?.pause();
+    noticeAudio = new Audio(ok ? "/notify-done.wav" : "/notify-question.wav");
+    await noticeAudio.play();
+  } catch { /* * Browser autoplay policy can block sound even when notifications are allowed. */ }
+}
+
 // A turn ended in session *id*: while the person is elsewhere the Dock (or taskbar) says so, and with notifications
 // on, the system does; a click on it brings the window up on that session.
-function ended(id, title, body) {
+function ended(id, title, body, ok) {
   const away = document.hidden || !document.hasFocus();
   if (away && desktop && desktop.attention) desktop.attention();
   if (view.notify !== "system") return;
@@ -2455,13 +2467,14 @@ function ended(id, title, body) {
     return;
   }
   if (desktop && desktop.notify) {                    // the app's own card (desktop/notice.js), in the page's look
-    desktop.notify(title || "Freehand", body, id, { ok: body === "The model is done.",
+    desktop.notify(title || "Freehand", body, id, { ok,
       dark: getComputedStyle(document.documentElement).colorScheme === "dark", lang: document.documentElement.lang });
     return;
   }
   if (!window.Notification || Notification.permission !== "granted") return;
   try {
     const note = new Notification(title || "Freehand", { body, tag: `freehand-${id}` });
+    void playNoticeSound(ok);
     note.onclick = () => {
       window.focus();
       if (desktop && desktop.focus) desktop.focus();
@@ -3553,7 +3566,7 @@ function noticeFinished(data) {
   if (!before) return;
   for (const id of before) {
     const row = rows.find((r) => r.id === id);
-    if (!busy.has(id) && row && id !== view.session) ended(id, row.title, "The model is done.");
+    if (!busy.has(id) && row && id !== view.session) ended(id, row.title, "The model is done.", true);
   }
 }
 

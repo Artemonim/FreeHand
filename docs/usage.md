@@ -178,8 +178,9 @@ fixed. If the terminal does not answer a fresh query, the current palette stays 
 
 A word after `/` that is no command is not sent to the model: Freehand says so and offers the closest one.
 
-A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
-`"off"` in `~/.freehand/config.json`.
+Turns lasting at least 30 seconds ring the terminal bell when they end. Set `"notify": "system"` in
+`~/.freehand/config.json` for a macOS notification or distinct WAV sounds for success and failure on Windows.
+Windows falls back to the bell if playback fails. Set `"notify": "off"` to disable these alerts.
 
 ## What the model is given
 
@@ -326,8 +327,10 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   folder before the transcript exists),
   export as a web page or Markdown, delete (the session moves to `~/.freehand/trash/`; nothing is erased). A
   session the terminal or another window is working on shows the work as it happens; what you send meanwhile waits
-  in the input. With notifications on, a session that finishes in the background says so, and the tab's title
-  starts with ● while one works.
+  in the input. With notifications on, a turn that ends while you are away triggers a Desktop card or a browser
+  notification if permitted. Each plays a different WAV for success and failure when playback is allowed; a
+  background session noticed through the overview uses the success sound. The tab's title starts with ● while
+  a session works.
 
 Keys: `⌘N` / `Ctrl+N` new session, `⌘K` search sessions, `⌘B` the sidebar, `⌘/` every key, `⌘,` settings, `F2`
 rename.
