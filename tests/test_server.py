@@ -714,6 +714,7 @@ def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(clie
         "shell": subagent.DEFAULT_SUBAGENT["shell"],
         "max_depth": 4,
         "default_timeout_s": subagent.DEFAULT_SUBAGENT["default_timeout_s"],
+        "auto_background": False,
         "max_output_chars": subagent.DEFAULT_SUBAGENT["max_output_chars"],
         "max_parallel": subagent.DEFAULT_SUBAGENT["max_parallel"],
         "audit": subagent.DEFAULT_SUBAGENT["audit"],
@@ -784,11 +785,11 @@ def test_subagent_settings_crud_preserves_siblings_unknown_fields_and_default_li
     {"action": "update", "values": {"max_depth": 0}},
     {"action": "add", "alias": "new",
      "route": {"provider": "Pi", "model": "new/model", "timeout_s": 86401}},
-    {"action": "edit", "alias": "route", "previous_alias": "route", "route": {"idle_timeout_s": 10}},
+    {"action": "edit", "alias": "route", "previous_alias": "route", "route": {"idle_timeout_s": 0}},
     {"action": "add", "alias": "new",
      "route": {"provider": "Kimi", "model": "new/model", "idle_timeout_s": True}},
     {"action": "update", "values": {"relay_script": "bad\x00path"}},
-], ids=["body", "route", "description", "default", "duplicate", "depth", "timeout", "idle-provider", "idle", "runner"])
+], ids=["body", "route", "description", "default", "duplicate", "depth", "timeout", "idle-range", "idle", "runner"])
 def test_invalid_subagent_settings_return_400_without_touching_config_bytes(client, payload):
     """Malformed requests and invalid values must not partially save a route, default, or legacy baseline."""
     session.write_settings({"subagent": {"enabled": True, "default_model": "route",
@@ -1707,3 +1708,44 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_subagent_auto_background_roundtrip_and_idle_timeout_providers(client):
+    """The API stores the boolean flag only and accepts the idle limit on every provider route."""
+    status, shown = client.request("/api/settings")
+    assert status == 200 and shown["subagent"]["auto_background"] is False
+    endpoint = "/api/settings/subagent"
+    status, saved = client.request(endpoint, {"action": "update", "values": {"auto_background": True}})
+    assert status == 200 and saved["subagent"]["auto_background"] is True
+    assert session.read_settings()["subagent"]["auto_background"] is True
+    status, shown = client.request("/api/settings")
+    assert status == 200 and shown["subagent"]["auto_background"] is True
+
+    path = session.settings_path()
+    before = path.read_bytes()
+    for invalid in ("yes", 1, None, []):
+        status, response = client.request(endpoint, {"action": "update", "values": {"auto_background": invalid}})
+        assert status == 400 and response.get("error")
+        assert path.read_bytes() == before
+
+    aliases = {}
+    for provider in subagent.PROVIDERS:
+        alias = "idle_" + provider.lower()
+        aliases[provider] = alias
+        status, response = client.request(endpoint, {
+            "action": "add", "alias": alias,
+            "route": {"provider": provider, "model": "test/model", "idle_timeout_s": 300},
+        })
+        assert status == 200, response
+        assert response["subagent"]["models"][alias]["idle_timeout_s"] == 300
+        assert session.read_settings()["subagent"]["models"][alias]["idle_timeout_s"] == 300
+
+    before = path.read_bytes()
+    for provider, alias in aliases.items():
+        for invalid in (0, 86401):
+            status, response = client.request(endpoint, {
+                "action": "edit", "alias": alias, "previous_alias": alias,
+                "route": {"idle_timeout_s": invalid},
+            })
+            assert status == 400 and response.get("error"), (provider, invalid, response)
+            assert path.read_bytes() == before

@@ -79,6 +79,7 @@ for the child. For example, configure a reviewer with a shared guide and a route
 {
   "subagent": {
     "enabled": true,
+    "auto_background": false,
     "models": {
       "reviewer": {
         "provider": "Codex",
@@ -103,6 +104,19 @@ With `resume_id`, Freehand skips the role files and inline text already in the c
 and provider restrictions. Freehand still enforces `max_depth`, read-only access for nested delegations
 from `read_only`, and the tool ban in `no_tools`. See [Delegating to subagents](subagents.md) for relay
 setup, trust boundaries and artifacts.
+
+Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The total limit defaults to
+`subagent.default_timeout_s` (600). The idle limit is off by default. Dsh and Kimi count ACP text,
+thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
+This measures activity and can miss silent work, including Claude calls that emit only a final JSON result.
+
+With `subagent.auto_background: true` (default `false`), a foreground job reaching its inherited limit
+continues in the background if it made progress within the idle window, or the last 300 seconds
+when idle is unset. The same process keeps any hard idle limit. An idle timeout stops the job.
+An explicit `timeout_s` on the call always remains hard. Calls launched directly in the background
+ignore route idle limits. They ignore inherited total limits on Dsh and Kimi, and on every provider
+with `auto_background` enabled. Background waits can report `no_progress` every 300 seconds of silence
+without cancelling the job. See [Background limits and progress](subagents.md#background-limits-and-progress).
 
 ### Native file tools
 

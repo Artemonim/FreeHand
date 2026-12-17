@@ -488,7 +488,9 @@ class Controller:
     def usage(self) -> dict[str, Any]:
         cost = self.agent.meta.get("run_cost_usd")
         prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
-        return {"context_tokens": self.agent.meta.get("last_context_tokens") or 0,
+        totals = self.agent.subagent_totals()
+        return {**totals, "subagents_text": ui.delegation_text(totals),
+                "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
                 "compacted_tokens": self.context_savings.tokens(),
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
@@ -778,7 +780,9 @@ class Controller:
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "subagent_job":
-            if data.get("background") and data.get("state") == "queued":
+            if data.get("state") == "terminal":
+                self.emit({"type": "usage", "usage": self.usage()})
+            if data.get("background") and data.get("state") in ("queued", "running"):
                 with self.lock:
                     self._journal_jobs.add(data["job_id"])
             if data.get("background") or data.get("batch_id"):
@@ -807,7 +811,7 @@ class Controller:
                 self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"), **view})
             elif data.get("name") == "subagent":
                 # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
-                view = export.subagent_view(data.get("args"), data.get("result"))
+                view = export.subagent_view(data.get("args"), data.get("result"), usage=data.get("usage"))
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
                            "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id"),
                            "parent_turn": self.agent.meta.get("turn")})

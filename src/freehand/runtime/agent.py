@@ -64,6 +64,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import calltrace as _trace
     from . import subagent as _subagent
     from . import subagent_jobs as _subagent_jobs
+    from . import subagent_usage as _subagent_usage
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
@@ -82,6 +83,7 @@ except ImportError:                    # run as a script (container mode): its o
     import calltrace as _trace  # noqa: E402
     import subagent as _subagent  # noqa: E402
     import subagent_jobs as _subagent_jobs
+    import subagent_usage as _subagent_usage
 
 if os.name == "nt":
     if __package__:
@@ -880,6 +882,8 @@ class Agent:
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock()
         self._journal_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._delegations = _subagent_usage.Ledger(self.log_dir / "journal.jsonl")
         # * The provider ID and planned log belong only to the thread executing this tool call.
         self._shell_call = threading.local()
         self._proc: subprocess.Popen | _winprocess.WindowsBashProcess | None = None
@@ -1122,7 +1126,13 @@ class Agent:
             with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
                 offset = f.tell()
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            return offset
+        if kind == "subagent_job" and fields.get("state") == "terminal":
+            try:
+                self.subagent_totals(persist=True)
+            except (OSError, ValueError, RecursionError) as exc:
+                # * The terminal offset remains valid for pending delivery even if the snapshot write failed.
+                self.log(f"cannot save subagent usage: {type(exc).__name__}")
+        return offset
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1482,6 +1492,7 @@ class Agent:
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         try:
             changed = self._sync_state()
+            self.subagent_totals()
             if not self.cfg["bash_jobs"]["enabled"] and self.bash_jobs.pending.path.exists():
                 self.refresh_bash_jobs()
             # * A command can finish or be collected without a change to the transcript.
@@ -1529,11 +1540,24 @@ class Agent:
         self.context_est = None
         return True
 
+    def subagent_totals(self, *, persist: bool = False) -> dict[str, Any]:
+        with self._meta_lock:
+            totals = self._delegations.snapshot()
+            self.meta.update(totals)
+            if persist:
+                # * The foreground may be midway through a turn. Patch only the last committed root snapshot.
+                path = self.state_dir / "meta.json"
+                disk = read_json(path, None)
+                write_json(path, {**(disk if isinstance(disk, dict) else self.meta), **totals})
+            return totals
+
     def save_meta(self) -> None:
-        path = self.state_dir / "meta.json"
-        self.meta["session_id"] = self._saved_session_id(read_json(path, None))
-        self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(path, self.meta)
+        with self._meta_lock:
+            path = self.state_dir / "meta.json"
+            self.meta["session_id"] = self._saved_session_id(read_json(path, None))
+            self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
+            self.meta.update(self._delegations.snapshot())
+            write_json(path, self.meta)
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
@@ -1541,6 +1565,7 @@ class Agent:
         if not meta:
             return False
         self.meta.update(meta, session_id=self._saved_session_id(meta))
+        self.subagent_totals()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         p = self.h / "transcript.json"
         if p.exists():
@@ -2457,6 +2482,11 @@ class Agent:
                   append_result: bool = True, **metadata: Any) -> str:
         if call.name in ("subagent", "subagent_jobs", "bash_jobs"):
             result, structured = _subagent.pair_result(result)
+            if (call.name == "subagent" and call.prepared and len(call.prepared) == 1
+                    and not call.prepared[0].background):
+                # * Display and replay see usage without adding telemetry to the provider tool result.
+                metadata["usage"] = call.prepared[0].usage
+                structured = dict(structured, usage=metadata["usage"])
             self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
         if append_result:
             item = self.provider.tool_result(call.provider_id, result)
@@ -2530,6 +2560,8 @@ class Agent:
                 elif call.name == "subagent":
                     if not call.args.get("background"):
                         warming = self.keepalive.start_tools()
+                    if call.prepared is None:
+                        call.prepared = _subagent.prepare(self, call.args)
                     result = _subagent.run(self, call.args, call.call_id, Cancelled, prepared=call.prepared)
                 elif call.name == "subagent_jobs":
                     if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
@@ -2660,7 +2692,7 @@ class Agent:
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             if progress is not None:
-                note = progress.note()
+                note = progress.continuation(self.has_background_jobs())
                 if note:
                     self.append_note(note)
                     self.journal("progress_reminder", count=progress.sent)
@@ -2774,7 +2806,8 @@ class Agent:
                 self.journal("input_transformations", entries=resp["input_transformations"])
             if calls or resp.get("status") != "incomplete":
                 self._retain_keepalive(resp, "tools" if calls else "idle")
-            self._run_tools(calls)
+            with progress.tool_work(self.has_background_jobs) if progress is not None else contextlib.nullcontext():
+                self._run_tools(calls)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):

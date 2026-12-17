@@ -230,8 +230,8 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
         assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem({json.dumps(name)}).value") == ""
     assert json.loads(chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('provider_args').value")) == updated_args
     assert json.loads(chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('no_tools').value")) == no_tools_args
-    # * A provider change must expose the ACP idle limit and clear it on a switch back to a raw provider.
-    assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled")
+    # * The same route limit applies across raw and ACP provider changes.
+    assert not chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled")
     chrome_page.eval(f"(() => {{const p = {ROUTE_FORM}.elements.namedItem('provider'); "
                      "p.value = 'Dsh'; p.dispatchEvent(new Event('change'));})()")
     assert not chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled")
@@ -245,7 +245,7 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
                      "p.value = 'Pi'; p.dispatchEvent(new Event('change'));})()")
     save_route(chrome_page)
     wait_route_editor_closed(chrome_page)
-    assert session.read_settings()["subagent"]["models"]["renamed"]["idle_timeout_s"] is None
+    assert session.read_settings()["subagent"]["models"]["renamed"]["idle_timeout_s"] == 300
     click_route_button(chrome_page, "renamed", "Edit")
     chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
     chrome_page.eval(f"[...{ROUTE_FORM}.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click()")
@@ -933,4 +933,41 @@ def test_chrome_role_route_editor_saves_reloads_partial_edits_clears_and_validat
         assert chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem({json.dumps(name)}).value") == ""
     assert chrome_page.eval(
         f"{ROUTE_FORM}.elements.namedItem('allow_delegation').getAttribute('aria-checked')") == "false"
+    assert not chrome_page.exceptions
+
+
+def test_auto_background_setting_roundtrip_and_route_idle_all_providers(client, chrome_page):
+    """The UI toggle saves and survives reload, and every provider exposes the route idle timeout field."""
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    open_subagents(chrome_page)
+    auto = "document.querySelector('.subagent-settings [name=auto_background]')"
+    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "false"
+    chrome_page.eval(f"{auto}.click()")
+    wait_until(lambda: session.read_settings().get("subagent", {}).get("auto_background") is True,
+               what="the auto background switch")
+    chrome_page.wait_for(f"{auto}.getAttribute('aria-checked') === 'true' && "
+                         "!document.querySelector('.subagent-settings').disabled")
+    chrome_page.call("Page.reload")
+    chrome_page.wait_for(f"document.readyState === 'complete' && view.session === {json.dumps(sid)} "
+                         "&& Boolean(view.state) && Boolean(window.freehandWorkbench)")
+    open_subagents(chrome_page)
+    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "true"
+
+    click_panel_button(chrome_page, "Add route")
+    chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
+    fill_route(chrome_page, "alias", "idle-route")
+    fill_route(chrome_page, "model", "test/model")
+    providers = ["Freehand", "Cursor", "Dsh", "Codex", "Claude", "Kimi", "Pi"]
+    for provider in providers:
+        chrome_page.eval(f"(() => {{const p = {ROUTE_FORM}.elements.namedItem('provider'); "
+                         f"p.value = {json.dumps(provider)}; p.dispatchEvent(new Event('change'));}})()")
+        assert not chrome_page.eval(f"{ROUTE_FORM}.elements.namedItem('idle_timeout_s').disabled"), provider
+    fill_route(chrome_page, "idle_timeout_s", "300")
+    save_route(chrome_page)
+    wait_route_editor_closed(chrome_page)
+    wait_until(lambda: "idle-route" in session.read_settings().get("subagent", {}).get("models", {}),
+               what="the route with an idle limit")
+    route = session.read_settings()["subagent"]["models"]["idle-route"]
+    assert route["provider"] == "Pi" and route["idle_timeout_s"] == 300
     assert not chrome_page.exceptions

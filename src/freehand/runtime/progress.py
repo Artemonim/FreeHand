@@ -1,8 +1,9 @@
 """Opt-in progress communication; reminders ride existing model requests, never start their own."""
 from __future__ import annotations
 
+import contextlib
 import time
-from typing import Callable
+from typing import Callable, Iterator
 
 PROMPT = """
 ## Progress updates
@@ -21,6 +22,7 @@ REMINDER = ("[harness] The user hasn't heard from you in a while. As you continu
             "tool call in the same response.")
 SILENT_RESPONSES = 5
 SILENT_SECONDS = 60
+REMINDER_COOLDOWN_S = 300
 MAX_REMINDERS = 3
 
 
@@ -32,21 +34,55 @@ class Reminder:
         self.since = self.clock()
         self.silent = 0
         self.sent = 0
+        self.last_sent: float | None = None
+        self.paused_at: float | None = None
+
+    def pause(self) -> None:
+        if self.paused_at is None:
+            self.paused_at = self.clock()
+
+    def resume(self) -> None:
+        if self.paused_at is not None:
+            self.since += self.clock() - self.paused_at
+            self.paused_at = None
+
+    @contextlib.contextmanager
+    def tool_work(self, has_background_jobs: Callable[[], bool]) -> Iterator[None]:
+        already_paused = self.paused_at is not None
+        self.pause()
+        try:
+            yield
+        finally:
+            if not already_paused and not has_background_jobs():
+                self.resume()
+
+    def continuation(self, background_jobs: bool) -> str | None:
+        if background_jobs:
+            self.pause()
+            return None
+        if self.paused_at is not None:
+            # * Wait for a fresh model response instead of delivering a deferred reminder.
+            self.resume()
+            return None
+        return self.note()
 
     def observe(self, text: str) -> None:
         if text.strip():
-            self.since = self.clock()
-            self.silent = self.sent = 0
-        else:
+            self.since = self.clock() if self.paused_at is None else self.paused_at
+            self.silent = 0
+        elif self.paused_at is None:
             self.silent += 1
 
     def note(self) -> str | None:
-        if not self.silent or self.sent >= MAX_REMINDERS:
+        if self.paused_at is not None or not self.silent or self.sent >= MAX_REMINDERS:
             return None
-        if self.silent < SILENT_RESPONSES and self.clock() - self.since < SILENT_SECONDS:
+        now = self.clock()
+        if self.last_sent is not None and now - self.last_sent < REMINDER_COOLDOWN_S:
+            return None
+        if self.silent < SILENT_RESPONSES and now - self.since < SILENT_SECONDS:
             return None
         self.sent += 1
-        # Re-arm from this reminder, not from the original update, so time-based reminders cannot pile up.
+        self.last_sent = now
         self.silent = 0
-        self.since = self.clock()
+        self.since = now
         return REMINDER

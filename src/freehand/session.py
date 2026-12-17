@@ -28,7 +28,7 @@ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "clau
                   providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
-                     "max_output_chars", "max_parallel", "audit")
+                     "max_output_chars", "max_parallel", "audit", "auto_background")
 SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
                          "allow_delegation")
@@ -857,6 +857,7 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
     with agent._session_lock() if acquire_lock else contextlib.nullcontext():
         if acquire_lock:
             check_rewind(agent)
+        agent.subagent_jobs.reconcile(emit=False)
         discarded = set()
         commands = set()
         seen = 0

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session, usercommands
-from freehand.runtime import filetools
+from freehand.runtime import filetools, subagent_usage
 from freehand.runtime.agent import COMMAND_TOOLS, image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -166,9 +166,12 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
         if ev.get("kind") == "bash_job":
             continue
         if ev.get("kind") == "subagent_job":
-            if not (ev.get("background") or ev.get("batch_id")):
-                continue
             key = (ev.get("parent_turn"), ev.get("parent_call_id"))
+            if not (ev.get("background") or ev.get("batch_id")):
+                if (ev.get("state") == "terminal" and ev.get("status") == "interrupted"
+                        and type(key[0]) is int and isinstance(key[1], str) and key in parents):
+                    parents[key]["interrupted_result"] = ev.get("result")
+                continue
             job_id, revision = ev.get("job_id"), ev.get("revision")
             if not (isinstance(job_id, str) and type(revision) is int and type(ev.get("index")) is int
                     and type(key[0]) is int and isinstance(key[1], str) and key in parents):
@@ -183,6 +186,11 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
             parents[ev.get("turn"), ev["call_id"]] = ev
         pairs.append((ev, result))
     for i, (ev, result) in enumerate(pairs):
+        if ev.get("kind") == "tool_call" and ev.get("tool") == "subagent":
+            interrupted = ev.pop("interrupted_result", None)
+            if result is None and isinstance(interrupted, dict):
+                result = {"kind": "tool_result", "tool": "subagent", "result": interrupted}
+                ev["active"] = False
         if ev.get("kind") == "tool_call" and (ev.get("bash_job") or ev.get("tool") == "bash_jobs"):
             ev["inherited"] = i < inherited
         if ev.get("kind") == "tool_call" and isinstance(ev.get("jobs"), dict):
@@ -433,13 +441,14 @@ def _status_line(status: str, underlying: str, exit_code: int | None, duration: 
     return " · ".join(parts)
 
 
-def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str, Any]:
+def subagent_view(args: Any, result: Any, *, stopped: bool = False, usage: Any = None) -> dict[str, Any]:
     """Display fields for one subagent call.
 
     Args:
         args: Tool arguments. A non-dict is an empty call.
         result: A journal envelope, a result object, a JSON string, or None.
         stopped: True when replay ended before a result was journaled.
+        usage: Separate live telemetry for a completed child.
 
     Returns:
         Plain display fields and a JSON card. The card omits the prompt, which stays on the call arguments.
@@ -499,6 +508,14 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str,
         "duration_s": duration, "summary": summary, "reason": reason, "artifact": artifact, "metadata": metadata,
         "integrity": integrity,
     }
+    if usage is None:
+        usage = (payload or {}).get("usage")
+    if isinstance(usage, dict):
+        metrics = subagent_usage.normalize(usage, _one_line(usage.get("source")) or None)
+        price = f"${metrics['cost_usd']:.6g}" if metrics["cost_known"] else "cost unknown"
+        parts = [f"{metrics[k]:,} {label}" for k, label in zip(
+            subagent_usage.TOKENS, ("in", "cached", "cache write", "out", "reasoning")) if metrics[k] is not None]
+        card.update(usage=metrics, usage_text=" · ".join([*(parts or ["tokens unknown"]), price]))
     return {**card, "description": description, "prompt": prompt, "card": card}
 
 
@@ -508,7 +525,7 @@ def job_view(job: dict[str, Any]) -> dict[str, Any]:
     label = "Background" if job.get("background") else "Subagent"
     args = {"description": f"{label} · {route} · {_one_line(job.get('job_id'))}",
             "model": route, "mode": job.get("mode"), "cwd": job.get("cwd")}
-    view = subagent_view(args, job.get("result"))
+    view = subagent_view(args, job.get("result"), usage=job.get("usage"))
     if not view["done"]:
         state = _one_line(job.get("state"))
         status = "finished · audit pending" if state == "finished" else state.replace("_", " ")
@@ -544,6 +561,7 @@ def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
             rows.append(f"{label}: {value}")
 
     add("route", view["route"])
+    add("usage", view.get("usage_text", ""))
     add("provider", view["provider"])
     add("model", view["model"])
     add("mode", view["mode"])

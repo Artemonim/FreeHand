@@ -58,8 +58,8 @@ Routes saved in the DSH desktop profile are not visible to `dsh --profile acp` u
 
 `backend` defaults to `agentrelay`. `shell` selects a PowerShell executable or command; otherwise Freehand looks
 for `pwsh` (`FREEHAND_AGENTRELAY_SHELL` can override the default). The default timeout is `default_timeout_s: 600`.
-Each route can set `reasoning` (default `high`), `timeout_s`, `provider_args`, and arguments appended per mode
-in `mode_args`. The model sees aliases in name order, the default marker, and each optional `description`
+Each route can set `reasoning` (default `high`), `timeout_s`, `idle_timeout_s`, `provider_args`, and arguments
+appended per mode in `mode_args`. The model sees aliases in name order, the default marker and optional `description`
 (a non-empty single line of up to 512 characters). Use environment variables and provider sign-in for credentials.
 The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
 not the status, metadata, or artifact on disk.
@@ -135,17 +135,31 @@ start there. Synchronous calls inherit the route's `timeout_s` or `default_timeo
 sets a limit. Set `require_status` to ask AgentRelay to require the child to end with
 `STATUS: complete`.
 
-For synchronous calls the total timeout remains a hard limit, even for active tools. Dsh and Kimi routes also accept
-`idle_timeout_s` (1–86400 seconds) with an AgentRelay version supporting `-IdleTimeoutSec`. To allow five
-minutes of silence and up to 80 minutes of work, use `idle_timeout_s: 300` and `timeout_s: 4800`.
-If the default is already 4800, clear the route's total timeout to inherit it. Omit the idle setting for
-older relays. It is disabled by default. Each ACP request and completed write starts a new idle window.
-Answer and thought text and advancing tool calls renew it. Usage notifications and repeated tool statuses
-do not. A silent command can still reach the idle limit, so allow for the longest expected gap.
+An explicit `timeout_s` on a call is always a hard limit. Progress never extends it. By default
+(`subagent.auto_background: false`), the inherited limit is also hard. An optional `idle_timeout_s`
+on any route sets a separate limit of 1–86400 seconds without progress. For example, with
+`idle_timeout_s: 300` and `timeout_s: 4800`, a foreground job can run for up to 80 minutes with
+gaps shorter than five minutes. Leave the idle field empty to disable this limit.
 
-AgentRelay enforces the provider limits. Freehand checks the deadline before releasing the request to
-PowerShell. If the deadline has already passed, the provider request never starts. After release, Freehand
-allows up to ten extra seconds for cleanup and the report. Stop can interrupt this grace period.
+- For Dsh and Kimi, Freehand reads ACP answer and thought text and advancing tool stages for the
+  current session. Usage notifications and repeated statuses do not count. The relay also enforces
+  ACP idle limits, including during setup. Use a relay supporting `-IdleTimeoutSec` for these routes.
+- For Freehand, Codex, Cursor, Claude and Pi, Freehand measures byte growth in the current relay
+  attempt's `stdout.txt` or `stderr.txt`. This is a signal of activity. Repeated diagnostics can keep a
+  job active, while a productive tool can stay silent. Claude's JSON output can arrive only at the end.
+  Changes to other files do not reset the timer. Choose a limit longer than the longest expected gap.
+
+With `subagent.auto_background: true`, a foreground call reaching its **inherited** limit moves to
+the background only if Freehand has observed progress within the route's idle window, or within
+300 seconds when no idle limit is set. Otherwise Freehand stops the process. An expired idle limit
+always stops the job. The same process keeps its job ID, slot, session lease and workspace audit.
+The foreground budget is spent. A configured idle limit continues from the last observed progress.
+Without one, the background job receives only the soft warnings described below.
+
+Freehand checks the deadline before releasing the request to PowerShell. AgentRelay receives the
+remaining hard time budget on each attempt, or zero for an unbounded or transferable job.
+Freehand allows up to ten extra seconds for relay cleanup and report publication when the relay
+enforces a limit. Stop can interrupt this grace period.
 A timeout has `exit_code: 124`. The `timeout_kind` field identifies the limit (`idle`, `wall`,
 `relay` for an unspecified relay timeout, or `watchdog` for forced cleanup by Freehand).
 The original process exit code stays in `meta.json`. When available,
@@ -194,6 +208,11 @@ It includes `count`, `succeeded`, `failed` and the individual `results`. Each re
 
 `background: true` returns `status: "started"` and job IDs immediately. A list also returns a batch ID.
 Each job can be queued or running. The parent can run other tools while the jobs work.
+An automatic handoff returns the same kind of receipt. In a mixed batch, `results` contains the
+completed foreground children and `jobs` lists only the background children, with their original
+indices. Queued siblings can follow a transferred child into the background to keep a full queue
+from blocking the caller. They keep their own launch budgets. Only the background children are
+delivered through the job tools or a later notification.
 To collect results before replying, call `subagent_jobs` with
 `action: "wait"`. Use `"status"` to inspect without collecting or `"cancel"` to stop selected jobs.
 `job_ids` accepts job IDs and batch IDs from this session. Omit it to operate on the current set.
@@ -231,16 +250,18 @@ closing the service or reaching a run limit cancels outstanding work and reaps t
 A finished process can still be waiting for its workspace audit. Cancellation at this point can
 leave partial effects on disk. Check the files and the artifact before running the task again.
 
-### Background Dsh and Kimi progress
+### Background limits and progress
 
-Background Dsh and Kimi calls ignore the route's total and idle timeouts. Only an explicit
-`timeout_s` on the launch sets an overall limit. After five minutes without meaningful ACP progress,
-`wait` returns `status: "timed_out"` with `reason: "no_progress"`. The job stays in `running`, with
-`progress: "no_progress"` and `idle_s`. The caller can wait again or cancel it. Continued silence
-can trigger another warning after five more minutes. New progress restores `progress: "active"`.
-Only a terminal result confirms the outcome. A long tool can be silent, and telemetry can be
-unavailable. Transport activity and repeated status messages alone do not demonstrate progress.
-Synchronous calls retain their configured limits.
+Calls launched with `background: true` ignore route idle limits. Dsh and Kimi also ignore the route
+and default total timeouts. For the other providers, the configured total timeout still applies
+unless `subagent.auto_background` is enabled. With that setting on, only an explicit `timeout_s` on
+the launch sets a hard total limit for any background provider.
+
+After 300 seconds without observed progress on any provider, `wait` returns `status: "timed_out"`
+with `reason: "no_progress"`. The job stays alive and reports `progress: "no_progress"` and `idle_s`.
+The caller can wait again or cancel it. Continued silence can trigger another warning after five
+more minutes. Fresh activity restores `progress: "active"`. A warning leaves any hard deadline in
+place. Only a terminal result confirms the outcome.
 
 ## Trust boundary
 

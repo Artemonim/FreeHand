@@ -14,6 +14,12 @@
 
 .EXAMPLE
     pwsh -NoProfile -File .\run.ps1 update -SkipBuild
+
+.PARAMETER Force
+    Allow update to interrupt busy Desktop and daemon sessions. Unknown activity still blocks update.
+
+.EXAMPLE
+    pwsh -NoProfile -File .\run.ps1 update -Force
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +28,8 @@ param(
     [string]$Action = 'update',
     [switch]$SkipBuild,
     [switch]$DryRun,
-    [switch]$NoRestart
+    [switch]$NoRestart,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +46,7 @@ $forward = @{
     SkipBuild = $SkipBuild
     DryRun    = $DryRun
     NoRestart = $NoRestart
+    Force     = $Force
 }
 & $builder @forward
 exit $LASTEXITCODE

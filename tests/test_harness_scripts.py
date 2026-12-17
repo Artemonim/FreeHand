@@ -16,6 +16,8 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from freehand.runtime import filelock
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PWSH = shutil.which("pwsh")
@@ -976,3 +978,101 @@ def _kill_processes_at(exe_path: Path) -> None:
         pid = line.strip()
         if pid.isdigit():
             _terminate_verified_pid(int(pid), exe_path)
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_update_lease_force_unknown_and_forced_shutdown(tmp_path):
+    """Active leases block update, -Force only overrides confirmed work, and unknown state always blocks."""
+    lease_sid = "sid"
+
+    def hold_lease(env: dict[str, str]):
+        sessions = Path(env["FREEHAND_HOME"]) / "sessions"
+        session_dir = sessions / lease_sid
+        session_dir.mkdir(parents=True, exist_ok=True)
+        return filelock.hold(filelock.session_lock_path(session_dir), blocking=True)
+
+    case_a = tmp_path / "a"
+    case_a.mkdir()
+    env_a = _harness_env(case_a)
+    _write_unpacked(case_a, marker="new")
+    _write_install(case_a, marker="old")
+    ping = {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
+    with hold_lease(env_a), _FakeService(ping=ping) as svc:
+        _write_web_json(case_a, svc.url)
+        result = _run("update", "-SkipBuild", "-NoRestart", env=env_a)
+    parsed = fields(result.stdout)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert parsed["STATUS"] == "busy" and parsed["BUSY_REASON"] == "session"
+    assert parsed["ACTIVE_SESSIONS"] == lease_sid and int(parsed["LEASE_BUSY"]) >= 1
+    assert parsed["FORCE"] == "0" and "FORCE_SCOPE" not in parsed
+    assert (case_a / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+
+    case_b = tmp_path / "b"
+    case_b.mkdir()
+    env_b = _harness_env(case_b)
+    sessions = Path(env_b["FREEHAND_HOME"]) / "sessions"
+    helper = ROOT / "src" / "freehand" / "runtime" / "filelock.py"
+    empty = subprocess.run([sys.executable, "-IB", str(helper), str(sessions)],
+                           capture_output=True, text=True, timeout=30)
+    assert empty.returncode == 0 and json.loads(empty.stdout) == {"busy": []}
+    assert not sessions.exists()
+    with hold_lease(env_b):
+        (sessions / "other").mkdir()
+        probe = subprocess.run([sys.executable, "-IB", str(helper), str(sessions)],
+                               capture_output=True, text=True, timeout=30)
+        assert probe.returncode == 0 and json.loads(probe.stdout) == {"busy": [lease_sid]}
+        assert not filelock.session_lock_path(sessions / "other").exists()
+        assert filelock.session_lock_path(sessions / lease_sid).is_file()
+
+    case_c = tmp_path / "c"
+    case_c.mkdir()
+    env_c = _harness_env(case_c)
+    _write_unpacked(case_c, marker="new")
+    _write_install(case_c, marker="old")
+    long_stub = _long_lived_stub_exe(case_c)
+    daemon_exe = case_c / "install" / "resources" / "freehand" / "freehand.exe"
+    shutil.copy2(long_stub, daemon_exe)
+    daemon = subprocess.Popen([str(daemon_exe), "web", "--daemon"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with hold_lease(env_c), _FakeService(ping=ping, post_status=409) as svc:
+            _write_web_json(case_c, svc.url)
+            result = _run("update", "-SkipBuild", "-Force", env=env_c)
+        parsed = fields(result.stdout)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert parsed["STATUS"] == "ok" and parsed["FORCE"] == "1"
+        assert parsed["FORCE_SCOPE"] == "installed-app-and-daemon-only"
+        assert parsed["SHUTDOWN"] == "forced"
+        assert (case_c / "install" / "marker.txt").read_text(encoding="utf-8") == "new"
+        assert daemon.wait(timeout=5) is not None
+    finally:
+        if daemon.poll() is None:
+            daemon.kill()
+            daemon.wait(timeout=5)
+        _cleanup_tasks(env_c["FREEHAND_HARNESS_TASK"])
+
+    for label in ("bad-web", "bad-probe"):
+        case_d = tmp_path / label
+        case_d.mkdir()
+        env_d = _harness_env(case_d)
+        _write_unpacked(case_d, marker="new")
+        _write_install(case_d, marker="old", app_exe=_long_lived_stub_exe(case_d))
+        app = subprocess.Popen([str(case_d / "install" / "Freehand.exe")],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if label == "bad-web":
+                _write_web_json(case_d, "http://127.0.0.1:1")
+                (Path(env_d["FREEHAND_HOME"]) / "web.json").write_text("{not json", encoding="utf-8")
+                result = _run("update", "-SkipBuild", "-NoRestart", "-Force", env=env_d)
+            else:
+                with _FakeService(ping=ping) as svc:
+                    _write_web_json(case_d, svc.url)
+                    (Path(env_d["FREEHAND_HOME"]) / "sessions").write_text("not a directory", encoding="utf-8")
+                    result = _run("update", "-SkipBuild", "-NoRestart", "-Force", env=env_d)
+            parsed = fields(result.stdout)
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert parsed["STATUS"] == "busy" and parsed["BUSY_REASON"] == "unknown"
+            assert (case_d / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+        finally:
+            app.terminate()
+            app.wait(timeout=5)

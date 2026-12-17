@@ -193,10 +193,27 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     return f"${m['cost_usd']:.2f}"
 
 
+def delegation_text(meta: dict[str, Any]) -> str:
+    count = meta.get("subagents_count")
+    if not count:
+        return ""
+    total = meta.get("subagents_tokens")
+    tokens = f"{total:,} tokens" if total is not None else "tokens unknown"
+    if total is not None and not meta.get("subagents_tokens_known"):
+        tokens += " (partial)"
+    cost = meta.get("subagents_cost_usd")
+    price = f"${cost:.6g}" if cost is not None else "cost unknown"
+    if cost is not None and not meta.get("subagents_cost_known"):
+        price += " (partial)"
+    return f"{count} subagent{'s' if count != 1 else ''} · {meta['subagents_duration_s']:g}s · {tokens} · {price}"
+
+
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
     cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
+    if m.get("subagents_count"):
+        cost += " · " + delegation_text(m)
     window = cfg.get("context_window")
     used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
             if window else kfmt(m["last_context_tokens"]))
@@ -216,6 +233,8 @@ def footer_parts(agent: Agent) -> tuple[str, str]:
     after = []
     if cost_text(agent, long=False) and m.get("cost_usd", 0) >= 0.01:
         after.append(cost_text(agent, long=False))
+    if m.get("subagents_count"):
+        after.append(delegation_text(m))
     return f"{cfg.get('model')} · {cfg.get('reasoning_effort')}", " · ".join(after)
 
 
@@ -927,6 +946,8 @@ class Renderer:
             self._active_tools.pop(data.get("call_id"), None)
             if data["name"] in filetools.NAMES:
                 result = data
+            elif data["name"] == "subagent" and "usage" in data:
+                result = dict(json.loads(data["result"]), usage=data["usage"])
             else:
                 result = STOPPED if data.get("cancelled") and data["name"] in COMMAND_TOOLS else str(data["result"])
             self.tool_end(data["name"], data["args"], result)
@@ -2796,6 +2817,8 @@ class Interactive:
                                      f"{m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
+        if m.get("subagents_count"):
+            grid.add_row("Delegation", delegation_text(m))
         warming = self.agent.keepalive.state()["totals"]
         if warming["pings"]:
             cost = warming["cost_usd"]
@@ -3006,6 +3029,8 @@ class Interactive:
             calls = m["model_calls"]
             self.say(f"This session: {calls} model call{'s' * (calls != 1)} · in {m['input_tokens']:,}{cached} · "
                      f"out {m['output_tokens']:,}{cost}")
+            if m.get("subagents_count"):
+                self.say(delegation_text(m))
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
@@ -3835,7 +3860,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         renderer.emit({"type": "result", "status": status, "summary": summary,
                        "session": str(session_dir), "model": agent.cfg.get("model"),
                        "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
-                                                          "cache_write_tokens", "output_tokens", "cost_usd")}})
+                                                          "cache_write_tokens", "output_tokens", "reasoning_tokens",
+                                                          "cost_usd", "cost_known")}})
         return rc, ""
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end
