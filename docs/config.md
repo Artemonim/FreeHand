@@ -245,8 +245,10 @@ Authentication differences (official documentation checked 2026-12-03; no live i
 
 Requests use exponential backoff starting at 200 ms with ±10% jitter. Server `Retry-After` seconds or HTTP dates
 are respected without shortening a long delay. After HTTP retries, only server advice permits another batch of
-5xx requests. Typed rate limits and interrupted streams use the stream retry count; quota, authentication and
-invalid-request errors stop. An expired ChatGPT access token is refreshed once.
+5xx requests. HTTP 429 responses and interrupted streams use `stream_max_retries`. A 429 without
+`Retry-After` uses the same backoff even when the provider omits the error code or sends a numeric code.
+Known terminal codes, including exhausted quota and billing errors, stop retries. An expired ChatGPT
+access token is refreshed once.
 
 When a remote connection cannot be established, the default is to keep the turn alive: after request retries,
 wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wait immediately. Set
@@ -433,6 +435,10 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
 hidden temporary file until it exits.
+
+A registered linked Git worktree inherits the main worktree's trust decision when it has no entry of its own.
+An explicit decision for the linked worktree takes precedence. A malformed entry or an unverifiable link
+leaves trust undecided. Changing trust saves the decision for the current worktree only.
 
 See [Trust and permissions](usage.md#trust-and-permissions).
 

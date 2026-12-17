@@ -277,7 +277,13 @@ and `HEAD` stay the same. Outside these limits the normal Git audit still applie
 a returned `resume_id` does not prove that a child made no changes.
 
 The filesystem fallback visits at most 50,000 entries per snapshot. It uses metadata for files over
-1 MiB, entries after the 32 MiB hash budget, common cache and build trees, and Windows cloud placeholders.
+1 MiB, entries after the 32 MiB hash budget, and Windows cloud placeholders.
+
+Below the working directory, the fallback records only the identity of opaque directories. These include
+`.git`, `.venv`, `node_modules`, common caches and build outputs such as `target`, `dist` and `build`.
+Removing, renaming or replacing such a directory is observable. Changes inside it are outside the audit.
+The working directory itself is always scanned, and a regular `.git` file is checked like any other file.
+A `clean` result means the audit detected no changes within the observed scope.
 
 Stop or the 10-second snapshot deadline returns an incomplete audit without waiting for a stalled filesystem
 operation. The OS may keep that operation alive. It occupies one of four scan slots until it returns, so a

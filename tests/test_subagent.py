@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -3895,3 +3896,350 @@ def test_allow_delegation_preserves_explicit_route_restrictions(tmp_path, relay,
         with_ban = [trace for trace in launched if "--no-subagent" in trace["provider_args"]]
         without_ban = [trace for trace in launched if "--no-subagent" not in trace["provider_args"]]
         assert len(with_ban) == 1 and len(without_ban) == attempts - 1
+
+
+def _skewed_fstat(real_fstat, base, offset_ns=1_000_000_000):
+    """Windows lstat and fstat can report different ctimes for the same unchanged file."""
+    def fstat(descriptor):
+        opened = real_fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (base.st_dev, base.st_ino):
+            return opened
+        return SimpleNamespace(st_dev=opened.st_dev, st_ino=opened.st_ino, st_mode=opened.st_mode,
+                               st_size=opened.st_size, st_mtime_ns=opened.st_mtime_ns,
+                               st_ctime_ns=base.st_ctime_ns + offset_ns)
+    return fstat
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows lstat and fstat ctime divergence")
+def test_hash_file_accepts_windows_lstat_fstat_ctime_divergence(tmp_path, monkeypatch):
+    """An unchanged file must hash on Windows even when lstat and fstat report different ctimes."""
+    target = tmp_path / "payload.bin"
+    data = b"known payload bytes for hashing"
+    target.write_bytes(data)
+    base = target.lstat()
+    monkeypatch.setattr(subagent.os, "fstat", _skewed_fstat(os.fstat, base))
+    assert subagent._hash_file(target, base, lambda: None) == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows lstat and fstat ctime divergence")
+@pytest.mark.parametrize("field,delta", [
+    ("st_dev", 1),
+    ("st_ino", 1),
+    ("st_mode", None),
+    ("st_size", 1),
+    ("st_mtime_ns", 1_000_000_000),
+], ids=["device", "inode", "mode", "size", "mtime"])
+def test_hash_file_rejects_real_metadata_changes_with_windows_ctime_skew(tmp_path, monkeypatch, field, delta):
+    """The Windows ctime tolerance must never hide a real device, inode, mode, size, or mtime change."""
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"known payload bytes")
+    base = target.lstat()
+    changed = SimpleNamespace(st_dev=base.st_dev, st_ino=base.st_ino, st_mode=base.st_mode,
+                              st_size=base.st_size, st_mtime_ns=base.st_mtime_ns, st_ctime_ns=base.st_ctime_ns)
+    if field == "st_mode":
+        setattr(changed, field, base.st_mode ^ stat.S_IWRITE)
+    else:
+        setattr(changed, field, getattr(base, field) + delta)
+    monkeypatch.setattr(subagent.os, "fstat", _skewed_fstat(os.fstat, base))
+    with pytest.raises(OSError):
+        subagent._hash_file(target, changed, lambda: None)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX still compares ctime across lstat and fstat")
+def test_hash_file_rejects_posix_ctime_divergence(tmp_path, monkeypatch):
+    """A POSIX ctime mismatch between lstat and fstat must still reject the file."""
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"known payload bytes")
+    base = target.lstat()
+    monkeypatch.setattr(subagent.os, "fstat", _skewed_fstat(os.fstat, base))
+    with pytest.raises(OSError):
+        subagent._hash_file(target, base, lambda: None)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows reparse boundary")
+def test_hash_file_rejects_windows_reparse_substitution(tmp_path, monkeypatch):
+    """A file whose reparse state changes before hashing must still fail closed."""
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"known payload bytes")
+    base = target.lstat()
+    monkeypatch.setattr(subagent, "_windows_reparse", lambda path: (subagent._REPARSE, 0, 0, 0, 0, 0, 0))
+    with pytest.raises(OSError):
+        subagent._hash_file(target, base, lambda: None)
+
+
+def test_hash_file_rejects_a_link_swap_during_hashing(tmp_path):
+    """A latest lstat that reports a link must reject the read even when its other fields match."""
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"known payload bytes")
+    base = target.lstat()
+
+    class LinkAfterRead(type(target)):
+        def lstat(self):
+            info = super().lstat()
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                   st_ctime_ns=info.st_ctime_ns, st_reparse_tag=subagent._SYMLINK_TAG)
+
+    with pytest.raises(OSError):
+        subagent._hash_file(LinkAfterRead(str(target)), base, lambda: None)
+
+
+def _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate):
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    state = setup(work)
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(invoke, agent, {"description": "Metadata audit", "prompt": "audit", "model": "route"})
+    try:
+        ready = relay_gate.next()
+        mutate(work, state)
+        relay_gate.release(ready["pid"])
+        return work, running.result(timeout=40)
+    finally:
+        if not running.done():
+            agent.cancel()
+            relay_gate.close()
+        pool.shutdown(wait=True)
+
+
+def test_metadata_audit_ignores_nested_git_and_cache_churn(tmp_path, relay, relay_gate, monkeypatch):
+    """Activity inside nested .git and cache directories must not look like a workspace edit."""
+    walked = []
+    real_scandir = os.scandir
+
+    def setup(work):
+        nested = work / "nested"
+        (nested / ".git").mkdir(parents=True)
+        (nested / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (nested / "working.txt").write_text("stable", encoding="utf-8")
+        (work / ".venv" / "cache").mkdir(parents=True)
+        (work / ".venv" / "cache" / "old.bin").write_text("old", encoding="utf-8")
+        (work / "target").mkdir()
+        (work / "target" / "old.txt").write_text("old", encoding="utf-8")
+
+        def observe_scandir(path=None):
+            if path is not None:
+                taken = Path(os.fsdecode(os.fspath(path)))
+                if taken.is_relative_to(work):
+                    walked.append(taken)
+            return real_scandir(path)
+
+        monkeypatch.setattr(subagent.os, "scandir", observe_scandir)
+        return nested / ".git"
+
+    def mutate(work, opaque):
+        (opaque / "index.lock").write_text("lock", encoding="utf-8")
+        (opaque / "HEAD").write_text("ref: refs/heads/other\n", encoding="utf-8")
+        (work / ".venv" / "direct.bin").write_text("new", encoding="utf-8")
+        (work / ".venv" / "cache" / "new.bin").write_text("new", encoding="utf-8")
+        (work / "target" / "new.txt").write_text("new", encoding="utf-8")
+
+    work, result = _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate)
+    assert result["status"] == "ok", result
+    assert result["integrity"]["status"] == "clean"
+    assert result["integrity"]["counts"] == {"created": 0, "modified": 0, "deleted": 0, "unreadable": 0}
+    assert result["integrity"]["strategy"] == "metadata"
+    full = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["incomplete"] is False and full["strategy"] == "metadata"
+    opaque = {work / relative for relative in ("nested/.git", ".venv", "target")}
+    assert work / "nested" in walked
+    assert not opaque.intersection(set(walked))
+
+
+@pytest.mark.parametrize("target,action", [
+    ("target", "delete"),
+    ("target", "replace-file"),
+    ("nested/.git", "delete"),
+], ids=["cache-delete", "cache-replace", "nested-git-delete"])
+def test_metadata_audit_detects_opaque_directory_delete_and_replace(tmp_path, relay, relay_gate, target, action):
+    """Deleting or replacing an opaque directory must remain a visible workspace change."""
+    def setup(work):
+        path = work / target
+        path.mkdir(parents=True)
+        (path / "old.txt").write_text("old", encoding="utf-8")
+
+    def mutate(work, state):
+        path = work / target
+        shutil.rmtree(path)
+        if action == "replace-file":
+            path.write_text("not a directory", encoding="utf-8")
+
+    work, result = _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate)
+    assert result["status"] == "violation" and result["underlying_status"] == "ok", result
+    assert result["integrity"]["status"] == "changed"
+    expected = str((work / target).resolve())
+    key = "deleted" if action == "delete" else "modified"
+    assert expected in result["integrity"][key]
+
+
+def test_metadata_audit_still_hashes_gitfile_and_nested_working_files(tmp_path, relay, relay_gate):
+    """A .git file and nested working files remain content-checked in metadata mode."""
+    def setup(work):
+        nested = work / "nested"
+        nested.mkdir()
+        (nested / ".git").write_text("gitdir: ../real-git\n", encoding="utf-8")
+        (nested / "working.txt").write_text("abcdef", encoding="utf-8")
+
+    def mutate(work, state):
+        for relative in ("nested/.git", "nested/working.txt"):
+            path = work / relative
+            info = path.stat()
+            data = bytearray(path.read_bytes())
+            data[0] ^= 1
+            path.write_bytes(bytes(data))
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    work, result = _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate)
+    assert result["status"] == "violation" and result["underlying_status"] == "ok"
+    assert result["integrity"]["status"] == "changed"
+    assert result["integrity"]["strategy"] == "metadata"
+    for relative in ("nested/.git", "nested/working.txt"):
+        assert str((work / relative).resolve()) in result["integrity"]["modified"]
+
+
+@pytest.mark.parametrize("root_name", ["build", "node_modules"])
+def test_metadata_audit_root_named_like_cache_is_scanned(tmp_path, relay, monkeypatch, root_name):
+    """The audited root is scanned even when its own name looks like a bulky cache directory."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "modify")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    root = tmp_path / root_name
+    root.mkdir()
+    existing = root / "existing.txt"
+    existing.write_bytes(b"original")
+    result = invoke(agent, {"description": "Root name", "prompt": "modify", "model": "route", "cwd": str(root)})
+    assert result["status"] == "violation" and result["underlying_status"] == "ok"
+    assert result["integrity"]["status"] == "changed"
+    assert result["integrity"]["strategy"] == "metadata"
+    assert str(existing.resolve()) in result["integrity"]["modified"]
+
+
+@pytest.mark.parametrize("direction", ["into-git", "out-of-git"])
+def test_metadata_audit_detects_directory_renamed_to_or_from_opaque(tmp_path, relay, relay_gate, direction):
+    """Renaming an ordinary directory into or out of an opaque name changes the workspace."""
+    def setup(work):
+        nested = work / "nested"
+        target = nested / ("plain" if direction == "into-git" else ".git")
+        target.mkdir(parents=True)
+        (target / "working.txt").write_text("stable", encoding="utf-8")
+
+    def mutate(work, state):
+        nested = work / "nested"
+        source, destination = ((nested / "plain", nested / ".git") if direction == "into-git"
+                               else (nested / ".git", nested / "plain"))
+        source.rename(destination)
+
+    work, result = _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate)
+    assert result["status"] == "violation" and result["underlying_status"] == "ok", result
+    assert result["integrity"]["status"] == "changed"
+    nested = work / "nested"
+    if direction == "into-git":
+        assert str((nested / "plain").resolve()) in result["integrity"]["deleted"]
+        assert str((nested / ".git").resolve()) in result["integrity"]["created"]
+    else:
+        assert str((nested / ".git").resolve()) in result["integrity"]["deleted"]
+        assert str((nested / "plain").resolve()) in result["integrity"]["created"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows file-attribute boundary")
+def test_metadata_audit_bulky_reparse_directory_avoids_lstat_and_stays_clean(tmp_path, relay, monkeypatch):
+    """A cloud-placeholder bulky directory is recorded from directory listing metadata without opening it."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "none")
+    models = {"route": {"provider": "Pi", "model": "pi/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models))
+    work = Path(agent.cfg["workdir"])
+    nested_git = work / "nested" / ".git"
+    nested_git.mkdir(parents=True)
+    (nested_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    modules = work / "node_modules"
+    modules.mkdir()
+    (modules / "pkg.js").write_text("x", encoding="utf-8")
+    (work / "ordinary.txt").write_text("ordinary", encoding="utf-8")
+    targets = {nested_git, modules}
+    attrs_names = {str(path) for path in targets} | {subagent._windows_path(path) for path in targets}
+    real_entry_stat = subagent._entry_stat
+    real_attributes = subagent._get_file_attributes
+    real_stat = os.stat
+
+    def fake_entry_stat(entry):
+        info = real_entry_stat(entry)
+        if Path(entry.path) in targets:
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                   st_ctime_ns=info.st_ctime_ns, st_reparse_tag=0x9000001A,
+                                   st_file_attributes=subagent._REPARSE | subagent._DIRECTORY)
+        return info
+
+    def fake_attributes(name, level, data):
+        found = real_attributes(name, level, data)
+        if found and str(name) in attrs_names:
+            ctypes.cast(data, ctypes.POINTER(subagent._FileAttributes)).contents.flags |= subagent._REPARSE
+        return found
+
+    def guarded_stat(path, *args, **kwargs):
+        if kwargs.get("follow_symlinks", True) is False and Path(os.fsdecode(os.fspath(path))) in targets:
+            raise AssertionError("bulky reparse directory was opened through lstat")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(subagent, "_entry_stat", fake_entry_stat)
+    monkeypatch.setattr(subagent, "_get_file_attributes", fake_attributes)
+    monkeypatch.setattr(subagent.os, "stat", guarded_stat)
+    result = invoke(agent, {"description": "Bulky reparse", "prompt": "clean", "model": "route"})
+    assert result["status"] == "ok", result
+    assert result["integrity"]["status"] == "clean" and result["integrity"]["incomplete"] is False
+    assert result["integrity"]["strategy"] == "metadata"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows file-attribute boundary")
+@pytest.mark.parametrize("mutation,changed", [("in-place", False), ("entry-added", True)],
+                         ids=["contents-ignored", "outward-metadata-detected"])
+def test_metadata_audit_non_bulky_reparse_directory_stays_metadata_only(
+        tmp_path, relay, relay_gate, monkeypatch, mutation, changed):
+    """A non-bulky reparse directory keeps its tag and outward metadata without being traversed."""
+    cloud = {}
+
+    def setup(work):
+        path = work / "cloud"
+        path.mkdir()
+        (path / "file.txt").write_text("original", encoding="utf-8")
+        cloud.update(path=path, shifted=False)
+        real_entry_stat = subagent._entry_stat
+
+        def fake_entry_stat(entry):
+            info = real_entry_stat(entry)
+            if Path(entry.path) == path:
+                mtime_ns = info.st_mtime_ns + (1_000_000_000 if cloud["shifted"] else 0)
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode,
+                                       st_size=info.st_size, st_mtime_ns=mtime_ns,
+                                       st_ctime_ns=info.st_ctime_ns, st_reparse_tag=0x9000001A,
+                                       st_file_attributes=subagent._REPARSE | subagent._DIRECTORY)
+            return info
+
+        monkeypatch.setattr(subagent, "_entry_stat", fake_entry_stat)
+
+    def mutate(work, state):
+        path = cloud["path"]
+        if mutation == "in-place":
+            target = path / "file.txt"
+            info = target.stat()
+            data = bytearray(target.read_bytes())
+            data[0] ^= 1
+            target.write_bytes(bytes(data))
+            os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+        else:
+            # * Windows directory listings can report cached directory timestamps; inject the observed change.
+            cloud["shifted"] = True
+
+    work, result = _metadata_audit_under_hold(tmp_path, relay, relay_gate, setup, mutate)
+    if not changed:
+        assert result["status"] in ("ok", "violation"), result["integrity"]
+        modified = result["integrity"].get("modified", [])
+        assert str((cloud["path"] / "file.txt").resolve()) not in modified
+        if result["status"] == "violation":
+            assert set(modified) == {str(cloud["path"].resolve())}
+    else:
+        assert result["status"] == "violation" and result["underlying_status"] == "ok", result["integrity"]
+        assert result["integrity"]["status"] == "changed"
+        assert str(cloud["path"].resolve()) in result["integrity"]["modified"]
+        assert str((cloud["path"] / "file.txt").resolve()) not in result["integrity"]["modified"]

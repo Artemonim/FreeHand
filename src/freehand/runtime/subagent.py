@@ -112,7 +112,9 @@ AUDIT_LIMITATIONS = (
     "does not follow symlinks or directory junctions",
     "records placeholder and other non-link reparse files by tag and ctime without opening them",
     "Git checks tracked and non-ignored files; ignored caches and artifacts are not scanned",
-    "the filesystem fallback compares metadata only for cache/build directories and large files",
+    "clean means no changes detected within the observed scope",
+    "the filesystem fallback checks large files by metadata and only the identity of opaque directories "
+    "(.git, caches, .venv, node_modules and build trees), not their contents",
     "Stop and time limits bound the turn's wait; a blocked OS filesystem operation can outlive the audit",
     "a blocked operation keeps its audit worker slot until it exits; audits are incomplete when all slots are busy",
 )
@@ -619,6 +621,12 @@ def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _matches_descriptor(fingerprint: tuple[int, ...], descriptor: int) -> bool:
+    # * Windows can report different ctimes for the same file through lstat and fstat.
+    opened = _fingerprint(os.fstat(descriptor))
+    return opened[:-1] == fingerprint[:-1] if os.name == "nt" else opened == fingerprint
+
+
 def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) -> str:
     # * Nonblocking open protects the scan when a regular file is replaced with a FIFO between stat and open.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -630,7 +638,7 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
     descriptor = os.open(path, flags)
     try:
         cooperate()
-        if _fingerprint(os.fstat(descriptor)) != fingerprint:
+        if not _matches_descriptor(fingerprint, descriptor):
             raise OSError("file changed before hashing")
         digest = hashlib.sha256()
         remaining = info.st_size
@@ -648,7 +656,8 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
         cooperate()
         latest = path.lstat()
         cooperate()
-        if _is_link(latest) or _fingerprint(latest) != fingerprint or _fingerprint(os.fstat(descriptor)) != fingerprint:
+        if (_is_link(latest) or _fingerprint(latest) != fingerprint
+                or not _matches_descriptor(fingerprint, descriptor)):
             raise OSError("file changed while hashing")
         cooperate()
         return digest.hexdigest()
@@ -738,19 +747,26 @@ def _scan_metadata(root: Path, exclude: set[Path], snap: _Snapshot) -> None:
                         listed = _entry_stat(entry)
                         snap.check()
                         flags = getattr(listed, "st_file_attributes", 0)
-                        if stat.S_ISDIR(listed.st_mode) and not _is_link(listed) and flags & (_REPARSE | _RECALL):
+                        directory_entry = stat.S_ISDIR(listed.st_mode) and not _is_link(listed)
+                        if directory_entry and entry.name.lower() in _BULKY:
+                            # * Windows directory listings can omit inode numbers. Avoid opening recall points.
+                            info = listed if flags & (_REPARSE | _RECALL) else path.lstat()
+                            snap.check()
+                            if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+                                raise OSError("directory changed during scan")
+                            snap.records[str(path)] = ("dir-opaque", info.st_dev, info.st_ino, info.st_mode,
+                                                       _reparse_tag(info))
+                            snap.metadata += 1
+                            continue
+                        if directory_entry and flags & (_REPARSE | _RECALL):
                             snap.records[str(path)] = ("dir-reparse", _reparse_tag(listed), *_fingerprint(listed))
                             snap.metadata += 1
                             continue
                         info = listed if _metadata_reparse(listed) else path.lstat()
                         snap.check()
                         if not _is_link(info) and stat.S_ISDIR(info.st_mode):
-                            if entry.name.lower() in _BULKY:
-                                snap.records[str(path)] = ("dir-meta", *_fingerprint(info))
-                                snap.metadata += 1
-                            else:
-                                stack.append(path)
-                                snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
+                            stack.append(path)
+                            snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
                         else:
                             snap.records[str(path)] = snap.fingerprint(path, info, AUDIT_MAX_HASH_FILE_BYTES)
                     except OSError:

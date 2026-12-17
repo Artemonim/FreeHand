@@ -4,6 +4,8 @@ Freehand looks at it."""
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -64,7 +66,7 @@ def test_a_new_session_records_whether_its_folder_is_trusted(tmp_path):
 
 @pytest.mark.parametrize("projects", [{"KEY": {"trusted": True}}, {"KEY": ["trusted"]}, ["KEY"], "KEY"])
 def test_a_trust_entry_edited_by_hand_into_something_else_is_asked_again(tmp_path, projects):
-    projects = json.loads(json.dumps(projects).replace("KEY", session.project_key(tmp_path)))
+    projects = json.loads(json.dumps(projects).replace('"KEY"', json.dumps(session.project_key(tmp_path))))
     session.save_setting("projects", projects)
     assert session.trust(tmp_path) is None
     session.create(tmp_path, interactive=True)
@@ -150,3 +152,208 @@ def test_looking_at_a_repository_does_not_run_its_fsmonitor(tmp_path):
     snaps = Snapshots(tmp_path / "session", work)
     assert snaps.checkpoint("before") is not None
     assert not ran.exists()
+
+
+# ---- linked worktrees, nested repositories and environment isolation ---------------------------------------------- #
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout
+
+
+def repo(cwd):
+    cwd.mkdir(parents=True, exist_ok=True)
+    git(cwd, "init", "-q", "-b", "main")
+    git(cwd, "config", "user.name", "Test")
+    git(cwd, "config", "user.email", "test@example.invalid")
+    git(cwd, "config", "commit.gpgsign", "false")
+    (cwd / "a.txt").write_text("one\n", encoding="utf-8")
+    git(cwd, "add", ".")
+    git(cwd, "commit", "-q", "-m", "initial")
+
+
+def worktree(main, linked, branch):
+    git(main, "worktree", "add", "-q", "-b", branch, str(linked))
+
+
+def test_linked_worktree_inherits_main_trust_and_explicit_entry_wins(tmp_path):
+    """A linked worktree inherits its main repository's trust unless an exact local entry blocks it."""
+    main = tmp_path / "main"
+    linked = tmp_path / "linked"
+    repo(main)
+    worktree(main, linked, "feature")
+    (main / "sub").mkdir()
+    (linked / "sub").mkdir()
+    main_key, linked_key = str(main.resolve()), str(linked.resolve())
+    session.save_setting("projects", {main_key: "trusted"})
+    assert session.project_key(main) == main_key
+    assert session.project_key(linked) == linked_key
+    assert session.trust(main) is True
+    assert session.trust(main / "sub") is True
+    assert session.trust(linked) is True
+    assert session.trust(linked / "sub") is True
+    created = session.create(linked, interactive=True)
+    assert json.loads((created / "config.json").read_text(encoding="utf-8"))["project_instructions"] is True
+
+    session.set_trust(linked, False)
+    assert session.trust(linked) is False and session.trust(main) is True
+    projects = session.load_settings()["projects"]
+    assert projects[linked_key] == "untrusted" and projects[main_key] == "trusted"
+    session.set_trust(main, False)
+    assert session.trust(main) is False and session.trust(linked) is False
+    session.set_trust(linked, True)
+    assert session.trust(linked) is True and session.trust(main) is False
+    session.save_setting("projects", {main_key: "untrusted"})
+    assert session.trust(main) is False and session.trust(linked) is False
+
+
+def test_malformed_worktree_entry_does_not_inherit(tmp_path):
+    """A malformed local decision blocks inheritance instead of falling through to the main repository."""
+    main = tmp_path / "main"
+    linked = tmp_path / "linked"
+    repo(main)
+    worktree(main, linked, "feature")
+    main_key, linked_key = str(main.resolve()), str(linked.resolve())
+    session.save_setting("projects", {main_key: "trusted", linked_key: {"trusted": True}})
+    assert session.trust(linked) is None
+    created = session.create(linked, interactive=True)
+    assert json.loads((created / "config.json").read_text(encoding="utf-8"))["project_instructions"] is False
+    assert session.trust(main) is True
+    session.save_setting("projects", {main_key: {"trusted": True}})
+    assert session.trust(linked) is None
+    assert session.trust(main) is None
+
+
+@pytest.mark.parametrize("core_worktree", [None, "../.."], ids=["default", "ancestor-worktree"])
+def test_nested_repo_with_core_worktree_does_not_inherit_or_overwrite_parent(tmp_path, core_worktree):
+    """A nested repository that points core.worktree at its parent stays its own project key and never rewrites it."""
+    parent = tmp_path / "parent"
+    repo(parent)
+    nested = parent / "nested"
+    nested.mkdir()
+    git(nested, "init", "-q", "-b", "main")
+    if core_worktree is not None:
+        git(nested, "config", "core.worktree", core_worktree)
+    parent_key, nested_key = str(parent.resolve()), str(nested.resolve())
+    session.save_setting("projects", {parent_key: "trusted"})
+    assert session.project_key(nested) == nested_key
+    assert session.trust(nested) is None
+    session.set_trust(nested, False)
+    assert session.trust(nested) is False
+    assert session.trust(parent) is True
+    projects = session.load_settings()["projects"]
+    assert projects[parent_key] == "trusted" and projects[nested_key] == "untrusted"
+
+
+def test_submodule_does_not_inherit_or_overwrite_parent(tmp_path):
+    """A real submodule keeps its own project key and set_trust records only the submodule."""
+    source = tmp_path / "source"
+    repo(source)
+    parent = tmp_path / "parent"
+    repo(parent)
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "sub")
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+    sub = parent / "sub"
+    assert (sub / ".git").is_file()
+    parent_key, sub_key = str(parent.resolve()), str(sub.resolve())
+    session.save_setting("projects", {parent_key: "trusted"})
+    assert session.project_key(sub) == sub_key
+    assert session.trust(sub) is None
+    session.set_trust(sub, False)
+    assert session.trust(sub) is False
+    assert session.trust(parent) is True
+    projects = session.load_settings()["projects"]
+    assert projects[parent_key] == "trusted" and projects[sub_key] == "untrusted"
+
+
+def test_bare_main_worktree_does_not_inherit_trust(tmp_path):
+    """A linked worktree of a bare repository fails closed instead of inheriting the bare main's key."""
+    source = tmp_path / "source"
+    repo(source)
+    bare = tmp_path / "bare.git"
+    git(tmp_path, "clone", "-q", "--bare", str(source), str(bare))
+    linked = tmp_path / "linked"
+    worktree(bare, linked, "feature")
+    bare_key, linked_key = str(bare.resolve()), str(linked.resolve())
+    session.save_setting("projects", {bare_key: "trusted"})
+    assert session.trust(bare) is True
+    assert session.project_key(linked) == linked_key
+    assert session.trust(linked) is None
+    created = session.create(linked, interactive=True)
+    assert json.loads((created / "config.json").read_text(encoding="utf-8"))["project_instructions"] is False
+    session.set_trust(linked, False)
+    assert session.trust(linked) is False and session.trust(bare) is True
+
+
+def test_linked_worktree_print_mode_loads_main_trusted_instructions(tmp_path, monkeypatch, capsys):
+    """Headless print mode in a trusted main's linked worktree must load its AGENTS.md without a trust warning."""
+    main = tmp_path / "main"
+    linked = tmp_path / "linked"
+    repo(main)
+    worktree(main, linked, "feature")
+    (linked / "AGENTS.md").write_text("Always answer in French.\n", encoding="utf-8")
+    session.set_trust(main, True)
+    srv = FakeResponses([[say("hi")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(linked)
+        assert cli.main(["-p", "hi"]) == 0
+    finally:
+        srv.close()
+    task = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert "Always answer in French." in task
+    assert cli.UNTRUSTED_HEADLESS not in capsys.readouterr().err
+    sessions = [path for path in session.sessions_dir().iterdir() if path.is_dir()]
+    assert len(sessions) == 1
+    config = json.loads((sessions[0] / "config.json").read_text(encoding="utf-8"))
+    assert config["project_instructions"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX path characters")
+def test_posix_path_cr_and_trailing_space_survive_git_root_and_inheritance(tmp_path):
+    """Git root decoding on POSIX must preserve trailing spaces and carriage returns for keys and inheritance."""
+    main = tmp_path / "main repo "
+    linked = tmp_path / "linked\r"
+    repo(main)
+    worktree(main, linked, "feature")
+    main_key, linked_key = str(main.resolve()), str(linked.resolve())
+    session.save_setting("projects", {main_key: "trusted"})
+    assert session.git_root(main) == main.resolve()
+    assert session.git_root(linked) == linked.resolve()
+    assert session.project_key(main) == main_key
+    assert session.project_key(linked) == linked_key
+    assert session.trust(main) is True
+    assert session.trust(linked) is True
+
+
+def test_git_environment_does_not_redirect_trust_or_project_key(tmp_path, monkeypatch):
+    """Inherited Git redirection variables must not make another repository answer for the current folder."""
+    actual = tmp_path / "actual"
+    decoy = tmp_path / "decoy"
+    repo(actual)
+    repo(decoy)
+    session.save_setting("projects", {str(decoy.resolve()): "trusted"})
+    for key, value in (("GIT_DIR", str(decoy / ".git")), ("GIT_WORK_TREE", str(decoy)),
+                       ("GIT_COMMON_DIR", str(decoy / ".git"))):
+        monkeypatch.setenv(key, value)
+    assert session.git_root(actual) == actual.resolve()
+    assert session.project_key(actual) == str(actual.resolve())
+    assert session.trust(actual) is None
+    session.save_setting("projects", {str(actual.resolve()): "trusted", str(decoy.resolve()): "untrusted"})
+    assert session.trust(actual) is True
+
+
+def test_linked_worktree_with_space_unicode_path_and_prunable_sibling_inherits(tmp_path):
+    """Space, Unicode and a prunable sibling record must not break linked-worktree trust inheritance."""
+    main = tmp_path / "main repo"
+    repo(main)
+    linked = tmp_path / "linked Ω worktree"
+    worktree(main, linked, "unicode")
+    stale = tmp_path / "stale worktree"
+    worktree(main, stale, "stale")
+    shutil.rmtree(stale)
+    assert b"prunable" in subprocess.run(
+        ["git", "-C", str(main), "worktree", "list", "--porcelain", "-z"], capture_output=True, check=True).stdout
+    session.save_setting("projects", {str(main.resolve()): "trusted"})
+    assert session.project_key(linked) == str(linked.resolve())
+    assert session.trust(linked) is True
+    created = session.create(linked, interactive=True)
+    assert json.loads((created / "config.json").read_text(encoding="utf-8"))["project_instructions"] is True

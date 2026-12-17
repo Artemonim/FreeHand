@@ -109,8 +109,15 @@ def error_code(body: str) -> str | None:
         return None
     err = data.get("error")
     if isinstance(err, dict):
-        return err.get("code") or err.get("type")
-    return err if isinstance(err, str) else data.get("code")
+        code = err.get("code")
+        if isinstance(code, str) and code:
+            return code
+        kind = err.get("type")
+        return kind if isinstance(kind, str) and kind else None
+    if isinstance(err, str):
+        return err or None
+    code = data.get("code")
+    return code if isinstance(code, str) and code else None
 
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:

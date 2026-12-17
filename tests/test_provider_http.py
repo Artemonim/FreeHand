@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -236,3 +238,43 @@ def test_reasoning_check_sends_the_user_agent(tmp_path):
         srv.close()
     agents = [{k.lower(): v for k, v in h.items()}.get("user-agent") for h in srv.headers]
     assert agents == [f"freehand/{__version__}"] * 2
+
+
+@pytest.mark.parametrize("retry_after", [None, "3", "0", "date"],
+                         ids=["backoff", "seconds", "zero", "http-date"])
+def test_real_http_429_from_fake_chat_provider_retries_end_to_end(tmp_path, monkeypatch, retry_after):
+    """A real HTTP 429 from the chat provider retries once with the backoff or server-advised wait."""
+    headers = None
+    if retry_after == "date":
+        headers = {"Retry-After": formatdate(time.time() + 120, usegmt=True)}
+    elif retry_after is not None:
+        headers = {"Retry-After": retry_after}
+
+    def respond(handler, index, body):
+        if index == 0:
+            send_json(handler, 429, {"error": {"code": 429, "message": "Rate limit exceeded"}}, headers)
+            return
+        send_json(handler, 200, {"model": body["model"], "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}})
+
+    srv = _Server(respond)
+    waits = []
+    try:
+        h = make_session(tmp_path, srv.url + "/v1", provider="openai-chat", stream=False)
+        monkeypatch.setattr(runtime.random, "uniform", lambda a, b: 1.0)
+        monkeypatch.setattr(runtime.Agent, "_sleep", lambda self, seconds: waits.append(seconds))
+        assert runtime.Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2 and len(srv.paths) == 2
+    if retry_after == "date":
+        assert len(waits) == 1 and 100 < waits[0] <= 121
+    elif retry_after == "3":
+        assert waits == pytest.approx([3.0])
+    elif retry_after == "0":
+        assert waits == pytest.approx([0.0])
+    else:
+        assert waits == pytest.approx([0.2])
+    assert meta(h)["finish_summary"] == "ok"
+    assert meta(h)["throttle_waits"] == 1

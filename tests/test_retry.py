@@ -281,3 +281,143 @@ def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and waits == [.2]
     assert len([data for kind, data in events if kind == "retry"]) == 1
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "busy"}},
+    {"error": {"code": 429, "message": "busy"}},
+    {"error": {"code": "", "message": "busy"}},
+    {"error": {"code": {"value": 429}, "message": "busy"}},
+    {"error": {"code": [429, "busy"], "message": "busy"}},
+], ids=["missing", "numeric", "empty-string", "dict", "list"])
+def test_untyped_or_non_string_429_without_retry_after_retries_with_backoff(runner, body):
+    """Transient 429 responses with absent, numeric, or non-string codes must retry at the stream layer."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["stream_max_retries"] = 2
+    script([mod._providers.HTTPStatusError(429, json.dumps(body)), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 2 and sends[0] == sends[1] and waits == pytest.approx([.2])
+    retries = [data for kind, data in events if kind == "retry"]
+    assert len(retries) == 1
+    retry = retries[0]
+    assert (retry["status"], retry["layer"], retry["max_retries"], retry["attempt"]) == (429, "stream", 2, 1)
+    assert retry["wait_s"] == pytest.approx(.2)
+    assert agent.meta["throttle_waits"] == 1
+    assert agent.meta["throttle_wait_s"] == pytest.approx(.2)
+
+
+def test_429_without_retry_after_is_bounded_by_stream_max_retries(runner):
+    """A retried 429 without server advice must stop at the bounded stream retry budget and count as throttling."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["stream_max_retries"] = 2
+    script([mod._providers.HTTPStatusError(429, '{"error":{"message":"busy"}}')] * 3)
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert len(sends) == 3 and waits == pytest.approx([.2, .4])
+    retries = [data for kind, data in events if kind == "retry"]
+    assert [(data["status"], data["layer"], data["max_retries"], data["attempt"]) for data in retries] == [
+        (429, "stream", 2, 1), (429, "stream", 2, 2)]
+    assert agent.meta["throttle_waits"] == 2
+    assert agent.meta["throttle_wait_s"] == pytest.approx(.6)
+    assert failed.value.status == 429 and failed.value.retried_s == pytest.approx(.6)
+
+
+@pytest.mark.parametrize("status", [400, 401])
+def test_400_or_401_with_429_in_body_does_not_retry(runner, status):
+    """An HTTP 400 or 401 whose body mentions 429 is terminal and must not enter the 429 retry path."""
+    mod, agent, waits, events, sends, script = runner
+    script([mod._providers.HTTPStatusError(status, '{"error":{"code":429,"message":"Rate limit exceeded"}}'),
+            {"output": []}])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert failed.value.status == status and failed.value.retried_s == 0
+    assert len(sends) == 1 and waits == []
+    assert not [data for kind, data in events if kind == "retry"]
+
+
+@pytest.mark.parametrize("retry_after,budget", [(None, 0.1), (5, 4)], ids=["backoff-over-budget", "advice-over-budget"])
+def test_429_respects_retry_budget(runner, retry_after, budget):
+    """A 429 wait larger than retry_budget_s must fail immediately without shortening the wait."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg.update(stream_max_retries=5, retry_budget_s=budget)
+    script([mod._providers.HTTPStatusError(429, '{"error":{"message":"busy"}}', retry_after)])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert len(sends) == 1 and waits == [] and failed.value.retried_s == 0
+    assert agent.meta["throttle_waits"] == 0
+
+
+@pytest.mark.parametrize("when", ["before", "during"], ids=["cancelled-before-request", "cancelled-in-wait"])
+def test_429_wait_is_cancellable(runner, when):
+    """Cancellation must stop a 429 retry before sending or while its backoff wait is active."""
+    mod, agent, waits, events, sends, script = runner
+    script([mod._providers.HTTPStatusError(429, '{"error":{"message":"busy"}}'), {"output": []}])
+    if when == "before":
+        agent.cancel()
+    else:
+        agent._sleep = lambda seconds: (agent.cancel(), mod.Agent._sleep(agent, seconds))
+    with pytest.raises(mod.Cancelled):
+        agent.call_model()
+    assert len(sends) == (0 if when == "before" else 1)
+    assert waits == []
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param({"code": 429, "type": "insufficient_quota", "message": "quota"},
+                 id="numeric-code-string-type"),
+    pytest.param({"code": {"value": 429}, "type": "billing_hard_limit_reached", "message": "limit"},
+                 id="dict-code-string-type"),
+    pytest.param({"type": "insufficient_quota", "message": "quota"}, id="missing-code-string-type"),
+    pytest.param({"code": "", "type": "insufficient_quota", "message": "quota"}, id="empty-code-string-type"),
+])
+def test_terminal_string_type_stops_429_retries_even_with_non_string_code(runner, error):
+    """A terminal error type must stop 429 retries even when a non-string or empty code is also present."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["stream_max_retries"] = 2
+    script([mod._providers.HTTPStatusError(429, json.dumps({"error": error})), {"output": []}])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert failed.value.status == 429 and failed.value.code == error["type"]
+    assert failed.value.retried_s == 0
+    assert len(sends) == 1 and waits == []
+    assert not [data for kind, data in events if kind == "retry"]
+
+
+@pytest.mark.parametrize("error_type", ["rate_limit_error", 429], ids=["string-nonterminal", "numeric-type"])
+def test_nonterminal_or_numeric_429_type_still_retries_with_backoff(runner, error_type):
+    """A non-terminal or numeric error type must not turn a transient 429 into a terminal failure."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["stream_max_retries"] = 2
+    body = json.dumps({"error": {"code": 429, "type": error_type, "message": "busy"}})
+    script([mod._providers.HTTPStatusError(429, body), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 2 and sends[0] == sends[1] and waits == pytest.approx([.2])
+    retries = [data for kind, data in events if kind == "retry"]
+    assert len(retries) == 1
+    retry = retries[0]
+    assert (retry["status"], retry["layer"], retry["max_retries"], retry["attempt"]) == (429, "stream", 2, 1)
+    assert retry["wait_s"] == pytest.approx(.2)
+    assert agent.meta["throttle_waits"] == 1
+
+
+def test_explicit_zero_retry_after_is_honored_for_429(runner):
+    """A Retry-After of zero must retry immediately rather than fall back to exponential backoff."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["stream_max_retries"] = 2
+    script([mod._providers.HTTPStatusError(429, '{"error":{"message":"busy"}}', 0), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 2 and waits == [0]
+    retries = [data for kind, data in events if kind == "retry"]
+    assert len(retries) == 1 and retries[0]["status"] == 429 and retries[0]["wait_s"] == 0
+    assert agent.meta["throttle_waits"] == 1 and agent.meta["throttle_wait_s"] == 0
+
+
+def test_send_request_does_not_retry_429_itself(runner):
+    """Only the stream layer retries a 429, so the inner request loop must not duplicate sends or waits."""
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["request_max_retries"] = 2
+    script([mod._providers.HTTPStatusError(429, '{"error":{"message":"busy"}}')])
+    with pytest.raises(mod._providers.HTTPStatusError):
+        agent._send_request(None, "api_key")
+    assert len(sends) == 1 and waits == []
+    assert not [data for kind, data in events if kind == "retry"]
