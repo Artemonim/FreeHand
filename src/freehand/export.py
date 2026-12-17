@@ -16,9 +16,10 @@ from typing import Any, Iterator
 
 from freehand import __version__, session, usercommands
 from freehand.runtime import filetools
-from freehand.runtime.agent import image_mime
+from freehand.runtime.agent import COMMAND_TOOLS, image_mime
 
 MAX_OUTPUT_LINES = 400
+_JOB_GROUPS = ("running", "completed", "cancelled")
 
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
@@ -108,25 +109,34 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, write_file, edit_file,
-    finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the
-    message it went back before."""
-    out: list[dict[str, Any]] = []
-    for e in _timeline(d, for_rewind=for_rewind):
-        if e["kind"] != "rewind":
-            out.append(e)
-            continue
-        starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
-        n = int(e.get("users") or 0)
-        del out[starts[n] if n < len(starts) else len(out):]
-    yield from out
+def _bind_command(ev: dict[str, Any], result: dict[str, Any] | None,
+                  commands: dict[tuple[int, str], dict[str, Any]]) -> None:
+    """Pair a launch with its worker within a journal segment, including a handoff without a receipt."""
+    if (ev.get("kind") == "tool_call" and ev.get("tool") in COMMAND_TOOLS
+            and isinstance(ev.get("call_id"), str) and type(ev.get("turn")) is int):
+        ev.pop("bash_job", None)
+        if result and result.get("background") and isinstance(result.get("job_id"), str):
+            ev["bash_job"] = dict(result, state="running", revision=0)
+        commands[ev["turn"], ev["call_id"]] = ev
+    elif ev.get("kind") == "bash_job":
+        turn, call = ev.get("parent_turn"), ev.get("parent_call_id")
+        if (type(turn) is int and isinstance(call, str) and (turn, call) in commands
+                and isinstance(ev.get("job_id"), str) and type(ev.get("revision")) is int):
+            parent = commands[turn, call]
+            previous = parent.get("bash_job", {})
+            if (previous.get("job_id", ev["job_id"]) == ev["job_id"]
+                    and ev["revision"] > previous.get("revision", -1)):
+                if "tail" not in ev and "tail" in previous:
+                    ev["tail"] = previous["tail"]
+                parent["bash_job"] = ev
 
 
 def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Keep child updates on their launching call, even across replies, other turns and reused call IDs."""
     pairs = []
     parents = {}
+    commands = {}
+    inherited = 0
     for ev, result in _paired_tools(d):
         if ev.get("kind") == "fork":
             # * The source owns any unfinished workers. A copy cannot receive their future updates.
@@ -135,6 +145,25 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
                     if job.get("state") != "terminal":
                         job.update(state="terminal", status="detached", result={"status": "detached"})
             parents.clear()
+            for parent in commands.values():
+                command = parent.get("bash_job")
+                if command and command.get("state") != "terminal":
+                    command.update(state="terminal", status="detached")
+            commands.clear()
+            inherited = len(pairs)
+            continue
+        if ev.get("kind") == "rewind":
+            keep = max(0, int(ev.get("users") or 0))
+            starts = [i for i, (row, _) in enumerate(pairs) if row.get("kind") == "user"
+                      and not row.get("queued") and not row.get("context_only")]
+            if keep < len(starts):
+                del pairs[starts[keep]:]
+                inherited = min(inherited, len(pairs))
+            commands.clear()
+            parents.clear()
+            continue
+        _bind_command(ev, result, commands)
+        if ev.get("kind") == "bash_job":
             continue
         if ev.get("kind") == "subagent_job":
             if not (ev.get("background") or ev.get("batch_id")):
@@ -153,7 +182,9 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
             ev.pop("jobs", None)
             parents[ev.get("turn"), ev["call_id"]] = ev
         pairs.append((ev, result))
-    for ev, result in pairs:
+    for i, (ev, result) in enumerate(pairs):
+        if ev.get("kind") == "tool_call" and (ev.get("bash_job") or ev.get("tool") == "bash_jobs"):
+            ev["inherited"] = i < inherited
         if ev.get("kind") == "tool_call" and isinstance(ev.get("jobs"), dict):
             ev["jobs"] = sorted(ev["jobs"].values(), key=lambda job: job["index"])
         yield ev, result
@@ -178,7 +209,8 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
         kind = ev.get("kind")
         call_id = ev.get("call_id")
         key = (ev.get("turn"), call_id) if isinstance(call_id, str) and call_id else None
-        boundary = kind in ("user", "interrupt", "assistant", "rewind", "model_call", "transcript_edit", "turn_end")
+        boundary = kind in ("user", "interrupt", "assistant", "rewind", "fork", "model_call", "transcript_edit",
+                            "turn_end")
         if boundary and not (kind == "user" and ev.get("queued") and pending):
             yield from flush(stopped=kind == "interrupt")
             legacy = None
@@ -191,7 +223,8 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
             else:
                 legacy = len(batch)
             batch.append((ev, None))
-        elif kind == "tool_result" or (kind == "tool_error" and ev.get("tool") not in ("subagent", "subagent_jobs")):
+        elif kind == "tool_result" or (kind == "tool_error"
+                                       and ev.get("tool") not in ("subagent", "subagent_jobs", "bash_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
                 if kind == "tool_result" or ev.get("tool") in filetools.NAMES:
@@ -210,7 +243,10 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
     yield from flush(active=True)
 
 
-def _timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
+    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, write_file, edit_file,
+    finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the
+    message it went back before."""
     known = _known_calls(d)
     for ev, result in paired_journal(d):
         kind = ev.get("kind")
@@ -246,8 +282,12 @@ def _timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
                          "active": bool(ev.get("active"))}
                 if ev.get("call_id"):
                     entry["call_id"] = ev["call_id"]
+                if ev.get("inherited"):
+                    entry["inherited"] = True
                 if ev.get("tool") == "subagent":
                     entry.update(parent_turn=ev.get("turn"), jobs=ev.get("jobs", []))
+                elif ev.get("tool") in COMMAND_TOOLS and ev.get("bash_job"):
+                    entry["bash_job"] = ev["bash_job"]
                 yield entry
         elif kind == "transcript_edit":
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
@@ -262,8 +302,6 @@ def _timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
             yield {"kind": "reasoning", "text": str(ev.get("text", "")), "ts": ev.get("ts")}
         elif kind == "changes":                      # the files a turn changed, as the web interface recorded them
             yield {"kind": "changes", "files": ev.get("files") or [], "commit": ev.get("commit"), "to": ev.get("to")}
-        elif kind == "rewind":
-            yield {"kind": "rewind", "users": ev.get("users")}
         elif kind == "refusal":
             yield {"kind": "refusal", "details": ev.get("details")}
         elif kind == "turn_end":
@@ -276,6 +314,9 @@ def _timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
 def bash_output(entry: dict[str, Any]) -> str:
     """The command's full output from its output file, without the "$ command" line the file starts with."""
     result = entry.get("result") or {}
+    if entry.get("bash_job") or result.get("background") or "job_id" in result or "output_log" in result:
+        # * A fork only owns the bounded journal copy. Never follow a background log path from history.
+        return _display((entry.get("bash_job") or {}).get("tail", result.get("tail")))
     try:
         text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
@@ -301,6 +342,17 @@ def _display(value: Any) -> str:
 
 def _one_line(value: Any) -> str:
     return " ".join(_display(value).split())
+
+
+def background_parts(job: dict[str, Any]) -> tuple[str, bool, str]:
+    """A launch receipt or its latest journal revision, shared by live and historical displays."""
+    status = job.get("status")
+    running = status in ("running", "running_in_background")
+    label = "background" if running else _one_line(status)
+    if not running and job.get("exit_code") is not None:
+        label += f" · exit {job['exit_code']}"
+    ok = running or status in ("ok", "detached")
+    return _display(job.get("tail")), ok, f"{label} · {_one_line(job.get('job_id'))}"
 
 
 def _number(value: float) -> str:
@@ -471,11 +523,15 @@ def jobs_view(args: Any, result: Any, *, stopped: bool = False) -> dict[str, Any
     payload = payload or {}
     status = _one_line(payload.get("status")) or ("error" if result else "stopped" if stopped else "no result")
     rows = [_display(payload.get("reason") or payload.get("summary")) or fallback]
-    for group in ("running", "completed", "cancelled"):
+    if payload.get("job_id"):
+        rows.extend((_one_line(payload["job_id"]), _display(payload.get("tail"))))
+    for group in _JOB_GROUPS:
         entries = payload.get(group)
         if isinstance(entries, list):
-            rows.extend(" · ".join(_one_line(item.get(key)) for key in ("job_id", "route", "status"))
-                        for item in entries if isinstance(item, dict))
+            for item in entries:
+                if isinstance(item, dict):
+                    label = "tool" if "tool" in item else "route"
+                    rows.append(" · ".join(_one_line(item.get(key)) for key in ("job_id", label, "status")))
     return {"action": action, "status": status, "ok": status == "ok", "output": "\n".join(filter(None, rows))}
 
 
@@ -698,15 +754,23 @@ def _subagent_html(view: dict[str, Any]) -> str:
             f'<div class="body">{"".join(parts)}</div></details>')
 
 
+PICTURE = re.compile(r"[0-9]{4,}\.(png|jpg|gif|webp)")
+
+
 def stored_images(d: Path) -> list[Path]:
     folder = d / "images"
     return sorted(folder.iterdir()) if folder.is_dir() else []
 
 
+def image_suffix(data: bytes) -> str:
+    extensions = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+    return extensions.get(image_mime(data), ".bin")
+
+
 def store_image(d: Path, data: bytes) -> Path:
     folder = d / "images"
     folder.mkdir(parents=True, exist_ok=True)
-    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
+    ext = image_suffix(data)
     number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
     while True:
         path = folder / f"{number:04d}{ext}"
@@ -837,7 +901,7 @@ def export_html(d: Path) -> str:
                        f'{html.escape(e["text"])}</pre></div>')
         elif k == "assistant":
             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
-        elif k == "bash":
+        elif k in COMMAND_TOOLS:
             r = e.get("result") or {}
             command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable
             ok = r.get("exit_code") == 0 and not r.get("killed")
@@ -845,14 +909,17 @@ def export_html(d: Path) -> str:
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
             if r.get("cancelled"):
                 side = "interrupted"
+            if e.get("bash_job"):
+                _, ok, side = background_parts(e["bash_job"])
             lines = bash_output(e).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
             body = (f'<pre class="out"><code>$ {html.escape(command)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "Bash", command.splitlines()[0] if command else "",
-                                                     side, body) + "</div>")
+            label = {"bash": "Bash", "powershell": "PowerShell", "cmd": "CMD"}[k]
+            short = command.splitlines()[0] if command else ""
+            out.append('<div class="entry">' + _tool("" if ok else "bad", label, short, side, body) + "</div>")
         elif k == "apply_patch":
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
@@ -875,7 +942,7 @@ def export_html(d: Path) -> str:
             out.append('<div class="entry">' + file_html(e) + "</div>")
         elif k == "subagent":
             out.append('<div class="entry">' + subagent_html(e) + "</div>")
-        elif k == "subagent_jobs":
+        elif k in ("subagent_jobs", "bash_jobs"):
             jobs = jobs_view(e["args"], e.get("result"), stopped=e.get("stopped", False))
             body = f'<pre class="out">{html.escape(jobs["output"])}</pre>'
             out.append(_tool("" if jobs["ok"] else "bad", k, jobs["action"], jobs["status"], body))

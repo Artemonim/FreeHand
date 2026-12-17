@@ -332,7 +332,9 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         tools = []
         for spec in agent.tools:
-            if spec.get("name") in ("subagent", "subagent_jobs", "write_file", "edit_file"):
+            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file")
+                    or spec.get("name") in ("bash", "powershell", "cmd")
+                    and "background" in spec.get("parameters", {}).get("properties", {})):
                 # * Strict mode would require every property and drop the optional ones.
                 tools.append({**spec, "strict": False})
             else:

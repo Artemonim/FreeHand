@@ -312,17 +312,38 @@ class Workbench:
         require(str(folder) in listed and folder.is_dir(), "That folder is not a project of the sidebar.", 404)
         return None, folder, str(folder)
 
-    def idle_folder(self, cwd: Path, terminals: bool = False) -> None:
+    def idle_folder(self, cwd: Path, terminals: bool = False, *, jobs_only: bool = False) -> bool:
+        """Reject conflicting work and report whether live commands warrant wider Git checks."""
+        folder = cwd.resolve()
+        live = False
+
+        def overlaps(raw: Any) -> bool:
+            if not isinstance(raw, (str, Path)) or not raw:
+                return False
+            other = Path(raw).resolve()
+            return folder.is_relative_to(other) or other.is_relative_to(folder)
+
         if terminals:
-            require(not any(Path(t.cwd) == cwd.resolve() and t.process.poll() is None
+            require(not any(Path(t.cwd) == folder and t.process.poll() is None
                             for t in list(self.terminals.values())),
                     "Close terminals in this working folder before moving or removing it.", 409)
         for c in list(self.hub.controllers.values()):
-            if Path(c.agent.cfg.get("workdir") or c.cwd).resolve() == cwd.resolve():
+            workdir = c.agent.cfg.get("workdir") or c.cwd
+            if not jobs_only and Path(workdir).resolve() == folder:
                 c.idle()
+            if c.agent.bash_jobs.active():
+                live = True
+                require(not overlaps(workdir), "A background command is working in this folder.", 409)
         for record in all_records():
-            if Path(record.get("cwd") or "/").resolve() == cwd.resolve():
-                require(not locked(record["path"]), "A session is working in this folder.", 409)
+            directory = record.get("path") or session.sessions_dir() / record["id"]
+            if not jobs_only and Path(record.get("cwd") or "/").resolve() == folder:
+                require(not locked(directory), "A session is working in this folder.", 409)
+            index = directory / ".state" / "bash-pending.json"
+            if index.exists() and read_json(index).get("active") and locked(directory):
+                live = True
+                workdir = read_json(directory / "config.json").get("workdir") or record.get("cwd")
+                require(not overlaps(workdir), "A background command is working in this folder.", 409)
+        return live
 
     def get(self, action: str, data: dict) -> dict:
         if action == "connections":
@@ -663,8 +684,10 @@ class Workbench:
                 return {"path": str(target), "needs_trust": True, "original_kept": True}
             return {"path": str(target)}
         if action == "git":
-            self.idle_folder(cwd)
+            live = self.idle_folder(cwd)
             root = git_root(cwd)
+            if live and root != cwd:
+                self.idle_folder(root, jobs_only=True)
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
@@ -697,6 +720,8 @@ class Workbench:
                     return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or "")),
                             "commit": out}
                 if operation == "merge-back":
+                    if live:
+                        return gitflow.merge_back(root, lambda main: self.idle_folder(main, jobs_only=True))
                     return gitflow.merge_back(root)
                 return {"output": out}
             elif operation == "commit":

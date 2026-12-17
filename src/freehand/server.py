@@ -36,10 +36,10 @@ from typing import Any
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand import cache_service
-from freehand.control import IMAGES_MAX, ControlError, Controller, history
+from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers, shellenv, subagent
-from freehand.runtime.agent import plan_signs
+from freehand.runtime import auth, bash_jobs, providers, shellenv, subagent
+from freehand.runtime.agent import COMMAND_TOOLS, SessionBusy, plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -282,7 +282,7 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return self.cache_probe.busy() or any(c.busy or c.agent.subagent_jobs.active()
+            return self.cache_probe.busy() or any(c.busy or c.agent.has_background_jobs()
                                                   for c in self.controllers.values())
 
     def warming(self) -> bool:
@@ -331,6 +331,25 @@ class Hub:
                     raise ApiError(404, "No such session.")
                 self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
             return self.controllers[sid]
+
+    def command_session(self, sid: str) -> Controller:
+        """Check the directory before opening a controller, even when a copied session UUID matches."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
+            raise ApiError(404, "No such session.")
+        root = session.sessions_dir().resolve() / sid
+        marker = root / "session.json"
+        try:
+            if marker.resolve(strict=True) != marker or not marker.is_file():
+                raise ValueError
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(info, dict) or info.get("id") != sid:
+                raise ValueError
+            controller = self.controller(sid)
+            if controller.dir.resolve(strict=True) != root or controller.agent.bash_jobs.root != root:
+                raise ValueError
+        except (OSError, ValueError, RuntimeError):
+            raise ApiError(404, "No such session.") from None
+        return controller
 
     def listed_sessions(self) -> list[dict[str, Any]]:
         found = session.all_sessions()
@@ -389,7 +408,7 @@ class Hub:
                 "project": Path(folder).name if folder else "No project",
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
-                "background_active": bool(c and c.agent.subagent_jobs.active()),
+                "background_active": bool(c and c.agent.has_background_jobs()),
                 "warming": c.warming_status() if c else None,
                 "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
 
@@ -1023,20 +1042,41 @@ class Handler(BaseHTTPRequestHandler):
             c = hub.controller(parts[2])
             with c.lock:
                 job_seq = c.seq
-            self.json({"state": c.state(), "history": history(c.dir), "job_seq": job_seq,
+            self.json({**c.conversation(), "job_seq": job_seq,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
+        elif (len(parts) == 6 and parts[:2] == ["api", "sessions"] and parts[3] == "bash-jobs"
+              and parts[5] == "tail"):
+            if not bash_jobs.JOB_ID.fullmatch(parts[4]) or query.keys() - {"tail_lines", "max_bytes"}:
+                raise ApiError(400, "Choose one command job and optional tail limits.")
+            lines = query.get("tail_lines", str(bash_jobs.TAIL_LINES))
+            limit = query.get("max_bytes", str(bash_jobs.TAIL_BYTES))
+            if (not re.fullmatch(r"[0-9]{1,3}", lines) or not 1 <= int(lines) <= 500
+                    or not re.fullmatch(r"[0-9]{1,5}", limit) or not 1 <= int(limit) <= 65536):
+                raise ApiError(400, "Choose 1–500 tail lines and 1–65536 bytes.")
+            c = hub.command_session(parts[2])
+            try:
+                result = c.agent.bash_jobs.tail(parts[4], int(lines), int(limit))
+            except (OSError, ValueError, RuntimeError):
+                raise ApiError(404, "No such command job in this session.") from None
+            self.json(result)
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
-            if not PICTURE.fullmatch(parts[4]):
+            if not export.PICTURE.fullmatch(parts[4]):
                 raise ApiError(404, "No such image.")
-            folder = hub.controller(parts[2]).dir
+            c = hub.controller(parts[2])
+            folder = c.dir
+            preview = None
             if parts[3] == "queued-images":
+                with c.lock:
+                    preview = next((data for entry in c.waiting
+                                    if (data := entry.get("_previews", {}).get(parts[4]))), None)
                 folder = folder / ".state" / "queue"
             path = folder / "images" / parts[4]
-            if not path.is_file():
+            if preview is None and not path.is_file():
                 raise ApiError(404, "No such image.")
             kind = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-            self.reply(200, path.read_bytes(), kind[path.suffix[1:]], {"Cache-Control": "private, max-age=86400"})
+            self.reply(200, preview or path.read_bytes(), kind[path.suffix[1:]],
+                       {"Cache-Control": "private, max-age=86400"})
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "file":
             data, kind = hub.controller(parts[2]).image_file(query.get("path", ""))
             self.reply(200, data, kind, {"Cache-Control": "no-store"})
@@ -1107,10 +1147,14 @@ class Handler(BaseHTTPRequestHandler):
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "events":
-            raw_after = self.headers.get("Last-Event-ID") or query.get("after")
-            after = int(raw_after) if raw_after and raw_after.isdigit() else None
-            cursor = query.get("jobs_after", "")
-            jobs_after = int(cursor) if cursor.isdigit() and len(cursor) <= 16 else None
+            def cursor(raw: str | None) -> int | None:
+                # * An invalid cursor represents a gap. Force a snapshot instead of silently skipping events.
+                if raw is None:
+                    return None
+                return int(raw) if re.fullmatch(r"[0-9]{1,16}", raw) else -1
+
+            after = cursor(self.headers.get("Last-Event-ID") or query.get("after"))
+            jobs_after = cursor(query.get("jobs_after"))
             self.events(hub.controller(parts[2]), after=after, jobs_after=jobs_after)
         else:
             raise ApiError(404, "Not found.")
@@ -1118,18 +1162,25 @@ class Handler(BaseHTTPRequestHandler):
     def events(self, c: Controller, after: int | None = None, jobs_after: int | None = None) -> None:
         """Server-sent events: the session's state first, then any missed buffered events (Last-Event-ID), then live."""
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
-        jobs_resync = False
         jobs = {}
+        commands = {}
         with c.lock:
-            missed = c.replay_after(after) if after is not None else None
+            # * A rewind must not pair pre-rewind revisions with a post-rewind snapshot.
+            state = c.state()
+            cursor = after if after is not None else jobs_after
+            gap = c.replay_after(cursor) if cursor is not None else None
+            missed = gap if after is not None else None
+            jobs_resync = cursor is not None and gap is None
             if after is None and jobs_after is not None:
                 # * Replay only idempotent child revisions over a fresh history. A missing parent needs a reload.
-                gap = c.replay_after(jobs_after)
-                jobs_resync = gap is None or any(
-                    ev["type"] in ("tool_start", "tool_end") and ev.get("name") in ("subagent", "subagent_jobs")
+                jobs_resync = jobs_resync or any(
+                    ev["type"] == "external" or (
+                        ev["type"] in ("tool_start", "tool_end")
+                        and ev.get("name") in (*COMMAND_TOOLS, "bash_jobs", "subagent", "subagent_jobs"))
                     for ev in gap or ())
                 if not jobs_resync:
                     jobs = {ev["job_id"]: ev for ev in gap if ev["type"] == "subagent_job"}
+                    commands = {ev["job_id"]: ev for ev in gap if ev["type"] == "bash_job"}
             c.listeners.append(inbox.put)
             hello_seq = after if missed else c.seq
         try:
@@ -1139,14 +1190,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            state = c.state()
             pending: list[dict[str, Any]] = [
                 {"type": "hello", "state": state, "resumed": after is not None and missed is not None,
-                 "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values())},
+                 "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values()),
+                 "bash_jobs": list(commands.values())},
             ]
             # * Replayed conversation events must keep the current usage and warming state advertised by hello.
             keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
-                    "keepalive", "background_jobs")
+                    "keepalive", "background_jobs", "bash_jobs")
             usage = {key: state[key] for key in keys}
             for event in missed or ():
                 if event.get("type") in ("usage", "keepalive"):
@@ -1302,6 +1353,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "Give the command that starts the server, or its http(s) address.")
             session.save_setting("mcp_servers", {**raw, name: spec})
             return hub.settings(hub.location(data))
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "cancel-bash-job":
+            job_id = data.get("job_id")
+            if set(data) != {"job_id"} or not isinstance(job_id, str) or not bash_jobs.JOB_ID.fullmatch(job_id):
+                raise ApiError(400, "Choose one background command job.")
+            c = hub.command_session(parts[2])
+            try:
+                if not any(job["job_id"] == job_id for job in c.agent.bash_jobs.snapshot(include_external=True)):
+                    raise ApiError(404, "No such command job in this session.")
+                c.agent.bash_jobs.cancel([job_id], check_binding=True, defer=True)
+            except SessionBusy:
+                raise ApiError(409, "This session is working in another process.") from None
+            except (OSError, ValueError, RuntimeError):
+                raise ApiError(404, "No such command job in this session.") from None
+            return {"ok": True, "job_id": job_id}
         if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
             if parts[3] == "interrupt" and "target" in data and data["target"] not in ("shell", "turn"):
                 raise ApiError(400, "Choose the command or the turn to stop.")
@@ -1336,6 +1401,7 @@ class Handler(BaseHTTPRequestHandler):
                 paths = data.get("paths")
                 if not (isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)):
                     raise ApiError(400, "Choose the files to put back.")
+                hub.workbench.idle_folder(Path(c.agent.cfg.get("workdir") or c.cwd), jobs_only=True)
                 return c.revert_files(paths)
             if action == "put-back":
                 hub.workbench.idle_folder(Path(c.agent.cfg.get("workdir") or c.cwd))
@@ -1353,11 +1419,11 @@ class Handler(BaseHTTPRequestHandler):
                                        "Uncheck ‘Revert file changes’ to undo the conversation only, "
                                        "or stop that conversation first.", code="folder_busy") from None
                 n = int(data.get("n", -1))
-                asked = [e for e in history(c.dir) if e["type"] == "user" and e.get("n") == n]
+                asked = [e for e in c.conversation()["history"] if e["type"] == "user" and e.get("n") == n]
                 done = c.rewind(n, str(data.get("what")), force=data.get("force") is True)
                 # the message's images, for the input (or to send again): they stay in the session's folder
                 pictures = asked[0].get("pictures", []) if asked and done["conversation"] else []
-                return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir)}
+                return {**done, "pictures": pictures, **c.conversation()}
             if action == "flag":
                 name = str(data.get("name"))
                 if name not in ("pinned", "archived"):

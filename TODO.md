@@ -26,7 +26,12 @@
 **Цель:** перестать терять долгие живые команды (CI, тестовые наборы, сборки) из-за жёсткого wall-clock kill в
 `bash`, переводя их в фоновый job с контролем прогресса и явной отменой — по аналогии с `subagent_jobs`.
 
-- [ ] **1.1. Менеджер фоновых `bash`-джобов (`src/freehand/runtime/bash_jobs.py`, stdlib Python 3.9+)**
+**Граница модели угроз:** FreeHand — локальный single-user CLI/Desktop/Web инструмент; локальный злоумышленник с
+правами того же OS-пользователя (hardlink/symlink-подмена файлов сессии/конфига/логов, локальные FS TOCTOU-гонки)
+— вне модели угроз. В модели: валидация `(session_id, job_id)` на Web/REST `tail`/`cancel`, согласованность session
+lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.enabled = false` (см. `AGENTS.md`, Threat-model boundary).
+
+- [x] **1.1. Менеджер фоновых `bash`-джобов (`src/freehand/runtime/bash_jobs.py`, stdlib Python 3.9+)**
   - Хранить потоковый лог в `<session>/bash_jobs/<job_id>/output.log` (объединённый stdout+stderr, как сейчас в
     `agent.py`/`winprocess.py`) и метаданные в `meta.json` через `atomicfile.py`.
   - Две явные ветки управления деревом процессов: на Windows (`os.name == "nt"`) — `winprocess.py` (Job Object /
@@ -37,7 +42,7 @@
   - Различать живой прогресс (поступление байтов в `output.log`) и тишину (`idle_timeout_s`); ограничить размер
     хвоста вывода в байтах/строках.
 
-- [ ] **1.2. Opt-in конфиг, перевод в фон и инструмент `bash_jobs` (`runtime/agent.py`, `providers.py`, `session.py`)**
+- [x] **1.2. Opt-in конфиг, перевод в фон и инструмент `bash_jobs` (`runtime/agent.py`, `providers.py`, `session.py`)**
   - Добавить opt-in настройку `"bash_jobs": {"enabled": false, "auto_background": false}` в `agent.DEFAULT_CONFIG`,
     `session.USER_SETTINGS` / валидацию в `session.read_settings()`, `load_config` / `_refresh_optional_tools` и
     `docs/config.md`:
@@ -59,7 +64,7 @@
     `REQUIRED_ARGS`, `_run_tool`, условный `_apply_prompt_notes`; в `--no-tools` / `FREEHAND_DISABLE_TOOLS=1` оба
     инструмента отключены.
 
-- [ ] **1.3. Жизненный цикл сессии, Web API и тесты**
+- [x] **1.3. Жизненный цикл сессии, Web API и тесты**
   - Удерживать session lease на каждый живой `bash_job`; интегрировать с `Hub.busy()`, `Controller.interrupt/close`,
     `ui.py` (TUI), `server.py`, `rewind`/`fork`, headless `freehand -p` / `--resume`, `hooks` и аудитом
     пересекающихся операций (аналоги `active`/`drain`/`deliver` из `subagent_jobs`).

@@ -2660,6 +2660,7 @@ def begin(agent: Any, calls: list[tuple[str, _Call]], *, background: bool = Fals
     exclude = {_catalog_path(agent), root / "transcript.json", root / "messages.json", root / "session.json",
                root / ".state" / "transcript.last_good.json", root / ".state" / "meta.json",
                root / ".state" / "workbench.json", root / ".state" / "subagent-pending.json",
+               root / ".state" / "bash-pending.json",
                root / "log" / "harness.log", root / "log" / "journal.jsonl",
                agent.trace.blobs.absolute(), agent.trace.requests.absolute()}
     for call_id, state in calls:

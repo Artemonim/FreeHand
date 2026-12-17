@@ -47,6 +47,29 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
+### Background commands
+
+The default setting in `~/.freehand/config.json` is:
+
+```json
+{"bash_jobs": {"enabled": false, "auto_background": false}}
+```
+
+With `enabled: false`, the tool schema and command behavior stay unchanged, including termination on timeout.
+Set `enabled` to `true` to allow `background: true` on `bash`, `powershell` or `cmd`. Set `auto_background` to
+`true` as well to hand off foreground commands when their timeout expires. Both settings must be booleans.
+
+Ordinary foreground commands with `auto_background: false` use `<session>/log/outputs/tNNN_cK.txt` directly.
+Explicit background commands and foreground commands eligible for automatic handoff write directly to
+`<session>/bash_jobs/<job_id>/output.log`. On natural foreground completion, Freehand atomically moves the log
+to the standard foreground path. If the move fails, the log
+stays in place and the journal records its actual path. A background handoff keeps the original log and returns
+`running_in_background` with the job ID, log path and a bounded tail. The full log can grow without a size limit.
+
+Use `bash_jobs` with `status` or `tail` to inspect jobs, `wait` to collect results, or `cancel` to stop command trees.
+Uncollected results appear at the next model step. Completion alone never starts a model call. Jobs can run
+between interactive turns. Headless runs stop remaining jobs on exit, so wait for required work before replying.
+
 ### Subagent routes
 
 The optional `subagent` tool is off by default. In `subagent.models`, each alias can supply instructions

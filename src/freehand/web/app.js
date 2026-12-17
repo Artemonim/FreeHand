@@ -1234,10 +1234,11 @@ function drawBackground() {
 
 function addJobsTool(ev) {
   const box = toolStep("subagent-jobs");
-  box.dataset.description = "subagent_jobs";
+  box.dataset.description = ev.name;
   const summary = el("summary");
   const title = el("span", "cmd description");
-  title.append(chromeLabel("Subagent jobs"), " · ", plainText(ev.action || ev.args?.action));
+  const label = ev.name === "bash_jobs" ? "Command jobs" : "Subagent jobs";
+  title.append(chromeLabel(label), " · ", plainText(ev.action || ev.args?.action));
   const status = el("span", "status");
   setChromeText(status, "running", true);
   summary.append(title, status);
@@ -1309,7 +1310,7 @@ function finishFileTool(tool, data) {
 function addTool(ev) {
   const { name, args } = ev;
   if (name === "subagent") return addDelegation(ev);
-  if (name === "subagent_jobs") return addJobsTool(ev);
+  if (name === "subagent_jobs" || name === "bash_jobs") return addJobsTool(ev);
   if (name === "write_file" || name === "edit_file") return addFileTool(name, args);
   const box = toolStep();
   const summary = el("summary");
@@ -2062,6 +2063,16 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "bash_job") {
+    // * Replayed progress must not replace a newer terminal revision from hello.
+    if (!view.state || view.replaying) return;
+    const jobs = view.state.bash_jobs || [];
+    const prior = jobs.find((job) => job.job_id === ev.job_id);
+    if (!prior || ev.revision > prior.revision) {
+      view.state.bash_jobs = [...jobs.filter((job) => job.job_id !== ev.job_id), ev];
+    }
+    return;
+  }
   if (ev.type === "subagent_job") {
     updateJob(ev);
     return;
@@ -2123,6 +2134,7 @@ function showEvent(ev) {
     case "idle":
       setState(ev.state);
       for (const job of ev.jobs || []) updateJob(job);
+      for (const job of ev.bash_jobs || []) show(job);
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);

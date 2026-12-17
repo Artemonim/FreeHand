@@ -32,6 +32,21 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Each fenced code block has independent wrap and copy controls. Wrapping does not alter what is copied or sent.
   Copy feedback appears on the clicked control, including message copy buttons.
 
+## Background command API
+
+With [background commands](config.md#background-commands) enabled, the session snapshot and SSE `hello` expose
+`state.bash_jobs`. Pass the snapshot's `job_seq` as `jobs_after` to `GET /api/sessions/{sid}/events`.
+Merge `hello.bash_jobs` and live `bash_job` events by job ID, keeping the highest revision. On reconnect,
+`Last-Event-ID` takes precedence. If `jobs_resync` is true, reload the snapshot and history while subscribed.
+
+Both bearer-authenticated routes validate the session ID, directory, and registration of the job ID
+(`bjob_` plus 32 lowercase hex digits). Foreign jobs return 404. Neither route accepts a file path.
+
+- `GET /api/sessions/{sid}/bash-jobs/{job_id}/tail` reads a bounded suffix without collecting the result.
+  Optional limits are `tail_lines` (1–500) and `max_bytes` (1–65536).
+- `POST /api/sessions/{sid}/cancel-bash-job` accepts only `{"job_id": "..."}`. Only the server holding the
+  live process handle can stop the command tree. A session busy in another process returns 409 for its own job.
+
 ## Navigation and panels
 
 - The sidebar starts with **New conversation**, **Search** (Cmd/Ctrl-K), and **Activity**, which counts the

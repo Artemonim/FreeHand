@@ -190,7 +190,7 @@ class Conversation:
 
     def cancel(self) -> None:
         with self.lock:
-            if not self.active and not self.ctl.agent.subagent_jobs.active():
+            if not self.active and not self.ctl.agent.has_background_jobs():
                 return
             self.cancelled = True
             self.cancel_done.clear()

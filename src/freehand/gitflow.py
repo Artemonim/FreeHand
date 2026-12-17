@@ -8,7 +8,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 from freehand.runtime import auth
@@ -206,12 +206,14 @@ def new_worktree(project: Path, branch: str, base: str = "") -> Path:
     return target.resolve()
 
 
-def merge_back(worktree: Path) -> dict[str, Any]:
+def merge_back(worktree: Path, check_target: Callable[[Path], None] | None = None) -> dict[str, Any]:
     """Merge the branch of a linked worktree into the branch checked out in the repository's main folder. Refused,
     not half done, when the main folder has changes of its own; a merge that conflicts is aborted."""
     root = git_root(worktree)
     main = main_worktree(root)
     require(main != root, "This conversation is not in a linked worktree.")
+    if check_target is not None:
+        check_target(main)
     branch = _try(root, "branch", "--show-current")
     require(branch, "The worktree is not on a branch.")
     require(not git(root, "status", "--porcelain=v1", "--untracked-files=no").strip(),

@@ -69,6 +69,13 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 
 ## Undo and rewind safety
 
+[Background commands](config.md#background-commands) keep the session locked and the service busy after a reply.
+Before restoring files, Workbench checks for busy sessions in the same folder. For active background commands,
+it also checks parent folders and subfolders. Git operations extend this check to the repository root, and
+merge-back also checks the destination for active background commands. Open terminals there do not block merge-back.
+Wait for work to finish or cancel it through the [session API](web-ui.md#background-command-api).
+A branch keeps the conversation while running commands and pending results stay with the source session.
+
 Completed turns record both start and end snapshots, in the browser, the desktop app and the terminal. Undo and
 code rewind take back only the lines those turns changed, newest turn first, as `git revert` would, and leave other
 files untouched:

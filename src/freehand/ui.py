@@ -43,7 +43,8 @@ from rich.text import Text
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
 from freehand.runtime import auth, filetools, providers
-from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError, image_mime,
+                                    image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -466,6 +467,14 @@ STOPPED = "[stopped]"     # the result of a command the person stopped with Esc,
 
 def bash_parts(result: str) -> tuple[str, bool, str]:
     """A bash result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
+    if result.startswith("{") and result.endswith("}"):
+        try:
+            job = json.loads(result)
+        except (ValueError, RecursionError):
+            job = None
+        if isinstance(job, dict) and job.get("job_id") and (
+                job.get("status") == "running_in_background" or job.get("state") in ("running", "terminal")):
+            return export.background_parts(job)
     body, _, tail = result.rpartition("\n")
     if not tail.startswith("["):
         body, tail = result, ""
@@ -869,7 +878,10 @@ class Renderer:
         self.spinner.start("thinking")
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "subagent_job":
+        if kind == "bash_job":
+            if data.get("revision") == 1:
+                self.tool_file, self._tail = None, (None, [])
+        elif kind == "subagent_job":
             if data.get("background") or data.get("batch_id"):
                 self.show_job(data)
         elif kind == "model_call":
@@ -1017,6 +1029,7 @@ class Renderer:
 
     def interrupted(self) -> None:
         self._active_tools.clear()
+        self.tool, self.tool_file, self._tail = None, None, (None, [])
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
             self.group.calls[-1]["result"] = STOPPED      # its run reads "Ran …", not "Running …", from here on
         self.settle(finished=False)
@@ -1200,11 +1213,11 @@ class Renderer:
         if name == "subagent":
             self._show_subagent(args, result)
             return
-        if name == "subagent_jobs":
+        if name in ("subagent_jobs", "bash_jobs"):
             view = export.jobs_view(args, None if result == STOPPED else result, stopped=result == STOPPED)
             if self.live:
                 self.gap("tool")
-            title = Text(f"subagent_jobs · {view['action']} · {view['status']}", style="dim" if view["ok"] else "err")
+            title = Text(f"{name} · {view['action']} · {view['status']}", style="dim" if view["ok"] else "err")
             self.c.print(self.threaded(title))
             if view["output"]:
                 self.c.print(self.threaded(Text(view["output"], style="dim")))
@@ -1414,22 +1427,27 @@ class Renderer:
                 self.tool_end("subagent", args, result)
             for job in entry.get("jobs", []):
                 self.show_job(job)
-        elif k == "subagent_jobs":
+        elif k in ("subagent_jobs", "bash_jobs"):
             self.tool_start(k, entry["args"])
             self.tool_end(k, entry["args"], STOPPED if entry.get("stopped") else entry.get("result"))
-        elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
-            self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
-            self.tool_end("bash", entry["args"], STOPPED)
-        elif k == "bash" and entry.get("result") and "_truncated" not in entry["args"]:
+        elif k in COMMAND_TOOLS and entry.get("bash_job"):
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], json.dumps(entry["bash_job"], ensure_ascii=False))
+        elif (k in COMMAND_TOOLS and entry.get("stopped") and not entry.get("result")
+              and "_truncated" not in entry["args"]):
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], STOPPED)
+        elif k in COMMAND_TOOLS and entry.get("result") and "_truncated" not in entry["args"]:
             # as it looked live: the call, its status, and the head and tail of the output
             r = entry["result"]
             tail = (f"[killed after {r.get('duration_s')}s timeout]" if r.get("killed")
                     else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
-            self.tool_start("bash", entry["args"])
-            self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
-        elif k in ("bash", "apply_patch", "view_image"):
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
+        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image"):
             r = entry.get("result") or {}
-            ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
+            ok = (r.get("exit_code") == 0 and not r.get("killed") if k in COMMAND_TOOLS
+                  else r.get("ok", True) is not False)
             self.gap("tool")
             args = entry["args"] if "_truncated" not in entry["args"] else {"command": entry["args"]["_truncated"]}
             self.c.print(Deferred(lambda: self.header(k, args, None if ok and r else Text("failed", style="err"))))
@@ -1517,18 +1535,18 @@ class Interactive:
     def open(self, session_dir: Path) -> None:
         with self.hold_lock:
             previous = getattr(self, "agent", None)
-            if previous and previous.subagent_jobs.active():
+            if previous and previous.has_background_jobs():
                 self.background_sessions[self.dir] = previous
             self.dir = session_dir
             self.renderer.reset_jobs()
             if self.held is not None:
-                self.held = [(kind, data) for kind, data in self.held if kind != "subagent_job"]
+                self.held = [(kind, data) for kind, data in self.held if kind not in ("subagent_job", "bash_job")]
             saved = self.background_sessions.pop(session_dir, None)
             # * A resumed worker can publish before start_over replaces the previous conversation's screen.
             self.awaiting_replay = saved is not None
             self.agent = saved or Agent(session_dir)
             self.background_sessions = {path: agent for path, agent in self.background_sessions.items()
-                                        if agent.subagent_jobs.active()}
+                                        if agent.has_background_jobs()}
         if saved:
             self.agent.sync()
             self.resumed = True
@@ -1563,7 +1581,11 @@ class Interactive:
         return message, {}
 
     def session_event(self, source: Agent, kind: str, data: dict[str, Any]) -> None:
-        if kind == "subagent_job":
+        if kind == "bash_job" and data.get("revision") != 1:
+            if source is self.agent and data.get("state") == "terminal":
+                self.refresh()
+            return
+        if kind in ("subagent_job", "bash_job"):
             with self.hold_lock:
                 if source is self.agent and not self.awaiting_replay:
                     self.observe(kind, data)
@@ -1709,7 +1731,41 @@ class Interactive:
 
     @property
     def background_active(self) -> bool:
-        return self.agent.subagent_jobs.active()
+        return self.agent.has_background_jobs()
+
+    def _folder_busy(self) -> str | None:
+        """Check the session lease and this TUI's background commands before restoring files."""
+        from freehand.workbench import read_json
+
+        folder = self.agent.cfg.get("workdir") or self.cwd
+
+        def overlap(directory: Path, workdir: Any) -> Path | None:
+            raw = workdir or read_json(directory / "session.json").get("cwd")
+            if not isinstance(raw, (str, Path)) or not raw:
+                return None
+            other = Path(raw).resolve()
+            current = Path(folder).resolve()
+            return other if current.is_relative_to(other) or other.is_relative_to(current) else None
+
+        try:
+            if self.agent.session_in_use_elsewhere():
+                return "This session is working in another process. Wait before restoring files."
+            for directory, agent in self.background_sessions.items():
+                if agent.bash_jobs.active() and (other := overlap(directory, agent.cfg.get("workdir"))):
+                    return f"Wait for background jobs in session {directory.name} to finish working in {other}."
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return f"Could not check whether it is safe to restore files in {folder}: {exc}"
+        return None
+
+    def _restore_blocked(self, initially_busy: str | None = None) -> bool:
+        if self.background_active:
+            self.say("Stop the background jobs with Ctrl-C or wait for them to finish first.", "warn")
+            return True
+        warning = initially_busy or self._folder_busy()
+        if warning:
+            self.say(warning, "warn")
+            return True
+        return False
 
     def interrupt(self) -> None:
         if self.busy:
@@ -1717,7 +1773,7 @@ class Interactive:
             self.refresh()
             self.agent.cancel(wait=False)
         elif self.background_active:
-            self.agent.drain_subagents(cancel=True)
+            self.agent.drain_background_jobs(cancel=True)
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -1891,9 +1947,10 @@ class Interactive:
             try:
                 if session.models_stale() and auth.Store().has_login():
                     session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
-                        self.set_session_config("context_window", window)
+                    with self.agent.configuring():
+                        window = session.context_window(str(self.agent.cfg["model"]))
+                        if window and window != self.agent.cfg.get("context_window"):
+                            self.set_session_config("context_window", window)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
@@ -1923,7 +1980,7 @@ class Interactive:
             if self.busy:
                 self.interrupt()
             for agent in [self.agent, *self.background_sessions.values()]:
-                agent.drain_subagents(cancel=True)
+                agent.drain_background_jobs(cancel=True)
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -2065,10 +2122,18 @@ class Interactive:
                 self.prefill = stripped               # * A suggested correction could execute /quit on Enter.
                 return None
         if not self.busy and session.credentials_problem(self.agent.cfg):
-            self.prefill = text                       # the message waits in the input while the person signs in
-            if self.login():
-                self.say("Your message is back in the input: Enter sends it.", "dim")
-            return None
+            try:
+                with self.agent.configuring():
+                    problem = session.credentials_problem(self.agent.cfg)
+            except (SessionBusy, OSError, ValueError) as exc:
+                self.prefill = text
+                self.say(str(exc), "err")
+                return None
+            if problem:
+                self.prefill = text
+                if self.login():
+                    self.say("Your message is back in the input: Enter sends it.", "dim")
+                return None
         # * Skill instructions must never attach files or expand clipboard placeholders.
         start = usercommands.skill_prefix_end(model_text) if model_text else 0
         payload = model_text or user_input
@@ -2142,6 +2207,9 @@ class Interactive:
         else:
             try:
                 self.agent.add_user_context(shared)
+            except SessionConfigError as exc:
+                self.renderer.notice(f"{exc} This output was not shared.", "warn")
+                return
             except SessionBusy:
                 self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
                                      "this output was not shared.", "warn")
@@ -2262,7 +2330,20 @@ class Interactive:
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None,
              display: str | None = None, source: str | None = None, pastes: set[int] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        try:
+            with self.agent.submission():
+                return self._send_locked(text, images, display, source, pastes)
+        except (SessionBusy, SessionConfigError) as exc:
+            self.wait_stage(cut=True)
+            self.renderer.settle(finished=False)
+            self.renderer.close_turn(Text(str(exc), style="err"))
+            return False
+
+    def _send_locked(self, text: str, images: list[tuple[str, bytes]] | None, display: str | None,
+                     source: str | None, pastes: set[int] | None) -> bool:
+        if problem := session.credentials_problem(self.agent.cfg):
+            raise SessionConfigError(problem)
+        self.fresh = self.fresh and not self.agent.items
         asked = display if display is not None else export.without_skills(text)
         at, sent = len(self.agent.items), time.time()
 
@@ -2270,11 +2351,7 @@ class Interactive:
             with self.snap_lock:
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
+
         parts = []
         for _, data in images or []:
             export.store_image(self.dir, data)
@@ -2283,6 +2360,9 @@ class Interactive:
             text = session.context_block(self.cwd, project=self.trusted(),
                                          command_shell=self.agent.command_shell) + text
             self.fresh = False
+        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
+                                            lock=self.snap_lock, agent=self.agent)
+        self._last_snap = self.agent.tools_gate = ready
         t0 = time.time()
 
         def stopped() -> None:
@@ -2303,28 +2383,20 @@ class Interactive:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
                                                 display=display, source=source)
         except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
             return False
-        except SessionBusy as exc:
-            ready.wait()
-            self.agent.tools_gate = None
-            self.wait_stage(cut=True)
-            self.renderer.settle(finished=False)
-            self.renderer.close_turn(Text(str(exc), style="err"))
-            return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
-            self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
+        finally:
+            self.agent.tools_gate = None
         ready.wait()
-        self.agent.tools_gate = None
         self.finish_snapshot()
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
@@ -2436,14 +2508,26 @@ class Interactive:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
         if self.background_active:
-            self.say("Stop the background subagents with Ctrl-C or wait for them to finish first.", "warn")
+            self.say("Stop the background jobs with Ctrl-C or wait for them to finish first.", "warn")
             return
+        # * A sibling can change files during the picker. A conversation-only rewind needs no idle folder.
+        initially_busy = self._folder_busy()
         self._wait_snapshot()
+        transcript = self.agent.transcript_sha
         shown = [e for e in export.timeline(self.dir, for_rewind=True) if e["kind"] == "user" and not e.get("queued")]
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
             return
         records = self.messages()
+        checkpoints = self.snaps.entries()
+
+        def check_selection() -> None:
+            session.check_rewind(self.agent)
+            current = hashlib.sha256((self.dir / "transcript.json").read_bytes()).hexdigest() if transcript else ""
+            if (transcript != self.agent.transcript_sha or transcript != current
+                    or records != self.messages() or checkpoints != self.snaps.entries()):
+                raise ValueError("The conversation or its checkpoints changed. Review them before rewinding.")
+
         offset = len(shown) - len(records)                 # records line up with the newest messages
         firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
         rows = [(first, tui.ago(records[i - offset]["time"]) if 0 <= i - offset < len(records) else "")
@@ -2458,9 +2542,17 @@ class Interactive:
         changes: list[tuple[str, str]] = []
         if record and record.get("commit") and not self.snaps.disabled:
             try:
-                changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
+                # * Even the preview creates a commit in the snapshot repository.
+                with self.agent._session_lock():
+                    check_selection()
+                    changes = self.snaps.changes_since(record["commit"])
+            except (SessionBusy, OSError, ValueError) as exc:
+                self.say(f"Cannot rewind this session. {exc}", "err")
+                return
+            except SnapshotError as exc:
+                self.say(f"File restore is unavailable: {exc}", "warn")
+                if cut is None:
+                    return
         files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
         options = ([("Restore code and conversation", f"{files} and everything from this message on")]
                    if changes and cut is not None else [])
@@ -2476,24 +2568,28 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        if "code" in what and record:
-            try:
-                try:
-                    self.snaps.restore_to(record["commit"])
-                except SnapshotConflict as exc:
-                    if not self.overwrite_ok(exc):
+        try:
+            with self.agent._session_lock():
+                check_selection()
+                if "code" in what and record:
+                    if self._restore_blocked(initially_busy):
                         return
-                    self.snaps.restore_to(record["commit"], force=True)
-            except SnapshotError as exc:
-                self.say(f"The files could not be restored: {exc}", "err")
-                return
+                    try:
+                        self.snaps.restore_to(record["commit"])
+                    except SnapshotConflict as exc:
+                        if not self.overwrite_ok(exc) or self._restore_blocked():
+                            return
+                        self.snaps.restore_to(record["commit"], force=True)
+                if "conversation" in what and cut is not None:
+                    session.rewind_conversation(self.agent, cut, pick, acquire_lock=False)
+                    self.save_messages(records[:max(pick - offset, 0)])
+        except SnapshotError as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
+            return
+        except (SessionBusy, OSError, ValueError) as exc:
+            self.say(f"Cannot rewind this session. {exc}", "err")
+            return
         if "conversation" in what and cut is not None:
-            try:
-                session.rewind_conversation(self.agent, cut, pick)
-            except (SessionBusy, OSError, ValueError) as exc:
-                self.say(f"The conversation could not be rewound: {exc}", "err")
-                return
-            self.save_messages(records[:max(pick - offset, 0)])
             self.fresh = self.fresh or cut == 0
             self.context_estimate = None
             if "code" not in what and changes:
@@ -2543,15 +2639,20 @@ class Interactive:
     def put_back(self) -> bool:
         """After a forced rewind: offer the person's overwritten changes back. True when that was the undo."""
         before, paths = self.snaps.overwritten or ("", [])
-        self.snaps.overwritten = None
         listing = ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
         if not paths or self.select(f"Put back your changes to {tui.fit(listing, 60)} that the rewind replaced?",
                                     [("No, undo the last turn instead", ""), ("Yes, put them back", "")],
                                     filterable=False) != 1:
+            self.snaps.overwritten = None
             return False
         try:
-            done = self.snaps.restore_paths(before, paths)
-        except SnapshotError as exc:
+            with self.agent._session_lock():
+                if self._restore_blocked():
+                    return True
+                session.check_rewind(self.agent)
+                done = self.snaps.restore_paths(before, paths)
+                self.snaps.overwritten = None
+        except (SessionBusy, SnapshotError, OSError, ValueError) as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return True
         if done:
@@ -2561,8 +2662,7 @@ class Interactive:
         return True
 
     def undo(self) -> None:
-        if self.background_active:
-            self.say("Stop the background subagents with Ctrl-C or wait for them to finish first.", "warn")
+        if self._restore_blocked():
             return
         self._wait_snapshot()
         if self.snaps.disabled:
@@ -2570,13 +2670,28 @@ class Interactive:
             return
         if self.snaps.overwritten and self.put_back():
             return
+        try:
+            with self.agent._session_lock():
+                if not self._restore_blocked():
+                    session.check_rewind(self.agent)
+                    self._undo_locked()
+        except (SessionBusy, OSError, ValueError) as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
+
+    def _undo_locked(self) -> None:
         entries = self.snaps.entries()
         if not entries:
             self.say("Nothing to undo in this session.", "dim")
             return
         last = entries[-1]
-        changes = self.snaps.changes_since(last["commit"])
+        try:
+            changes = self.snaps.changes_since(last["commit"])
+        except SnapshotError as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
+            return
         if not changes:
+            if self._restore_blocked():
+                return
             self.snaps._save(entries[:-1])
             self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
             return
@@ -2593,11 +2708,13 @@ class Interactive:
                        filterable=False) != 1:
             self.say("Kept.", "dim")
             return
+        if self._restore_blocked():
+            return
         try:
             try:
                 _, done = self.snaps.undo() or (None, [])
             except SnapshotConflict as exc:
-                if not self.overwrite_ok(exc):
+                if not self.overwrite_ok(exc) or self._restore_blocked():
                     return
                 _, done = self.snaps.undo(force=True) or (None, [])
         except SnapshotError as exc:
@@ -2695,6 +2812,29 @@ class Interactive:
         grid.add_row("Session", short_path(self.dir))
         self.renderer.info(grid)
 
+    def _choose_model(self, arg: str) -> None:
+        gw = self.agent.cfg.get("gateway")
+        route = session.gateway_route(arg, gw) if arg and gw else None
+        if route and route["provider"] != self.agent.provider.name:
+            had_items = bool(self.agent.items)
+            self.agent._switch_api_locked(arg, **route)
+            for k, v in route.items():
+                self.set_session_config(k, v)
+            if had_items:
+                self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
+                         "was converted and earlier reasoning left out.", "dim")
+        effort = self.agent.cfg.get("reasoning_effort")
+        self.set_config("model", arg)
+        for key, value in session.model_changes(self.agent.cfg, arg).items():
+            self.set_session_config(key, value)
+        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+        self.set_session_config("context_window", self.agent.cfg["context_window"])
+        offered = session.model_efforts(self.agent.cfg)
+        if self.agent.cfg.get("reasoning_effort") != effort and offered:
+            self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
+                     f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
+                     f"({arg} takes {efforts_text(offered)})", "dim")
+
     def command(self, text: str) -> str | None:
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
@@ -2732,33 +2872,12 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(arg, gw) if arg and gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                had_items = bool(self.agent.items)
-                try:                                     # e.g. GPT -> Claude: the transcript changes format
-                    self.agent.switch_api(arg, **route)
-                except ValueError as exc:
-                    self.say(str(exc), "err")
-                    arg = ""
-                else:
-                    for k, v in route.items():
-                        self.set_session_config(k, v)
-                    if had_items:
-                        self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                                 "was converted and earlier reasoning left out.", "dim")
             if arg:
-                effort = self.agent.cfg.get("reasoning_effort")
-                self.set_config("model", arg)
-                for key, value in session.model_changes(self.agent.cfg, arg).items():
-                    self.set_session_config(key, value)
-                self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-                self.set_session_config("context_window", self.agent.cfg["context_window"])
-                offered = session.model_efforts(self.agent.cfg)
-                if self.agent.cfg.get("reasoning_effort") != effort and offered:
-                    self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
-                             f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
-                             f"({arg} takes {efforts_text(offered)})", "dim")
+                try:
+                    with self.agent.configuring():
+                        self._choose_model(arg)
+                except (SessionBusy, OSError, ValueError) as exc:
+                    self.say(str(exc), "err")
             self.say(f"Model: {self.agent.cfg['model']}")
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
@@ -2775,7 +2894,11 @@ class Interactive:
                                    initial=offered.index(current) if current in offered else 0, filterable=False)
                 arg = offered[pick] if pick is not None else ""
             if arg in offered:
-                self.set_config("reasoning_effort", arg)
+                try:
+                    with self.agent.configuring():
+                        self.set_config("reasoning_effort", arg)
+                except (SessionBusy, OSError, ValueError) as exc:
+                    self.say(str(exc), "err")
             elif arg:
                 self.say(f"{model} takes the effort {efforts_text(offered)}", "err")
             self.say(f"Reasoning effort: {effort_label(self.agent.cfg.get('reasoning_effort'), offered)}")
@@ -2870,7 +2993,8 @@ class Interactive:
                 self.say("Usage: /rename <title>", "dim")
         elif cmd == "/export":
             target = Path(arg).expanduser() if arg else self.cwd / f"freehand-{self.dir.name}.html"
-            text = session.export_markdown(self.dir) if target.suffix.lower() in (".md", ".markdown") else export.export_html(self.dir)
+            render = session.export_markdown if target.suffix.lower() in (".md", ".markdown") else export.export_html
+            text = render(self.dir)
             target.write_text(text, encoding="utf-8")
             link = Text("Saved ")
             link.append(short_path(target), style=f"accent link file://{target.resolve()}")
@@ -3064,9 +3188,17 @@ class Interactive:
     def adopt_credentials(self) -> bool:
         """After a sign-in: can this session use it? One that has not said anything yet and was made for another
         provider gives way to a session for the provider new sessions now use, in the same folder."""
+        try:
+            with self.agent.configuring():
+                return self._adopt_credentials_locked()
+        except (SessionBusy, OSError, ValueError) as exc:
+            self.say(str(exc), "err")
+            return False
+
+    def _adopt_credentials_locked(self) -> bool:
         if session.credentials_problem(self.agent.cfg) is None:
             return True
-        if self.agent.items or self.busy:
+        if self.agent.items or self.busy or self.background_active:
             return False
         before = self.dir
         d = session.create(self.cwd, interactive=True, overrides=self.permissions())
@@ -3264,11 +3396,18 @@ class Interactive:
         """/fork (/branch): this conversation, up to now, copied into a new session that goes on from here; this
         one stays as it is, to come back to with /resume. The files are not copied: both work on the folder."""
         self._wait_snapshot()
-        if not self.agent.items:
-            self.say("Nothing to fork yet: send a message first.", "dim")
+        try:
+            with self.agent._session_lock():
+                self.agent.sync()
+                if not self.agent.items:
+                    self.say("Nothing to fork yet: send a message first.", "dim")
+                    return
+                before = self.dir.name
+                d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages(),
+                                 acquire_lock=False)
+        except (SessionBusy, OSError, ValueError) as exc:
+            self.say(f"Cannot fork session {self.dir.name}. {exc}", "err")
             return
-        before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
         self.open(d)
         self.forget_inputs()
         self.start_over()
@@ -3591,7 +3730,7 @@ class JsonEvents:
             self.out.flush()
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "subagent_job" and (data.get("background") or data.get("batch_id")):
+        if kind == "bash_job" or kind == "subagent_job" and (data.get("background") or data.get("batch_id")):
             self.emit({"type": kind, **data})
         elif kind == "stream":
             name = self.STREAM.get(data["event"])
@@ -3633,6 +3772,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     agent = Agent(session_dir)
     agent.log_to_stderr = False
     agent.load_config()
+    if os.name == "nt" and agent.cfg["bash_jobs"]["enabled"] and threading.current_thread() is threading.main_thread():
+        from freehand.runtime import winprocess
+        winprocess.enable_cli_interrupt()
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
@@ -3660,24 +3802,18 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         else:
             agent.start()
             agent.cfg.update(overrides or {})
-            problem = session.credentials_problem(agent.cfg)
-            if problem:
-                console.print(Text(problem))
-                if json_out is not None:
-                    renderer.emit({"type": "result", "status": "error", "summary": problem,
-                                   "session": str(session_dir)})
-                return 2, ""
-            # a slash command that is a message is sent as the text it stands for, as the terminal sends it
-            trusted = agent.cfg.get("project_instructions", True) is not False
-            original = message
-            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
-            # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped, interactive=False,
-                                           display=original, source=original)
+            with agent.submission():
+                if problem := session.credentials_problem(agent.cfg):
+                    raise SessionConfigError(problem)
+                trusted = agent.cfg.get("project_instructions", True) is not False
+                original = message
+                message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
+                status, summary = agent.submit(message, on_cancel=stopped, interactive=False,
+                                               display=original, source=original)
             if status == "done":
                 status = "replied"
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
-    except SessionBusy as exc:
+    except (SessionBusy, SessionConfigError) as exc:
         console.print(Text(str(exc)))
         if json_out is not None:
             renderer.emit({"type": "result", "status": "error", "summary": str(exc), "session": str(session_dir)})
