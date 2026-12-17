@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -756,14 +757,21 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     from freehand import session, ui
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
     resumed = d is not None
-    kind = (_saved_command_shell(d) if d is not None else
-            overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
-    if problem := _command_shell_problem(kind):
-        return _headless_error(problem, as_json=False)
-    if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
+    source = d if getattr(args, "fork", False) else None
+    try:
+        # * Loading the saved shell can initialize runtime directories. Refuse an occupied source first.
+        with session.exclusive_lock(source) if source is not None else contextlib.nullcontext():
+            kind = (_saved_command_shell(d) if d is not None else
+                    overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
+            if problem := _command_shell_problem(kind):
+                return _headless_error(problem, as_json=False)
+            if source is not None:
+                d = session.fork(source, acquire_lock=False)
+                print(f"Forked {source.name} into {d.name}.", file=sys.stderr)
+    except (RuntimeError, OSError, ValueError) as exc:
+        if source is None:
+            raise
+        return _headless_error(f"Cannot fork session {source.name}. {exc}", as_json=False)
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
@@ -800,8 +808,13 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             return 1
         import shutil
         from freehand.runtime import calltrace
-        shutil.rmtree(d)
-        shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+        try:
+            with session.removal_lock(d):
+                shutil.rmtree(d)
+                shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+        except (RuntimeError, OSError) as exc:
+            print(f"Cannot delete {d.name}. {exc}", file=sys.stderr)
+            return 1
         print(f"Deleted {d.name}")
         return 0
     rows = session.all_sessions()
@@ -1202,8 +1215,13 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     entry / ".state" / "meta.json").exists() else entry.stat().st_mtime
             except OSError:
                 continue
-            if mtime < cutoff and any(out_dir.iterdir()):
-                remove(out_dir, f"sessions/{entry.name}/log/outputs")
+            if mtime < cutoff:
+                try:
+                    with session.removal_lock(entry):
+                        if any(out_dir.iterdir()):
+                            remove(out_dir, f"sessions/{entry.name}/log/outputs")
+                except (RuntimeError, OSError) as exc:
+                    print(f"Skipped sessions/{entry.name}/log/outputs. {exc}", file=sys.stderr)
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
     if snaps.is_dir():

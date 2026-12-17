@@ -5,6 +5,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from contextlib import ExitStack
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -57,6 +58,8 @@ _terminate_job = _api("TerminateJobObject", wt.BOOL, wt.HANDLE, wt.UINT)
 _set_job = _api("SetInformationJobObject", wt.BOOL, wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD)
 _query_job = _api("QueryInformationJobObject", wt.BOOL, wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.c_void_p)
 _assign_job = _api("AssignProcessToJobObject", wt.BOOL, wt.HANDLE, wt.HANDLE)
+_console_cp = _api("GetConsoleCP", wt.UINT)
+_console_handler = _api("SetConsoleCtrlHandler", wt.BOOL, ct.c_void_p, wt.BOOL)
 
 class _JobLimits(ct.Structure):
     _fields_ = [
@@ -90,9 +93,16 @@ def _check(success, detail):
         raise OSError(f"{detail}: {error}") from error
 
 
+def enable_cli_interrupt() -> None:
+    """Allow the headless CLI to reap command trees even if its launcher ignores console Ctrl-C."""
+    if _console_cp() and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        _check(_console_handler(None, False), "Could not enable console Ctrl-C")
+
+
 class WindowsBashProcess:
-    def __init__(self, argv: list[str], process: int, job: int, label: str) -> None:
+    def __init__(self, argv: list[str], process: int, job: int, label: str, pid: int) -> None:
         self.argv, self._process, self._job = argv, process, job
+        self.pid = pid
         self._label = label
         self.returncode: int | None = None
         self._lock = threading.Lock()
@@ -225,7 +235,7 @@ def _start(argv: list[str], cwd: str, env: Mapping[str, str], *, streams: tuple[
         environment = ct.create_unicode_buffer("\0".join(entries) + "\0\0")
         _check(_create_process(argv[0], command, None, None, bool(inherited), flags, environment, cwd,
                                ct.byref(startup), ct.byref(info)), f"Could not start {label} in its job")
-        return WindowsBashProcess(argv, info.process, job, label)
+        return WindowsBashProcess(argv, info.process, job, label, info.pid)
     except BaseException:
         if info.process:
             _terminate_job(job, 1)
@@ -255,7 +265,7 @@ def attach_to_kill_job(proc: subprocess.Popen, label: str = "subagent") -> Windo
         process = _winapi.DuplicateHandle(current, int(proc._handle), current, 0, False,
                                            _winapi.DUPLICATE_SAME_ACCESS)
         _check(_assign_job(job, process), f"Could not attach {label} process {proc.pid} to its job")
-        return WindowsBashProcess(proc.args, process, job, label)
+        return WindowsBashProcess(proc.args, process, job, label, proc.pid)
     except BaseException:
         try:
             if process is not None:

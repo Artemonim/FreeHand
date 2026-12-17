@@ -9,20 +9,20 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
 import json
-import os
 import shutil
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from freehand import export, hooks, inputs, session, ui
 from freehand.runtime import filetools, providers
-from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, estimate_from_sizes, image_part,
-                                    message_origin, plan_signs)
+from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
+                                    estimate_from_sizes, image_part, message_origin, plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -112,8 +112,18 @@ def _job_event(job: dict[str, Any]) -> dict[str, Any]:
     return {"type": "subagent_job", **event}
 
 
+def _bash_event(job: dict[str, Any]) -> dict[str, Any]:
+    """Keep log content out of the event buffer. The authenticated tail route reads it on demand."""
+    keys = ("job_id", "session_id", "parent_call_id", "parent_turn", "tool", "command", "description", "cwd",
+            "pid", "started_at", "finished_at", "duration_s", "idle_s", "revision", "state", "status", "exit_code",
+            "bytes_written", "reason", "journal_error", "delivery_error", "output_error", "external")
+    return {"type": "bash_job", **{key: job[key] for key in keys if key in job}}
+
+
 def _tool_history_state(entry: dict[str, Any]) -> dict[str, Any]:
     state = {"active": True} if entry.get("active") else {}
+    if entry.get("inherited"):
+        state["inherited"] = True
     if entry.get("call_id"):
         state.update(call_id=entry["call_id"], started_at=entry.get("ts"))
     return state
@@ -178,19 +188,22 @@ def history(d: Path) -> list[dict[str, Any]]:
                         "at": (result or {}).get("ts"), **_tool_history_state(e), **view})
         elif k == "subagent":
             out.append(_subagent_history(e))
-        elif k == "subagent_jobs":
+        elif k in ("subagent_jobs", "bash_jobs"):
             result = e.get("result")
             out.append({"type": "tool", "name": k, "args": e["args"], "done": bool(result),
                         "at": (result or {}).get("ts"), **_tool_history_state(e),
                         **export.jobs_view(e["args"], result, stopped=bool(e.get("stopped")))})
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts"), **_tool_history_state(e)}
-            if r.get("cancelled"):
+            if e.get("bash_job"):
+                output, ok, status = export.background_parts(e["bash_job"])
+                entry.update(done=True, output=clip(output), ok=ok, status=status, bash_job=_bash_event(e["bash_job"]))
+            elif r.get("cancelled"):
                 entry.update(ok=False, status="stopped", output=clip(export.bash_output(e).rstrip("\n")))
-            elif k == "bash" and r:
+            elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
@@ -318,6 +331,8 @@ class Controller:
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
+        # * A writer can publish a terminal job and release its lease while start loads the index.
+        self.journal_size = self._journal_size()
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
@@ -334,6 +349,7 @@ class Controller:
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
+        self._snapshot_error: str | None = None
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
@@ -350,7 +366,6 @@ class Controller:
         # session's lock, and what it does goes into the journal. A watcher follows it for the page.
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
-        self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
         self.context_savings = ContextSavings(self.dir)
         self.closed = False
         self.mcp_names: list[str] | None = None
@@ -362,11 +377,16 @@ class Controller:
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
+        with self.lock:
+            # * start() may have skipped restoration under a lease released after the last journal append.
+            if not self.elsewhere:
+                self._sync_session()
+            self._consume_journal(notify=False)
         threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
-        if event.get("type") == "turn_end":
+        if event.get("type") == "turn_end" and not (event.get("status") == "error" and event.get("not_sent")):
             self.suggestion_turn = uuid.uuid4().hex if event.get("status") in ("replied", "done") else None
             try:
                 session._atomic_write_json(self.dir / ".state" / "workbench.json",
@@ -416,14 +436,29 @@ class Controller:
                 return None
             return [ev for ev in self.buffer if ev["seq"] > last_seq]
 
+    def _invalidate_replay(self) -> None:
+        # * Leave a gap even for a client caught up to the last event of the discarded conversation.
+        self.seq += 1
+        self.buffer.clear()
+
     def state(self) -> dict[str, Any]:
         """What an interface shows around the conversation: the model, the context, the cost."""
+        with self.lock:
+            # * SSE checks replay cursors immediately after this snapshot, possibly before the watcher runs.
+            if not self.busy and not self.closed:
+                self._consume_journal()
+            return self._snapshot()
+
+    def conversation(self) -> dict[str, Any]:
+        return {"state": self.state(), "history": history(self.dir)}
+
+    def _snapshot(self) -> dict[str, Any]:
+        """Read the current state under the controller lock without consuming more journal records."""
         cfg, m = self.agent.cfg, self.agent.meta
         info = session.info(self.dir)
-        with self.lock:
-            waiting = [{k: v for k, v in e.items() if not k.startswith("_")} | {"text": _waiting_text(e)}
-                       for e in self.waiting]
-            queued = [e["text"] for e in waiting]
+        waiting = [{k: v for k, v in e.items() if not k.startswith("_")} | {"text": _waiting_text(e)}
+                   for e in self.waiting]
+        queued = [e["text"] for e in waiting]
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 **session.copy_path_fields(self.dir),
                 "project": session.project_path(info), "stopping": self.stopping,
@@ -437,6 +472,7 @@ class Controller:
                 "keepalive": self.keepalive_state(),
                 "background_jobs": [_job_event(job) for job in self.agent.subagent_jobs.snapshot()
                                     if job["background"] and job["state"] != "terminal"],
+                "bash_jobs": [_bash_event(job) for job in self.agent.bash_jobs.snapshot(include_external=True)],
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -548,7 +584,7 @@ class Controller:
         if worker and worker is not threading.current_thread() and worker.is_alive():
             # * A blocked provider may outlive the service grace period. Child cleanup still has to finish.
             worker.join(15)
-        self.agent.drain_subagents(cancel=True)
+        self.agent.drain_background_jobs(cancel=True)
 
     def close(self) -> None:
         self.begin_close()
@@ -605,83 +641,120 @@ class Controller:
         except OSError:
             return 0
 
-    def locked_elsewhere(self) -> bool:
+    def locked_elsewhere(self, *, between_turns: bool = False) -> bool:
         """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
         with a shared lock let go at once, and only when there is reason to (see watch), since the other process
         could not take the lock in the moment this one holds it."""
-        if self.busy:
+        if self.busy and not between_turns:
             return False
         try:
             return self.agent.session_in_use_elsewhere()
         except OSError:
             return True
 
-    def mine(self) -> None:
-        """What this process wrote to the journal is not another's work."""
-        self._journal_jobs = {job["job_id"] for job in self.agent.subagent_jobs.snapshot()
-                              if job["background"] and job["state"] != "terminal"}
-        self.journal_size = self._journal_size()
+    def _sync_session(self) -> None:
+        # * Command publication and collection can leave the transcript hash unchanged.
+        self.agent.sync()
+        self.fresh = self.fresh and not self.agent.items
 
-    def _journal_since(self, size: int) -> list[dict[str, Any]]:
+    def mine(self, *, rewound: bool = False) -> None:
+        """Account for local writes without skipping a rewind by a previous lease holder."""
+        with self.lock:
+            active = {job["job_id"] for job in self.agent.subagent_jobs.snapshot()
+                      if job["background"] and job["state"] != "terminal"}
+            active.update(job["job_id"] for job in self.agent.bash_jobs.snapshot() if job["state"] != "terminal")
+            # * Keep observed IDs through consumption even if a manager already trimmed a completed job.
+            self._consume_journal(local=True, rewound=rewound)
+            self._journal_jobs = active
+
+    def _journal_since(self, size: int) -> tuple[int, list[dict[str, Any]]] | None:
         if size <= self.journal_size:
-            return []
+            return size, []
         try:
             with (self.dir / "log" / "journal.jsonl").open("rb") as journal:
                 journal.seek(self.journal_size)
-                rows = journal.read(size - self.journal_size).splitlines()
-            entries = [json.loads(line) for line in rows]
-            return [row for row in entries if isinstance(row, dict)]
-        except (OSError, ValueError):
-            return []
+                data = journal.read(size - self.journal_size)
+            # * A partial final record must not delay an earlier complete rewind.
+            data = data[:data.rfind(b"\n") + 1]
+            if not data:
+                return None
+        except OSError:
+            return None
+        rows = []
+        for line in data.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                # * As in export.journal, a damaged record must not hide a later rewind.
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+        return self.journal_size + len(data), rows
+
+    def _consume_journal(self, *, local: bool = False, rewound: bool = False, notify: bool = True) -> None:
+        """Under the controller lock, consume only the byte range inspected for history changes."""
+        size = self._journal_size()
+        was = self.elsewhere
+        if size == self.journal_size and not was and not rewound:
+            return
+        batch = self._journal_since(size)
+        # * A partial row must not hold up a lease handoff. Retry it from the same offset on the next pass.
+        size, rows = batch if batch is not None else (self.journal_size, [])
+        rewind = rewound or any(row.get("kind") == "rewind" for row in rows)
+        if local and not was and not rewind:
+            # * Another writer can finish a job after submit releases the lease but before the worker goes idle.
+            unknown = {row["job_id"] for row in rows if row.get("kind") in ("bash_job", "subagent_job")
+                       and isinstance(row.get("job_id"), str)} - self._journal_jobs
+            if unknown:
+                unknown.difference_update(self.agent.bash_jobs.owned_ids())
+                unknown.difference_update(job["job_id"] for job in self.agent.subagent_jobs.snapshot())
+            if not unknown:
+                self.journal_size = size
+                return
+        # * A local worker can be between leases even while the controller is busy.
+        now = self.locked_elsewhere(between_turns=True)
+        if size == self.journal_size and now == was and not rewind:
+            return
+        metrics_changed = self.agent.keepalive.sync_ledger(rows)
+        # * Usage accounting can run while idle and does not change conversation history.
+        if not now and not was and rows and not rewind and all(
+                row.get("kind") in ("keepalive", "model_call")
+                or row.get("kind") in ("subagent_job", "bash_job") and row.get("job_id") in self._journal_jobs
+                for row in rows):
+            self._journal_jobs.difference_update(row.get("job_id") for row in rows if row.get("state") == "terminal")
+            self.journal_size = size
+            if notify and metrics_changed:
+                self.observe("keepalive", {})
+            return
+        try:
+            if not now:
+                self._sync_session()
+            shown = history(self.dir)
+        except (OSError, ValueError, RecursionError):
+            # * Retry the same handoff and byte range if the history or saved metadata is unreadable.
+            return
+        self.invalidate_suggestion(persist=False)
+        self.agent.keepalive.invalidate()
+        self.elsewhere = now
+        if rewind:
+            self._invalidate_replay()
+        asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
+        self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
+        self.journal_size = size
+        if notify and (not rewound or self.listeners):
+            self.emit({"type": "external", "state": self._snapshot(), "history": shown,
+                       "done": was and not now})
 
     def watch(self) -> None:
-        """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
-        again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
-        transcript, so the next message here goes on from it."""
+        """Follow another process's turn and take up its transcript when the session lease is released."""
         while not self.closed:
             time.sleep(WATCH_EVERY_S)
             if self.busy:
                 continue
             self.agent.keepalive.expire()
-            size = self._journal_size()
-            if size == self.journal_size and not self.elsewhere:
-                continue
-            was = self.elsewhere
-            now = self.locked_elsewhere()
-            if size == self.journal_size and now == was:
-                continue
             with self.lock:
-                if self.busy or self.closed:
-                    continue
-                size = self._journal_size()
-                if size == self.journal_size and not self.elsewhere:
-                    continue
-                rows = self._journal_since(size)
-                metrics_changed = self.agent.keepalive.sync_ledger(rows)
-                if not now and not was and rows and all(
-                        row.get("kind") == "keepalive"
-                        or row.get("kind") == "subagent_job" and row.get("job_id") in self._journal_jobs
-                        for row in rows):
-                    self._journal_jobs.difference_update(row.get("job_id") for row in rows
-                                                         if row.get("state") == "terminal")
-                    self.journal_size = size
-                    if metrics_changed:
-                        self.observe("keepalive", {})
-                    continue
-                try:
-                    shown = history(self.dir)
-                except (OSError, ValueError):      # a line half written as it was read: looked at again next time
-                    continue
-                self.invalidate_suggestion(persist=False)
-                self.agent.keepalive.invalidate()
-                self.journal_size = size
-                self.elsewhere = now
-                if not now:
-                    self.agent.sync()
-                    self.fresh = self.fresh and not self.agent.items
-                asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
-                self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+                if not self.busy and not self.closed:
+                    self._consume_journal()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
@@ -710,6 +783,13 @@ class Controller:
                     self._journal_jobs.add(data["job_id"])
             if data.get("background") or data.get("batch_id"):
                 self.emit(_job_event(data))
+        elif kind == "bash_job":
+            with self.lock:
+                if data.get("revision") == 1:
+                    self._journal_jobs.add(data["job_id"])
+                    if self.tail:
+                        self.tail.set()
+                self.emit(_bash_event(data))
         elif kind == "tool_start":
             self._turn_tools += 1
             name, args = data["name"], data["args"]
@@ -717,8 +797,8 @@ class Controller:
                 args = filetools.display_args(name, args)
             parent = {"parent_turn": self.agent.meta.get("turn")} if name == "subagent" else {}
             self.emit({"type": "tool_start", "name": name, "args": args, "call_id": data.get("call_id"), **parent})
-            if data["name"] in COMMAND_TOOLS:
-                self.follow_output(data.get("call_id"))
+            if name in COMMAND_TOOLS and data.get("output") and not args.get("background"):
+                self.follow_output(Path(data["output"]), data.get("call_id"))
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
@@ -731,8 +811,8 @@ class Controller:
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
                            "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id"),
                            "parent_turn": self.agent.meta.get("turn")})
-            elif data.get("name") == "subagent_jobs":
-                self.emit({"type": "tool_end", "name": "subagent_jobs", "call_id": data.get("call_id"),
+            elif data.get("name") in ("subagent_jobs", "bash_jobs"):
+                self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"),
                            **export.jobs_view(data.get("args"), data.get("result"))})
             else:
                 output, ok, status = str(data["result"]), True, ""
@@ -763,47 +843,33 @@ class Controller:
             self._said = ""
             self.emit({"type": kind, **data})
 
-    def follow_output(self, call_id: str | None = None) -> None:
+    def follow_output(self, path: Path, call_id: str | None = None) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
         as it comes; that file is read here, so the runtime does not have to know anybody is watching."""
-        out_dir = self.agent.out_dir
-        try:
-            before = set(os.listdir(out_dir))
-        except OSError:
-            return
         stop = self.tail = threading.Event()
 
         def read() -> None:
-            path, sent, skipped = None, 0, False
+            pos, sent, skipped = 0, 0, False
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            while sent < OUTPUT_MAX:
-                done = stop.wait(TAIL_EVERY_S)
-                if path is None:
-                    try:
-                        new = sorted(set(os.listdir(out_dir)) - before)
-                    except OSError:
-                        new = []
-                    path = out_dir / new[-1] if new else None
-                if path is not None:
-                    try:
-                        with open(path, "rb") as f:
-                            f.seek(decoder_pos[0])
-                            raw = f.read(OUTPUT_MAX * 4)
-                    except OSError:
-                        raw = b""
-                    decoder_pos[0] += len(raw)
-                    text = decoder.decode(raw)
-                    if not skipped and "\n" in text:       # the file's first line is the command itself
-                        text, skipped = text.split("\n", 1)[1], True
-                    elif not skipped:
-                        text = ""
-                    if text and not done:
+            while sent < OUTPUT_MAX and not stop.wait(TAIL_EVERY_S):
+                try:
+                    with path.open("rb") as stream:
+                        stream.seek(pos)
+                        raw = stream.read(OUTPUT_MAX * 4)
+                except OSError:
+                    continue
+                pos += len(raw)
+                text = decoder.decode(raw)
+                if not skipped:
+                    _, separator, text = text.partition("\n")
+                    skipped = bool(separator)
+                if text:
+                    with self.lock:
+                        if stop.is_set():
+                            return
                         sent += len(text)
                         self.emit({"type": "tool_output", "delta": text, "call_id": call_id})
-                if done:
-                    return
 
-        decoder_pos = [0]
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
@@ -824,11 +890,13 @@ class Controller:
             self.agent.keepalive.invalidate()
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
-                attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
+                # * A busy worker can still be waiting for the lease. Only delivered images belong on disk.
+                attachments = [{"name": name, "picture": f"{uuid.uuid4().int:04d}{export.image_suffix(data)}"}
                                for name, data in images or []]
+                previews = {item["picture"]: data for item, (_, data) in zip(attachments, images or [])}
                 self.queued.append(text)
                 self.waiting.append({"id": uuid.uuid4().hex, "text": text, "mode": mode, "images": attachments,
-                                     "_origin": origin})
+                                     "_origin": origin, "_previews": previews})
                 if mode == "queue":
                     self.deferred.append((text, list(images or [])))
                 else:
@@ -839,10 +907,15 @@ class Controller:
                 self.elsewhere = True
                 raise ControlError("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
-            problem = session.credentials_problem(self.agent.cfg)
-            if problem:
-                raise ControlError(problem)
-            self.invalidate_suggestion()
+            try:
+                with self.agent.configuring():
+                    # * Both the credential check and the optimistic message need the current owner's route.
+                    self._consume_journal()
+                    if problem := session.credentials_problem(self.agent.cfg):
+                        raise ControlError(problem)
+            except (SessionBusy, OSError, ValueError) as exc:
+                raise ControlError(str(exc)) from None
+            self.invalidate_suggestion(persist=False)
             self.agent.reset_cancel()
             self.stopping = False
             can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
@@ -1029,8 +1102,25 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False,
              display: str | None = None, source: str | None = None) -> bool:
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked = display if display is not None else export.without_skills(text)
+        try:
+            with self.agent.submission():
+                return self._turn_locked(text, images, asked, follow_up, display, source)
+        except (SessionBusy, SessionConfigError) as exc:
+            # * The optimistic send can lose to another process before the worker takes the lease.
+            self.elsewhere = isinstance(exc, SessionBusy)
+            self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
+                       "summary": f"{exc}. Your message was not sent."})
+            return False
+
+    def _turn_locked(self, text: str, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
+                     display: str | None, source: str | None) -> bool:
+        with self.lock:
+            self._consume_journal(local=True)
+            if problem := session.credentials_problem(self.agent.cfg):
+                raise SessionConfigError(problem)
+            self.fresh = self.fresh and not self.agent.items
+            self.invalidate_suggestion()
         at, sent = len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
         self._turn_tools = 0
@@ -1038,12 +1128,14 @@ class Controller:
         def record(commit: str | None) -> None:
             snap["commit"] = commit
             with self.lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
+                try:
+                    self.save_messages(self.messages()
+                                       + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+                except (OSError, ValueError) as exc:
+                    self._snapshot_error = f"Could not save the message checkpoint: {exc}"
+                else:
+                    self._snapshot_error = None
+
         parts = []
         for _, data in images:
             export.store_image(self.dir, data)
@@ -1056,6 +1148,8 @@ class Controller:
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
         self.mcp_refresh = None
+        ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
+        self._last_snap = self.agent.tools_gate = ready
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -1084,14 +1178,6 @@ class Controller:
             if ready.is_set() and self._turn_tools > 0:
                 self.report_changes(snap.get("commit"))
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "", "kept": bool(kept)}
-            return False
-        except SessionBusy:
-            ready.wait()
-            # taken by another process just now: the message was not sent, and goes back to the input
-            self.elsewhere = True
-            self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
-                       "summary": "The model is working on this session in another Freehand window or terminal; "
-                                  "your message was not sent."})
             return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
@@ -1154,7 +1240,7 @@ class Controller:
             return
         if not busy:
             # * Stopping only children leaves the completed reply's cache prefix valid.
-            self.agent.drain_subagents(cancel=True)
+            self.agent.drain_background_jobs(cancel=True)
             return
         if first:
             self.emit({"type": "stopping"})
@@ -1164,12 +1250,14 @@ class Controller:
         snap = self._last_snap
         if snap is not None:
             snap.wait()
+            if self._snapshot_error:
+                raise ControlError(self._snapshot_error)
 
     def idle(self) -> None:
         if self.busy:
             raise ControlError("This waits until the model is done.")
-        if self.agent.subagent_jobs.active():
-            raise ControlError("Stop the background subagents or wait for them to finish first.")
+        if self.agent.has_background_jobs():
+            raise ControlError("Stop the background jobs or wait for them to finish first.")
 
     # ---- the person's own commands -------------------------------------------------------------------------------- #
     def shell(self, command: str, share: bool = True) -> dict[str, Any]:
@@ -1212,12 +1300,12 @@ class Controller:
                 elif self.busy:
                     self.agent.queue_message(shared)
                 else:
+                    self._consume_journal()
                     try:
                         self.agent.add_user_context(shared)
-                    except SessionBusy as exc:
-                        # another window runs a turn of this session: its transcript is not this one's to write now
+                    except (SessionBusy, SessionConfigError) as exc:
                         output += f"\n[output was not shared: {exc}]"
-                        share, self.elsewhere = False, True
+                        share, self.elsewhere = False, isinstance(exc, SessionBusy)
                     else:
                         self.mine()
         event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
@@ -1245,45 +1333,40 @@ class Controller:
 
     def undo(self) -> dict[str, Any]:
         """Put the files back as they were before the person's last message; the model is told with the next one."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
-        if self.snaps.disabled:
-            raise ControlError(self.snaps.disabled)
-        entries = self.snaps.entries()
-        if not entries:
-            raise ControlError("Nothing to undo in this session.")
-        try:
-            last, done = self.snaps.undo(require_end=True) or (entries[-1], [])
-        except SnapshotError as exc:
-            raise ControlError(f"The files could not be restored: {exc}") from None
-        if done:
-            files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
-            self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
-                                    f"“{last['label']}”; these files are back to their earlier state: {files}.")
-        return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
+        return self._restore_last(None)
 
     def revert_files(self, paths: list[str]) -> dict[str, Any]:
-        """Put some of the files back as they were before the person's last message (a part of undo()); the model
-        is told with the next message, in the words undo uses."""
+        """Restore selected files without dropping the last checkpoint."""
+        return self._restore_last(paths)
+
+    def _restore_last(self, paths: list[str] | None) -> dict[str, Any]:
         self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
-        if self.snaps.disabled:
-            raise ControlError(self.snaps.disabled)
-        entries = self.snaps.entries()
-        if not entries:
-            raise ControlError("There is no checkpoint to put these files back to.")
-        last = entries[-1]
-        try:
-            done = self.snaps.restore_paths(last["commit"], paths)
-        except SnapshotError as exc:
-            raise ControlError(f"The files could not be restored: {exc}") from None
-        if done:
-            files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
-            self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
-                                    f"“{last['label']}”; these files are back to their earlier state: {files}.")
-        return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
+        with self._history_lock(), self.lock:
+            self.idle()
+            try:
+                session.check_rewind(self.agent)
+            except (OSError, ValueError) as exc:
+                raise ControlError(str(exc)) from None
+            if self.snaps.disabled:
+                raise ControlError(self.snaps.disabled)
+            entries = self.snaps.entries()
+            if not entries:
+                raise ControlError("Nothing to undo in this session." if paths is None else
+                                   "There is no checkpoint to put these files back to.")
+            self.invalidate_suggestion()
+            last = entries[-1]
+            try:
+                if paths is None:
+                    last, done = self.snaps.undo(require_end=True) or (last, [])
+                else:
+                    done = self.snaps.restore_paths(last["commit"], paths)
+            except SnapshotError as exc:
+                raise ControlError(f"The files could not be restored: {exc}") from None
+            if done:
+                files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
+                self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
+                                        f"“{last['label']}”; these files are back to their earlier state: {files}.")
+            return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
@@ -1312,14 +1395,32 @@ class Controller:
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
+    @contextlib.contextmanager
+    def _history_lock(self) -> Iterator[None]:
+        # * A local idle check cannot rule out a terminal or another server owning the session.
+        self._wait_snapshot()
+        try:
+            with self.agent._session_lock():
+                yield
+        except SessionBusy as exc:
+            raise ControlError(str(exc)) from None
+
     def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them). The notes to the model are the terminal interface's."""
         self.idle()
-        self.invalidate_suggestion()
+        self.invalidate_suggestion(persist=False)
         self.agent.keepalive.invalidate()
-        self._wait_snapshot()
+        with self._history_lock():
+            try:
+                session.check_rewind(self.agent)
+            except (OSError, ValueError) as exc:
+                raise ControlError(str(exc)) from None
+            self.invalidate_suggestion(persist=True)
+            return self._rewind_locked(n, what, force)
+
+    def _rewind_locked(self, n: int, what: str, force: bool) -> dict[str, Any]:
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
@@ -1328,13 +1429,16 @@ class Controller:
         record = records[n - offset] if 0 <= n - offset < len(records) else None
         text = shown[n]["text"]
         cut = self.cut_point(record, *ui.rewind_match(shown, n))
+        code, talk = what in ("code", "both"), what in ("conversation", "both")
         changes: list[tuple[str, str]] = []
+        if code and (self.snaps.disabled or not record or not record.get("commit")):
+            raise ControlError(self.snaps.disabled or "No saved file checkpoint for this message.")
         if record and record.get("commit") and not self.snaps.disabled:
             try:
                 changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
-        code, talk = what in ("code", "both"), what in ("conversation", "both")
+            except SnapshotError as exc:
+                if code:
+                    raise ControlError(f"The files could not be restored: {exc}") from None
         if talk and cut is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         if code and not talk and not changes:
@@ -1354,10 +1458,10 @@ class Controller:
             with self.lock:
                 self.idle()
                 try:
-                    session.rewind_conversation(self.agent, cut, n)
-                except (SessionBusy, OSError, ValueError) as exc:
+                    session.rewind_conversation(self.agent, cut, n, acquire_lock=False)
+                except (OSError, ValueError) as exc:
                     raise ControlError(f"The conversation could not be rewound: {exc}") from None
-                self.mine()
+                self.mine(rewound=True)
             self.save_messages(records[:max(n - offset, 0)])
             self.fresh = self.fresh or cut == 0
             if not code and changes:
@@ -1374,8 +1478,11 @@ class Controller:
     def put_back(self) -> dict[str, Any]:
         """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
         self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
+        with self._history_lock():
+            self.invalidate_suggestion()
+            return self._put_back_locked()
+
+    def _put_back_locked(self) -> dict[str, Any]:
         if not self.snaps.overwritten:
             raise ControlError("There are no overwritten changes to put back.")
         before, paths = self.snaps.overwritten
@@ -1395,7 +1502,11 @@ class Controller:
         and so are the files in the folder: both sessions work on them."""
         if self.busy:
             raise ControlError("This waits until the model is done.")
-        self._wait_snapshot()
+        with self._history_lock():
+            self._sync_session()
+            return self._branch_locked(n)
+
+    def _branch_locked(self, n: int) -> Path:
         shown = self.asked()
         if not 0 <= n < len(shown):
             raise ControlError("There is no such reply to branch from.")
@@ -1497,6 +1608,14 @@ class Controller:
             if self.busy:
                 self.pending[key] = value
                 return
+            try:
+                with self.agent.configuring():
+                    self._consume_journal()
+                    self._configure_idle(key, value)
+            except (SessionBusy, OSError, ValueError) as exc:
+                raise ControlError(str(exc)) from None
+
+    def _configure_idle(self, key: str, value: Any) -> None:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
@@ -1504,7 +1623,7 @@ class Controller:
             route = session.gateway_route(value, gw) if gw else None
             if route and route["provider"] != self.agent.provider.name:
                 try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
-                    self.agent.switch_api(value, **route)
+                    self.agent._switch_api_locked(value, **route)
                 except ValueError as exc:
                     raise ControlError(str(exc)) from None
                 changes.update(route)

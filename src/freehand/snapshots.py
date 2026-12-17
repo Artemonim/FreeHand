@@ -240,7 +240,7 @@ class Snapshots:
         self.left_out = getattr(self, "left_out", 0) + len(big)
         return nested
 
-    def checkpoint_async(self, label: str, then: Any, lock: Any = None) -> threading.Event:
+    def checkpoint_async(self, label: str, then: Any, lock: Any = None, *, agent: Any = None) -> threading.Event:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
         commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
         done = threading.Event()
@@ -257,8 +257,22 @@ class Snapshots:
                 try:
                     then(commit)
                 finally:
-                    done.set()
-        threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+                    try:
+                        if agent is not None:
+                            agent._release_session()
+                    finally:
+                        done.set()
+
+        # * Stop can return before the checkpoint. Keep the original lease through the messages.json write.
+        worker = threading.Thread(target=run, name="freehand-snapshot", daemon=True)
+        if agent is not None:
+            agent._retain_session()
+        try:
+            worker.start()
+        except BaseException:
+            if agent is not None and worker.ident is None:
+                agent._release_session()
+            raise
         return done
 
     def checkpoint(self, label: str) -> str | None:

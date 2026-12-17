@@ -50,6 +50,7 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.agent
     from . import atomicfile as _atomicfile
     from . import auth as _auth
+    from . import bash_jobs as _bash_jobs
     from . import filelock as _filelock
     from . import filetools as _filetools
     from . import keepalive as _keepalive
@@ -67,6 +68,7 @@ except ImportError:                    # run as a script (container mode): its o
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
+    import bash_jobs as _bash_jobs
     import filelock as _filelock  # noqa: E402
     import filetools as _filetools
     import keepalive as _keepalive  # noqa: E402
@@ -239,6 +241,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "bash_jobs": dict(_bash_jobs.DEFAULTS),
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -277,6 +280,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "bash_jobs": "enable background commands and optionally move foreground commands to jobs on timeout",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -306,23 +310,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
 COMMAND_TOOLS = ("bash", "powershell", "cmd")
 
 
-def tool_specs(user: str = "root", command_shell: str = "bash") -> list[dict[str, Any]]:
+def tool_specs(user: str = "root", command_shell: str = "bash", *,
+               background_capable: bool = False) -> list[dict[str, Any]]:
     """Describe the session's command tool and the account it runs as."""
-    specs = _tool_specs(user)
+    specs = _tool_specs(user, background_capable)
+    timeout = "" if background_capable else " The process tree is terminated on timeout_s."
     if command_shell in _winshell.POWERSHELLS:
         label = _winshell.POWERSHELLS[command_shell]
         specs[0].update(name="powershell", description=(
             f"Run a {label} command as {user} in the session working directory. Use PowerShell syntax, "
             "including single-quoted literal strings and & to invoke a quoted executable path. Returns combined "
-            "stdout and stderr and the exit code. Use exit $LASTEXITCODE to pass through a native program's status. "
-            "The process tree is terminated on timeout_s."
+            "stdout and stderr and the exit code. Use exit $LASTEXITCODE to pass through a native program's status."
+            + timeout
         ))
     elif command_shell == "cmd":
         specs[0].update(name="cmd", description=(
             f"Run a Windows CMD batch command as {user} in the session working directory. Use CMD batch syntax, "
             "double quotes around paths with spaces, and double percent signs for FOR variables. Returns combined "
-            "stdout and stderr and the exit code. Use exit /b to set a status. "
-            "The process tree is terminated on timeout_s."
+            "stdout and stderr and the exit code. Use exit /b to set a status." + timeout
         ))
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
@@ -343,18 +348,26 @@ def tool_specs(user: str = "root", command_shell: str = "bash") -> list[dict[str
         ),
     }
     params["required"].append("description")
+    if background_capable:
+        params["properties"]["timeout_s"]["description"] = "Foreground timeout in seconds. Ignored in background."
+        params["properties"]["background"] = {
+            "type": "boolean", "description": "Return immediately with a job ID for bash_jobs. Default false.",
+        }
     return specs
 
 
-def _tool_specs(user: str) -> list[dict[str, Any]]:
+def _tool_specs(user: str, background_capable: bool = False) -> list[dict[str, Any]]:
+    timeout = "." if background_capable else (
+        "; the process group is killed after timeout_s seconds (default from config.json). For a job that "
+        "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+    )
     return [
     {
         "type": "function",
         "name": "bash",
         "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined "
+            "stdout+stderr and the exit code" + timeout
         ),
         "parameters": {
             "type": "object",
@@ -414,6 +427,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 REQUIRED_ARGS = {name: ("command",) for name in COMMAND_TOOLS}
 REQUIRED_ARGS["subagent"] = ("description", "prompt")
+REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
@@ -423,14 +437,15 @@ UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|N
                       r"not the same number of function calls and responses", re.I)
 
 
-def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: bool = True) -> str | None:
+def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: bool = True,
+                      background_capable: bool = False) -> str | None:
     """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
     if not isinstance(args, dict):
         return f"{name}: arguments must be a JSON object; nothing was run"
     missing = [k for k in REQUIRED_ARGS.get(str(name), ())
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name == "subagent" or name in _filetools.NAMES:
+        if name in ("subagent", "subagent_jobs", "bash_jobs") or name in _filetools.NAMES:
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
     if name in _filetools.NAMES:
@@ -448,6 +463,16 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
             _subagent.validate_jobs(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
+    if name == "bash_jobs":
+        try:
+            _bash_jobs.validate_arguments(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
+    if background_capable and name in COMMAND_TOOLS and "background" in args:
+        if type(args["background"]) is not bool:
+            return f"{name}: background must be true or false; nothing was run"
+        if args["background"]:
+            return None
     t = args.get("timeout_s") if name in COMMAND_TOOLS else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return f"{name}: timeout_s must be a number of seconds; nothing was run"
@@ -462,6 +487,7 @@ class _ToolCall:
     args: Any
     error: str | None
     prepared: list[_subagent._Call] | None = None
+    job: _bash_jobs._Job | None = None
 
     @property
     def display_args(self) -> dict[str, Any]:
@@ -783,6 +809,10 @@ class SessionBusy(RuntimeError):
     """Another Freehand process is currently running a turn in this session directory."""
 
 
+class SessionConfigError(ValueError):
+    """The saved route cannot safely be used to append to the conversation."""
+
+
 # ----------------------------------------------------------------------------------------------------------------- #
 def plan_signs(cfg: dict[str, Any]) -> bool:
     """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
@@ -817,7 +847,9 @@ class Agent:
             raise FileNotFoundError(root)
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=not local_windows, exist_ok=True)
-        self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"])}
+        self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
+                                    "bash_jobs": dict(_bash_jobs.DEFAULTS)}
+        self._stored_model: str | None = None
         self._subagent_loaded = False
         self._base_prompt = ""
         self.prompt: str = ""
@@ -844,16 +876,20 @@ class Agent:
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock()
         self._journal_lock = threading.Lock()
-        # Provider id for the shell call running on this thread. Workers never see it, and direct calls do not set it.
+        # * The provider ID and planned log belong only to the thread executing this tool call.
         self._shell_call = threading.local()
         self._proc: subprocess.Popen | _winprocess.WindowsBashProcess | None = None
+        self._proc_job: _bash_jobs._Job | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._network_abort: Callable[[], None] | None = None
         self._foreground = threading.Lock()
+        self._foreground_owner: int | None = None
+        self._prepared_submit: int | None = None
         self._session_guard = threading.Lock()
         self._session_refs = 0
         self._session_stack = contextlib.ExitStack()
         self.subagent_jobs = _subagent_jobs.Manager(self, Cancelled, subagent_clock)
+        self.bash_jobs = _bash_jobs.Manager(self)
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
@@ -897,7 +933,10 @@ class Agent:
     def tools(self) -> list[dict[str, Any]]:
         if _subagent.tools_disabled():
             return []
-        specs = tool_specs(self.user, self.command_shell)
+        background = self.cfg["bash_jobs"]["enabled"]
+        specs = tool_specs(self.user, self.command_shell, background_capable=background)
+        if background:
+            specs.append(_bash_jobs.tool_spec())
         if _subagent.available(self):
             specs.append(_subagent.tool_spec(self))
             specs.append(_subagent.jobs_spec())
@@ -945,11 +984,19 @@ class Agent:
         with self._cancel_lock:
             self._cancel.set()
             proc, resp, network_abort = self._proc, self._resp, self._network_abort
+            job = self._proc_job
         self.subagent_jobs.stop()
+        self.bash_jobs.stop()
         self.keepalive.invalidate()
         if proc is not None:
             try:
-                self._stop_bash(proc)
+                if job is None:
+                    self._stop_bash(proc)
+                else:
+                    # * Handoff can run while stop requests propagate. Only the monitor may signal after transfer.
+                    with self._cancel_lock:
+                        if self._proc is proc and proc.returncode is None:
+                            self.bash_jobs.stop_foreground(proc, job)
             except (ProcessLookupError, PermissionError):
                 pass
         if network_abort is not None:
@@ -963,7 +1010,16 @@ class Agent:
                 except Exception:  # noqa: BLE001
                     pass
         if wait:
-            self.drain_subagents()
+            self.drain_background_jobs()
+
+    def has_background_jobs(self) -> bool:
+        return self.subagent_jobs.active() or self.bash_jobs.active()
+
+    def drain_background_jobs(self, *, cancel: bool = False) -> None:
+        if cancel:
+            self.bash_jobs.stop()
+        self.drain_subagents(cancel=cancel)
+        self.bash_jobs.drain(cancel=cancel)
 
     def drain_subagents(self, *, cancel: bool = False) -> None:
         """Wait outside UI locks until every background child has reaped and published its result."""
@@ -1096,22 +1152,25 @@ class Agent:
             self._subagent_config_note("home")
             effective = self.cfg["subagent"] if self._subagent_loaded else local
         self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
-                    "file_tools": self._effective_file_tools(data)}
+                    "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
+                    "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
+        self._stored_model = self.cfg["model"]
         self._subagent_loaded = True
 
-    def _effective_file_tools(self, session: dict[str, Any]) -> dict[str, bool]:
+    def _optional_settings(self, session: dict[str, Any], name: str,
+                           validate: Callable[[Any], dict[str, bool]]) -> dict[str, bool]:
         try:
             source = session
-            if "file_tools" not in session:
+            if name not in session:
                 home = _auth.home()
                 if self.h.parent.resolve() == (home / "sessions").resolve() and (self.h / "session.json").is_file():
                     source = read_json(home / "config.json", {})
                     if not isinstance(source, dict):
                         raise ValueError("config.json must be a JSON object")
-            return _filetools.settings(source.get("file_tools", {}))
+            return validate(source.get(name, {}))
         except (OSError, ValueError, RecursionError):
-            self.notes.append("[harness] Invalid or unreadable file_tools settings. Previous settings stay in effect.")
-            return self.cfg["file_tools"]
+            self.notes.append(f"[harness] Invalid or unreadable {name} settings. Previous settings stay in effect.")
+            return self.cfg[name]
 
     def _effective_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
         source = session.get("subagent_source")
@@ -1135,15 +1194,25 @@ class Agent:
         self.notes.append(f"[harness] Subagent settings in the {source} config.json could not be read or validated. "
                           "The previous settings stay in effect.")
 
-    def _refresh_optional_tools(self) -> None:
+    def refresh_bash_jobs(self) -> None:
+        """Pick up another client's opt-in without changing tool availability during a local turn."""
+        if self._foreground_owner is None:
+            self._refresh_optional_tools(bash_only=True)
+
+    def _refresh_optional_tools(self, *, bash_only: bool = False) -> None:
         try:
             data = read_json(self.h / "config.json", None)
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
-            files = self._effective_file_tools(data)
-            if files != self.cfg["file_tools"]:
-                self.cfg["file_tools"] = files
-                self._apply_prompt_notes()
+            for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings)):
+                if bash_only and name != "bash_jobs":
+                    continue
+                effective_settings = self._optional_settings(data, name, validate)
+                if effective_settings != self.cfg[name]:
+                    self.cfg[name] = effective_settings
+                    self._apply_prompt_notes()
+            if bash_only:
+                return
             local = _subagent.merge_config(data.get("subagent"))
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("session")
@@ -1182,15 +1251,74 @@ class Agent:
             self.prompt += _subagent.PROMPT_NOTE
         if not _subagent.tools_disabled() and self.cfg["file_tools"]["enabled"]:
             self.prompt += _filetools.PROMPT_NOTE
+        if not _subagent.tools_disabled() and self.cfg["bash_jobs"]["enabled"]:
+            self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"].get("auto_background", False))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
+    def _sync_route(self, meta: dict[str, Any]) -> None:
+        """Follow a previous lease holder's conversion, including one already seen by a history watcher."""
+        try:
+            disk = read_json(self.h / "config.json", None)
+        except (OSError, ValueError, RecursionError):
+            disk = None
+        current = self.provider.name
+        provider = (disk.get("provider") or _providers.RESPONSES) if isinstance(disk, dict) else None
+        model = disk.get("model", DEFAULT_CONFIG["model"]) if isinstance(disk, dict) else None
+        if (not isinstance(provider, str) or provider not in _providers.PROVIDERS
+                or not isinstance(model, str) or not model.strip()):
+            # * Ordinary config errors keep the previous settings unless another writer changed the item format.
+            if meta.get("transcript_provider", current) != current:
+                raise SessionConfigError("Cannot load the saved API settings for this session.")
+            return
+        if meta.get("transcript_provider", provider) != provider:
+            raise SessionConfigError("The saved API and transcript format disagree. Check the session settings.")
+        # * A CLI model override applies to this process until the stored selection actually changes.
+        if provider == current and model == self._stored_model:
+            return
+        saved = meta.get("transcript_sha")
+        if provider != current and (self.items or saved):
+            # * A configuration edit alone cannot establish that existing items were converted.
+            if (not saved or saved == self.transcript_sha and "transcript_provider" not in meta
+                    or sha((self.h / "transcript.json").read_bytes()) != saved):
+                raise SessionConfigError("Cannot verify the converted conversation. Review it before continuing.")
+        replacement = _providers.get(provider) if provider != current else None
+        self.keepalive.invalidate()
+        self.load_config()
+        if (self.cfg.get("provider") or _providers.RESPONSES) != provider:
+            raise SessionConfigError("Could not load the saved model settings. Check the session configuration.")
+        if replacement is not None:
+            if hasattr(self.provider, "close"):
+                self.provider.close()
+            self.provider = replacement
+            self.request_ends = []
+        self.load_prompt()
+
+    @contextlib.contextmanager
+    def configuring(self) -> Iterator[None]:
+        """Keep route selection, transcript conversion and the configuration write under one lease."""
+        with self._session_lock():
+            self.sync()
+            previous = self.cfg["model"]
+            yield
+            if self.cfg["model"] != previous:
+                self._stored_model = self.cfg["model"]
+
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+        with self.configuring():
+            self._switch_api_locked(model, provider, **settings)
+            path = self.h / "config.json"
+            write_json(path, {**read_json(path, {}), "model": model, "provider": provider, **settings})
+
+    def _switch_api_locked(self, model: str, provider: str, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        if self._foreground_owner != threading.get_ident():
+            raise SessionBusy("API conversion requires the session lease")
         self.keepalive.invalidate()
         self.load_transcript_if_edited(when="between turns")
+        self.bash_jobs.confirm_before_conversion()
         old = self.provider.name
         items = _providers.convert(self.items, old, provider)
         if items is None:
@@ -1214,9 +1342,11 @@ class Agent:
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
-        if before or self.edited_pending:
+        if before or self.edited_pending or "transcript_provider" in self.meta:
             if rollback is not None:
                 write_json(self._last_good, rollback)
+            # * A failed configuration write must leave an identifiable format for the next owner.
+            self.meta["transcript_provider"] = provider
             self.save_transcript()
             self.save_meta()
 
@@ -1235,8 +1365,14 @@ class Agent:
         # * An unvalidated edit can outlive the turn and process. Only the generated note belongs in both histories.
         rollback = self._pending_rollback()
         if rollback is not None:
-            self.provider.add_note(SimpleNamespace(cfg=self.cfg, items=rollback["items"]), text)
-            write_json(self._last_good, rollback)
+            self.save_job_rollback(rollback, [text])
+
+    def save_job_rollback(self, rollback: dict[str, Any], notes: list[str]) -> None:
+        """Append provider-native notices without adding unpaired tool outputs to the rollback transcript."""
+        context = SimpleNamespace(cfg=self.cfg, items=rollback["items"])
+        for text in notes:
+            self.provider.add_note(context, text)
+        write_json(self._last_good, rollback)
 
     def flush_notes(self) -> None:
         if self.notes:
@@ -1277,15 +1413,18 @@ class Agent:
                 + "; nothing from that response was kept or run")
 
     def save_transcript(self, good: bool = True) -> None:
+        if self.bash_jobs.staged and not good:
+            self.load_transcript_if_edited(when="mid-turn")
         self.meta["transcript_edit_pending"] = self.edited_pending
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
-        self.saved_bytes = len(raw)
-        self.transcript_sha = sha(raw)
-        self.saved_len = len(self.items)
-        self.meta["transcript_sha"] = self.transcript_sha
-        # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
-        if good and not self.edited_pending:
-            shutil.copyfile(self.h / "transcript.json", self._last_good)
+        with self.bash_jobs.saving():
+            raw = write_json(self.h / "transcript.json", {"items": self.items})
+            self.saved_bytes = len(raw)
+            self.transcript_sha = sha(raw)
+            self.saved_len = len(self.items)
+            self.meta["transcript_sha"] = self.transcript_sha
+            # * An edited transcript becomes "last good" only once the API has accepted it. A crashed turn never does.
+            if good and not self.edited_pending:
+                shutil.copyfile(self.h / "transcript.json", self._last_good)
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
@@ -1337,7 +1476,42 @@ class Agent:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
+        try:
+            changed = self._sync_state()
+            if not self.cfg["bash_jobs"]["enabled"] and self.bash_jobs.pending.path.exists():
+                self.refresh_bash_jobs()
+            # * A command can finish or be collected without a change to the transcript.
+            self._restore_bash_jobs()
+            return changed
+        except SessionConfigError:
+            raise
+        except (OSError, ValueError, RecursionError) as exc:
+            raise SessionConfigError("Cannot read the saved conversation. Check the session files.") from exc
+
+    def _restore_bash_jobs(self) -> None:
+        if self.cfg["bash_jobs"]["enabled"] and not _subagent.tools_disabled():
+            self.bash_jobs.restore()
+
+    def _saved_session_id(self, meta: Any) -> str:
+        # * Clients can open a new session with different provisional UUIDs before the first writer saves one.
+        session_id = meta.get("session_id") if isinstance(meta, dict) else None
+        return session_id if isinstance(session_id, str) and session_id.strip() else self.meta["session_id"]
+
+    def _sync_state(self) -> bool:
         disk = read_json(self.state_dir / "meta.json", None)
+        if (self._foreground_owner != threading.get_ident() and isinstance(disk, dict)
+                and disk.get("transcript_provider", self.provider.name) != self.provider.name):
+            # * A history watcher can observe the conversion before its configuration write completes.
+            try:
+                with self._session_lock():
+                    return self._sync_state()
+            except SessionBusy:
+                return False
+        if self._foreground_owner == threading.get_ident():
+            self.meta["session_id"] = self._saved_session_id(disk)
+            self._sync_route(disk if isinstance(disk, dict) else {})
+            if isinstance(disk, dict) and "transcript_provider" in disk:
+                self.meta["transcript_provider"] = disk["transcript_provider"]
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         if not theirs or theirs == self.transcript_sha:
             return False
@@ -1352,15 +1526,17 @@ class Agent:
         return True
 
     def save_meta(self) -> None:
+        path = self.state_dir / "meta.json"
+        self.meta["session_id"] = self._saved_session_id(read_json(path, None))
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(self.state_dir / "meta.json", self.meta)
+        write_json(path, self.meta)
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
         meta = read_json(self.state_dir / "meta.json", None)
         if not meta:
             return False
-        self.meta.update(meta)
+        self.meta.update(meta, session_id=self._saved_session_id(meta))
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         p = self.h / "transcript.json"
         if p.exists():
@@ -1852,6 +2028,11 @@ class Agent:
         if self.transcript_sha != original_sha:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
+        try:
+            self.bash_jobs.confirm_before_conversion()
+        except (OSError, ValueError, RecursionError) as exc:
+            self.compaction_event("compaction_failed", error=str(exc))
+            return False
         archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
         write_json(archive, {"items": original})
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
@@ -1880,9 +2061,15 @@ class Agent:
         else:
             os.killpg(proc.pid, signal.SIGKILL)
 
+    def _plan_bash(self, args: dict[str, Any]) -> _bash_jobs._Job | None:
+        options = self.cfg["bash_jobs"]
+        if options["enabled"] and (args.get("background") or options.get("auto_background")):
+            return self.bash_jobs.reserve()
+        return None
+
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
-        # Provider id is published on this thread. A direct call keeps the numeric fallback and skips tool_error.
-        call_id = getattr(self._shell_call, "id", None)
+        call = getattr(self._shell_call, "current", None)
+        call_id = call.call_id if call else None
 
         def reject(message: str) -> str:
             if call_id is not None:
@@ -1891,6 +2078,12 @@ class Agent:
 
         if _subagent.tools_disabled():
             return reject(f"{self.command_tool}: tools are disabled for this process; nothing was run")
+        options = self.cfg["bash_jobs"]
+        if not call and options["enabled"] and ("background" in args or options.get("auto_background")):
+            error = invalid_arguments(self.command_tool, args, background_capable=True)
+            if error:
+                return reject(error)
+        background = options["enabled"] and args.get("background", False)
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -1899,7 +2092,7 @@ class Agent:
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
-            timeout = int(float(raw_timeout))
+            timeout = 120 if background else int(float(raw_timeout))
         except (TypeError, ValueError):
             return reject(f"{tool_name}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
                           "the command was not run")
@@ -1908,7 +2101,9 @@ class Agent:
                           "the command was not run")
         windows = os.name == "nt"
         cwd = self.cfg.get("workdir") or (os.getcwd() if windows else "/app")
-        Path(cwd).mkdir(parents=True, exist_ok=True)
+        job = call.job if call else self._plan_bash(args)
+        if job is None:
+            Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
@@ -1916,9 +2111,15 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return reject(f"{tool_name}: blocked by hook: {blocked}")
+        if job:
+            Path(cwd).mkdir(parents=True, exist_ok=True)
         t1 = now()
-        with contextlib.ExitStack() as shell_args:
-            shell_args.enter_context(self.subagent_activity(Path(cwd)))
+        with contextlib.ExitStack() as activity, contextlib.ExitStack() as shell_args:
+            activity.enter_context(self.subagent_activity(Path(cwd)))
+            if job:
+                activity.enter_context(self.subagent_jobs.workspace.artifact(job.directory))
+                job.directory.mkdir(parents=True)
+                outfile = job.log_path
             shell_args.enter_context(self.subagent_jobs.workspace.artifact(outfile))
             f = shell_args.enter_context(open(outfile, "wb"))
             f.write(f"$ {cmd}\n".encode())
@@ -1953,21 +2154,29 @@ class Agent:
                                          stdin=subprocess.DEVNULL, start_new_session=True, env=env)
                 with self._cancel_lock:
                     self._proc = p
+                    self._proc_job = job
                     cancelled = self._cancel.is_set()
                 if cancelled:
                     try:
                         self._stop_bash(p)
                     except (ProcessLookupError, PermissionError):
                         pass
-                rc = p.wait(timeout=timeout)
-            except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                if p is not None:
-                    try:
-                        self._stop_bash(p)
-                    except ProcessLookupError:
-                        pass
-                    p.wait()
-                raise
+                if job and not cancelled:
+                    if background:
+                        rc, progress = None, time.monotonic()
+                    else:
+                        rc, progress = _bash_jobs.foreground_wait(p, f, timeout)
+                    if rc is None:
+                        receipt = self.bash_jobs.start(
+                            job, p, shell_args, f, activity=activity, parent=call_id or str(k), command=cmd,
+                            description=args.get("description"), cwd=cwd, started=t1, progress=progress)
+                        self.meta["bash_calls"] += 1
+                        self.journal("tool_result", call_id=call_id or str(k), background=True,
+                                     output=receipt["output_log"], **receipt)
+                        self._check_cancel()
+                        return json.dumps(receipt, ensure_ascii=False)
+                else:
+                    rc = p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 killed = True
                 try:
@@ -1975,17 +2184,37 @@ class Agent:
                 except ProcessLookupError:
                     pass
                 rc = p.wait()
+            except BaseException as exc:
+                # * The foreground owns the process until the manager takes the open log and shell resources.
+                if p is not None and (not job.handed_off if job else isinstance(exc, KeyboardInterrupt)):
+                    with contextlib.suppress(ProcessLookupError):
+                        self._stop_bash(p)
+                    p.wait()
+                raise
             finally:
-                with self._cancel_lock:
-                    self._proc = None
-                    cancelled = self._cancel.is_set()
-                if windows and p is not None:
-                    try:
-                        # A concurrent cancel may have recorded its intent without reaching the Job yet.
-                        if cancelled:
-                            self._stop_bash(p)
-                    finally:
-                        p.close()
+                if not (job and job.handed_off):
+                    with self._cancel_lock:
+                        self._proc = self._proc_job = None
+                        cancelled = self._cancel.is_set()
+                    if windows and p is not None:
+                        try:
+                            # * A concurrent cancel may have recorded its intent without reaching the Job yet.
+                            if cancelled:
+                                self._stop_bash(p)
+                        finally:
+                            p.close()
+        if job:
+            # * A short command keeps the usual journal path once the process and output handles are closed.
+            destination = self.out_path(k)
+            try:
+                with self.subagent_jobs.workspace.artifact(destination):
+                    _atomicfile.replace(outfile, destination)
+            except OSError as exc:
+                self.observe("log", message=f"Cannot move command log from {outfile}: {exc}")
+            else:
+                outfile = destination
+                with contextlib.suppress(OSError):
+                    job.directory.rmdir()
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -2041,18 +2270,37 @@ class Agent:
             return not self._session_refs and _filelock.session_in_use(self.h)
 
     @contextlib.contextmanager
-    def _session_lock(self) -> Iterator[None]:
+    def _session_lock(self, *, submitting: bool = False) -> Iterator[None]:
         """Only one foreground writer may share the lease retained by this Agent's background jobs."""
+        if submitting and self._prepared_submit == threading.get_ident():
+            # * Only the preparing thread can hand the foreground to submit, and only once per turn.
+            self._prepared_submit = None
+            yield
+            return
         if not self._foreground.acquire(blocking=False):
             raise SessionBusy(f"session {self.h.name} is already running in this Freehand process")
         try:
             self._retain_session()
             try:
+                self._foreground_owner = threading.get_ident()
                 yield
             finally:
+                self._foreground_owner = None
                 self._release_session()
         finally:
             self._foreground.release()
+
+    @contextlib.contextmanager
+    def submission(self) -> Iterator[None]:
+        """Keep message preparation, submit and checkpoint finalization under one foreground lease."""
+        with self._session_lock():
+            # * Reject a stale or unusable route before the interface persists attachments or a checkpoint.
+            self.sync()
+            self._prepared_submit = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._prepared_submit = None
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
@@ -2078,6 +2326,7 @@ class Agent:
         resumed = self.load_state()
         self.state_loaded = True
         self.load_config()
+        self._restore_bash_jobs()
         previous = getattr(self, "provider", None)
         if hasattr(previous, "close"):
             previous.close()
@@ -2123,9 +2372,11 @@ class Agent:
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
         self.keepalive.invalidate()
-        with self._session_lock():
+        prepared = self._prepared_submit == threading.get_ident()
+        with self._session_lock(submitting=True):
+            if not prepared:
+                self.sync()
             try:
-                self.sync()                 # first, so that a stop before the turn began tidies the session as it is
                 if not follow_up:
                     self.meta["run_cost_usd"] = 0.0
                 if clear_cancel:
@@ -2141,7 +2392,7 @@ class Agent:
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=interactive)
             except (Cancelled, KeyboardInterrupt):
-                self.drain_subagents(cancel=True)
+                self.drain_background_jobs(cancel=True)
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
@@ -2156,6 +2407,8 @@ class Agent:
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
+        if self.bash_jobs.staged:
+            self.load_transcript_if_edited(when="mid-turn")
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")
@@ -2173,8 +2426,12 @@ class Agent:
             args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
         else:
             needs_model = _subagent.model_required(self) if name == "subagent" else True
-            error = call.get("invalid") or invalid_arguments(name, args, subagent_model_required=needs_model)
-        return _ToolCall(number, call.get("call_id"), name, args, error)
+            error = call.get("invalid") or invalid_arguments(name, args, subagent_model_required=needs_model,
+                                                              background_capable=self.cfg["bash_jobs"]["enabled"])
+        parsed = _ToolCall(number, call.get("call_id"), name, args, error)
+        if name == self.command_tool and error is None and not _subagent.tools_disabled():
+            parsed.job = self._plan_bash(args)
+        return parsed
 
     def _parallel_subagent(self, call: _ToolCall) -> bool:
         if (call.name != "subagent" or call.error or call.args.get("background")
@@ -2189,16 +2446,21 @@ class Agent:
         args = call.display_args
         logged = args if call.name in _filetools.NAMES else call.args
         self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
-        output = str(self.out_path(call.number)) if call.name == self.command_tool and call.error is None else None
+        output = None
+        if call.name == self.command_tool and call.error is None:
+            output = str(call.job.log_path if call.job else self.out_path(call.number))
         self.observe("tool_start", name=call.name, args=args, output=output, call_id=call.call_id)
 
     def _tool_end(self, call: _ToolCall, result: str, *, cancelled: bool = False,
                   append_result: bool = True, **metadata: Any) -> str:
-        if call.name in ("subagent", "subagent_jobs"):
+        if call.name in ("subagent", "subagent_jobs", "bash_jobs"):
             result, structured = _subagent.pair_result(result)
             self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
         if append_result:
-            self.items.append(self.provider.tool_result(call.provider_id, result))
+            item = self.provider.tool_result(call.provider_id, result)
+            if call.name == "bash_jobs":
+                self.bash_jobs.stage(call.display_args.get("action"), structured, item)
+            self.items.append(item)
         self.observe("tool_end", name=call.name, args=call.display_args, result=result, call_id=call.call_id,
                      cancelled=cancelled, **metadata)
         return result
@@ -2259,10 +2521,10 @@ class Agent:
                 elif call.name == self.command_tool:
                     warming = self.keepalive.start_tools()
                     try:
-                        self._shell_call.id = call.call_id
+                        self._shell_call.current = call
                         result = self.tool_bash(call.args, call.number)
                     finally:
-                        self._shell_call.id = None
+                        self._shell_call.current = None
                 elif call.name == "subagent":
                     if not call.args.get("background"):
                         warming = self.keepalive.start_tools()
@@ -2273,6 +2535,15 @@ class Agent:
                     result = self.subagent_jobs.tool(call.args)
                     if self._cancel.is_set():
                         stop = Cancelled()
+                elif call.name == "bash_jobs":
+                    if not self.cfg["bash_jobs"]["enabled"]:
+                        result = error = "bash_jobs is disabled for this session"
+                    else:
+                        if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
+                            warming = self.keepalive.start_tools()
+                        result = self.bash_jobs.tool(call.args, defer=True)
+                        if self._cancel.is_set():
+                            stop = Cancelled()
                 else:
                     result = error = f"unknown tool {call.name}"
             except _subagent.Interrupted as exc:
@@ -2284,7 +2555,9 @@ class Agent:
                 result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
             finally:
                 self.keepalive.stop_tools(warming)
-        if error is not None and call.name not in ("subagent", "subagent_jobs"):
+        if error is not None and call.name == "bash_jobs":
+            result = json.dumps({"status": "error", "reason": str(error)[:3000]}, ensure_ascii=False)
+        elif error is not None and call.name not in ("subagent", "subagent_jobs"):
             self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
         self._tool_end(call, result, cancelled=stop is not None)
         return stop
@@ -2345,12 +2618,14 @@ class Agent:
         try:
             status, summary = self._run_turn(interactive)
             if status != "replied":
+                # * Headless runs have no continuing owner to receive or stop command trees.
+                self.bash_jobs.drain(cancel=True)
                 self.drain_subagents(cancel=status != "done")
                 self._check_cancel()
             completed = status == "replied" and self.keepalive_idle
             return status, summary
         except BaseException:
-            self.drain_subagents(cancel=True)
+            self.drain_background_jobs(cancel=True)
             raise
         finally:
             self._keepalive_in_turn = False
@@ -2389,6 +2664,8 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.subagent_jobs.deliver(reopen=m["turn"] == start_turn + 1)
+            if not _subagent.tools_disabled():
+                self.bash_jobs.deliver(reopen=m["turn"] == start_turn + 1)
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:

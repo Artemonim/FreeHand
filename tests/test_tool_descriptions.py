@@ -55,6 +55,68 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
         srv.close()
 
 
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+def test_enabled_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_providers(tmp_path, provider):
+    script = {"openai-responses": [[say("Done")]],
+              "openai-chat": [{"content": "Done"}],
+              "anthropic": [[text("Done")]]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
+    try:
+        a = agent(tmp_path, srv, provider, bash_jobs={"enabled": True})
+        assert a.submit("hi")[0] == "replied"
+        tools = {}
+        for spec in srv.requests[0]["tools"]:
+            inner = spec.get("function", spec)
+            tools[inner["name"]] = (spec, inner)
+        command_spec, command = tools["bash"]
+        schema = command.get("parameters", command.get("input_schema"))
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+        assert schema["required"] == ["command", "description"]
+        assert schema["properties"]["background"]["type"] == "boolean"
+        assert "background" not in schema["required"]
+        assert "timeout_s" in schema["properties"]
+        jobs_spec, jobs = tools["bash_jobs"]
+        jobs_schema = jobs.get("parameters", jobs.get("input_schema"))
+        assert jobs_schema["required"] == ["action"] and jobs_schema["additionalProperties"] is False
+        assert set(jobs_schema["properties"]["action"]["enum"]) == {"status", "wait", "tail", "cancel"}
+        assert jobs_schema["properties"]["job_ids"]["type"] == "array"
+        assert jobs_schema["properties"]["job_ids"]["items"]["type"] == "string"
+        assert set(jobs_schema["properties"]["wait_for"]["enum"]) == {"all", "any"}
+        assert jobs_schema["properties"]["tail_lines"]["minimum"] == 1
+        assert jobs_schema["properties"]["tail_lines"]["maximum"] == 500
+        assert "background" not in jobs_schema["properties"]
+        if provider == "openai-responses":
+            assert command_spec.get("strict") is False and jobs_spec.get("strict") is False
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_path, provider):
+    script = {"openai-responses": [[say("Done")]],
+              "openai-chat": [{"content": "Done"}],
+              "anthropic": [[text("Done")]]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
+    try:
+        a = agent(tmp_path, srv, provider)
+        assert a.tools == tool_specs(a.user, a.command_shell)
+        assert a.submit("hi")[0] == "replied"
+        spec = srv.requests[0]["tools"][0]
+        inner = spec.get("function", spec)
+        schema = inner.get("parameters", inner.get("input_schema"))
+        canonical = tool_specs(a.user, a.command_shell)[0]
+        assert inner["name"] == "bash" and inner["description"] == canonical["description"]
+        assert schema == canonical["parameters"]
+        assert set(schema["properties"]) == {"command", "timeout_s", "description"}
+        assert schema["required"] == ["command", "description"]
+        assert "background" not in schema["properties"]
+        if provider == "openai-responses":
+            assert "strict" not in spec
+        assert [tool.get("function", tool)["name"] for tool in srv.requests[0]["tools"]] == ["bash"]
+    finally:
+        srv.close()
+
+
 def test_activity_prefers_a_bounded_plain_text_description_and_keeps_command_fallback():
     event = {"type": "tool_start", "name": "bash", "args": {"command": "  pytest -q\nmore"}}
     assert doing(event, None) == {"kind": "command", "text": "pytest -q"}

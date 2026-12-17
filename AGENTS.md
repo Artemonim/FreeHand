@@ -90,3 +90,11 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   the sharded core command (`ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core` on POSIX, or the
   Windows test slice from `.github/workflows/ci.yml` plus targeted tests on native Windows) rather than killing an
   actively progressing run on a short wall-clock timer.
+- **Threat-model boundary (local single-user tool):** FreeHand runs as a local single-user CLI/Desktop/Web tool. A
+  local attacker with the same OS user's rights (replacing session, config, or log files with hardlinks or symlinks,
+  or local filesystem TOCTOU races by that user) is out of scope: do not add hardlink/symlink/TOCTOU checks or
+  quarantine/mirror infrastructure to upstream files or fork modules, and do not reopen that class in reviews. In
+  scope for browser-facing surfaces: validating `(session_id, job_id)` on Web/REST endpoints such as `bash_jobs`
+  `tail`/`cancel` (no arbitrary file paths or path traversal), keeping the session lease consistent across
+  TUI/Web/CLI clients, and preserving default behavior byte-for-byte when an opt-in feature is off
+  (`bash_jobs.enabled = false`).

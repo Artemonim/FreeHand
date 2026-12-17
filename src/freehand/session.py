@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import atomicfile, auth, filelock, filetools, prompt_cache, providers, shellenv, subagent
-from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model
+from freehand.runtime import (atomicfile, auth, bash_jobs, filelock, filetools, prompt_cache, providers, shellenv,
+                              subagent)
+from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -48,7 +49,8 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools")
+                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools",
+                 "bash_jobs")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -183,6 +185,8 @@ def read_settings() -> dict[str, Any]:
             subagent.validate_config(data["subagent"])
         if "file_tools" in data:
             filetools.settings(data["file_tools"])
+        if "bash_jobs" in data:
+            bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:
             prompt_cache.profiles(data["prompt_cache"])
     except ValueError as exc:
@@ -708,8 +712,9 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
-    if "file_tools" not in (overrides or {}):
-        config.pop("file_tools", None)
+    for name in ("file_tools", "bash_jobs"):
+        if name not in (overrides or {}):
+            config.pop(name, None)
     if "subagent" in (overrides or {}):
         config["subagent_source"] = "session"
     else:
@@ -841,21 +846,32 @@ def find(prefix: str) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def rewind_conversation(agent: Agent, cut: int, users: int) -> None:
+def check_rewind(agent: Agent) -> None:
+    """Validate the chosen history under the foreground lease, before restoring any files."""
+    if agent.has_background_jobs() or agent.sync():
+        raise ValueError("This conversation changed. Review it before rewinding.")
+
+
+def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True) -> None:
     """Remove pending notifications by their launch position, not the time they completed."""
     from freehand import export
 
-    with agent._session_lock():
-        if agent.subagent_jobs.active() or agent.sync():
-            raise ValueError("This conversation changed. Review it before rewinding.")
+    # * Callers holding the lease already validated the history before restoring files.
+    with agent._session_lock() if acquire_lock else contextlib.nullcontext():
+        if acquire_lock:
+            check_rewind(agent)
         discarded = set()
+        commands = set()
         seen = 0
-        for entry in export.timeline(agent.h):
+        for entry in export.timeline(agent.h, for_rewind=True):
             if entry["kind"] == "user" and not entry.get("queued"):
                 seen += 1
             elif seen > users and entry["kind"] == "subagent":
                 discarded.update(job["job_id"] for job in entry["jobs"] if job.get("background"))
+            elif seen > users and entry["kind"] in COMMAND_TOOLS and entry.get("bash_job"):
+                commands.add(entry["bash_job"]["job_id"])
         agent.subagent_jobs.forget(discarded)
+        agent.bash_jobs.forget(commands)
         agent.items = agent.items[:cut]
         agent.save_transcript()
         agent.journal("rewind", users=users)
@@ -879,11 +895,18 @@ def copy_journal(d: Path, new: Path) -> None:
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
-         rewind_users: int | None = None) -> Path:
+         rewind_users: int | None = None, *, acquire_lock: bool = True) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
+    # * The terminal holds its Agent's lease before reading items, including when it owns a live job.
+    with exclusive_lock(d) if acquire_lock else contextlib.nullcontext():
+        return _fork_locked(d, items, messages, rewind_users)
+
+
+def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict[str, Any]] | None,
+                 rewind_users: int | None) -> Path:
     import shutil
 
     if items is None:
@@ -927,11 +950,9 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
-def trash(d: Path) -> Path:
-    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
-    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
+@contextlib.contextmanager
+def exclusive_lock(d: Path) -> Iterator[None]:
+    """Keep the source stable during a copy or removal by a caller without a local Agent."""
     lock = filelock.session_lock_path(d)
     lock.parent.mkdir(exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -940,6 +961,18 @@ def trash(d: Path) -> Path:
         except BlockingIOError:
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
+        yield
+
+
+removal_lock = exclusive_lock
+
+
+def trash(d: Path) -> Path:
+    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
+    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
+    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
+    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
+    with removal_lock(d):
         return _move_to_trash(d)
 
 
@@ -1046,7 +1079,12 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += ["## Model", "", str(ev["text"]), ""]
         elif kind == "tool_call":
             args = export._args(str(ev.get("args") or ""), known)
-            if ev.get("tool") == "bash":
+            if ev.get("tool") in COMMAND_TOOLS and ev.get("bash_job"):
+                body, _, status = export.background_parts(ev["bash_job"])
+                text = f"$ {args.get('command', '')}\n{body.rstrip()}\n[{status}]"
+                out += [*export._fenced(text, "console"), ""]
+                continue
+            if ev.get("tool") in COMMAND_TOOLS:
                 out += [f"{fence}console", f"$ {args.get('command', '')}"]
                 if result is None:
                     out += [fence, ""]
@@ -1060,10 +1098,10 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += export.subagent_markdown_call(args)
                 if result is None:
                     out += export.subagent_markdown_pending(stopped=bool(ev.get("stopped")))
-            elif ev.get("tool") == "subagent_jobs":
+            elif ev.get("tool") in ("subagent_jobs", "bash_jobs"):
                 view = export.jobs_view(args, result, stopped=bool(ev.get("stopped")))
                 receipt = f"{view['action']} · {view['status']}\n{view['output']}"
-                out += ["### subagent_jobs", "", *export._fenced(receipt), ""]
+                out += [f"### {ev['tool']}", "", *export._fenced(receipt), ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "transcript_edit" and ev.get("viewed"):
@@ -1078,7 +1116,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += ["> ⏹ interrupted", ""]
         if kind == "tool_result":
             result = ev
-        if result and result.get("tool") == "bash":
+        if result and result.get("tool") in COMMAND_TOOLS:
             if kind == "tool_result":
                 out += [f"{fence}console"]
             body = export.bash_output({"args": {}, "result": result}).rstrip("\n").splitlines()
