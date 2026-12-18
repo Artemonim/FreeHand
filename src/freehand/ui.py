@@ -42,7 +42,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, notify_sound, session,
                       style, tui, usercommands)
-from freehand.runtime import auth, filetools, providers
+from freehand.runtime import auth, filetools, providers, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError, image_mime,
                                     image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -197,15 +197,9 @@ def delegation_text(meta: dict[str, Any]) -> str:
     count = meta.get("subagents_count")
     if not count:
         return ""
-    total = meta.get("subagents_tokens")
-    tokens = f"{total:,} tokens" if total is not None else "tokens unknown"
-    if total is not None and not meta.get("subagents_tokens_known"):
-        tokens += " (partial)"
-    cost = meta.get("subagents_cost_usd")
-    price = f"${cost:.6g}" if cost is not None else "cost unknown"
-    if cost is not None and not meta.get("subagents_cost_known"):
-        price += " (partial)"
-    return f"{count} subagent{'s' if count != 1 else ''} · {meta['subagents_duration_s']:g}s · {tokens} · {price}"
+    price = subagent_usage.delegation_cost(meta, include_tokens=True)
+    duration = meta.get("subagents_duration_s") or 0
+    return f"{count} subagent{'s' if count != 1 else ''} · {duration:g}s · {price}"
 
 
 def status_text(agent: Agent) -> str:

@@ -385,3 +385,77 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     finally:
         controller.busy = False
     assert controller.agent.meta["model_calls"] == 0
+
+
+def _write_usage_meta(sid: str, **fields) -> None:
+    path = session.sessions_dir() / sid / ".state" / "meta.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"turn": 1, **fields}), encoding="utf-8")
+
+
+def _write_usage_journal(sid: str, usages: list[dict]) -> None:
+    path = session.sessions_dir() / sid / "log" / "journal.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        for index, usage in enumerate(usages):
+            stream.write(json.dumps({"ts": float(index + 1), "turn": 1, "kind": "subagent_job",
+                                     "state": "terminal", "job_id": f"job_{sid[:8]}_{index}",
+                                     "usage": usage}) + "\n")
+
+
+def test_workbench_usage_rows_expose_team_breakdown_and_legacy_journal_rebuild(client):
+    """Usage rows carry team breakdowns and rebuild legacy counts only from a complete journal."""
+    current = create(client)
+    _write_usage_meta(
+        current, cost_usd=0.25, cost_known=True, input_tokens=100, output_tokens=50, model_calls=2,
+        subagents_count=2, subagents_priced_count=1, subagents_unpriced_count=1,
+        subagents_cost_usd=0.10, subagents_cost_known=False,
+        subagents_tokens=170, subagents_tokens_known=True)
+    legacy = create(client)
+    _write_usage_meta(
+        legacy, cost_usd=0.30, cost_known=True, input_tokens=100, output_tokens=50, model_calls=2,
+        subagents_count=2, subagents_cost_usd=0.10, subagents_cost_known=False,
+        subagents_tokens=170, subagents_tokens_known=True)
+    _write_usage_journal(legacy, [
+        {"input_tokens": 100, "cached_tokens": 0, "output_tokens": 20, "cost_usd": 0.10, "cost_known": True},
+        {"input_tokens": 40, "cached_tokens": 0, "output_tokens": 10},
+    ])
+    partial = create(client)
+    _write_usage_meta(
+        partial, cost_usd=0.30, cost_known=True, input_tokens=100, output_tokens=50, model_calls=2,
+        subagents_count=2, subagents_cost_usd=0.10, subagents_cost_known=False,
+        subagents_tokens=170, subagents_tokens_known=True)
+    _write_usage_journal(partial, [
+        {"input_tokens": 100, "cached_tokens": 0, "output_tokens": 20, "cost_usd": 0.02, "cost_known": True},
+    ])
+    solo = create(client)
+    _write_usage_meta(solo, cost_usd=0.25, cost_known=True, input_tokens=100, output_tokens=50, model_calls=2)
+
+    status, data = get(client, "usage")
+    assert status == 200, data
+    rows = {row["id"]: row for row in data["items"]}
+
+    row = rows[current]
+    assert row["subagents_count"] == 2
+    assert row["subagents_priced_count"] == 1 and row["subagents_unpriced_count"] == 1
+    assert row["root_cost_text"] == "$0.25" and row["subagents_cost_text"] == "$0.1+"
+    assert row["team_cost_usd"] == 0.35 and row["team_cost_text"] == "$0.35+"
+
+    rebuilt = rows[legacy]
+    assert rebuilt["subagents_priced_count"] == 1 and rebuilt["subagents_unpriced_count"] == 1
+    assert rebuilt["subagents_cost_usd"] == 0.10 and rebuilt["subagents_cost_known"] is False
+    assert rebuilt["subagents_tokens"] == 170 and rebuilt["subagents_tokens_known"] is True
+    assert rebuilt["root_cost_text"] == "$0.3" and rebuilt["subagents_cost_text"] == "$0.1+"
+    assert rebuilt["team_cost_text"] == "$0.4+"
+
+    mismatched = rows[partial]
+    assert mismatched["subagents_priced_count"] is None and mismatched["subagents_unpriced_count"] is None
+    assert mismatched["subagents_cost_usd"] == 0.10 and mismatched["subagents_tokens"] == 170
+    assert mismatched["subagents_cost_text"] == "$0.1+"
+    assert mismatched["team_cost_text"] == "$0.4+"
+
+    empty = rows[solo]
+    assert empty["subagents_count"] == 0
+    assert empty["subagents_priced_count"] == 0 and empty["subagents_unpriced_count"] == 0
+    assert empty["subagents_cost_known"] is True and empty["subagents_tokens_known"] is True
+    assert empty["root_cost_text"] == "$0.25" and empty["team_cost_text"] == "$0.25"

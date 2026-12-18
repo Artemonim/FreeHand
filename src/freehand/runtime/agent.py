@@ -1067,6 +1067,7 @@ class Agent:
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
+            "subagents_count": 0, "subagents_priced_count": 0, "subagents_unpriced_count": 0,
             "session_id": uuid.uuid4().hex, "auth": None,
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
@@ -2686,10 +2687,7 @@ class Agent:
         count = m.get("subagents_count") or 0
         if count > 0:
             duration_min = (m.get("subagents_duration_s") or 0.0) / 60.0
-            amount = m.get("subagents_cost_usd")
-            known = (isinstance(amount, (int, float)) and not isinstance(amount, bool)
-                     and m.get("subagents_cost_known", True) is True)
-            price = f"${amount:.6g}" if known else "cost unknown"
+            price = _subagent_usage.delegation_cost(m)
             line += f" | subagents {count} ({duration_min:.1f}m, {price})"
         return line
 

@@ -3328,10 +3328,19 @@ function drawUsage() {
   const compacted = state.compacted_tokens || 0;
   $("session-compacted").textContent = compacted ? `≈${compacted.toLocaleString()}` : "0";
   $("run-cost").textContent = state.run_cost || "—";
-  $("session-cost").textContent = state.cost || "—";
+  const team = state.subagents_count > 0;
+  const label = (text) => window.freehandTranslate?.(text) ?? text;
+  $("session-cost-label").textContent = label(team ? "Root cost" : "Session cost");
+  $("session-cost").textContent = label((team && state.root_cost_text) || state.cost || "—");
   const delegates = $("session-subagents");
-  delegates.hidden = !state.subagents_count;
-  delegates.textContent = state.subagents_text || "";
+  delegates.hidden = !team;
+  delegates.title = state.subagents_text || "";
+  $("subagents-label").textContent = team && state.subagents_cost_text
+    ? label(`Subagents (${state.subagents_count})`) : "";
+  $("subagents-cost").textContent = team ? label(state.subagents_cost_text || state.subagents_text || "—") : "";
+  $("session-team").hidden = !team || !state.team_cost_text;
+  $("team-label").textContent = team ? label("Team total") : "";
+  $("team-cost").textContent = team ? label(state.team_cost_text || "") : "";
 }
 
 const keepAliveMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });

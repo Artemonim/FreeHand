@@ -265,7 +265,7 @@
   // Spending through the period as one rising line: what was spent by each day, each session counted whole on the
   // day it was last used (by month for all time). A shape of the spending, not an invoice.
   const money = (n) => n > 0 && n < 0.01 ? "<$0.01"
-    : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   function usageBuckets(found, period) {
     const byMonth = period === "year";
     const key = (t) => { const d = new Date(t * 1000);
@@ -370,6 +370,23 @@
       box.append(group);
     }
     return box;
+  }
+
+  function teamUsage(teams) {
+    const list = el("div", "usage-teams");
+    list.append(el("h3", "", tr("Team costs by conversation", "各会话的团队费用")));
+    for (const s of teams) {
+      const priced = s.subagents_priced_count, unpriced = s.subagents_unpriced_count;
+      const counts = priced == null || unpriced == null ? String(s.subagents_count)
+        : tr(`${priced} priced, ${unpriced} unpriced`, `${priced} 个已定价，${unpriced} 个未定价`);
+      const root = `${tr("Root cost", "主代理费用")} ${s.root_cost_text}`;
+      const agents = `${tr("Subagents", "子代理")} ${s.subagents_cost_text} (${counts})`;
+      const total = value(`${tr("Team total", "团队总计")} ${s.team_cost_text}`);
+      list.append(card(s.title || s.id, `${root} · ${agents}`, total));
+    }
+    list.append(text(tr("A + marks a partial amount. A child conversation can also appear on its own.",
+      "加号表示部分数据。子会话也可能单独列出。"), "lede fine-print"));
+    return list;
   }
 
   function usageChart(found, period) {
@@ -1109,6 +1126,7 @@
         periods.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", PERIODS[i][0] === period));
         const from = since(period);
         const found = data.items.filter((s) => s.updated >= from && mine(s));
+        const teams = found.filter((s) => s.subagents_count > 0);
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
@@ -1129,7 +1147,8 @@
           "今年由订阅承担（按 API 价格折算）") }[period]
           : { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
             "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
-        total.append(el("span", "label", caption), figure);
+        const label = teams.length ? `${tr("Root cost", "主代理费用")} · ${caption}` : caption;
+        total.append(el("span", "label", label), figure);
         if (change !== null) {
           const was = { month: tr("the same days last month", "上月同期"), week: tr("the 7 days before",
             "前 7 天"), year: tr("the same days last year", "去年同期") }[period];
@@ -1141,6 +1160,7 @@
         overview.append(head);
         // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
         overview.append(cost > 0 ? usageChart(found, period)
+          : teams.length ? el("div", "usage-empty", tr("No known root charges this period.", "没有已知的主代理费用。"))
           : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
             "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
@@ -1152,6 +1172,8 @@
           stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
         overview.append(figures);
         result.replaceChildren(overview);
+        // * A Freehand child can have its own session row. Adding team totals across rows can count it twice.
+        if (teams.length) result.append(teamUsage(teams));
 
         const models = new Map();
         for (const s of found) {

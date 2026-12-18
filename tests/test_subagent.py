@@ -190,7 +190,8 @@ if ($env:FREEHAND_TEST_STUB_RUN_DIR -eq '1') {
     $runName = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $progressRunDir = Join-Path $runRoot $runName
     [IO.Directory]::CreateDirectory($progressRunDir) | Out-Null
-    [IO.File]::WriteAllText((Join-Path $progressRunDir 'owner.pid'), [string]$PID, $utf8)
+    $runOwnerPid = if ($env:FREEHAND_TEST_STUB_OWNER_PID) { $env:FREEHAND_TEST_STUB_OWNER_PID } else { [string]$PID }
+    [IO.File]::WriteAllText((Join-Path $progressRunDir 'owner.pid'), $runOwnerPid, $utf8)
     if ($env:FREEHAND_TEST_STUB_PROVIDER_STDOUT -and [IO.File]::Exists($env:FREEHAND_TEST_STUB_PROVIDER_STDOUT)) {
         [IO.File]::Copy($env:FREEHAND_TEST_STUB_PROVIDER_STDOUT, (Join-Path $progressRunDir 'stdout.txt'), $true)
     } else {
@@ -265,6 +266,7 @@ if ($scenario -in @('hang', 'mutate-hang') -or ($hold -and $scenario -ne 'relay-
 $sessionId = if ($Resume) { $Resume } elseif ($scenario -eq 'acp-hold') { 'fixture-session' } else {
     'relay-{0}' -f $invocationId
 }
+if ($env:FREEHAND_TEST_STUB_SESSION_ID) { $sessionId = $env:FREEHAND_TEST_STUB_SESSION_ID }
 if ($Provider -in @('Dsh', 'Kimi') -and $scenario -in @('acp-startup', 'acp-startup-always')) {
     $startupFail = $false
     if ($scenario -eq 'acp-startup-always') {
@@ -357,6 +359,14 @@ $report = [ordered]@{
     run_dir = ''
     resume_hint = "-Resume $sessionId"
     answer = $answer
+}
+if ($env:FREEHAND_TEST_STUB_REPORT_USAGE) {
+    $reportExtra = ConvertFrom-Json -InputObject $env:FREEHAND_TEST_STUB_REPORT_USAGE
+    foreach ($reportName in $reportExtra.PSObject.Properties.Name) {
+        if ($reportName.ToLowerInvariant().StartsWith('usage_')) {
+            $report[$reportName] = $reportExtra.PSObject.Properties[$reportName].Value
+        }
+    }
 }
 if ($progressRunDir) { $report.run_dir = $progressRunDir }
 if ($scenario -eq 'mismatch-provider') { $report.provider = 'DifferentProvider' }
@@ -1028,10 +1038,25 @@ def test_legacy_sessions_keep_explicit_overrides_and_follow_home_after_repeated_
 def test_exit_zero_report_identity_mismatch_is_an_error(tmp_path, relay, monkeypatch, scenario):
     """A forged or misrouted successful report must never be accepted as provenance for the requested delegation."""
     monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", scenario)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_USAGE", json.dumps({
+        "usage_input_tokens": 321, "usage_cached_tokens": 17, "usage_output_tokens": 123,
+        "usage_cost_usd": 0.75, "usage_cost_known": True}))
     models = {"route": {"provider": "Pi", "model": "pi/model"}}
     agent = make_agent(tmp_path, relay_config(relay.script, models))
     result = invoke(agent, {"description": "Check identity", "prompt": "task", "model": "route"})
     assert result["status"] == "error" and result["exit_code"] == 0 and result["resume_id"] is None
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["usage"] == {
+        "input_tokens": None, "cached_tokens": None, "cache_write_tokens": None,
+        "output_tokens": None, "reasoning_tokens": None,
+        "cost_usd": None, "cost_known": False, "usage_known": False, "source": None}
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1
+    assert parent["subagents_tokens"] is None and parent["subagents_tokens_known"] is False
+    assert parent["subagents_cost_usd"] is None and parent["subagents_cost_known"] is False
+    assert parent["subagents_priced_count"] == 0 and parent["subagents_unpriced_count"] == 1
+    assert all(parent[f"subagents_{key}"] is None for key in (
+        "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens"))
 
 
 def test_no_tools_legacy_retry_keeps_guards_and_detects_exit_zero_mutation(tmp_path, relay, monkeypatch):
@@ -4467,8 +4492,8 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
         assert parent["subagents_count"] == 2 and parent["subagents_tokens"] == 170
         assert parent["subagents_cost_known"] is False and parent["subagents_cost_usd"] == 0.10
         line = agent.status_line()
-        assert re.search(r"subagents 2 \(\d+\.\d+m, cost unknown\)", line)
-        assert "$" not in line[line.index("subagents 2"):]
+        assert re.search(r"subagents 2 \(\d+\.\d+m, \$0\.1\+\)", line)
+        assert "cost unknown" not in line[line.index("subagents 2"):]
 
         session.rewind_conversation(agent, len(agent.items) - 1, 1)
         parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
@@ -4484,8 +4509,8 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
         assert parent["subagents_cost_usd"] == 0.10 and parent["subagents_cost_known"] is False
         assert parent["subagents_tokens"] == 170 and parent["subagents_tokens_known"] is True
         line = reopened.status_line()
-        assert re.search(r"subagents 2 \(\d+\.\d+m, cost unknown\)", line)
-        assert "$" not in line[line.index("subagents 2"):]
+        assert re.search(r"subagents 2 \(\d+\.\d+m, \$0\.1\+\)", line)
+        assert "cost unknown" not in line[line.index("subagents 2"):]
 
         client = Client(tmp_path / "server")
         try:
@@ -4537,6 +4562,199 @@ def test_status_line_shows_a_subagent_finished_in_the_same_model_step(tmp_path, 
         srv.close()
         if agent is not None:
             agent.cancel()
+
+
+def test_codex_subagent_sums_multiple_turn_completed_events(job_session, relay, monkeypatch, tmp_path):
+    """A Codex child with several turns bills every turn.completed event, not only the last one."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    events = tmp_path / "codex-turns.jsonl"
+    events.write_text("\n".join(json.dumps(row) for row in (
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {
+            "input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 30, "reasoning_output_tokens": 5}},
+        {"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}},
+    )) + "\n", encoding="utf-8")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", str(events))
+    routes = {"route": {"provider": "Codex", "model": "test/codex"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Two turns", prompt="two turns", model="route")],
+        [say("done")],
+    ], routes, settings={"audit": "off"})
+
+    assert pool.submit(agent.submit, "delegate").result(timeout=20) == ("replied", "done")
+    result = next(event for event in job_journal(agent)
+                  if event.get("kind") == "tool_result" and event.get("tool") == "subagent")["result"]
+    usage = result["usage"]
+    assert usage["input_tokens"] == 150 and usage["output_tokens"] == 40
+    assert usage["cached_tokens"] == 20 and usage["reasoning_tokens"] == 5
+    assert usage["cache_write_tokens"] is None and usage["usage_known"] is True
+    assert usage["cost_usd"] is None and usage["cost_known"] is False
+    assert usage["source"] == "codex.turn.completed"
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["usage"]["input_tokens"] == 150 and metadata["usage"]["output_tokens"] == 40
+
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1 and parent["subagents_tokens"] == 190
+    assert parent["subagents_cost_usd"] is None and parent["subagents_cost_known"] is False
+    assert parent["subagents_priced_count"] == 0 and parent["subagents_unpriced_count"] == 1
+    assert re.search(r"subagents 1 \(\d+\.\d+m, 190 tok, cost unknown\)", agent.status_line())
+
+
+@pytest.mark.parametrize("provider", ["Dsh", "Kimi"])
+def test_acp_subagent_reads_usage_updates_and_terminal_result(
+        job_session, relay, monkeypatch, tmp_path, provider):
+    """ACP children keep final terminal tokens and the last USD update price while filtering other sessions."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    session_id = provider.lower() + "-usage-session"
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SESSION_ID", session_id)
+    events = tmp_path / (provider.lower() + "-acp.jsonl")
+    events.write_text("\n".join(json.dumps(row) for row in (
+        {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id, "update": {
+                "sessionUpdate": "usage_update", "used": 4096, "size": 32768,
+                "usage": {"inputTokens": 120, "cachedReadTokens": 20, "outputTokens": 40,
+                          "cost": {"currency": "USD", "amount": 0.05}}}}},
+        {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "foreign-session", "update": {
+                "sessionUpdate": "usage_update",
+                "usage": {"inputTokens": 999, "outputTokens": 999, "cost_usd": 5}}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"sessionId": session_id}},
+        {"jsonrpc": "2.0", "id": 5, "result": {
+            "stopReason": "end_turn", "usage": {"inputTokens": 130, "outputTokens": 50}}},
+    )) + "\n", encoding="utf-8")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", str(events))
+    routes = {"route": {"provider": provider, "model": "test/acp"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="ACP usage", prompt="usage", model="route")],
+        [say("done")],
+    ], routes, settings={"audit": "off"})
+
+    assert pool.submit(agent.submit, "delegate").result(timeout=20) == ("replied", "done")
+    result = next(event for event in job_journal(agent)
+                  if event.get("kind") == "tool_result" and event.get("tool") == "subagent")["result"]
+    usage = result["usage"]
+    assert usage["input_tokens"] == 130 and usage["output_tokens"] == 50
+    assert usage["cached_tokens"] is None and usage["usage_known"] is True
+    assert abs(usage["cost_usd"] - 0.05) < 1e-12 and usage["cost_known"] is True
+    assert usage["source"] == provider.lower() + ".acp"
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1 and parent["subagents_tokens"] == 180
+    assert parent["subagents_priced_count"] == 1 and parent["subagents_unpriced_count"] == 0
+    assert abs(parent["subagents_cost_usd"] - 0.05) < 1e-12 and parent["subagents_cost_known"] is True
+    assert re.search(r"subagents 1 \(\d+\.\d+m, \$0\.05\)", agent.status_line())
+
+
+@pytest.mark.parametrize("fields", [
+    {"usage_input_tokens": 120, "usage_output_tokens": 40, "usage_cost_usd": 0.08, "usage_cost_known": True,
+     "status": "failed", "provider": "DifferentProvider"},
+    {"USAGE_INPUT_TOKENS": 120, "USAGE_OUTPUT_TOKENS": 40, "USAGE_COST_USD": 0.08, "USAGE_COST_KNOWN": True},
+], ids=["lowercase", "uppercase"])
+def test_report_only_usage_without_run_dir_is_recorded(job_session, relay, monkeypatch, fields):
+    """A verified report supplies usage without a run directory while ignoring non-usage report fields."""
+    monkeypatch.delenv("FREEHAND_TEST_STUB_RUN_DIR", raising=False)
+    monkeypatch.delenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", raising=False)
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_USAGE", json.dumps(fields))
+    routes = {"route": {"provider": "Pi", "model": "test/pi"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Report usage", prompt="report", model="route")],
+        [say("done")],
+    ], routes, settings={"audit": "off"})
+
+    assert pool.submit(agent.submit, "delegate").result(timeout=20) == ("replied", "done")
+    result = next(event for event in job_journal(agent)
+                  if event.get("kind") == "tool_result" and event.get("tool") == "subagent")["result"]
+    assert result["status"] == "ok"
+    usage = result["usage"]
+    assert usage["input_tokens"] == 120 and usage["output_tokens"] == 40
+    assert abs(usage["cost_usd"] - 0.08) < 1e-12 and usage["cost_known"] is True
+    assert usage["usage_known"] is True
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1
+    assert parent["subagents_priced_count"] == 1 and parent["subagents_unpriced_count"] == 0
+    assert parent["subagents_cost_known"] is True
+    assert abs(parent["subagents_cost_usd"] - 0.08) < 1e-12
+    assert parent["subagents_tokens"] == 160 and parent["subagents_tokens_known"] is True
+
+
+def test_unowned_run_uses_only_report_usage_not_files(job_session, relay, monkeypatch, tmp_path):
+    """Files in a run directory owned by another process are never read; only verified report usage counts."""
+    events = tmp_path / "unowned-freehand.jsonl"
+    events.write_text(json.dumps({"type": "result", "usage": {
+        "input_tokens": 910, "cached_tokens": 70, "output_tokens": 80,
+        "cost_usd": 0.33, "cost_known": True}}) + "\n", encoding="utf-8")
+    child_meta = {"input_tokens": 500, "cached_tokens": 12, "output_tokens": 55, "reasoning_tokens": 0,
+                  "cost_usd": 0.22, "cost_known": True}
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_OWNER_PID", "0")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SESSION_ID", "unowned-child")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_FREEHAND_META", json.dumps({"new": child_meta}))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", str(events))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_USAGE", json.dumps({
+        "usage_input_tokens": 120, "usage_output_tokens": 40,
+        "usage_cost_usd": 0.08, "usage_cost_known": True}))
+    routes = {"route": {"provider": "Freehand", "model": "test/freehand"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="Unowned run", prompt="unowned", model="route")],
+        [say("done")],
+    ], routes, settings={"audit": "off"})
+
+    assert pool.submit(agent.submit, "delegate").result(timeout=20) == ("replied", "done")
+    # * The unowned directory and child session hold distinct sentinel usage that must never be recorded.
+    run_dirs = list((tmp_path / "agent-runs").iterdir())
+    assert len(run_dirs) == 1 and (run_dirs[0] / "owner.pid").read_text(encoding="utf-8").strip() == "0"
+    assert "910" in (run_dirs[0] / "stdout.txt").read_text(encoding="utf-8")
+    meta_path = Path(os.environ["FREEHAND_HOME"]) / "sessions" / "unowned-child" / ".state" / "meta.json"
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["input_tokens"] == 500
+
+    result = next(event for event in job_journal(agent)
+                  if event.get("kind") == "tool_result" and event.get("tool") == "subagent")["result"]
+    assert result["status"] == "ok"
+    usage = result["usage"]
+    assert usage["input_tokens"] == 120 and usage["output_tokens"] == 40
+    assert usage["cached_tokens"] is None and usage["usage_known"] is True
+    assert abs(usage["cost_usd"] - 0.08) < 1e-12 and usage["cost_known"] is True
+    assert usage["source"] == "agentrelay.report"
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["usage"] == usage
+    assert metadata["relay_run_dir"] is None
+    assert all("relay_run_dir" not in attempt and "relay_stdout" not in attempt
+               for attempt in metadata["logs"]["attempts"])
+    assert not list(Path(result["metadata"]).parent.glob("relay-stdout*"))
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1
+    assert parent["subagents_priced_count"] == 1 and parent["subagents_unpriced_count"] == 0
+    assert parent["subagents_cost_known"] is True
+    assert abs(parent["subagents_cost_usd"] - 0.08) < 1e-12
+    assert parent["subagents_tokens"] == 160 and parent["subagents_tokens_known"] is True
+
+
+def test_freehand_jsonl_usage_fills_when_child_meta_unavailable(job_session, relay, monkeypatch, tmp_path):
+    """A Freehand child without its metadata file still reports the JSONL result usage to the parent."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    events = tmp_path / "freehand-result.jsonl"
+    events.write_text("\n".join(json.dumps(row) for row in (
+        {"type": "result", "usage": {
+            "input_tokens": 30, "cached_tokens": 0, "output_tokens": 10,
+            "reasoning_tokens": 0, "cost_usd": 0.04, "cost_known": True}},
+    )) + "\n", encoding="utf-8")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", str(events))
+    routes = {"route": {"provider": "Freehand", "model": "test/freehand"}}
+    agent, server, pool = job_session([
+        [call("subagent", 1, description="JSONL usage", prompt="jsonl", model="route")],
+        [say("done")],
+    ], routes, settings={"audit": "off"})
+
+    assert pool.submit(agent.submit, "delegate").result(timeout=20) == ("replied", "done")
+    result = next(event for event in job_journal(agent)
+                  if event.get("kind") == "tool_result" and event.get("tool") == "subagent")["result"]
+    usage = result["usage"]
+    assert usage["input_tokens"] == 30 and usage["output_tokens"] == 10
+    assert abs(usage["cost_usd"] - 0.04) < 1e-12 and usage["cost_known"] is True
+    parent = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+    assert parent["subagents_count"] == 1 and parent["subagents_tokens"] == 40
+    assert parent["subagents_priced_count"] == 1 and parent["subagents_unpriced_count"] == 0
+    assert parent["subagents_cost_known"] is True
+    assert abs(parent["subagents_cost_usd"] - 0.04) < 1e-12
 
 
 def test_running_meta_exists_before_process_and_final_keeps_it(job_session, relay_gate):
@@ -4768,6 +4986,7 @@ _STUB_ENV_KEYS = (
     "FREEHAND_TEST_STUB_ACP_PROMPT_WRITTEN", "FREEHAND_TEST_STUB_ACP_PROGRESS",
     "FREEHAND_TEST_STUB_ACP_SESSION_ID", "FREEHAND_TEST_STUB_ACP_MUTATE", "FREEHAND_TEST_STUB_ACP_REASON",
     "FREEHAND_TEST_STUB_HOLD_MODELS", "FREEHAND_TEST_STUB_MARKER_KEY", "FREEHAND_TEST_STUB_ANSWER",
+    "FREEHAND_TEST_STUB_SESSION_ID", "FREEHAND_TEST_STUB_REPORT_USAGE", "FREEHAND_TEST_STUB_OWNER_PID",
 )
 
 

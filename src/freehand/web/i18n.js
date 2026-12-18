@@ -312,6 +312,8 @@
   });
   // * Patterns match labels with a variable number or name.
   const patterns = [
+    [/^Subagents \((\d+)\)$/, "子代理 ($1)"],
+    [/^([\d,]+\+?) tok, cost unknown$/, "$1 Token，费用未知"],
     [/^(\d+) bytes · (\d+) lines$/, "$1 字节 · $2 行"],
     [/^running · (.+)$/, "运行中 · $1"],
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
@@ -344,7 +346,7 @@
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
-    "Session cost": "会话费用",
+    "Session cost": "会话费用", "Root cost": "主代理费用", "Team total": "团队总计", "cost unknown": "费用未知",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
     "Resize sessions sidebar": "调整侧栏宽度", "Resize details panel": "调整侧边面板宽度",
@@ -674,9 +676,11 @@
     if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  window.freehandTranslate = (source) => language === "zh" ? translate(source) ?? source : source;
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
+    window.drawUsage?.();
     update();
   };
 })();

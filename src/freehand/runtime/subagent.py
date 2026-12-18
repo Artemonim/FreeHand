@@ -2503,25 +2503,32 @@ def _resume_binding(state: _Call) -> dict[str, Any] | None:
 
 def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
     report = state.report
-    if (not report or state.provider in _ACP_PROVIDERS or _identity_error(report, state)
-            or not attempt.get("relay_run_dir") or "pid" not in attempt):
+    if not report or _identity_error(report, state):
         return _usage.normalize()
-    # * Only the captured copy belongs to this attempt. Never follow session paths in provider output.
+    sid = report.get("session_id")
+    if not isinstance(sid, str):
+        sid = ""
+    # * A verified report can stand alone. File-backed usage also requires a bound relay run.
     try:
-        if not _owns_run(Path(attempt["relay_run_dir"]), attempt, attempt["ended_ns"]):
-            return _usage.normalize()
+        run = Path(attempt["relay_run_dir"]) if attempt.get("relay_run_dir") else None
+        if (run is None or "pid" not in attempt or not _owns_run(run, attempt, attempt["ended_ns"])
+                or (state.provider == "Freehand" and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid))):
+            return _usage.read(state.provider, None, sid, None, report=report)
         child = None
-        sid = report.get("session_id")
-        if state.provider == "Freehand":
-            if not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
-                return _usage.normalize()
+        prompt_id = None
+        if state.provider in _ACP_PROVIDERS:
+            progress = _acp_progress(report.get("acp_progress")) or _read_acp_progress(run)
+            if progress and progress["method"] == "session/prompt":
+                prompt_id = progress["request_id"]
+        elif state.provider == "Freehand":
             home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
             sessions = home / "sessions"
             directory = _run_dir(str(sessions / sid), sessions)
             if directory is not None:
                 child = directory / ".state" / "meta.json"
         stdout = attempt.get("relay_stdout")
-        return _usage.read(state.provider, Path(stdout) if stdout else None, sid, child)
+        return _usage.read(state.provider, Path(stdout) if stdout else None, sid, child,
+                           report=report, prompt_id=prompt_id)
     except (OSError, ValueError, RecursionError):
         return _usage.normalize()
 

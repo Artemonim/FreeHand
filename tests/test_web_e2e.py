@@ -565,6 +565,62 @@ def test_sse_last_event_id_replays_missed_events_without_full_reload(tmp_path, i
         httpd.server_close()
 
 
+def test_controller_state_and_sse_replay_advertise_team_breakdown(tmp_path, isolated_home):
+    """Live state and replayed SSE snapshots carry root, delegated and team cost keys for the composer."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        c.agent.meta.update(cost_usd=0.10, cost_known=True, input_tokens=100, output_tokens=50, model_calls=1)
+        c.agent.save_meta()
+        c.emit({"type": "text", "delta": "part-1"})
+        seq1 = c.seq
+        c.emit({"type": "idle", "state": c.state()})
+
+        c.agent.meta.update(cost_usd=0.25, model_calls=2)
+        journal = c.dir / "log" / "journal.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open("a", encoding="utf-8") as stream:
+            for index, usage in enumerate((
+                    {"input_tokens": 100, "cached_tokens": 20, "output_tokens": 20,
+                     "cost_usd": 0.10, "cost_known": True},
+                    {"input_tokens": 40, "cached_tokens": 0, "output_tokens": 10})):
+                stream.write(json.dumps({"ts": float(index + 1), "turn": 1, "kind": "subagent_job",
+                                         "state": "terminal", "job_id": f"job_seed_{index}",
+                                         "usage": usage}) + "\n")
+        c.agent.save_meta()
+
+        expected = {"subagents_priced_count": 1, "subagents_unpriced_count": 1,
+                    "root_cost_text": "$0.25", "subagents_cost_text": "$0.1+",
+                    "team_cost_text": "$0.35+"}
+        state = c.state()
+        assert {key: state[key] for key in expected} == expected
+        assert state["team_cost_usd"] == 0.35 and state["team_cost_known"] is False
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/sessions/{c.dir.name}/events",
+            headers={"Authorization": f"Bearer {hub.token}", "Last-Event-ID": str(seq1)},
+        )
+        got: list[dict[str, Any]] = []
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("data:"):
+                    event = json.loads(line[5:].strip())
+                    got.append(event)
+                    if event.get("type") == "idle":
+                        break
+        assert got[0]["type"] == "hello" and got[0]["resumed"] is True
+        assert {key: got[0]["state"][key] for key in expected} == expected
+        idle = next(event for event in got[1:] if event.get("type") == "idle")
+        assert {key: idle["state"][key] for key in expected} == expected
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isolated_home, chrome_page):
     """Hell-mode offline stress fixture: 25 heavy turns, wide tables, long URLs, scroll stickiness, IME & viewports."""
     httpd, hub = server.make_server(tmp_path, 0)
@@ -826,6 +882,106 @@ def test_web_e2e_composer_usage_follows_the_active_session(tmp_path, isolated_ho
         httpd.shutdown()
         httpd.server_close()
         srv.close()
+
+
+def _seed_team_session(root, *, cost_usd, input_tokens, output_tokens, model_calls, jobs=()):
+    folder = session.create(root, interactive=True, web=True)
+    journal = folder / "log" / "journal.jsonl"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    with journal.open("a", encoding="utf-8") as stream:
+        for index, usage in enumerate(jobs):
+            stream.write(json.dumps({"ts": float(index + 1), "turn": 1, "kind": "subagent_job",
+                                     "state": "terminal", "job_id": f"job_{folder.name}_{index}",
+                                     "usage": usage}) + "\n")
+    meta = {"turn": 1, "status": "idle", "user_origins": {"version": 1, "complete": True, "digests": []},
+            "cost_usd": cost_usd, "cost_known": True, "input_tokens": input_tokens,
+            "output_tokens": output_tokens, "model_calls": model_calls}
+    path = folder / ".state" / "meta.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    return folder.name
+
+
+def test_composer_shows_root_subagents_and_team_costs_separately(tmp_path, isolated_home, chrome_page):
+    """The composer lists root, delegated and team costs apart and translates those labels to Chinese."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        session.set_trust(tmp_path, True)
+        mixed = _seed_team_session(
+            tmp_path, cost_usd=0.5, input_tokens=100, output_tokens=50, model_calls=2,
+            jobs=[{"input_tokens": 100, "cached_tokens": 20, "output_tokens": 20,
+                   "cost_usd": 0.10, "cost_known": True},
+                  {"input_tokens": 40, "cached_tokens": 0, "output_tokens": 10}])
+        unpriced = _seed_team_session(
+            tmp_path, cost_usd=0.25, input_tokens=100, output_tokens=50, model_calls=2,
+            jobs=[{"input_tokens": 40, "cached_tokens": 0, "output_tokens": 10}])
+        solo = _seed_team_session(tmp_path, cost_usd=0.3, input_tokens=100, output_tokens=50, model_calls=2)
+        page = chrome_page
+        snapshot = """(() => ({
+          costLabel: document.querySelector('#session-cost-label').textContent,
+          cost: document.querySelector('#session-cost').textContent,
+          subagentsHidden: document.querySelector('#session-subagents').hidden,
+          subagentsLabel: document.querySelector('#subagents-label').textContent,
+          subagentsCost: document.querySelector('#subagents-cost').textContent,
+          teamHidden: document.querySelector('#session-team').hidden,
+          teamLabel: document.querySelector('#team-label').textContent,
+          teamCost: document.querySelector('#team-cost').textContent }))()"""
+
+        page.navigate(server.address(httpd, hub) + "#" + mixed)
+        page.wait_for(f"view.session === {json.dumps(mixed)} && Boolean(view.state) && "
+                      "document.querySelector('#session-cost').textContent === '$0.5'")
+        mixed_view = {
+            "costLabel": "Root cost", "cost": "$0.5", "subagentsHidden": False,
+            "subagentsLabel": "Subagents (2)", "subagentsCost": "$0.1+", "teamHidden": False,
+            "teamLabel": "Team total", "teamCost": "$0.6+"}
+        assert page.eval(snapshot) == mixed_view
+
+        page.eval(f"location.hash = {json.dumps(unpriced)}")
+        page.wait_for(f"view.session === {json.dumps(unpriced)} && Boolean(view.state) && "
+                      "document.querySelector('#session-cost').textContent === '$0.25'")
+        assert page.eval(snapshot) == {
+            "costLabel": "Root cost", "cost": "$0.25", "subagentsHidden": False,
+            "subagentsLabel": "Subagents (1)", "subagentsCost": "50 tok, cost unknown",
+            "teamHidden": False, "teamLabel": "Team total", "teamCost": "$0.25+"}
+
+        page.eval(f"location.hash = {json.dumps(solo)}")
+        page.wait_for(f"view.session === {json.dumps(solo)} && Boolean(view.state) && "
+                      "document.querySelector('#session-cost-label').textContent === 'Session cost'")
+        assert page.eval(snapshot) == {
+            "costLabel": "Session cost", "cost": "$0.30", "subagentsHidden": True,
+            "subagentsLabel": "", "subagentsCost": "", "teamHidden": True,
+            "teamLabel": "", "teamCost": ""}
+
+        page.eval(f"location.hash = {json.dumps(mixed)}")
+        page.wait_for(f"view.session === {json.dumps(mixed)} && Boolean(view.state) && "
+                      "document.querySelector('#session-cost').textContent === '$0.5'")
+        assert page.eval(snapshot) == mixed_view
+        pick_language = """(() => {
+            const select = [...document.querySelectorAll('dialog.settings select')]
+              .find((node) => [...node.options].some((option) => option.value === 'zh'));
+            select.value = %s; select.dispatchEvent(new Event('change')); })()"""
+        page.eval("void freehandWorkbench.open('appearance')")
+        page.wait_for("Boolean(document.querySelector('dialog.settings select[aria-label=Language]'))")
+        page.eval(pick_language % json.dumps("zh"))
+        page.wait_for("document.documentElement.lang === 'zh-CN' && "
+                      "document.querySelector('#session-cost-label').textContent !== 'Root cost'")
+        translated = page.eval(snapshot)
+        for label_key in ("costLabel", "subagentsLabel", "teamLabel"):
+            assert translated[label_key] and translated[label_key] != mixed_view[label_key]
+        assert translated["cost"] == mixed_view["cost"] == "$0.5"
+        assert translated["subagentsCost"] == mixed_view["subagentsCost"] == "$0.1+"
+        assert translated["teamCost"] == mixed_view["teamCost"] == "$0.6+"
+        assert translated["subagentsHidden"] is False and translated["teamHidden"] is False
+        assert re.search(r"\b2\b", translated["subagentsLabel"])
+        page.eval(pick_language % json.dumps("en"))
+        page.wait_for("document.documentElement.lang === 'en' && "
+                      "document.querySelector('#session-cost-label').textContent === 'Root cost'")
+        assert page.eval(snapshot) == mixed_view
+        assert not page.exceptions
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_web_e2e_run_cost_counts_steers_and_queue_then_resets(tmp_path, isolated_home, chrome_page):

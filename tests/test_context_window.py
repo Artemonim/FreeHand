@@ -288,7 +288,7 @@ def test_status_line_subagent_suffix_formats_known_price_and_duration(
 
 
 @pytest.mark.parametrize(("cost_usd", "cost_known", "expected_price"), [
-    (0.10, False, "cost unknown"),
+    (0.10, False, "$0.1+"),
     (None, True, "cost unknown"),
     ("0.10", True, "cost unknown"),
     (True, True, "cost unknown"),
@@ -300,7 +300,28 @@ def test_status_line_subagent_suffix_reports_unknown_price(
                       subagents_cost_usd=cost_usd, subagents_cost_known=cost_known)
     tail = _status_subagent_tail(agent.status_line())
     assert tail == ("2", "1.5", expected_price)
-    assert "$" not in tail[2]
+    if expected_price == "cost unknown":
+        assert "$" not in tail[2]
+
+
+@pytest.mark.parametrize(("counts", "expected"), [
+    ({"subagents_priced_count": 1, "subagents_unpriced_count": 1, "subagents_cost_usd": 0.10,
+      "subagents_cost_known": False, "subagents_tokens": 170, "subagents_tokens_known": True}, "$0.1+"),
+    ({"subagents_priced_count": 0, "subagents_unpriced_count": 2, "subagents_cost_usd": 0,
+      "subagents_cost_known": False, "subagents_tokens": 170, "subagents_tokens_known": True},
+     "170 tok, cost unknown"),
+    ({"subagents_priced_count": 0, "subagents_unpriced_count": 2, "subagents_cost_usd": None,
+      "subagents_cost_known": False, "subagents_tokens": None, "subagents_tokens_known": False},
+     "cost unknown"),
+])
+def test_status_line_subagent_suffix_uses_priced_unpriced_counts_and_tokens_fallback(
+        tmp_path, monkeypatch, counts, expected):
+    _, _, agent, _ = _clocked_agent(tmp_path, monkeypatch, "http://127.0.0.1:1")
+    agent.meta.update(subagents_count=2, subagents_duration_s=90.0, **counts)
+    tail = _status_subagent_tail(agent.status_line())
+    assert tail == ("2", "1.5", expected)
+    if expected != "$0.1+":
+        assert "$" not in tail[2]
 
 
 def test_status_line_marks_edited_transcript_with_estimate_and_clears_on_accept(tmp_path, monkeypatch):

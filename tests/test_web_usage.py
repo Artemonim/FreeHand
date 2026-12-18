@@ -1,6 +1,8 @@
 """The Usage page in Settings: the total first, the days as a chart, each model's share; no model APIs."""
 from __future__ import annotations
 
+import re
+
 import test_web_e2e as e2e
 import test_workbench as wb
 from browser_ui import click, review_screenshots
@@ -75,6 +77,71 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     chrome_page.set_viewport(390, 760)
     assert chrome_page.eval("$('dialog').scrollWidth <= $('dialog').clientWidth")
     review_screenshots(chrome_page, "usage-narrow")
+    assert not chrome_page.exceptions
+
+
+FAKE_TEAM_USAGE = """(() => {
+  const now = Date.now() / 1000, items = [
+    { id: 'team-mixed', updated: now - 60, title: 'Mixed team', cost: 1, cost_known: true,
+      model: 'gpt-6.1-sol', input: 1000, output: 100, subagents_count: 2,
+      subagents_priced_count: 1, subagents_unpriced_count: 1, subagents_cost_usd: 0.1,
+      subagents_cost_known: false, subagents_tokens: 170, subagents_tokens_known: true,
+      root_cost_usd: 1, root_cost_known: true, root_cost_text: '$1',
+      subagents_cost_text: '$0.1+', team_cost_usd: 1.1, team_cost_known: false,
+      team_cost_text: '$1.1+' },
+    { id: 'team-unpriced', updated: now - 120, title: 'Unpriced team', cost: 0.05, cost_known: true,
+      model: 'local-model', input: 500, output: 50, subagents_count: 1,
+      subagents_priced_count: 0, subagents_unpriced_count: 1, subagents_cost_usd: null,
+      subagents_cost_known: false, subagents_tokens: 170, subagents_tokens_known: true,
+      root_cost_usd: 0.05, root_cost_known: true, root_cost_text: '$0.05',
+      subagents_cost_text: '170 tok, cost unknown', team_cost_usd: 0.05,
+      team_cost_known: false, team_cost_text: '$0.05+' },
+    { id: 'solo', updated: now - 180, title: 'Solo', cost: 2, cost_known: true, model: 'claude-opus-5-5',
+      input: 200, output: 20, subagents_count: 0, subagents_priced_count: 0,
+      subagents_unpriced_count: 0, root_cost_text: '$2', subagents_cost_text: 'cost unknown',
+      team_cost_text: '$2' },
+  ];
+  const real = window.fetch;
+  window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
+    ? Promise.resolve(new Response(JSON.stringify({ items, note: '' })))
+    : real(path, options);
+})()"""
+
+
+def test_usage_page_lists_team_costs_by_conversation_without_double_counting(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.set_viewport(1280, 1150)
+    chrome_page.eval(FAKE_TEAM_USAGE)
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-teams .card'))")
+    assert chrome_page.eval("document.querySelector('.usage-total b').textContent") == "$3.05"
+    label = chrome_page.eval("document.querySelector('.usage-total .label').textContent")
+    # * The headline total names the root share and never folds the delegated team total into the money.
+    assert label.startswith("Root cost · ")
+    assert not any(marker in label for marker in ("$", "Team total"))
+    cards = chrome_page.eval("[...document.querySelectorAll('.usage-teams .card')].map((card) => ({"
+                             "title: card.querySelector('.what b').textContent,"
+                             "detail: card.querySelector('.what span').textContent,"
+                             "value: card.querySelector('.value').textContent }))")
+    assert [card["title"] for card in cards] == ["Mixed team", "Unpriced team"]
+
+    def amounts(text):
+        return re.findall(r"\$[\d.]+[+]?", text)
+
+    def counts(text):
+        match = re.search(r"\((\d+) priced, (\d+) unpriced\)", text)
+        return tuple(int(value) for value in match.groups()) if match else None
+
+    mixed, unpriced = cards
+    # * Root, delegated and team values remain separate amounts, with partial markers and job counts.
+    assert amounts(mixed["detail"]) == ["$1", "$0.1+"]
+    assert amounts(mixed["value"]) == ["$1.1+"]
+    assert counts(mixed["detail"]) == (1, 1)
+    assert "170 tok" in unpriced["detail"] and "cost unknown" in unpriced["detail"]
+    assert amounts(unpriced["detail"]) == ["$0.05"]
+    assert amounts(unpriced["value"]) == ["$0.05+"]
+    assert counts(unpriced["detail"]) == (0, 1)
     assert not chrome_page.exceptions
 
 

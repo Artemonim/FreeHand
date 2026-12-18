@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime import filetools, providers
+from freehand.runtime import filetools, providers, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     estimate_from_sizes, image_part, message_origin, plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
@@ -492,7 +492,8 @@ class Controller:
         cost = self.agent.meta.get("run_cost_usd")
         prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
         totals = self.agent.subagent_totals()
-        return {**totals, "subagents_text": ui.delegation_text(totals),
+        return {**totals, **subagent_usage.breakdown(self.agent.meta, totals),
+                "subagents_text": ui.delegation_text(totals),
                 "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
                 "compacted_tokens": self.context_savings.tokens(),
