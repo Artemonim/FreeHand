@@ -16,8 +16,27 @@
   только на Windows `os.name == "nt"`); `src/freehand/web/` — plain JS/CSS без сборки; строки ≤ 120 символов;
   `pyflakes` чистый; тесты офлайн с временным `FREEHAND_HOME`.
 - **Модельный контракт (`AGENTS.md`):** любые изменения `tool_specs`, `prompt.md` / `_apply_prompt_notes`
-  согласовываются явно и покрываются тестами (`tests/test_tool_descriptions.py`); новые fork-инструменты по
-  умолчанию opt-in, чтобы сохранять обратную совместимость upstream-тестов.
+  согласовываются явно и покрываются тестами (`tests/test_tool_descriptions.py`).
+- **Включено по умолчанию (opt-out политика форка):** все фичи и инструменты, которые мы вводим в форке, **должны
+  быть включены по умолчанию** (`enabled: true`, `auto_background: true`), а не прятаться за ручным opt-in.
+  Отключение остаётся opt-out (`enabled: false` в конфиге или единый флаг `--vanilla` для A/B бенчмарков и
+  сравнения с upstream FreeHand); upstream-тесты дефолтов обновляются или запускаются с явным `enabled: false`.
+- **Лицензионная чистота:** ядро форка — **MIT** с обязательным сохранением `Copyright Microsoft Corporation`;
+  при интеграции или заимствовании сторонних клиентов/библиотек допустимы пермиссивные лицензии (MIT,
+  Apache-2.0, BSD), **паразитные копилефт-лицензии (AGPL / GPL) запрещены**.
+
+## Уже выполнено в `dev` (сверх Трека 1)
+- [x] **Запуск Desktop вне caller job (`4f171f3`):** `build.ps1` запускает Desktop через Scheduled Task.
+- [x] **Звуковые уведомления завершения хода (`9863808`):** отдельные записи `done` / `question` на конце хода.
+- [x] **Харнесс H1–H4 (`a208a03`):** фикс `_fingerprint` Windows Python 3.13, не-git `workspace audit`,
+  наследование `trust` для linked git worktree в `freehand -p`, exponential backoff + jitter на OpenRouter 429.
+- [x] **Харнесс H5–H8, H10 (`34938b8`):** базовый `subagent_usage.py` ledger, фикс спама `progress_reminder`
+  (пауза на tool/background jobs, cooldown 300s, cap `MAX_REMINDERS=3`), защита `run.ps1 update` от убийства
+  активных сессий, стартовая диагностика/stagger DSH ACP, прогресс-ориентированный `idle_timeout_s` для всех
+  провайдеров и `auto_background`.
+- [x] **Чувство времени и AX (`e8ed663`, `81f47e2`, `6aac542`):** локальные часы `HH:MM`, `run` vs `session` и
+  блок `subagents` в `status_line`; встроенный `view_image`, порядок изображений и модальности маршрута;
+  реестр оригинальных сообщений пользователя `user_origins` и `prev request` в статус-строке.
 
 ---
 
@@ -91,22 +110,23 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
     отклонение невалидных обновлений без порчи сохранённого файла.
 
 - [ ] **2.2. Подключение инструмента, настройки и восстановление после сжатия**
-  - Opt-in настройка `"todo_tool": {"enabled": false}` во всех швах: `agent.DEFAULT_CONFIG`, `session.USER_SETTINGS`,
-    валидация в `session.read_settings()`, `load_config`/`_refresh_optional_tools`, `tool_specs`, `providers.py`
-    (`strict: False`), `REQUIRED_ARGS`, `_run_tool`, `_apply_prompt_notes`, `docs/config.md` и Settings Web UI. При
-    `enabled: false` или `--no-tools` / `FREEHAND_DISABLE_TOOLS=1` инструмент скрыт и вызов отклонён.
+  - Настройка `"todo_tool": {"enabled": true}` (**включено по умолчанию**, opt-out `enabled: false` / `--vanilla`) во
+    всех швах: `agent.DEFAULT_CONFIG`, `session.USER_SETTINGS`, валидация в `session.read_settings()`,
+    `load_config`/`_refresh_optional_tools`, `tool_specs`, `providers.py` (`strict: False`), `REQUIRED_ARGS`,
+    `_run_tool`, `_apply_prompt_notes`, `docs/config.md` и Settings Web UI. При `enabled: false`, `--vanilla` или
+    `--no-tools` / `FREEHAND_DISABLE_TOOLS=1` инструмент скрыт и вызов отклонён.
   - Явная политика при ветвлении и откате: копировать `todos.json` в **обоих** путях ветвления (`session.fork()` и
     Web/Desktop `Controller.branch()` в `control.py`); при `rewind` сохранять текущий `todos.json` без скрытого
     сброса (с заметкой в состоянии/UI, чтобы пользователь и агент видели актуальный план) и покрыть оба пути тестами.
   - **Восстановление после compaction:** `todos.json` сохраняется на диске и **непосредственно** передаётся в
-    следующий model turn после compaction через краткий opt-in `PROMPT_NOTE` с актуальным снимком плана (чтобы тест
-    через scripted provider детерминированно доказывал получение плана моделью на следующем ходе).
+    следующий model turn после compaction через краткий `PROMPT_NOTE` с актуальным снимком плана (чтобы тест через
+    scripted provider детерминированно доказывал получение плана моделью на следующем ходе).
 
 - [ ] **2.3. События UI и тесты**
   - Пробросить `todos` в `control.py` / `server.py` (начальное состояние `hello` + инкрементальные SSE-события).
-  - Покрыть `tests/test_todotool.py`: выключенный дефолт, CRUD/валидация, `--no-tools`, `fork`, персистентность
-    при перезагрузке и сквозной сценарий через scripted provider, доказывающий, что ход модели после compaction
-    получает актуальный план.
+  - Покрыть `tests/test_todotool.py`: включённый дефолт и opt-out (`enabled: false`), CRUD/валидация, `--no-tools`,
+    `fork`, персистентность при перезагрузке и сквозной сценарий через scripted provider, доказывающий, что ход
+    модели после compaction получает актуальный план.
 
 ---
 
@@ -148,15 +168,12 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
   - Покрыть регрессионным тестом в `tests/test_web_interactions.py`: одиночный `Esc` во время активного хода не
     шлёт cancel, а закрытие модальных окон/подсказок по `Esc` сохранено.
 
-- [ ] **3.5. Убрать спам-напоминания `[harness] The user hasn't heard from you in a while`**
-  - В `src/freehand/runtime/progress.py` и `runtime/agent.py` флаг `progress_updates` сейчас одновременно включает
-    полезную инструкцию `progress.PROMPT` в системном промпте и назойливый silence-инъектор `Reminder()`
-    (`REMINDER`), который на длинных оркестрациях с `subagent_jobs(wait)` замусоривает транскрипт десятками
-    одинаковых сообщений.
-  - Выпилить автоматическую инъекцию `REMINDER` в транскрипт (или вынести её в отдельный opt-in флаг
-    `silence_reminders: false` по умолчанию и подавлять при активных `subagent_jobs`), сохранив `progress.PROMPT`
-    и обратную совместимость `progress_updates`; обновить `tests/test_progress_updates.py` и
-    `tests/test_progress_settings.py`.
+- [x] **3.5. Убрать спам-напоминания `[harness] The user hasn't heard from you in a while`** *(закрыто в `34938b8`, H6)*
+  - В `src/freehand/runtime/progress.py` и `runtime/agent.py` реализованы пауза таймера на время выполнения
+    инструментов и активных фоновых задач (`tool_work()` / `continuation()`), `REMINDER_COOLDOWN_S = 300` и
+    жёсткий предел `MAX_REMINDERS = 3` без сброса счётчика в `observe()` при сохранении `progress.PROMPT`.
+  - *(Опционально на будущее: если понадобится, вынести отключение инъекции `REMINDER` в отдельный флаг
+    `silence_reminders`.)*
 
 - [ ] **3.6. Мягкие уведомления харнесса о размере контекста для ручного compaction (`runtime/agent.py`)**
   - Начиная с **250k токенов** (или `min(250_000, int(0.6 * context_window))` для моделей с меньшим окном) и далее
@@ -165,12 +182,22 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
   - После успешного compaction счётчик порогов пересчитывается от нового размера контекста, чтобы не спамить на
     каждом ходе и не сжигать prompt cache на коротких сессиях; покрыть в `tests/test_compaction.py`.
 
-- [ ] **3.7. Полная экономика команды (`runtime/subagent.py`, `control.py`, `web/app.js`)**
-  - Сохранять фактический `usage` (`input_tokens`, `cached_tokens`, `output_tokens`, `reasoning_tokens`) и
-    `cost_usd` дочерних субагентов (`Freehand`, `Dsh`, а также доступные поля `Kimi`/`Codex`) в
-    `subagents/<id>/meta.json` (сейчас дочерний расход там не фиксируется).
-  - Агрегировать и показывать в composer/workbench и сводке сессии отдельно стоимость корневого агента,
-    суммарную стоимость субагентов и общую стоимость команды; покрыть в `tests/test_subagent.py`.
+- [ ] **3.7. Полная экономика команды — полировка H5 (`subagent_usage.py`, `agent.py`, `control.py`, `web/app.js`)**
+  - *База уже в `dev` (`34938b8`, `e8ed663`):* `subagent_usage.py` (ledger), `meta.json` и сводка в `status_line`.
+  - **Осталось закрыть 3 подтверждённых бага + UI-разбивку:**
+    1. **Частично известная стоимость (`$X.XX+`) вместо `cost unknown`:** `self.cost_known &= usage["cost_known"]`
+       сбрасывает сумму в `cost unknown` при первом же подписочном/неценённом субагенте (`Codex`, `Cursor`, `Kimi`),
+       скрывая реальные `$` платных субагентов (например, `Freehand/Neon`). Добавить `subagents_priced_count` /
+       `subagents_unpriced_count` и выводить `$X.XX+` при миксе priced/unpriced (и известные токены, когда
+       `priced == 0`).
+    2. **Суммирование всех `turn.completed` для `Codex`:** в `subagent_usage.py:91-96` сейчас `result = dict(...)`
+       перезаписывает счётчик на каждом ходе, учитывая только последний turn — перевести на суммирование через
+       `_sum(...)`.
+    3. **Учёт `Dsh` / `Kimi` ACP и полей отчёта `AgentRelay` (`USAGE_*`):** поддержать чтение токенов/стоимости из
+       ACP `stdout.txt` и fallback из структурированных полей отчёта `AgentRelay`, а также проверить `Freehand`
+       JSONL `result.usage.cost_usd` при недоступном дочернем `meta.json`.
+    4. **UI-разбивка:** показывать в composer/workbench отдельно стоимость корня, суммарную известную стоимость
+       субагентов (`$X.XX+` / токены) и итог команды; покрыть в `tests/test_subagent.py`.
 
 - [ ] **3.8. Хронологическая лента инструментов и фикс `[harness]` в заголовке (`web/app.js`, `session.py`)**
   - В `web/app.js` перестать складывать все вызовы инструментов хода в один общий блок `group()` внизу под всем
@@ -228,6 +255,52 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
     `send-now`/`PATCH`/`unschedule`/409, рестарт `Hub` + `missed` >60s, `Hub.idle_for()`) и UI-тесты кнопок,
     поповера и `#outbox`.
 
+- [ ] **3.11. Встроенный инструмент безопасного checkpoint-сжатия `transcript.json` (`checkpointtool.py`)**
+  - Избавить агента в длинных многомегакластерных сессиях от написания одноразовых `.py`-скриптов для ручной
+    перезаписи `transcript.json`.
+  - Включён по умолчанию (`"checkpoint_tool": {"enabled": true}`, opt-out `enabled: false` / `--vanilla`, stdlib
+    Python 3.9+, не отменяет ручное редактирование): принимает `summary` и опционально `keep_recent_turns`, атомарно
+    перезаписывает `transcript.json` через `atomicfile.py` с сохранением `_last_good`, 100% дословным сохранением
+    всех `user_origins`, целостностью всех пар `tool_call`/`tool_result` (включая текущий вызов) и служебной меткой
+    чекпоинта без маскировки под сообщение Архитектора.
+
+- [ ] **3.12. Подсказка следующего промпта (Ghost-text в composer, как в Codex)**
+  - Асинхронный запрос на быстрой дешёвой модели сразу после `turn_end` (включён по умолчанию при настроенной
+    модели подсказок, opt-out `enabled: false`, с немедленной отменой при начале ввода и без блокировки интерфейса).
+  - Отображение серым ghost-text прямо в поле ввода Web/Desktop (и при возможности в TUI), принятие нажатием
+    `Tab` или `→`; офлайн-тесты через scripted provider.
+
+- [ ] **3.13. Гибридный ETA и Watchdog зацикливания в GUI (`web/`, `control.py`)**
+  - Расчёт прогресса и ориентировочного ETA по данным `todos.json` (Трек 2) + темпу закрытых шагов/субагентов.
+  - Watchdog зацикливания: локальные эвристики повторяющихся раундов/ошибок + кнопка/триггер дешёвого read-only
+    анализатора состояния сессии в Web/Desktop UI. Мягкий алерт оператору (в шапке/уведомлении) с объяснением
+    причины, **без слепых авто-киллов и без необратимых блокировок**.
+
+- [ ] **3.14. Включение форк-фич по умолчанию, режим `--vanilla` и паритет `Freehand`-субагентов с ACP**
+  - Перевести дефолты уже реализованных форк-фич на **включено по умолчанию**:
+    `bash_jobs: {"enabled": true, "auto_background": true}`, `subagent.auto_background: true`,
+    `file_tools: {"enabled": true}` (`agent.py`, `bash_jobs.py`, `subagent.py`); обновить тесты контракта (или
+    проверять выключенный режим явным `enabled: false`).
+  - Добавить единый переключатель `--vanilla` (отключает форк-инструменты для чистого A/B сравнения с upstream
+    FreeHand и отладки).
+  - Актуализировать описание тула `subagent` в `subagent.py` (убрать устаревшее «только Dsh and Kimi», раз H10
+    `RawProgress` / `no_progress` и `auto_background` уже работают для всех провайдеров) и поддержать `resume_id`
+    после таймаута/прерывания для `Freehand`-субагентов (сессия уже сохраняется на диске).
+
+- [ ] **3.15. Динамический `context_window`, кэш OpenRouter `/models` и наследование `model_options` (`session.py`)**
+  - Починить кэширование `/models` в `~/.freehand/models.json` для `openai-chat` / OpenRouter (сейчас в кэше
+    застревают только 13 моделей ChatGPT, из-за чего `deepseek/deepseek-v4.1-flash-1214` получает
+    `context_window: None` и теряет превентивный fallback-compact у края окна); добавить мягкий fallback по
+    суффиксу даты-версии (`-MMDD`) в `context_window()`.
+  - При явном `--provider` без `--connection` в `session.new_config()` подтягивать `model_options` из единственного
+    подходящего connection в `settings["connections"]` (дополняет `4.1`: сразу чинит `Leader` на `gpt-6.3-astra`,
+    который сейчас падает на кэшированные `272k` вместо `420k` из профиля ChatGPT).
+
+- [ ] **3.16. Инструменты чтения и поиска файлов (`read_file`, `grep`, `glob` в `file_tools`)**
+  - Лёгкие stdlib-инструменты чтения диапазонов строк и поиска по дереву без холодного старта `pwsh`/`bash` на
+    Windows и без раздувания контекста сырыми дампами; включены по умолчанию в `file_tools` (opt-out
+    `enabled: false` / `--vanilla`), полностью блокируются в `--no-tools` / `FREEHAND_DISABLE_TOOLS=1`.
+
 ---
 
 ## Трек 4. Усиление контракта субагентов (по итогам 3-вендорного аудита Techlead 2.0)
@@ -277,9 +350,23 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
   - Покрыть `tests/test_subagent.py`: валидация, фильтрация `tool_specs`, `null` vs `[]`, отказ batch/resume/
     `default_model`, смена провайдера у разрешённого алиаса, пересечение env по цепочке и битый env.
 
+- [ ] **4.3. Советник как спецагент (`Advisor Special Agent` со встроенным Mixture-of-Agents и `<session_telemetry>`)**
+  - Вывести Советника из обычных субагентов в выделенный **спецагент** с отдельным меню/панелью в Web/Desktop UI
+    и единой точкой вызова для Техлида (вместо ручной сборки `models=[...]`).
+  - **Системная инъекция `<session_telemetry>`:** автоматически подмешивать в запрос Советника достоверную
+    телеметрию текущей сессии (локальное время, `run`/`session`, расход корня и субагентов, историю раундов
+    `Verifier`, актуальный `todos.json`, сводку `git diff --stat`), избавляя от ручного пересказа.
+  - **Встроенный Mixture-of-Agents (MoA) под капотом:** параллельный опрос настроенной панели кросс-семейных
+    моделей (с учётом зоны `Standard` vs `[route: no-openai]`, защитой от 429 и запретом одиночного вердикта
+    недоверенной модели без кворума), синтез кворума, строгий бюджет чтений и **quorum fast-return** (не ждать
+    20 минут одного тормозящего панелиста, если кворум уже собран и истёк короткий grace-таймер).
+  - *Связанная внешняя синхронизация (`G:\GitHub\AgentRelay`):* разделитель `\n\n` между `agent_message_chunk` при
+    переходе через `tool_call`/`agent_thought_chunk` в Kimi/Dsh ACP, экспорт `USAGE_*` в отчёт и диагностика
+    стартового обрыва DSH ACP (`ExitCode` + хвост `stderr`).
+
 ---
 
-## Трек 5. Эксплуатация, интеграции и дальний горизонт
+## Трек 5. Эксплуатация, 3-машинная топология, удалённый доступ и удалённый CI
 
 - [ ] **5.1. Регулярная синхронизация с `upstream/main`**
   - В выделенном worktree: `git fetch upstream` → `git merge upstream/main` → `uv run pyflakes src tests
@@ -293,10 +380,43 @@ lease между TUI/Web/CLI и нетронутый дефолт `bash_jobs.ena
     профиле; примечание: в `model-metadata.json` для `api.kimi.ai` модель указана как `k3.1-pro` — перепроверить
     при переносе) прошёл без отказа по `User-Agent`.
   - Сравнить `provider: "Freehand"` против `provider: "Kimi"` (Kimi CLI ACP) на реальных ревью-прогонах с учётом
-    совместимости таймаутов (`idle_timeout_s` и безлимитные фоновые jobs в `subagent.py` сейчас поддерживаются
-    только для `Dsh`/`Kimi` ACP), стабильности, стоимости и удобства транскриптов.
+    стабильности, стоимости, прогресс-таймаутов (H10 уже работает для всех провайдеров) и удобства транскриптов.
 
-- [ ] **5.3. Эволюция в сторону `G:\GitHub\TechleadBot\docs\DESIGN.md` (без дедлайна)**
-  - Использовать Треки 1–4 как боевой полигон механик оркестрации; к отдельному Windows-демону, очереди
-    `Workspace Slots`, управляемому Chromium per-project и Android-клиенту переходить только при достижении
-    архитектурных границ сессионной модели FreeHand.
+- [ ] **5.3. Целевая топология 3 машин (архитектурный ориентир после Треков 1–4)**
+  - **ПК-1 (Win 11, 96 ГБ RAM):** главный Desktop/FreeHand-хост и рабочие репозитории.
+  - **Linux VDS/BM:** запуск Google Antigravity + Claude-маршрутов + слепой `Noise_IK`-relay.
+  - **ПК-2 (Win 11):** второй универсальный тёплый CI-слот и резервный исполнитель.
+  - Все новые компоненты строятся поверх ядра FreeHand (MIT) строго без AGPL/GPL-зависимостей.
+
+- [ ] **5.4. Пилот удалённого доступа: Paseo (Apache-2.0) / Happier (MIT)**
+  - После завершения Треков 1–4 провести короткий пилот Paseo / Happier как референса удалённого веб/мобильного
+    управления сессиями (оценка UX, reconnect, мобильных уведомлений и совместимости с FreeHand).
+
+- [ ] **5.5. `ControlPlane API` + Оверлорд + `OptChat`**
+  - Единый тонкий `ControlPlane API` поверх нескольких сессий/проектов FreeHand для централизованного мониторинга,
+    супервизии и маршрутизации задач (слой Оверлорда и `OptChat`).
+
+- [ ] **5.6. Слепой `Noise_IK`-relay (Linux VDS/BM) + тонкий Kotlin/Compose Android APK**
+  - End-to-end шифрование `Noise_IK`: сервер-ретранслятор не имеет доступа к исходному коду, транскриптам,
+    токенам и секретам.
+  - Тонкий нативный Android-клиент (Kotlin/Compose) для просмотра статуса, коротких ответов и push-уведомлений о
+    завершении хода, вопросах агента и срабатывании Watchdog (`3.13`).
+
+- [ ] **5.7. Межкомпьютерный `AgentRelay` и удалённый тёплый CI (ПК-2 / Linux)**
+  - Доставка рабочего дерева на удалённый CI-слот единой ~50-строчной git-delta механикой: локальный временный
+    `GIT_INDEX_FILE` → `git write-tree` → `git commit-tree` → `git push` во временную ссылку `refs/ci/<run_id>`
+    (без мутации рабочей ветки и без копирования `.env`/секретов).
+  - На удалённом воркере: fetch `refs/ci/<run_id>` + `git checkout --force` + **`git clean -fd` (СТРОГО без `-x`)**,
+    чтобы сохранять тёплые `.venv`, кэши mypy/ruff/pytest и сборочные артефакты.
+
+- [ ] **5.8. Backlog по мере реальной боли (`G:\GitHub\TechleadBot\docs\DESIGN.md`)**
+  - Переходить только при появлении измеримой боли в эксплуатации: очередь `Workspace Slots`, попроектный
+    изолированный Chromium-профиль, выделенный `worker-shim.exe`.
+
+- [ ] **5.9. Переименование форка в `Superhand` и A/B бенчмарк (`FreeHand vanilla` vs `Superhand`)**
+  - Прогнать сравнительный A/B бенчмарк на 30–50 задачах (через готовую интеграцию `integrations/harbor.py` на
+    дешёвой `DeepSeek 1214`): чистый `--vanilla` FreeHand (`bash` + `view_image`) против `Superhand` (`file_tools`
+    с `read_file`/`grep`/`glob`, `bash_jobs`, `todo_tool`, `checkpointtool`) с замером pass rate, wall-time, числа
+    ходов, пикового контекста и стоимости.
+  - По готовности пакета инструментов оформить ребрендинг форка в `Superhand` (решить стратегию сохранения
+    `upstream` merge или полного отпочкования).
