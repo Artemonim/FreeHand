@@ -235,9 +235,9 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
                                        and ev.get("tool") not in ("subagent", "subagent_jobs", "bash_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
-                if kind == "tool_result" or ev.get("tool") in filetools.NAMES:
+                if kind == "tool_result" or ev.get("tool") in filetools.NAMES or ev.get("tool") == "view_image":
                     call, _ = batch[i]
-                    batch[i] = (call, ev)
+                    batch[i] = (call, dict(ev, ok=False) if kind == "tool_error" and ev["tool"] == "view_image" else ev)
                 if key is not None:
                     pending.pop(key)
                 else:
@@ -953,9 +953,9 @@ def export_html(d: Path) -> str:
         elif k == "view_image":
             r = e.get("result") or {}
             path = Path(str(r.get("path") or e["args"].get("path") or ""))
-            ok = r.get("ok", True) is not False
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", _img(path) if ok else "")
-                       + "</div>")
+            ok = r.get("ok") is True
+            body = _img(path) if ok else html.escape(str(r.get("error") or ""))
+            out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", body) + "</div>")
         elif k in filetools.NAMES:
             out.append('<div class="entry">' + file_html(e) + "</div>")
         elif k == "subagent":

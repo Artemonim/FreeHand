@@ -41,8 +41,8 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "`![description](path/to/image.png)`.\n"
                 "Paths can be absolute or relative to the working directory. Images must be in the working directory, "
                 "session directory,\n"
-                "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
-                "display it in your\nreply.\n")
+                "or system temporary directory. Using view_image or adding an image to your transcript lets you "
+                "inspect it without displaying it in your reply.\n")
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
@@ -1302,7 +1302,7 @@ def project_files(cwd: Path) -> list[Path]:
     return found
 
 
-def environment(cwd: Path) -> str:
+def environment(cwd: Path, model: str | None = None) -> str:
     now = datetime.now().astimezone()
     offset = now.strftime("%z")
     system = platform.system()
@@ -1310,6 +1310,12 @@ def environment(cwd: Path) -> str:
     shell = Path(os.environ.get("SHELL") or "sh").name
     lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
              f"date: {now:%Y-%m-%d}", f"time: {now:%H:%M} {offset[:3]}:{offset[3:5]}"]
+    modalities = model_metadata(model).get("input_modalities") if model else None
+    normalized = (str(value).strip().lower() for value in modalities or [])
+    valid = {value for value in normalized if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", value)}
+    if valid:
+        inputs = sorted(valid, key=lambda value: (value != "text", value))[:8]
+        lines.append(f"Input modalities (model catalog, session start): {', '.join(inputs)}")
     root = git_root(cwd)
     if root:
         lines.append(f"git repository: {root}")
@@ -1382,12 +1388,12 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, command_shell: str = "bash",
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None, model: str | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
-    parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
+    parts = [f"<environment>\n{environment(cwd, model=model)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
             (f, "project_instructions") for f in (project_files(cwd) if project else [])]:

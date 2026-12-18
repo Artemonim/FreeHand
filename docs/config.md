@@ -118,6 +118,19 @@ ignore route idle limits. They ignore inherited total limits on Dsh and Kimi, an
 with `auto_background` enabled. Background waits can report `no_progress` every 300 seconds of silence
 without cancelling the job. See [Background limits and progress](subagents.md#background-limits-and-progress).
 
+### Image input
+
+The built-in `view_image(path)` accepts PNG, JPEG, GIF and WebP files. Relative paths start in the session working
+directory. Absolute paths can point outside it. The tool sends the original file without resizing.
+`image_max_bytes` (default 4,000,000 bytes per file) applies to `view_image` and terminal image attachments.
+Set it in the session's own `config.json` or the standalone runtime's `config.json`. New sessions do not inherit
+this setting from `~/.freehand/config.json`.
+Web and Desktop message attachments have a fixed limit of 4,000,000 bytes per image.
+
+When known, input modalities from the local model catalog appear in the first message. This hint can be stale or
+differ from the active route. It never disables the tool. If the API rejects image input, Freehand can remove
+images from the transcript and retry. Image usage is measured in visual tokens, independently of base64 length.
+
 ### Native file tools
 
 Turn on **File tools** in **Settings → General** or add `"file_tools": {"enabled": true}` to `~/.freehand/config.json`.

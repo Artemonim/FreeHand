@@ -1038,17 +1038,27 @@ class Chat:
     def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
         return {"role": "tool", "tool_call_id": call_id, "content": output}
 
+    @staticmethod
+    def _missing_results(items: list[dict[str, Any]]) -> Iterator[tuple[int, list[str]]]:
+        # * Gateways and older transcripts may reuse IDs across assistant messages.
+        for i, item in enumerate(items):
+            if item.get("role") != "assistant" or not item.get("tool_calls"):
+                continue
+            answered = set()
+            j = i + 1
+            while j < len(items) and items[j].get("role") == "tool":
+                answered.add(items[j].get("tool_call_id"))
+                j += 1
+            missing = [c.get("id") for c in item["tool_calls"] if c.get("id") not in answered]
+            if missing:
+                yield i + 1, missing
+
     def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
-        """Missing tool messages go right after their assistant message, which must be followed by tool messages."""
-        missing = set(self.open_calls(items))
+        """Repair each group in place, before any following user message."""
         added = 0
-        i = 0
-        while i < len(items):
-            ids = [c.get("id") for c in items[i].get("tool_calls") or []] if items[i].get("role") == "assistant" else []
-            new = [{"role": "tool", "tool_call_id": c, "content": text} for c in ids if c in missing]
-            items[i + 1:i + 1] = new
-            added += len(new)
-            i += 1 + len(new)
+        for index, missing in reversed(list(self._missing_results(items))):
+            items[index:index] = [self.tool_result(call_id, text) for call_id in missing]
+            added += len(missing)
         return added
 
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
@@ -1061,9 +1071,7 @@ class Chat:
         return [msg], calls, _text(msg.get("content"))
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {i.get("tool_call_id") for i in items if i.get("role") == "tool"}
-        return [c.get("id") for i in items if i.get("role") == "assistant" for c in i.get("tool_calls") or []
-                if c.get("id") not in answered]
+        return [call_id for _, missing in self._missing_results(items) for call_id in missing]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -1331,8 +1339,18 @@ class Chat:
         msg: dict[str, Any] = {"role": "assistant", "content": content or ("" if calls else None)}
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]
-            for n, c in enumerate(msg["tool_calls"]):
-                c["id"] = c["id"] or f"call_{n}"
+            if any(not c["id"] for c in msg["tool_calls"]):
+                history = getattr(agent, "items", [])
+                used = {c.get("id") for item in history for c in item.get("tool_calls") or []}
+                used.update(item.get("tool_call_id") for item in history if item.get("role") == "tool")
+                used.update(c["id"] for c in msg["tool_calls"])
+                n = 0
+                for c in msg["tool_calls"]:
+                    if not c["id"]:
+                        while f"call_{n}" in used:
+                            n += 1
+                        c["id"] = f"call_{n}"
+                        n += 1
         if reasoning:
             msg["reasoning_content"] = reasoning
         if reasoning_details:

@@ -177,11 +177,21 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
     start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
     previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
     pending: set[str] = set()
+    protected_from = None
     valid = []
     for i, item in enumerate(items):
         calls, results = calls_and_results(item)
         before = items[i - 1] if i else {}
         assistant = item.get("role") == "assistant" or item.get("type") in ("reasoning", "function_call")
+        # * Summaries omit image data. Until the next assistant output, keep the entire tool group even when
+        # * queued messages or an interrupted turn introduce new user boundaries before the first image request.
+        if assistant:
+            protected_from = None
+        elif (protected_from is None and item.get("role") == "user" and isinstance(item.get("content"), list)
+              and text(item["content"]).startswith("[harness] view_image ")
+              and any(isinstance(p, dict) and p.get("type") in ("input_image", "image_url", "image")
+                      for p in item["content"])):
+            protected_from = i
         # Responses separates one assistant output into reasoning, text and call items; keep that group whole.
         continuation = (before.get("type") in ("reasoning", "function_call") or
                         before.get("role") == "assistant")
@@ -197,6 +207,8 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
         target = i
         if total >= keep_tokens:
             break
+    if protected_from is not None:
+        target = min(target, protected_from)
     candidates = [i for i in valid if start < i <= target]
     if not candidates:
         return None

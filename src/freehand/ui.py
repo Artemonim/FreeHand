@@ -307,13 +307,78 @@ def plan_text(agent: Agent) -> str:
 
 
 def user_item_text(item: Any) -> str:
-    """The text of a message the person sent (any provider's format); "" for other items."""
+    """Raw text of a user-role item in any provider's format."""
     if not isinstance(item, dict) or item.get("role") != "user":
         return ""
     content = item.get("content")
     if isinstance(content, str):
         return content
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
+
+
+def is_view_image_item(item: Any) -> bool:
+    """Recognize image captions with their attachment or its provider rejection marker."""
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    text_types = ("input_text", "text")
+    if isinstance(content, str):
+        caption = content
+    elif (isinstance(content, list) and len(content) in (1, 2) and isinstance(content[0], dict)
+          and content[0].get("type") in text_types and isinstance(content[0].get("text"), str)):
+        caption = content[0]["text"]
+    else:
+        return False
+    prefix = "[harness] view_image "
+    if not caption.startswith(prefix):
+        return False
+    if isinstance(content, list) and len(content) == 2:
+        part = content[1]
+        return (bool(caption[len(prefix):].strip()) and isinstance(part, dict)
+                and (part.get("type") in ("input_image", "image_url", "image")
+                     or (part.get("type") in text_types and part.get("text") == providers.IMAGE_REMOVED)))
+    # * Provider conversion can merge the caption and rejection marker into a single text block.
+    return (caption.endswith(providers.IMAGE_REMOVED)
+            and bool(caption[len(prefix):-len(providers.IMAGE_REMOVED)].strip()))
+
+
+def _is_harness_note(item: Any) -> bool:
+    if not isinstance(item, dict) or item.get("role") not in ("developer", "system", "user"):
+        return False
+    if is_view_image_item(item):
+        return False
+    content = item.get("content")
+    if isinstance(content, list) and content and all(
+        isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        content = "".join(part["text"] for part in content)
+    return isinstance(content, str) and content.startswith("[harness]")
+
+
+def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, text: str, nth: int) -> int | None:
+    text = text.strip()
+    snippet = text[:200]
+    if not snippet:
+        return None
+
+    def human_match(item: dict[str, Any]) -> bool:
+        return snippet in user_item_text(item) and not is_view_image_item(item)
+
+    at = int(record.get("items") or 0) if record is not None else -1
+    if 0 <= at < len(items):
+        for i in range(at, min(at + 3, len(items))):
+            if human_match(items[i]):
+                # * A checkpoint precedes flushed notes, but conversion can move it into the previous reply.
+                return at if all(_is_harness_note(item) for item in items[at:i]) else i
+    # * Provider conversion can shift the recorded index. The journal counts repeated requests without image captions.
+    found = [i for i, item in enumerate(items) if human_match(item)]
+    if found:
+        return found[min(nth, len(found) - 1)]
+    # * Only a full text match at the recorded index identifies a literal copy of an image caption.
+    if 0 <= at < len(items) and user_item_text(items[at]).strip() == text:
+        return at
+    return None
 
 
 def rewind_match(shown: list[dict[str, Any]], n: int) -> tuple[str, int]:
@@ -944,7 +1009,7 @@ class Renderer:
                 self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
             self._active_tools.pop(data.get("call_id"), None)
-            if data["name"] in filetools.NAMES:
+            if data["name"] in filetools.NAMES or data["name"] == "view_image":
                 result = data
             elif data["name"] == "subagent" and "usage" in data:
                 result = dict(json.loads(data["result"]), usage=data["usage"])
@@ -1230,6 +1295,9 @@ class Renderer:
         self.tool_file, self.heard = None, True
         if name in filetools.NAMES:
             self._show_file(name, args, result)
+            return
+        if name == "view_image":
+            self.result(name, args, result.get("ok") is True, clean(result["result"]).splitlines()[:4])
             return
         if name == "subagent":
             self._show_subagent(args, result)
@@ -2379,7 +2447,8 @@ class Interactive:
             parts.append(image_part(data))
         if self.fresh:
             text = session.context_block(self.cwd, project=self.trusted(),
-                                         command_shell=self.agent.command_shell) + text
+                                         command_shell=self.agent.command_shell,
+                                         model=self.agent.cfg.get("model")) + text
             self.fresh = False
         ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
                                             lock=self.snap_lock, agent=self.agent)
@@ -2517,13 +2586,7 @@ class Interactive:
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
         message is no longer in the transcript (a context edit took it out)."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
+        return rewind_cut_point(self.agent.items, record, text, nth)
 
     def rewind(self) -> None:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or

@@ -34,12 +34,13 @@ def test_anthropic_loop_sends_the_documented_request_and_keeps_thinking_verbatim
     body = srv.requests[0]
     assert body["model"] == "claude-opus-5-5" and body["max_tokens"] == 128000 and body["stream"] is True
     assert body["system"] == expected_prompt(h, "an image block")
-    assert "To view an image, add it as an image block to " in body["system"]
+    assert "view_image" in body["system"] and "visual tokens" in body["system"]
     assert body["thinking"] == {"type": "adaptive"} and "fallbacks" not in body and "tool_choice" not in body
     assert body["output_config"] == {"effort": "high"} and body["cache_control"] == {"type": "ephemeral"}
-    assert [t["name"] for t in body["tools"]] == ["bash"]
-    bash = body["tools"][0]
+    assert [t["name"] for t in body["tools"]] == ["bash", "view_image"]
+    bash, view_image = body["tools"]
     assert bash["name"] == "bash" and bash["eager_input_streaming"] is True and "command" in bash["input_schema"]["properties"]
+    assert view_image["name"] == "view_image" and view_image["input_schema"]["required"] == ["path"]
 
     second = srv.requests[1]["messages"]
     assistant = second[1]
@@ -320,6 +321,56 @@ def test_responses_and_chat_repair_tool_calls_without_a_result():
             {"role": "tool", "tool_call_id": "a", "content": "ok"}, {"role": "user", "content": "next"}]
     assert c.pair_calls(msgs, "none") == 1 and msgs[1] == {"role": "tool", "tool_call_id": "b", "content": "none"}
     assert c.open_calls(msgs) == []
+
+
+def test_chat_reused_tool_call_ids_are_repaired_per_assistant_group():
+    c = providers.Chat()
+    msgs = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}]},
+        {"role": "user", "content": "next"},
+    ]
+    assert c.open_calls(msgs) == ["call_0"]
+    assert c.pair_calls(msgs, "[harness] missing result") == 1
+    assert msgs[4] == {"role": "tool", "tool_call_id": "call_0", "content": "[harness] missing result"}
+    assert msgs[5] == {"role": "user", "content": "next"}
+    assert c.open_calls(msgs) == []
+
+
+def test_chat_streamed_tool_calls_without_ids_get_unique_fallback_ids():
+    c = providers.Chat()
+    history = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+
+    def chunk(delta, finish=None, usage=None):
+        payload = {"model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage is not None:
+            payload["usage"] = usage
+        return f"data: {json.dumps(payload)}\n\n".encode()
+
+    lines = [
+        chunk({"tool_calls": [{"index": 0, "function": {"name": "view_image", "arguments": '{"path":'}}]}),
+        chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"pic.png"}'}}]}),
+        chunk({"tool_calls": [{"index": 1, "function": {"name": "bash", "arguments": "{}"}}]}),
+        chunk({}, finish="tool_calls", usage={"prompt_tokens": 10, "completion_tokens": 2}),
+        b"data: [DONE]\n\n",
+    ]
+    agent = SimpleNamespace(items=history, _on_stream=lambda kind, data: None)
+    resp = c.read_stream(b"".join(lines).splitlines(keepends=True), agent)
+    calls = resp["output"]["tool_calls"]
+    assert [call["id"] for call in calls] == ["call_2", "call_3"]
+    assert [call["function"]["name"] for call in calls] == ["view_image", "bash"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "pic.png"}
 
 
 # ---- OpenAI-compatible Chat Completions ------------------------------------------------------------------------- #
@@ -715,7 +766,9 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
         gpt.close()
         claude.close()
     body = claude.requests[0]
-    assert body["model"] == "claude-opus-5-5" and "add it as an image block to" in body["system"]
+    assert (body["model"] == "claude-opus-5-5" and "view_image" in body["system"]
+            and "an image block" in body["system"])
+    assert [t["name"] for t in body["tools"]] == ["bash", "view_image"]
     msgs = body["messages"]
     tool_use = [b for m in msgs if m["role"] == "assistant" for b in m["content"] if b.get("type") == "tool_use"]
     assert tool_use and tool_use[0]["id"] == "call_bash_1"
@@ -723,7 +776,7 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
     assert '"tool_result"' in sent and "was converted to the Anthropic Messages API format" in sent
     assert "encrypted_content" not in sent and "reasoning" != msgs[0].get("type")
     back = gpt.requests[-1]
-    assert "add it as an input_image part to" in back["instructions"]
+    assert "view_image" in back["instructions"] and "an input_image part" in back["instructions"]
     assert any(i.get("type") == "function_call" and i["call_id"] == "call_bash_1" for i in back["input"])
     assert "Claude here." in json.dumps(back["input"]) and "converted to the OpenAI Responses API format" in json.dumps(back["input"])
     assert json.loads((d / "config.json").read_text())["provider"] == "openai-responses"

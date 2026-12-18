@@ -203,6 +203,9 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(done=True, output=clip(output), ok=ok, status=status, bash_job=_bash_event(e["bash_job"]))
             elif r.get("cancelled"):
                 entry.update(ok=False, status="stopped", output=clip(export.bash_output(e).rstrip("\n")))
+            elif k == "view_image" and r:
+                ok = r.get("ok") is True
+                entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
@@ -824,6 +827,8 @@ class Controller:
                     output, ok, status = "", False, "stopped"
                 elif data["name"] in COMMAND_TOOLS:
                     output, ok, status = ui.bash_parts(output)
+                elif data["name"] == "view_image" and not data.get("ok"):
+                    ok, status = False, "failed"
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
                            "status": status, "call_id": data.get("call_id")})
         elif kind == "compaction_start":
@@ -1147,7 +1152,7 @@ class Controller:
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, command_shell=self.agent.command_shell,
-                                         mcp_names=self.mcp_names) + text
+                                         mcp_names=self.mcp_names, model=self.agent.cfg.get("model")) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
@@ -1374,13 +1379,7 @@ class Controller:
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in ui.user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
+        return ui.rewind_cut_point(self.agent.items, record, text, nth)
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()

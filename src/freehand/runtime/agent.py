@@ -53,6 +53,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import bash_jobs as _bash_jobs
     from . import filelock as _filelock
     from . import filetools as _filetools
+    from . import imagetool as _imagetool
     from . import keepalive as _keepalive
     from . import keepalive_request as _keepalive_request
     from . import prompt_cache as _prompt_cache
@@ -72,6 +73,7 @@ except ImportError:                    # run as a script (container mode): its o
     import bash_jobs as _bash_jobs
     import filelock as _filelock  # noqa: E402
     import filetools as _filetools
+    import imagetool as _imagetool
     import keepalive as _keepalive  # noqa: E402
     import keepalive_request as _keepalive_request  # noqa: E402
     import prompt_cache as _prompt_cache  # noqa: E402
@@ -285,7 +287,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bash_jobs": "enable background commands and optionally move foreground commands to jobs on timeout",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
-        "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
+        "image_max_bytes": "largest image file attached from a message or view_image",
         "status_line": "append turn, context, tokens, cost, local clock, run/session times and subagents each turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
@@ -314,7 +316,7 @@ COMMAND_TOOLS = ("bash", "powershell", "cmd")
 
 def tool_specs(user: str = "root", command_shell: str = "bash", *,
                background_capable: bool = False) -> list[dict[str, Any]]:
-    """Describe the session's command tool and the account it runs as."""
+    """Describe the session's built-in tools."""
     specs = _tool_specs(user, background_capable)
     timeout = "" if background_capable else " The process tree is terminated on timeout_s."
     if command_shell in _winshell.POWERSHELLS:
@@ -355,6 +357,7 @@ def tool_specs(user: str = "root", command_shell: str = "bash", *,
         params["properties"]["background"] = {
             "type": "boolean", "description": "Return immediately with a job ID for bash_jobs. Default false.",
         }
+    specs.append(_imagetool.tool_spec())
     return specs
 
 
@@ -432,6 +435,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 
 REQUIRED_ARGS = {name: ("command",) for name in COMMAND_TOOLS}
+REQUIRED_ARGS["view_image"] = ("path",)
 REQUIRED_ARGS["subagent"] = ("description", "prompt")
 REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
@@ -451,9 +455,14 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     missing = [k for k in REQUIRED_ARGS.get(str(name), ())
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name in ("subagent", "subagent_jobs", "bash_jobs") or name in _filetools.NAMES:
+        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image") or name in _filetools.NAMES:
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
+    if name == "view_image":
+        try:
+            _imagetool.validate_arguments(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
     if name in _filetools.NAMES:
         try:
             _filetools.validate_arguments(name, args)
@@ -497,6 +506,8 @@ class _ToolCall:
 
     @property
     def display_args(self) -> dict[str, Any]:
+        if self.name == "view_image" and self.error:
+            return {}
         if self.name in _filetools.NAMES:
             return _filetools.display_args(self.name, self.args)
         return self.args if isinstance(self.args, dict) else {}
@@ -558,24 +569,13 @@ def image_payload(part: dict[str, Any]) -> str:
 
 def image_size(payload: str) -> dict[str, int]:
     """{"kb": size, "w": width, "h": height} of a base64 image (width and height when the header gives them)."""
-    b64 = payload.split("base64,", 1)[1] if payload.startswith("data:") else payload
+    b64 = payload.partition("base64,")[2] if payload.startswith("data:") else payload
     out = {"kb": len(b64) * 3 // 4 // 1024}
     try:
         head = base64.b64decode(b64[:87_384] + "=" * (-len(b64[:87_384]) % 4))
     except ValueError:
         return out
-    if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
-        out["w"], out["h"] = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
-    elif head[:6] in (b"GIF87a", b"GIF89a"):
-        out["w"], out["h"] = int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
-    elif head[:3] == b"\xff\xd8\xff":
-        i = 2
-        while i + 9 < len(head) and head[i] == 0xFF:
-            marker, length = head[i + 1], int.from_bytes(head[i + 2:i + 4], "big")
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-                out["h"], out["w"] = int.from_bytes(head[i + 5:i + 7], "big"), int.from_bytes(head[i + 7:i + 9], "big")
-                break
-            i += 2 + length
+    out.update(_imagetool.dimensions(head))
     return out
 
 
@@ -865,6 +865,7 @@ class Agent:
         self._base_prompt = ""
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
+        self._first_image: dict[str, Any] | None = None
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
@@ -1262,10 +1263,13 @@ class Agent:
 
     def _apply_prompt_notes(self) -> None:
         self.prompt = self._base_prompt
-        if _subagent.tools_disabled():
-            self.prompt = self.prompt.replace("Tool: bash.", "Tools are disabled for this process.", 1)
-        elif self.command_tool != "bash":
-            self.prompt = self.prompt.replace("Tool: bash.", f"Tool: {self.command_tool}.", 1)
+        disabled = _subagent.tools_disabled()
+        tools = "Tools are disabled for this process." if disabled else f"Tools: {self.command_tool}, view_image."
+        self.prompt = self.prompt.replace("Tools: bash, view_image.", tools, 1).replace("Tool: bash.", tools, 1)
+        if disabled:
+            self.prompt = self.prompt.replace("Using view_image or adding", "Adding")
+            self.prompt = "".join(line for line in self.prompt.splitlines(keepends=True)
+                                  if not line.startswith("Use view_image("))
         if _subagent.available(self):
             self.prompt += _subagent.PROMPT_NOTE
         if not _subagent.tools_disabled() and self.cfg["file_tools"]["enabled"]:
@@ -2454,8 +2458,7 @@ class Agent:
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
         if self.bash_jobs.staged:
             self.load_transcript_if_edited(when="mid-turn")
-        for call_id in self.provider.open_calls(self.items):
-            self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+        self._close_interrupted_calls()
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
@@ -2489,7 +2492,7 @@ class Agent:
     def _tool_start(self, call: _ToolCall) -> None:
         self.meta["tool_calls"] += 1
         args = call.display_args
-        logged = args if call.name in _filetools.NAMES else call.args
+        logged = args if call.name in _filetools.NAMES or call.name == "view_image" else call.args
         self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
         output = None
         if call.name == self.command_tool and call.error is None:
@@ -2510,10 +2513,52 @@ class Agent:
             item = self.provider.tool_result(call.provider_id, result)
             if call.name == "bash_jobs":
                 self.bash_jobs.stage(call.display_args.get("action"), structured, item)
-            self.items.append(item)
+            self._insert_result(item)
         self.observe("tool_end", name=call.name, args=call.display_args, result=result, call_id=call.call_id,
                      cancelled=cancelled, **metadata)
         return result
+
+    def _insert_result(self, item: dict[str, Any], image: dict[str, Any] | None = None) -> None:
+        # * Keep every result in the call group contiguous, even across mid-turn transcript edits.
+        index = len(self.items)
+        if self._first_image is not None:
+            index = next((i for i in range(index - 1, -1, -1) if self.items[i] is self._first_image), index)
+        if image is None:
+            self.items.insert(index, item)
+        else:
+            if self._first_image is None:
+                self._first_image = image
+            # * A single slice publishes the confirmation and its image together.
+            self.items[index:] = [item, *self.items[index:], image]
+
+    def _close_interrupted_calls(self) -> None:
+        for call_id in self.provider.open_calls(self.items):
+            self._insert_result(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+
+    def _run_image_tool(self, call: _ToolCall) -> None:
+        error = call.error
+        if _subagent.tools_disabled():
+            error = "view_image: tools are disabled for this process; nothing was run"
+        if not error:
+            try:
+                cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
+                path = call.args["path"]
+                limit = int(self.cfg.get("image_max_bytes") or 4_000_000)
+                data, metadata = _imagetool.read(Path(cwd) / path, limit)
+                part = image_part(data)
+                if part is None:
+                    raise ValueError("unsupported image format")
+                image = self.provider.user([{"type": "input_text", "text": f"[harness] view_image {path}"}, part])
+                result = _imagetool.summary(path, metadata)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                error = f"view_image: {exc}"
+        if error:
+            self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
+            self._tool_end(call, error, ok=False)
+            return
+        self._insert_result(self.provider.tool_result(call.provider_id, result), image)
+        self.journal("tool_result", tool=call.name, ok=True, call_id=call.call_id, **metadata)
+        self._tool_end(call, result, append_result=False, ok=True)
 
     def _run_file_tool(self, call: _ToolCall) -> BaseException | None:
         stop = None
@@ -2559,6 +2604,9 @@ class Agent:
 
     def _run_tool(self, call: _ToolCall) -> BaseException | None:
         self._tool_start(call)
+        if call.name == "view_image":
+            self._run_image_tool(call)
+            return None
         if call.name in _filetools.NAMES:
             return self._run_file_tool(call)
         result = error = call.error
@@ -2631,10 +2679,30 @@ class Agent:
             self.keepalive.stop_tools(warming)
         # * Live ends can arrive in completion order. Provider tool results follow the request order.
         for i, call in enumerate(wave):
-            self.items.append(self.provider.tool_result(call.provider_id, results[i]))
+            self._insert_result(self.provider.tool_result(call.provider_id, results[i]))
         return stop
 
     def _run_tools(self, calls: list[dict[str, Any]]) -> None:
+        try:
+            self._run_tool_series(calls)
+        except (Cancelled, KeyboardInterrupt):
+            if self._first_image is not None:
+                self.load_transcript_if_edited(when="mid-turn")
+                self._close_interrupted_calls()
+                self.flush_notes()
+                self.save_transcript()
+                self.save_meta()
+            raise
+        except BaseException:
+            if self._first_image is not None:
+                self.load_transcript_if_edited(when="mid-turn")
+                self.save_transcript(good=False)
+                self.save_meta()
+            raise
+        finally:
+            self._first_image = None
+
+    def _run_tool_series(self, calls: list[dict[str, Any]]) -> None:
         cursor = 0
         barrier = -1
         while cursor < len(calls):
@@ -2655,6 +2723,8 @@ class Agent:
             else:
                 stop = self._run_subagent_wave(wave)
             if stop is not None:
+                if self._first_image is not None:
+                    raise stop
                 self.load_transcript_if_edited(when="mid-turn")
                 self.flush_notes()
                 self.save_transcript()
