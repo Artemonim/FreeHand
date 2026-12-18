@@ -19,6 +19,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $PSScriptRoot).Parent.Parent.FullName
 $cache = Join-Path $root '.ci_cache'
+$desktopMarker = 'desktop/node_modules/.ci-install.sha256'
 $enforcer = Join-Path $root '.enforcer'
 $runDir = '.ci_cache/temp/{0}' -f [guid]::NewGuid().ToString('N')
 $work = Join-Path $root $runDir
@@ -98,6 +99,7 @@ function Initialize-CiStorage {
     }
     if ($Clean) {
         [IO.File]::Delete((Join-Path $cache 'desktop_modules.sha256'))
+        [IO.File]::Delete((Join-Path $cache 'desktop_tree.sha256'))
         foreach ($name in 'logs', 'temp', 'coverage', 'dist', 'pycache') {
             $path = [IO.Path]::GetFullPath((Join-Path $cache $name))
             if ([IO.Path]::GetDirectoryName($path) -cne $cache) { throw 'Invalid CI cleanup path' }
@@ -139,6 +141,8 @@ function Get-StageKey([string]$Name) {
     }
     $source = [Text.StringBuilder]::new(($identity | ConvertTo-Json -Depth 8 -Compress))
     foreach ($entry in $inventory.files) {
+        # * The npm tree, including both hidden files, is stage output even without a node_modules ignore rule.
+        if ($entry[0] -clike 'desktop/node_modules/*') { continue }
         if ($entry[0] -match $common -or $entry[0] -match $inputs[$Name]) {
             $null = $source.Append([char]0).Append($entry[0]).Append([char]0).Append($entry[1])
         }
@@ -149,11 +153,34 @@ function Get-StageKey([string]$Name) {
 function Test-StageOutput([string]$Name, $Result) {
     switch ($Name) {
         'desktop' {
+            $desktop = Join-Path $root 'desktop'
             $stamp = Join-Path $cache 'desktop_modules.sha256'
-            $lock = Join-Path $root 'desktop/package-lock.json'
-            return [IO.Directory]::Exists((Join-Path $root 'desktop/node_modules')) -and
-                [IO.File]::Exists($stamp) -and
-                [IO.File]::ReadAllText($stamp).Trim() -eq (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+            $marker = Join-Path $root $desktopMarker
+            $lock = Join-Path $desktop 'package-lock.json'
+            $digest = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            foreach ($file in $stamp, $marker) {
+                if (-not [IO.File]::Exists($file) -or [IO.File]::ReadAllText($file).Trim() -cne $digest) {
+                    return $false
+                }
+            }
+            $tree = Join-Path $desktop 'node_modules/.package-lock.json'
+            $treeStamp = Join-Path $cache 'desktop_tree.sha256'
+            if (-not [IO.File]::Exists($tree) -or -not [IO.File]::Exists($treeStamp)) { return $false }
+            $treeDigest = (Get-FileHash -LiteralPath $tree -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ([IO.File]::ReadAllText($treeStamp).Trim() -cne $treeDigest) { return $false }
+
+            # * A manually removed package leaves both the hidden lock and its digest intact.
+            $json = [IO.File]::ReadAllText($tree)
+            if (-not (Test-Json -Json $json)) { return $false }
+            $manifest = $json | ConvertFrom-Json -AsHashtable -NoEnumerate
+            if ($manifest -isnot [Collections.IDictionary] -or
+                $manifest['packages'] -isnot [Collections.IDictionary]) { return $false }
+            foreach ($package in $manifest['packages'].Keys) {
+                if (-not $package) { continue }
+                if ([IO.Path]::IsPathRooted($package) -or $package -match '(^|[\\/])\.\.([\\/]|$)' -or
+                    -not (Test-Path -LiteralPath (Join-Path $desktop $package))) { return $false }
+            }
+            return $true
         }
         'coverage' {
             $file = Join-Path $cache 'coverage/coverage.json'
@@ -353,7 +380,11 @@ function Get-Inventory($Timer) {
     $report.ci.head = $info.head
     $report.ci.dirty = $info.dirty
     if ($info.synchronized -isnot [bool] -or -not $info.synchronized) {
-        throw 'CI environment is out of sync. Run uv sync --locked --extra dev --group ci --python 3.13.'
+        throw @'
+CI environment is out of sync. Run from the repository root in PowerShell:
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
+uv sync --locked --extra dev --group ci --python 3.13
+'@
     }
     return $info
 }

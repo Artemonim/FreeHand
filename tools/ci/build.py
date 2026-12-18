@@ -210,24 +210,60 @@ def runtime_python39() -> dict:
     return outcome("Python 3.9 isolated runtime imports verified")
 
 
+def desktop_tree_digest() -> bytes:
+    """Bind the install to npm's hidden lock and verify all recorded package paths."""
+    lock = DESKTOP / "node_modules/.package-lock.json"
+    packages = read_json(lock).get("packages")
+    if not isinstance(packages, dict):
+        raise ValueError(
+            "Expected a packages object in desktop/node_modules/.package-lock.json"
+        )
+    for name in packages:
+        if not name:
+            continue
+        path = Path(name)
+        if path.anchor or ".." in path.parts:
+            raise ValueError(f"Invalid desktop package path: {name}")
+        installed = DESKTOP / path
+        if not (installed.is_dir() or installed.is_file()):
+            raise FileNotFoundError(f"Missing installed desktop package: {name}")
+    return sha256(lock).encode("ascii")
+
+
 def desktop() -> dict:
-    """Refresh npm dependencies only when the installation or lock stamp is stale."""
+    """Refresh npm dependencies when the lock or installed tree is stale."""
     executable("node")
     npm = executable("npm")
-    stamp = CACHE / "desktop_modules.sha256"
-    digest = sha256(DESKTOP / "package-lock.json")
-    modules = DESKTOP / "node_modules"
-    if (
-        not modules.is_dir()
-        or not stamp.is_file()
-        or stamp.read_bytes().strip() != digest.encode()
-    ):
+    digest = sha256(DESKTOP / "package-lock.json").encode("ascii")
+    stamps = (
+        CACHE / "desktop_modules.sha256",
+        DESKTOP / "node_modules/.ci-install.sha256",
+    )
+    tree_stamp = CACHE / "desktop_tree.sha256"
+    # * npm prune can change the hidden lock without replacing the install marker.
+    try:
+        current = (
+            all(stamp.read_bytes().strip() == digest for stamp in stamps)
+            and tree_stamp.read_bytes().strip() == desktop_tree_digest()
+        )
+    except (OSError, ValueError, RecursionError):
+        current = False
+    if not current:
         # * A failed npm ci can leave a partial directory even when the lock did not change.
-        stamp.unlink(missing_ok=True)
-        run([npm, "ci"], cwd=DESKTOP)
-        if not modules.is_dir():
-            raise RuntimeError("npm ci did not create desktop/node_modules")
-        stamp.write_text(digest, encoding="ascii")
+        for stamp in (*stamps, tree_stamp):
+            stamp.unlink(missing_ok=True)
+        # * The build checks need dev dependencies even if the caller sets NODE_ENV=production or omit=dev.
+        install_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() != "NPM_CONFIG_INCLUDE"
+        }
+        install_env["npm_config_include"] = "dev"
+        run([npm, "ci"], cwd=DESKTOP, env=install_env)
+        tree_digest = desktop_tree_digest()
+        for stamp in stamps:
+            stamp.write_bytes(digest)
+        tree_stamp.write_bytes(tree_digest)
     for task in ("test:build-deps", "test:updates"):
         run([npm, "run", task], cwd=DESKTOP)
     return outcome("Desktop dependency and update contracts passed")
@@ -456,9 +492,21 @@ def security(scratch: Path) -> dict:
     """Keep the project's npm exception policy and report both independent audit results."""
     errors = []
     try:
+        # * Offline npm can return an empty success, and production mode omits development dependencies.
+        npm_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("NPM_CONFIG_") and key.upper() != "NODE_ENV"
+        }
+        npm_env.update(
+            npm_config_offline="false",
+            npm_config_production="false",
+            NODE_ENV="development",
+        )
         npm = run(
             [*UV, "python", "../.github/scripts/npm_audit.py"],
             cwd=DESKTOP,
+            env=npm_env,
             capture=True,
         )
         if not npm.startswith("npm audit: no unreviewed advisories"):

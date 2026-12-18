@@ -217,9 +217,13 @@ def executable(name: str) -> str:
 
 def tools() -> dict:
     """Report versions from the same project environment as the checks."""
-    setup = "uv sync --locked --extra dev --group ci --python 3.13"
+    setup = (
+        "Run from the repository root in PowerShell:\n"
+        "$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'\n"
+        "uv sync --locked --extra dev --group ci --python 3.13"
+    )
     if sys.version_info < (3, 11):
-        raise RuntimeError(f"Local CI needs Python 3.11 or newer. Run {setup}.")
+        raise RuntimeError(f"Local CI needs Python 3.11 or newer. {setup}")
     executable("pwsh")
     result = {"python": platform.python_version(), "platform": platform.platform()}
     for name in ("uv", "node", "npm", "git"):
@@ -232,7 +236,7 @@ def tools() -> dict:
         try:
             result[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError as exc:
-            raise RuntimeError(f"Missing {name}. Run {setup}.") from exc
+            raise RuntimeError(f"Missing {name}. {setup}") from exc
     return result
 
 

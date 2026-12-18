@@ -35,10 +35,15 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     $forward[$name] = $value
 }
 
+$setup = @'
+Setup:
+  $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
+  uv sync --locked --extra dev --group ci --python 3.13
+'@
 if ($showHelp) {
-    @'
+    @"
 Usage: .\ci.ps1 [options]    Run FreeHand local CI (Full by default).
-Setup: uv sync --locked --extra dev --group ci --python 3.13
+$setup
 
   -Fast                 Skip coverage, browser, security and package build
   -SkipLaunch           Skip the isolated CLI smoke check
@@ -56,9 +61,33 @@ Setup: uv sync --locked --extra dev --group ci --python 3.13
 
 Exit codes: 0 passed (including warnings), 1 failed, 2 invalid arguments.
 Report: .ci_cache/report.json    Stage logs: .ci_cache/logs/
-'@
+"@
     exit 0
 }
 
-& (Join-Path $PSScriptRoot 'tools/ci/build.ps1') @forward
+$originalEnvironment = $env:UV_PROJECT_ENVIRONMENT
+$ciEnvironment = if ($originalEnvironment) {
+    # * uv resolves relative project environments from the workspace root, even when CI is invoked elsewhere.
+    [IO.Path]::GetFullPath($originalEnvironment, $PSScriptRoot)
+} else {
+    Join-Path $PSScriptRoot '.ci_cache/venv313'
+}
+$python = if ($IsWindows) { 'Scripts/python.exe' } else { 'bin/python' }
+$interpreter = [IO.Path]::Combine($ciEnvironment, $python)
+if (-not (Test-Path -LiteralPath $interpreter -PathType Leaf)) {
+    [Console]::Error.WriteLine(('Local CI interpreter is missing at {0}.' -f $interpreter))
+    [Console]::Error.WriteLine('Set UV_PROJECT_ENVIRONMENT to a valid environment or run these commands from the root.')
+    [Console]::Error.WriteLine($setup)
+    exit 1
+}
+if (-not $originalEnvironment) {
+    $env:UV_PROJECT_ENVIRONMENT = $ciEnvironment
+}
+
+try {
+    & (Join-Path $PSScriptRoot 'tools/ci/build.ps1') @forward
+} finally {
+    # * Keep the caller's interactive shell independent of the CI environment.
+    if (-not $originalEnvironment) { $env:UV_PROJECT_ENVIRONMENT = $originalEnvironment }
+}
 exit $LASTEXITCODE

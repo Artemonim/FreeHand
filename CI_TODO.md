@@ -93,8 +93,11 @@ report so an aborted run still shows which planned checks were not reached.
   `node --check` on each JavaScript file in the working-tree inventory.
 - `runtime-python39` uses the isolated Python 3.9 command in `AGENTS.md` to import all 12 modules
   plus `winprocess` on Windows.
-- `desktop` uses a stamp for `desktop/package-lock.json`. Missing or stale dependencies trigger
-  `npm ci` before `npm run test:build-deps` and `npm run test:updates`. The live Desktop stays open.
+- `desktop` uses stamps for `desktop/package-lock.json` and the installed tree: the cache stamp,
+  `desktop/node_modules/.ci-install.sha256`, and `.ci_cache/desktop_tree.sha256` over the hidden
+  npm install lock. Missing, stale, or partially pruned dependencies trigger `npm ci` with
+  `npm_config_include=dev` before `npm run test:build-deps` and `npm run test:updates`.
+  The live Desktop stays open.
 - `test` runs the platform suite from Binding Decision 7 through
   `.github/scripts/ci.py parallel --shards <TestWorkers>`, including the harness and local CI contracts.
 - `coverage` uses the same suite with `coverage run --parallel-mode` per shard, followed by
@@ -102,6 +105,8 @@ report so an aborted run still shows which planned checks were not reached.
 - `browser` requires real Chrome unless explicitly skipped. POSIX runs the sharded
   `--suite=browser --require-browser` suite. Windows runs the real terminal scenario from Windows CI.
 - `security` runs `npm_audit.py` and `pip-audit` on the applicable locked runtime, dev and CI pins.
+  The npm audit environment strips inherited `NPM_CONFIG_*`/`NODE_ENV` and forces online mode with
+  development dependencies, so an offline or production-mode empty report cannot become trusted.
   Trust expires when either the UTC date or the local date used by npm exceptions changes.
   Network errors and incomplete results fail the stage.
 - `build` runs `uv build --out-dir .ci_cache/dist` and checks for a fresh wheel and source distribution.
@@ -234,7 +239,11 @@ Every documented command includes the explicit `ci.ps1` entry point.
 ## Commands and Verification
 
 Use a separate CI environment to keep an existing Python 3.10 development environment intact.
-Set `UV_PROJECT_ENVIRONMENT` in each new shell before running these commands. `-Clean` preserves it.
+When `UV_PROJECT_ENVIRONMENT` is unset, `ci.ps1` automatically selects
+`.ci_cache/venv313` if that prepared environment exists; an explicit
+`UV_PROJECT_ENVIRONMENT` always wins. Missing environment, including an explicit path without an
+interpreter, fails with exit 1 before any stage or cache mutation and prints the setup commands below.
+`-Clean` preserves the CI environment.
 
 ```powershell
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'

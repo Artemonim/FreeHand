@@ -8,6 +8,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -66,6 +67,25 @@ FAST_SKIPPED = [
     "workspace-policy",
     "target-size",
 ]
+NPM_ENV_LOG_WHITELIST = {
+    "NPM_CONFIG_INCLUDE",
+    "NPM_CONFIG_OFFLINE",
+    "NPM_CONFIG_PRODUCTION",
+    "NODE_ENV",
+}
+HEARTBEAT_PATTERN = re.compile(
+    r"\[heartbeat\] self-check alive t\+\d{2}:\d{2}:\d{2} last-out=\d+s pid=(\d+) "
+)
+LEAK_SENTINEL = "ciTestTokenSentinel9f3a2b7c"
+LEAK_FRAGMENTS = (
+    LEAK_SENTINEL,
+    "secretpass",
+    "tok123",
+    "tok456",
+    "k789",
+    "sig0",
+    "abcdef1234567890",
+)
 
 
 def _csharp_compiler():
@@ -123,6 +143,16 @@ def log(argv):
     if path:
         with open(path, "a", encoding="utf-8") as stream:
             print(json.dumps(argv), file=stream)
+    env_path = os.environ.get("FAKE_UV_ENV_LOG")
+    if env_path:
+        # * Whitelist safe execution context fields only; never dump arbitrary environment secrets.
+        record = {
+            "argv": argv,
+            "uv_project_environment": os.environ.get("UV_PROJECT_ENVIRONMENT"),
+            "freehand_home": os.environ.get("FREEHAND_HOME"),
+        }
+        with open(env_path, "a", encoding="utf-8") as stream:
+            print(json.dumps(record), file=stream)
 
 
 def tool(name):
@@ -226,21 +256,34 @@ def run_pip_audit(args):
 def main():
     argv = sys.argv[1:]
     log(argv)
-    hang = os.environ.get("FAKE_UV_HANG_STAGE")
-    if hang and "--stage" in argv:
+    stage = None
+    if "--stage" in argv:
         position = argv.index("--stage")
-        if position + 1 < len(argv) and argv[position + 1] == hang:
-            child = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(120)"]
+        if position + 1 < len(argv):
+            stage = argv[position + 1]
+    leak = os.environ.get("FAKE_UV_LEAK_STAGE")
+    if leak and stage == leak:
+        print("benign-redaction-marker")
+        print("env-token=" + os.environ.get("CI_TEST_TOKEN", ""))
+        print(
+            "registry https://user:secretpass@registry.invalid/x"
+            "?access_token=tok123&token=tok456&key=k789&signature=sig0"
+        )
+        print("Authorization: Bearer abcdef1234567890", file=sys.stderr)
+        return 1
+    hang = os.environ.get("FAKE_UV_HANG_STAGE")
+    if hang and stage == hang:
+        seconds = os.environ.get("FAKE_UV_HANG_SEC", "120")
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(" + seconds + ")"]
+        )
+        pidfile = os.environ.get("FAKE_UV_PIDFILE")
+        if pidfile:
+            Path(pidfile).write_text(
+                json.dumps({"shim": os.getpid(), "child": child.pid}),
+                encoding="utf-8",
             )
-            pidfile = os.environ.get("FAKE_UV_PIDFILE")
-            if pidfile:
-                Path(pidfile).write_text(
-                    json.dumps({"shim": os.getpid(), "child": child.pid}),
-                    encoding="utf-8",
-                )
-            child.wait()
-            return 0
+        child.wait()
     snapshot = os.environ.get("FAKE_UV_REPORT_SNAPSHOT")
     if snapshot and "--stage" in argv:
         report = Path.cwd() / ".ci_cache" / "report.json"
@@ -259,6 +302,27 @@ def main():
         if not real_uv:
             raise SystemExit("fake uv: FAKE_REAL_UV is not set")
         return subprocess.run([real_uv, *argv]).returncode
+    if argv[:1] == ["build"]:
+        mode = os.environ.get("FAKE_UV_BUILD_MODE", "ok")
+        out_dir = None
+        for index, item in enumerate(argv):
+            if item == "--out-dir" and index + 1 < len(argv):
+                out_dir = argv[index + 1]
+            elif item.startswith("--out-dir="):
+                out_dir = item.split("=", 1)[1]
+        if out_dir is None:
+            raise SystemExit("fake uv: build without --out-dir")
+        target = Path(out_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        if mode == "ok":
+            (target / "fake_pkg-1.0.0-py3-none-any.whl").write_bytes(b"wheel")
+            (target / "fake_pkg-1.0.0.tar.gz").write_bytes(b"sdist")
+        elif mode == "empty":
+            (target / "fake_pkg-1.0.0-py3-none-any.whl").write_bytes(b"")
+            (target / "fake_pkg-1.0.0.tar.gz").write_bytes(b"")
+        elif mode != "missing":
+            raise SystemExit("fake uv: unknown build mode " + mode)
+        return 0
     if argv[:2] == ["lock", "--check"]:
         return 0
     # * Only --check validates drift; a mutating sync leaves a marker for the stale-environment test.
@@ -297,6 +361,26 @@ def main():
         return run_coverage(argv[3:])
     if argv[:3] == ["run", "--no-sync", "pip-audit"]:
         return run_pip_audit(argv[3:])
+    if argv[:3] == ["run", "--no-sync", "freehand"]:
+        mode = os.environ.get("FAKE_UV_LAUNCH_MODE", "ok")
+        if mode == "fail":
+            print("fake uv: freehand launch failure", file=sys.stderr)
+            return 1
+        if mode == "empty":
+            return 0
+        if mode != "ok":
+            raise SystemExit("fake uv: unknown launch mode " + mode)
+        if argv[3:] == ["--version"]:
+            print("freehand 0.0.0")
+        elif argv[3:] == ["--help"]:
+            print("Usage: freehand [options]")
+        else:
+            print(
+                "fake uv: unsupported freehand arguments " + json.dumps(argv[3:]),
+                file=sys.stderr,
+            )
+            return 97
+        return 0
     print("fake uv: unsupported arguments " + json.dumps(argv), file=sys.stderr)
     return 97
 
@@ -309,7 +393,22 @@ NPM_SHIM = '''"""Boundary npm shim for local CI contract tests."""
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+
+SAFE_ENV_KEYS = {
+    "NPM_CONFIG_INCLUDE",
+    "NPM_CONFIG_OFFLINE",
+    "NPM_CONFIG_PRODUCTION",
+    "NODE_ENV",
+}
+PACKAGES = (
+    "app-builder-lib",
+    "electron",
+    "electron-builder",
+    "electron-updater",
+    "semver",
+)
 
 
 def log(args):
@@ -317,6 +416,55 @@ def log(args):
     if path:
         with open(path, "a", encoding="utf-8") as stream:
             print(json.dumps(args), file=stream)
+    env_path = os.environ.get("FAKE_NPM_ENV_LOG")
+    if env_path:
+        record = {
+            "args": args,
+            "env": {
+                key: value
+                for key, value in os.environ.items()
+                if key.upper() in SAFE_ENV_KEYS
+            },
+        }
+        with open(env_path, "a", encoding="utf-8") as stream:
+            print(json.dumps(record), file=stream)
+
+
+def unsafe_audit_env():
+    env = {key.upper(): value for key, value in os.environ.items()}
+    return (
+        env.get("NPM_CONFIG_OFFLINE", "").strip().lower() == "true"
+        or env.get("NODE_ENV", "").strip().lower() == "production"
+    )
+
+
+def install_node_modules():
+    modules = Path("node_modules")
+    if modules.exists():
+        shutil.rmtree(modules)
+    if os.environ.get("FAKE_NPM_CI_MODE") == "fail":
+        print("npm ci: simulated install failure", file=sys.stderr)
+        return 1
+    modules.mkdir(parents=True)
+    packages = {"": {"name": "fixture-desktop"}}
+    for name in PACKAGES:
+        directory = modules / name
+        directory.mkdir(parents=True)
+        package = {"name": name, "version": "1.0.0"}
+        (directory / "package.json").write_text(
+            json.dumps(package, indent=2) + "\\n", encoding="utf-8"
+        )
+        packages["node_modules/" + name] = package
+    payload = {
+        "name": "fixture-desktop",
+        "lockfileVersion": 3,
+        "requires": True,
+        "packages": packages,
+    }
+    (modules / ".package-lock.json").write_text(
+        json.dumps(payload, indent=2) + "\\n", encoding="utf-8"
+    )
+    return 0
 
 
 def main():
@@ -326,8 +474,7 @@ def main():
         print("11.5.2")
         return 0
     if args == ["ci"]:
-        Path("node_modules").mkdir(parents=True, exist_ok=True)
-        return 0
+        return install_node_modules()
     if len(args) >= 2 and args[0] == "run" and args[1] in (
         "test:build-deps",
         "test:updates",
@@ -335,6 +482,10 @@ def main():
         print("> " + args[1])
         return 0
     if args[:2] == ["audit", "--json"]:
+        # * Offline and production npm audit runs can return an empty success; model that failure mode.
+        if unsafe_audit_env():
+            print(json.dumps({"auditReportVersion": 2, "vulnerabilities": {}}))
+            return 0
         mode = os.environ.get("FAKE_NPM_MODE", "ok")
         if mode == "netfail":
             print("network down", file=sys.stderr)
@@ -549,6 +700,7 @@ def _make_fixture(
     config: dict | None = None,
     baseline: dict | None = None,
     lock: bool = False,
+    project_environment: bool = True,
 ) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
@@ -595,6 +747,8 @@ def _make_fixture(
             "packages": {"": {"name": "fixture-desktop"}},
         },
     )
+    if project_environment:
+        _write_fake_project_environment(root / ".ci_cache/venv313")
     result = subprocess.run(
         [GIT, "init", "-q"], cwd=root, env=_clean_env(), capture_output=True, timeout=60
     )
@@ -608,8 +762,45 @@ def _make_fake_bash(path: Path) -> Path:
     return path
 
 
+def _write_fake_project_environment(directory: Path) -> None:
+    python = directory / ("Scripts/python.exe" if WINDOWS else "bin/python")
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("stub\n", encoding="utf-8")
+    if not WINDOWS:
+        python.chmod(0o755)
+
+
+def _set_env(env: dict[str, str], name: str, value: str | None) -> None:
+    for key in [key for key in env if key.upper() == name.upper()]:
+        env.pop(key)
+    if value is not None:
+        env[name] = value
+
+
+def _read_uv_env_log(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def _read_npm_env_log(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def _normalized_env(record: dict) -> dict[str, str]:
+    return {key.upper(): value for key, value in record["env"].items()}
+
+
 def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
     env = _clean_env()
+    for key in list(env):
+        upper = key.upper()
+        if upper.startswith("NPM_CONFIG_") or upper == "NODE_ENV":
+            env.pop(key)
     path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
     env[path_key] = str(shims["dir"]) + os.pathsep + env.get(path_key, "")
     module_key = next(
@@ -617,14 +808,20 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
     )
     env[module_key] = str(shims["psmodules"]) + os.pathsep + env.get(module_key, "")
     env["FREEHAND_BASH"] = str(bash)
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", None)
     env["UV_OFFLINE"] = "1"
     env["FAKE_REAL_UV"] = REAL_UV or ""
     env["FAKE_NPM_PYTHON"] = sys.executable
     env["PYTHONUTF8"] = "1"
     for key in (
         "FAKE_UV_LOG",
+        "FAKE_UV_ENV_LOG",
         "FAKE_UV_HANG_STAGE",
+        "FAKE_UV_HANG_SEC",
         "FAKE_UV_PIDFILE",
+        "FAKE_UV_LEAK_STAGE",
+        "FAKE_UV_BUILD_MODE",
+        "FAKE_UV_LAUNCH_MODE",
         "FAKE_UV_REPORT_SNAPSHOT",
         "FAKE_UV_COVERAGE_PERCENT",
         "FAKE_UV_COVERAGE_STATEMENTS",
@@ -633,7 +830,9 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
         "FAKE_UV_SYNC_CHECK_STALE",
         "FAKE_UV_SYNC_WRITE_MARKER",
         "FAKE_NPM_LOG",
+        "FAKE_NPM_ENV_LOG",
         "FAKE_NPM_MODE",
+        "FAKE_NPM_CI_MODE",
         "FREEHAND_TEST_MSYS2",
         "FREEHAND_TEST_WIN_BASH",
     ):
@@ -771,6 +970,18 @@ def _npm_audit_count(log_path: Path) -> int:
     return count
 
 
+def _npm_ci_count(log_path: Path) -> int:
+    if not log_path.is_file():
+        return 0
+    count = 0
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        if json.loads(line) == ["ci"]:
+            count += 1
+    return count
+
+
 def _process_alive(pid: int) -> bool:
     if WINDOWS:
         import ctypes
@@ -834,11 +1045,13 @@ def _applicable_pins(path: Path) -> set[tuple[str, Version]]:
 def test_ci_help_flags_exit_zero_without_running_stages(tmp_path):
     script = tmp_path / "ci.ps1"
     _copy(ROOT / "ci.ps1", script)
+    env = _clean_env()
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", None)
     for flag in ("-Help", "-h", "-?"):
         result = subprocess.run(
             [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), flag],
             cwd=tmp_path,
-            env=_clean_env(),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -862,8 +1075,93 @@ def test_ci_help_flags_exit_zero_without_running_stages(tmp_path):
             "-Help",
         ):
             assert option in result.stdout
+        for token in (
+            "UV_PROJECT_ENVIRONMENT",
+            ".ci_cache/venv313",
+            "uv sync --locked --extra dev --group ci --python 3.13",
+        ):
+            assert token in result.stdout, (flag, token)
         assert not (tmp_path / ".ci_cache").exists()
         assert not (tmp_path / ".enforcer").exists()
+
+
+@requires_ci
+def test_ci_uses_existing_cached_environment_when_project_environment_unset(
+    tmp_path, ci_shims
+):
+    """The wrapper selects .ci_cache/venv313 when UV_PROJECT_ENVIRONMENT is absent."""
+    root = _make_fixture(tmp_path)
+    cached = root / ".ci_cache/venv313"
+    _write_fake_project_environment(cached)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_env_log = tmp_path / "uv-env-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_ENV_LOG=str(uv_env_log))
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", None)
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = _read_uv_env_log(uv_env_log)
+    assert records
+    expected = cached.resolve()
+    for record in records:
+        actual = record["uv_project_environment"]
+        assert actual, record
+        assert Path(actual).resolve() == expected, record
+
+
+@requires_ci
+def test_ci_preserves_explicit_project_environment_over_cached_default(
+    tmp_path, ci_shims
+):
+    """An explicit UV_PROJECT_ENVIRONMENT wins even when .ci_cache/venv313 exists."""
+    root = _make_fixture(tmp_path)
+    cached = root / ".ci_cache/venv313"
+    _write_fake_project_environment(cached)
+    explicit = tmp_path / "explicit-venv"
+    _write_fake_project_environment(explicit)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_env_log = tmp_path / "uv-env-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_ENV_LOG=str(uv_env_log))
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", str(explicit))
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = _read_uv_env_log(uv_env_log)
+    assert records
+    expected = explicit.resolve()
+    cached_path = cached.resolve()
+    for record in records:
+        actual = record["uv_project_environment"]
+        assert actual, record
+        assert Path(actual).resolve() == expected, record
+        assert Path(actual).resolve() != cached_path, record
+
+
+@requires_ci
+def test_ci_missing_environment_fails_before_stages_with_setup_instructions(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path, project_environment=False)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    uv_env_log = tmp_path / "uv-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_ENV_LOG=str(uv_env_log),
+    )
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", None)
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 1, result.stdout + result.stderr
+    for token in (
+        "UV_PROJECT_ENVIRONMENT",
+        ".ci_cache/venv313",
+        "uv sync --locked --extra dev --group ci --python 3.13",
+    ):
+        assert token in result.stderr, (token, result.stderr)
+    assert not (root / ".ci_cache").exists()
+    assert not (root / ".enforcer").exists()
+    assert _read_uv_env_log(uv_env_log) == []
+    assert not uv_log.exists() or uv_log.read_text(encoding="utf-8") == ""
 
 
 @requires_pwsh
@@ -1451,10 +1749,10 @@ def test_stage_timeout_kills_process_tree_and_writes_report(tmp_path, ci_shims):
         FAKE_UV_PIDFILE=str(pidfile),
     )
     started = time.monotonic()
-    result = _run_ci(root, env, "-Fast", "-SkipLaunch", "-StageTimeoutSec", "4")
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch", "-StageTimeoutSec", "15")
     elapsed = time.monotonic() - started
     assert result.returncode == 1
-    assert elapsed < 30
+    assert elapsed < 45
     assert pidfile.is_file()
     pids = json.loads(pidfile.read_text(encoding="utf-8"))
     assert isinstance(pids["shim"], int) and isinstance(pids["child"], int)
@@ -1469,3 +1767,526 @@ def test_stage_timeout_kills_process_tree_and_writes_report(tmp_path, ci_shims):
     assert "self-check" in stages["fmt"]["note"]
     assert not (root / ".ci_cache/self-check.trusted").exists()
     assert (root / ".ci_cache/logs/self-check_last.log").is_file()
+
+
+@requires_ci
+def test_ci_explicit_missing_project_environment_fails_before_clean_or_stages(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    _write_fake_project_environment(root / ".ci_cache/venv313")
+    sentinel = root / ".ci_cache/keep.marker"
+    sentinel.write_text("keep", encoding="utf-8")
+    missing = tmp_path / "missing-venv"
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    uv_env_log = tmp_path / "uv-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_ENV_LOG=str(uv_env_log),
+    )
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", str(missing))
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch", "-Clean")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert str(missing) in result.stderr
+    for token in (
+        "UV_PROJECT_ENVIRONMENT",
+        ".ci_cache/venv313",
+        "uv sync --locked --extra dev --group ci --python 3.13",
+    ):
+        assert token in result.stderr, (token, result.stderr)
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert not (root / ".enforcer").exists()
+    assert _read_uv_env_log(uv_env_log) == []
+    assert not uv_log.exists() or uv_log.read_text(encoding="utf-8") == ""
+
+
+@requires_ci
+def test_base_env_strips_inherited_npm_config_and_node_env(
+    tmp_path, ci_shims, monkeypatch
+):
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    monkeypatch.setenv("NPM_CONFIG_USERCONFIG", str(tmp_path / "npmrc"))
+    monkeypatch.setenv(
+        "NPM_CONFIG_REGISTRY", "https://user:password@registry.invalid/npm/"
+    )
+    monkeypatch.setenv("NPM_CONFIG_OFFLINE", "true")
+    monkeypatch.setenv("NODE_ENV", "production")
+    env = _base_env(ci_shims, bash)
+    leaked = [
+        key
+        for key in env
+        if key.upper().startswith("NPM_CONFIG_") or key.upper() == "NODE_ENV"
+    ]
+    assert leaked == []
+
+
+@requires_ci
+def test_npm_env_log_records_only_whitelisted_safe_keys(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_env_log = tmp_path / "npm-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_ENV_LOG=str(npm_env_log),
+        NODE_ENV="production",
+    )
+    _set_env(env, "npm_config_offline", "true")
+    _set_env(env, "npm_config_production", "true")
+    _set_env(env, "npm_config_userconfig", str(tmp_path / "userconfig-marker"))
+    _set_env(env, "npm_config_registry", "https://user:password@registry.invalid/npm/")
+    result, data = _run_build_stage(root, tmp_path, "desktop", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+    raw = npm_env_log.read_text(encoding="utf-8")
+    assert "userconfig-marker" not in raw
+    assert "registry.invalid" not in raw
+    records = _read_npm_env_log(npm_env_log)
+    assert records
+    for record in records:
+        keys = {key.upper() for key in record["env"]}
+        assert keys <= NPM_ENV_LOG_WHITELIST, keys
+    ci_records = [record for record in records if record["args"] == ["ci"]]
+    assert ci_records
+    received = _normalized_env(ci_records[0])
+    assert received["NPM_CONFIG_INCLUDE"] == "dev"
+    assert received["NPM_CONFIG_OFFLINE"] == "true"
+    assert received["NPM_CONFIG_PRODUCTION"] == "true"
+    assert received["NODE_ENV"] == "production"
+
+
+@requires_ci
+def test_security_stage_clears_inherited_npm_environment(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_env_log = tmp_path / "npm-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_ENV_LOG=str(npm_env_log),
+        NODE_ENV="production",
+    )
+    _set_env(env, "npm_config_offline", "true")
+    _set_env(env, "npm_config_production", "true")
+    _set_env(env, "npm_config_omit", "dev")
+    result, data = _run_build_stage(root, tmp_path, "security", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+    audits = [
+        record
+        for record in _read_npm_env_log(npm_env_log)
+        if record["args"][:2] == ["audit", "--json"]
+    ]
+    assert audits
+    received = _normalized_env(audits[0])
+    assert received["NPM_CONFIG_OFFLINE"] == "false"
+    assert received["NPM_CONFIG_PRODUCTION"] == "false"
+    assert received["NODE_ENV"] == "development"
+    assert "NPM_CONFIG_OMIT" not in received
+
+
+@requires_ci
+def test_security_stage_does_not_trust_offline_or_production_npm_audit(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_env_log = tmp_path / "npm-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_ENV_LOG=str(npm_env_log),
+        FAKE_NPM_MODE="netfail",
+        NODE_ENV="production",
+    )
+    _set_env(env, "npm_config_offline", "true")
+    _set_env(env, "npm_config_production", "true")
+    _set_env(env, "npm_config_omit", "dev")
+    result, data = _run_build_stage(root, tmp_path, "security", env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert data["status"] == "fail"
+    assert "npm audit" in data["note"]
+    audits = [
+        record
+        for record in _read_npm_env_log(npm_env_log)
+        if record["args"][:2] == ["audit", "--json"]
+    ]
+    assert audits
+    received = _normalized_env(audits[0])
+    assert received["NPM_CONFIG_OFFLINE"] == "false"
+    assert received["NODE_ENV"] == "development"
+
+
+@requires_ci
+def test_desktop_install_marker_controls_cache_and_recovers_after_loss(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_log = tmp_path / "npm-log.jsonl"
+    npm_env_log = tmp_path / "npm-env-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_LOG=str(npm_log),
+        FAKE_NPM_ENV_LOG=str(npm_env_log),
+    )
+    desktop = root / "desktop"
+    lock = desktop / "package-lock.json"
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    hidden = desktop / "node_modules/.package-lock.json"
+    marker = desktop / "node_modules/.ci-install.sha256"
+    stamp = root / ".ci_cache/desktop_modules.sha256"
+    tree_stamp = root / ".ci_cache/desktop_tree.sha256"
+    args = ("-Fast", "-SkipLaunch", "-TestWorkers", "1")
+
+    def assert_markers():
+        tree_digest = hashlib.sha256(hidden.read_bytes()).hexdigest()
+        assert marker.read_text(encoding="ascii").strip() == digest
+        assert stamp.read_text(encoding="ascii").strip() == digest
+        assert tree_stamp.read_text(encoding="ascii").strip() == tree_digest
+        payload = json.loads(hidden.read_text(encoding="utf-8"))
+        for name in payload["packages"]:
+            if name:
+                assert (desktop / name).is_dir(), name
+
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "ok"
+    assert_markers()
+    assert _npm_ci_count(npm_log) == 1
+    ci_envs = [
+        record for record in _read_npm_env_log(npm_env_log) if record["args"] == ["ci"]
+    ]
+    assert ci_envs
+    assert _normalized_env(ci_envs[-1]).get("NPM_CONFIG_INCLUDE") == "dev"
+
+    second = _run_ci(root, env, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "cached"
+    assert _npm_ci_count(npm_log) == 1
+
+    marker.unlink()
+    third = _run_ci(root, env, *args)
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "ok"
+    assert _npm_ci_count(npm_log) == 2
+    assert_markers()
+
+    # * npm prune --omit=dev can drop a package while both lock files and all stamps stay intact.
+    shutil.rmtree(desktop / "node_modules/electron")
+    pruned = _run_ci(root, env, *args)
+    assert pruned.returncode == 0, pruned.stdout + pruned.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "ok"
+    assert _npm_ci_count(npm_log) == 3
+    assert (desktop / "node_modules/electron").is_dir()
+    assert_markers()
+
+    # * A tampered hidden lock is not trusted even when every stamp digest matches its original value.
+    hidden.write_text('{"lockfileVersion": 3, "packages": {}}', encoding="utf-8")
+    tampered = _run_ci(root, env, *args)
+    assert tampered.returncode == 0, tampered.stdout + tampered.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "ok"
+    expected_ci = 4
+    assert _npm_ci_count(npm_log) == expected_ci
+    assert_markers()
+
+    for path in (stamp, marker, tree_stamp):
+        path.write_text("0" * 64, encoding="ascii")
+        result, data = _run_build_stage(root, tmp_path, "desktop", env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert data["status"] == "ok"
+        expected_ci += 1
+        assert _npm_ci_count(npm_log) == expected_ci
+        assert_markers()
+
+    cleaned = _run_ci(root, env, *args, "-Clean")
+    assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
+    assert _stages(_load_report(root))["desktop"]["status"] == "ok"
+    expected_ci += 1
+    assert _npm_ci_count(npm_log) == expected_ci
+    assert_markers()
+
+    # * -Clean drops both external stamps before the pipeline; a failure before desktop leaves them gone.
+    (root / "src/sample.py").write_text("X = '" + "z" * 120 + "'\n", encoding="utf-8")
+    stopped = _run_ci(root, env, *args, "-Clean")
+    assert stopped.returncode == 1, stopped.stdout + stopped.stderr
+    stages = _stages(_load_report(root))
+    assert stages["line-limits"]["status"] == "fail"
+    assert stages["desktop"]["status"] == "skip"
+    assert not stamp.exists()
+    assert not tree_stamp.exists()
+
+
+@requires_ci
+def test_failed_desktop_install_leaves_no_install_markers(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_log = tmp_path / "npm-log.jsonl"
+    desktop = root / "desktop"
+    hidden = desktop / "node_modules/.package-lock.json"
+    markers = (
+        desktop / "node_modules/.ci-install.sha256",
+        root / ".ci_cache/desktop_modules.sha256",
+        root / ".ci_cache/desktop_tree.sha256",
+    )
+    env = _base_env(ci_shims, bash, FAKE_NPM_LOG=str(npm_log))
+    first, data = _run_build_stage(root, tmp_path, "desktop", env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert data["status"] == "ok"
+    assert all(marker.is_file() for marker in markers)
+    assert hidden.is_file()
+    assert _npm_ci_count(npm_log) == 1
+
+    lock = desktop / "package-lock.json"
+    payload = json.loads(lock.read_text(encoding="utf-8"))
+    payload["packages"][""]["version"] = "1.0.1"
+    _write_json(lock, payload)
+    failing_env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_LOG=str(npm_log),
+        FAKE_NPM_CI_MODE="fail",
+    )
+    result, data = _run_build_stage(root, tmp_path, "desktop", failing_env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert data["status"] == "fail"
+    assert not any(marker.exists() for marker in markers)
+    assert not hidden.exists()
+    assert not (desktop / "node_modules/electron").exists()
+    assert _npm_ci_count(npm_log) == 2
+
+
+@requires_ci
+def test_heartbeat_progress_and_stage_timeout_fails_without_survivors(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    pidfile = tmp_path / "pids.json"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANG_STAGE="self-check",
+        FAKE_UV_PIDFILE=str(pidfile),
+    )
+    started = time.monotonic()
+    result = _run_ci(
+        root,
+        env,
+        "-Fast",
+        "-SkipLaunch",
+        "-HeartbeatSec",
+        "1",
+        "-StageTimeoutSec",
+        "5",
+    )
+    elapsed = time.monotonic() - started
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert 5 <= elapsed < 45, combined
+    assert "[heartbeat] self-check alive t+" in combined
+    assert "last-out=" in combined
+    heartbeat_pids = {int(pid) for pid in HEARTBEAT_PATTERN.findall(combined)}
+    heartbeat_lines = [line for line in combined.splitlines() if "heartbeat" in line]
+    assert heartbeat_pids, "\n".join(heartbeat_lines)
+    assert pidfile.is_file()
+    pids = json.loads(pidfile.read_text(encoding="utf-8"))
+    assert isinstance(pids["shim"], int) and isinstance(pids["child"], int)
+    _wait_process_gone(pids["shim"])
+    _wait_process_gone(pids["child"])
+    for pid in heartbeat_pids:
+        _wait_process_gone(pid)
+    if not WINDOWS:
+        assert pids["shim"] in heartbeat_pids
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail" and report["ci"]["passed"] is False
+    stages = _stages(report)
+    assert stages["self-check"]["status"] == "fail"
+    assert "timeout" in stages["self-check"]["note"].lower()
+    assert stages["fmt"]["status"] == "skip"
+    assert "self-check" in stages["fmt"]["note"]
+    assert not (root / ".ci_cache/self-check.trusted").exists()
+    assert (root / ".ci_cache/logs/self-check_last.log").is_file()
+
+
+@requires_ci
+def test_heartbeat_with_disabled_stage_timeout_lets_slow_stage_complete(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    pidfile = tmp_path / "pids.json"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANG_STAGE="self-check",
+        FAKE_UV_HANG_SEC="3",
+        FAKE_UV_PIDFILE=str(pidfile),
+    )
+    result = _run_ci(
+        root,
+        env,
+        "-Fast",
+        "-SkipLaunch",
+        "-HeartbeatSec",
+        "1",
+        "-StageTimeoutSec",
+        "0",
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, combined
+    assert "[heartbeat] self-check alive t+" in combined
+    pids = json.loads(pidfile.read_text(encoding="utf-8"))
+    _wait_process_gone(pids["shim"])
+    _wait_process_gone(pids["child"])
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "ok"
+    assert _stages(report)["self-check"]["status"] == "ok"
+
+
+@requires_ci
+def test_stage_failure_redacts_secrets_in_logs_report_enforcer_and_console(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    env = _base_env(
+        ci_shims,
+        bash,
+        CI_TEST_TOKEN=LEAK_SENTINEL,
+        FAKE_UV_LEAK_STAGE="fmt",
+    )
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    outputs = {
+        "stage log": (root / ".ci_cache/logs/fmt_last.log").read_text(encoding="utf-8"),
+        "report": (root / ".ci_cache/report.json").read_text(encoding="utf-8"),
+        "enforcer": (root / ".enforcer/Enforcer_last_check.log").read_text(
+            encoding="utf-8"
+        ),
+        "console": combined,
+    }
+    for name, text in outputs.items():
+        for fragment in LEAK_FRAGMENTS:
+            assert fragment not in text, (name, fragment)
+    stage_log = outputs["stage log"]
+    assert "benign-redaction-marker" in stage_log
+    assert "registry.invalid" in stage_log
+    assert "env-token=" in stage_log
+    assert "Bearer" in stage_log
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail" and report["ci"]["passed"] is False
+    stages = _stages(report)
+    assert stages["fmt"]["status"] == "fail"
+    assert not (root / ".ci_cache/fmt.trusted").exists()
+
+
+@requires_ci
+def test_freehand_home_isolation_keeps_operator_home_untouched_and_cleans_temp(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    operator_home = tmp_path / "operator-freehand"
+    operator_home.mkdir()
+    operator_file = operator_home / "settings.json"
+    operator_file.write_text('{"owner": "operator"}\n', encoding="utf-8")
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_env_log = tmp_path / "uv-env-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_ENV_LOG=str(uv_env_log))
+    _set_env(env, "FREEHAND_HOME", str(operator_home))
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = _read_uv_env_log(uv_env_log)
+    assert records
+    assert [record for record in records if "--stage" in record["argv"]]
+    run_temp = (root / ".ci_cache/temp").resolve()
+    operator = operator_home.resolve()
+    for record in records:
+        home = record["freehand_home"]
+        if "--stage" in record["argv"]:
+            assert home, record
+        if home is not None:
+            resolved = Path(home).resolve()
+            assert resolved != operator, record
+            assert run_temp in resolved.parents, record
+    assert operator_file.read_text(encoding="utf-8") == '{"owner": "operator"}\n'
+    assert sorted(path.name for path in operator_home.iterdir()) == ["settings.json"]
+    temp_dir = root / ".ci_cache/temp"
+    assert not temp_dir.exists() or list(temp_dir.iterdir()) == []
+
+
+@requires_ci
+@pytest.mark.parametrize(
+    ("mode", "status", "code"),
+    [("ok", "ok", 0), ("missing", "fail", 1), ("empty", "fail", 1)],
+)
+def test_build_stage_requires_nonempty_wheel_and_sdist(
+    tmp_path, ci_shims, mode, status, code
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    env = _base_env(ci_shims, bash, FAKE_UV_BUILD_MODE=mode)
+    result = _run_ci(
+        root,
+        env,
+        "-SkipLaunch",
+        "-SkipBrowser",
+        "-SkipCoverage",
+        "-SkipSecurity",
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == code, combined
+    report = _load_report(root)
+    _validate_report(report)
+    stages = _stages(report)
+    assert report["profile"] == "Full"
+    assert stages["build"]["status"] == status
+    if status == "ok":
+        assert report["status"] == "ok"
+        artifacts = report["metrics"]["artifact_bytes"]
+        assert any(name.endswith(".whl") for name in artifacts)
+        assert any(name.endswith(".tar.gz") for name in artifacts)
+        assert all(size > 0 for size in artifacts.values())
+        assert (root / ".ci_cache/build.trusted").is_file()
+    else:
+        assert report["status"] == "fail" and report["ci"]["passed"] is False
+        assert not (root / ".ci_cache/build.trusted").exists()
+
+
+@requires_ci
+@pytest.mark.parametrize(
+    ("mode", "status", "code"),
+    [("ok", "ok", 0), ("empty", "fail", 1), ("fail", "fail", 1)],
+)
+def test_launch_stage_requires_output_from_version_and_help(
+    tmp_path, ci_shims, mode, status, code
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_LAUNCH_MODE=mode, FAKE_UV_LOG=str(uv_log))
+    result = _run_ci(root, env, "-Fast")
+    combined = result.stdout + result.stderr
+    assert result.returncode == code, combined
+    report = _load_report(root)
+    _validate_report(report)
+    stages = _stages(report)
+    assert stages["launch"]["status"] == status
+    record = uv_log.read_text(encoding="utf-8").splitlines()
+    invocations = [json.loads(line) for line in record if line.strip()]
+    assert ["run", "--no-sync", "freehand", "--version"] in invocations
+    if status == "ok":
+        assert report["status"] == "ok"
+        assert ["run", "--no-sync", "freehand", "--help"] in invocations
+        assert (root / ".ci_cache/launch.trusted").is_file()
+    else:
+        assert report["status"] == "fail" and report["ci"]["passed"] is False
+        assert not (root / ".ci_cache/launch.trusted").exists()

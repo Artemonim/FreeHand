@@ -1031,6 +1031,8 @@ _DSML_INVOKE = re.compile(r'<｜DSML｜ invoke name="([^"<>\s]+)">\s*')
 _DSML_PARAMETER = re.compile(r'<｜DSML｜ parameter name="([^"<>\s]+)" string="(true|false)">')
 _DSML_PARAMETER_END = re.compile(r"</｜DSML｜ parameter>\s*")
 _DSML_INVOKE_END = re.compile(r"</｜DSML｜ invoke>\s*")
+# * Any quote marker also covers fenced examples at every blockquote depth.
+_CHAT_EXAMPLE = re.compile(r"(?:^|[\r\n])(?:[^\S\r\n]|\ufeff)*(?:>|`{3}|~{3})|<(?:pre|code)", re.IGNORECASE)
 
 
 def _dsml_calls(block: str) -> list[dict[str, Any]]:
@@ -1082,22 +1084,42 @@ def _visible_tail(text: str, *, final: bool) -> str:
     return text if final else trimmed
 
 
-def _chat_content(text: str, structured: bool) -> tuple[str, list[dict[str, Any]]]:
-    """Hide malformed markup as well as calls superseded by structured deltas."""
-    visible, calls = [], []
+def _chat_content(text: str, structured: bool, allow_dsml: bool = True) -> tuple[str, list[dict[str, Any]]]:
+    """Recover terminal calls only when the preceding text has no code blocks or quotes."""
+    if not allow_dsml or "｜" not in text:
+        return text, []
+    # * Prose between wrappers makes the earlier markup literal. Defer parsing until the suffix is known.
     pos = 0
+    blocks = []
     while marker := _DSML_MARKER.search(text, pos):
-        visible.append(text[pos:marker.start()])
-        end = text.find(_DSML_END, marker.start())
-        if end < 0:
-            return "".join(visible).rstrip(), calls
-        if not structured and text.startswith(_DSML_START, marker.start()):
-            calls.extend(_dsml_calls(text[marker.start() + len(_DSML_START):end].strip()))
-        pos = end + len(_DSML_END)
-    tail = _visible_tail(text[pos:], final=True)
-    if visible:
-        tail = ("".join(visible) + tail).rstrip()
-    return tail, calls
+        start = marker.start()
+        if text[pos:start].strip():
+            blocks.clear()
+        end = text.find(_DSML_END, start)
+        blocks.append((start, end))
+        pos = len(text) if end < 0 else end + len(_DSML_END)
+    if not blocks or text[pos:].strip():
+        visible = _visible_tail(text, final=True)
+        if visible != text and _CHAT_EXAMPLE.search(visible):
+            return text, []
+        return visible, []
+
+    # * Even closed examples make recovery ambiguous. Fences inside arguments belong to the call.
+    prefix = text[:blocks[0][0]]
+    if _CHAT_EXAMPLE.search(prefix):
+        return text, []
+    visible = prefix.rstrip()
+    if structured or blocks[-1][1] < 0:
+        return visible, []
+    calls = []
+    for start, end in blocks:
+        if not text.startswith(_DSML_START, start):
+            return visible, []
+        parsed = _dsml_calls(text[start + len(_DSML_START):end].strip())
+        if not parsed:
+            return visible, []
+        calls.extend(parsed)
+    return visible, calls
 
 
 def _chat_call_ids(calls: list[dict[str, Any]], agent: Any) -> None:
@@ -1309,36 +1331,37 @@ class Chat:
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
             headers.update(_OPENROUTER_APP_HEADERS)
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
+
+        def post(body: dict[str, Any]) -> dict[str, Any]:
+            agent.sending(body, "messages")
+            capture = getattr(agent, "capture_keepalive", None)
+            if capture is not None:
+                capture(body, url, headers)
+            # * The final wire body reflects both request_extra and the tool-disable override, including retries.
+            allow_dsml = bool(body.get("tools")) and body.get("tool_choice") != "none"
+            out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent, allow_dsml))
+            return self.read_reply(out, agent, allow_dsml)
+
         body = self.body(agent)
-        agent.sending(body, "messages")
-        capture = getattr(agent, "capture_keepalive", None)
-        if capture is not None:
-            capture(body, url, headers)
         try:
-            out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
+            return post(body)
         except HTTPStatusError as exc:
             if (exc.status == 400 and "stream_options" in exc.body and body.get("stream_options")
                     and not getattr(agent, "cache_probe", False)):
                 agent._no_stream_options = True
-                body = self.body(agent)
-                agent.sending(body, "messages")
-                if capture is not None:
-                    capture(body, url, headers)
-                out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
-            else:
-                raise
-        return self.read_reply(out, agent)
+                return post(self.body(agent))
+            raise
 
-    def read_reply(self, out: Any, agent: Any = None) -> dict[str, Any]:
+    def read_reply(self, out: Any, agent: Any = None, allow_dsml: bool = True) -> dict[str, Any]:
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
         # * A choice-local error is a finished failure, so a missing message is not an interrupt.
         if isinstance(out, dict) and out.get("error"):
             _raise_chat_top(out["error"], out.get("choices"))
-        return self.from_json(check_json_reply(out, _chat_json_finished), agent)
+        return self.from_json(check_json_reply(out, _chat_json_finished), agent, allow_dsml)
 
-    def from_json(self, data: dict[str, Any], agent: Any = None) -> dict[str, Any]:
+    def from_json(self, data: dict[str, Any], agent: Any = None, allow_dsml: bool = True) -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]
         failure = _chat_choice_failure(choice)
         if failure is not None:   # * partial text here is not a completed turn
@@ -1346,7 +1369,7 @@ class Chat:
         msg = choice.get("message") or {}
         original = msg.get("content") or ""
         text = _text(original)
-        content, inferred = _chat_content(text, bool(msg.get("tool_calls")))
+        content, inferred = _chat_content(text, bool(msg.get("tool_calls")), allow_dsml)
         # * Gateways can split markers across text parts. Preserve ordinary envelopes and their metadata.
         out: dict[str, Any] = {"role": "assistant", "content": original if content == text else content}
         if msg.get("tool_calls"):
@@ -1383,7 +1406,7 @@ class Chat:
             out["cost_usd"] = amount
         return out
 
-    def read_stream(self, lines: Any, agent: Any) -> dict[str, Any]:
+    def read_stream(self, lines: Any, agent: Any, allow_dsml: bool = True) -> dict[str, Any]:
         content, reasoning, model, finish = "", "", None, None
         emitted = 0
         buffering = False
@@ -1432,12 +1455,13 @@ class Chat:
                     content += _text(delta["content"])
                     # * Hold possible split tags and trailing whitespace until the visible boundary is known.
                     if not buffering:
-                        pending = content[emitted:]
-                        marker = _DSML_MARKER.search(pending)
-                        if marker:
-                            buffering = True
-                            pending = pending[:marker.start()]
-                        if visible := _visible_tail(pending, final=False):
+                        visible = content[emitted:]
+                        if allow_dsml:
+                            if marker := _DSML_MARKER.search(visible):
+                                buffering = True
+                                visible = visible[:marker.start()]
+                            visible = _visible_tail(visible, final=False)
+                        if visible:
                             agent._on_stream("response.output_text.delta", {"delta": visible})
                             emitted += len(visible)
                 for tc in delta.get("tool_calls") or []:
@@ -1457,7 +1481,7 @@ class Chat:
                 finish = choice.get("finish_reason") or finish
         if not done and finish is None:
             raise StreamInterrupted("the stream ended before its final chunk")
-        content, inferred = _chat_content(content, bool(calls))
+        content, inferred = _chat_content(content, bool(calls), allow_dsml)
         if content[emitted:]:
             agent._on_stream("response.output_text.delta", {"delta": content[emitted:]})
         if started_reasoning:
