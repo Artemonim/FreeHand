@@ -539,10 +539,22 @@ def _abort_socket(sock: Any) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
-        try:
-            sock.close()
-        except OSError:
-            pass
+        pass  # * An unconnected or already detached socket still needs an idempotent close.
+    else:
+        if os.name != "nt":
+            return
+    try:
+        if os.name == "nt":
+            import _socket
+
+            # * Winsock can keep waiting in select after shutdown. Bypass makefile's deferred close
+            # * while leaving ownership of the handle with the socket object.
+            if isinstance(sock, _socket.socket):
+                _socket.socket.close(sock)
+                return
+        sock.close()
+    except OSError:
+        pass  # * Cancellation and the stall watchdog can both close the same connection.
 
 
 class _SocketTracker:
@@ -1009,6 +1021,101 @@ def _raise_chat_top(err: Any, choices: Any) -> None:
     raise StreamFailure(body.get("code") or body.get("type"), json.dumps({"error": body}))
 
 
+# * A broken wrapper is hidden, but only an exact opening tag can introduce executable calls.
+_DSML_PREFIXES = ("<｜DSML｜", "</｜DSML｜", "｜DSML｜")
+_DSML_PARTIAL = sorted({p[:i] for p in _DSML_PREFIXES for i in range(1, len(p))}, key=len, reverse=True)
+_DSML_MARKER = re.compile(r"</?｜DSML(?:｜|(?=[\s>]))|｜DSML｜")
+_DSML_START = "<｜DSML｜ calls>"
+_DSML_END = "</｜DSML｜ calls>"
+_DSML_INVOKE = re.compile(r'<｜DSML｜ invoke name="([^"<>\s]+)">\s*')
+_DSML_PARAMETER = re.compile(r'<｜DSML｜ parameter name="([^"<>\s]+)" string="(true|false)">')
+_DSML_PARAMETER_END = re.compile(r"</｜DSML｜ parameter>\s*")
+_DSML_INVOKE_END = re.compile(r"</｜DSML｜ invoke>\s*")
+
+
+def _dsml_calls(block: str) -> list[dict[str, Any]]:
+    """Accept a calls body only when every invoke and parameter is complete."""
+    calls = []
+    pos = 0
+    while pos < len(block):
+        invoke = _DSML_INVOKE.match(block, pos)
+        if not invoke:
+            return []
+        pos = invoke.end()
+        arguments = {}
+        while parameter := _DSML_PARAMETER.match(block, pos):
+            marker = _DSML_MARKER.search(block, parameter.end())
+            end = marker and _DSML_PARAMETER_END.match(block, marker.start())
+            if not end:
+                return []
+            value = block[parameter.end():end.start()]
+            if parameter[2] == "false":
+                try:
+                    decoded = json.loads(value)
+                    # * Python accepts non-finite floats that are not valid JSON tool arguments.
+                    json.dumps(decoded, allow_nan=False)
+                    value = decoded
+                except (ValueError, RecursionError):
+                    pass  # * A non-JSON argument retains its original text.
+            arguments[parameter[1]] = value
+            pos = end.end()
+        close = _DSML_INVOKE_END.match(block, pos)
+        if not close:
+            return []
+        pos = close.end()
+        try:
+            encoded = json.dumps(arguments)
+        except (ValueError, RecursionError):
+            return []
+        calls.append({"id": None, "type": "function", "function": {"name": invoke[1], "arguments": encoded}})
+    return calls
+
+
+def _visible_tail(text: str, *, final: bool) -> str:
+    """Hold the longest possible marker prefix. Release ordinary punctuation at end of stream."""
+    trimmed = text.rstrip()
+    for prefix in _DSML_PARTIAL:
+        if trimmed.endswith(prefix):
+            if final and not prefix.startswith(("<｜", "</｜")):
+                return text
+            return trimmed[:-len(prefix)].rstrip()
+    return text if final else trimmed
+
+
+def _chat_content(text: str, structured: bool) -> tuple[str, list[dict[str, Any]]]:
+    """Hide malformed markup as well as calls superseded by structured deltas."""
+    visible, calls = [], []
+    pos = 0
+    while marker := _DSML_MARKER.search(text, pos):
+        visible.append(text[pos:marker.start()])
+        end = text.find(_DSML_END, marker.start())
+        if end < 0:
+            return "".join(visible).rstrip(), calls
+        if not structured and text.startswith(_DSML_START, marker.start()):
+            calls.extend(_dsml_calls(text[marker.start() + len(_DSML_START):end].strip()))
+        pos = end + len(_DSML_END)
+    tail = _visible_tail(text[pos:], final=True)
+    if visible:
+        tail = ("".join(visible) + tail).rstrip()
+    return tail, calls
+
+
+def _chat_call_ids(calls: list[dict[str, Any]], agent: Any) -> None:
+    if not any(not c["id"] for c in calls):
+        return
+    history = getattr(agent, "items", [])
+    used = {c.get("id") for item in history for c in item.get("tool_calls") or []}
+    used.update(item.get("tool_call_id") for item in history if item.get("role") == "tool")
+    used.update(c["id"] for c in calls)
+    n = 0
+    for c in calls:
+        if not c["id"]:
+            while f"call_{n}" in used:
+                n += 1
+            c["id"] = f"call_{n}"
+            n += 1
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1220,26 +1327,33 @@ class Chat:
                 out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
             else:
                 raise
-        return self.read_reply(out)
+        return self.read_reply(out, agent)
 
-    def read_reply(self, out: Any) -> dict[str, Any]:
+    def read_reply(self, out: Any, agent: Any = None) -> dict[str, Any]:
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
         # * A choice-local error is a finished failure, so a missing message is not an interrupt.
         if isinstance(out, dict) and out.get("error"):
             _raise_chat_top(out["error"], out.get("choices"))
-        return self.from_json(check_json_reply(out, _chat_json_finished))
+        return self.from_json(check_json_reply(out, _chat_json_finished), agent)
 
-    def from_json(self, data: dict[str, Any]) -> dict[str, Any]:
+    def from_json(self, data: dict[str, Any], agent: Any = None) -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]
         failure = _chat_choice_failure(choice)
         if failure is not None:   # * partial text here is not a completed turn
             raise StreamFailure(failure["code"], json.dumps({"error": failure}))
         msg = choice.get("message") or {}
-        out: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+        original = msg.get("content") or ""
+        text = _text(original)
+        content, inferred = _chat_content(text, bool(msg.get("tool_calls")))
+        # * Gateways can split markers across text parts. Preserve ordinary envelopes and their metadata.
+        out: dict[str, Any] = {"role": "assistant", "content": original if content == text else content}
         if msg.get("tool_calls"):
             out["tool_calls"] = msg["tool_calls"]
+        elif inferred:
+            _chat_call_ids(inferred, agent)
+            out["tool_calls"] = inferred
         if msg.get("reasoning_content") or msg.get("reasoning"):
             out["reasoning_content"] = msg.get("reasoning_content") or msg.get("reasoning")
         if msg.get("reasoning_details"):
@@ -1271,6 +1385,8 @@ class Chat:
 
     def read_stream(self, lines: Any, agent: Any) -> dict[str, Any]:
         content, reasoning, model, finish = "", "", None, None
+        emitted = 0
+        buffering = False
         reasoning_details: list[dict[str, Any]] = []
         calls: dict[int, dict[str, Any]] = {}
         usage: dict[str, Any] = {}
@@ -1313,8 +1429,17 @@ class Chat:
                         reasoning += piece
                         agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
                 if delta.get("content"):
-                    content += delta["content"]
-                    agent._on_stream("response.output_text.delta", {"delta": delta["content"]})
+                    content += _text(delta["content"])
+                    # * Hold possible split tags and trailing whitespace until the visible boundary is known.
+                    if not buffering:
+                        pending = content[emitted:]
+                        marker = _DSML_MARKER.search(pending)
+                        if marker:
+                            buffering = True
+                            pending = pending[:marker.start()]
+                        if visible := _visible_tail(pending, final=False):
+                            agent._on_stream("response.output_text.delta", {"delta": visible})
+                            emitted += len(visible)
                 for tc in delta.get("tool_calls") or []:
                     slot = calls.setdefault(int(tc.get("index", len(calls))),
                                             {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
@@ -1332,25 +1457,18 @@ class Chat:
                 finish = choice.get("finish_reason") or finish
         if not done and finish is None:
             raise StreamInterrupted("the stream ended before its final chunk")
+        content, inferred = _chat_content(content, bool(calls))
+        if content[emitted:]:
+            agent._on_stream("response.output_text.delta", {"delta": content[emitted:]})
         if started_reasoning:
             agent._on_stream("response.reasoning_summary_part.done", {})
         agent._on_stream("response.output_item.done", {})
         agent._on_stream("response.completed", {})
-        msg: dict[str, Any] = {"role": "assistant", "content": content or ("" if calls else None)}
-        if calls:
-            msg["tool_calls"] = [calls[i] for i in sorted(calls)]
-            if any(not c["id"] for c in msg["tool_calls"]):
-                history = getattr(agent, "items", [])
-                used = {c.get("id") for item in history for c in item.get("tool_calls") or []}
-                used.update(item.get("tool_call_id") for item in history if item.get("role") == "tool")
-                used.update(c["id"] for c in msg["tool_calls"])
-                n = 0
-                for c in msg["tool_calls"]:
-                    if not c["id"]:
-                        while f"call_{n}" in used:
-                            n += 1
-                        c["id"] = f"call_{n}"
-                        n += 1
+        tool_calls = [calls[i] for i in sorted(calls)] or inferred
+        msg: dict[str, Any] = {"role": "assistant", "content": content or ("" if tool_calls else None)}
+        if tool_calls:
+            _chat_call_ids(tool_calls, agent)
+            msg["tool_calls"] = tool_calls
         if reasoning:
             msg["reasoning_content"] = reasoning
         if reasoning_details:

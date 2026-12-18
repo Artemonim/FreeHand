@@ -40,6 +40,13 @@ dev = ["pytest>=8", "pyflakes>=3"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
 
+[dependency-groups]
+ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "ruff>=0.14,<1"]
+
+[tool.uv.dependency-groups]
+# * The filelock fixes required by pip-audit's cache dependency need Python 3.11 or later.
+ci = {requires-python = ">=3.11"}
+
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }
 

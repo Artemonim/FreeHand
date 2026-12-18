@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "line_limit": 120,
+  "line_baseline_file": ".ci/line_limits_baseline.json",
+  "coverage": {
+    "source": "src/freehand",
+    "warn_percent": 75.0,
+    "fail_percent": null
+  }
+}

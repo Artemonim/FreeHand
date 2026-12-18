@@ -1,0 +1,1471 @@
+"""Local CI contracts: entry point, cache/trust, report, logs, cleanup, limits, timeout, coverage, security."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PWSH = shutil.which("pwsh")
+GIT = shutil.which("git")
+NODE = shutil.which("node")
+REAL_UV = shutil.which("uv")
+WINDOWS = os.name == "nt"
+
+STAGES = [
+    "self-check",
+    "fmt",
+    "lint",
+    "line-limits",
+    "compile",
+    "runtime-python39",
+    "desktop",
+    "test",
+    "coverage",
+    "browser",
+    "security",
+    "build",
+    "launch",
+    "archive",
+    "e2e",
+    "workspace-policy",
+    "target-size",
+]
+FAST_ACTIVE = [
+    "self-check",
+    "fmt",
+    "lint",
+    "line-limits",
+    "compile",
+    "runtime-python39",
+    "desktop",
+    "test",
+]
+FAST_SKIPPED = [
+    "coverage",
+    "browser",
+    "security",
+    "build",
+    "launch",
+    "archive",
+    "e2e",
+    "workspace-policy",
+    "target-size",
+]
+
+
+def _csharp_compiler():
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    for framework in ("Framework64", "Framework"):
+        candidate = system / "Microsoft.NET" / framework / "v4.0.30319" / "csc.exe"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _missing_ci_prereqs() -> list[str]:
+    missing = []
+    if not PWSH:
+        missing.append("pwsh")
+    if not GIT:
+        missing.append("git")
+    if not NODE:
+        missing.append("node")
+    if not REAL_UV:
+        missing.append("uv")
+    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest", "packaging"):
+        try:
+            importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(name)
+    if WINDOWS and _csharp_compiler() is None:
+        missing.append("csc")
+    return missing
+
+
+CI_MISSING = _missing_ci_prereqs()
+requires_pwsh = pytest.mark.skipif(not PWSH, reason="PowerShell 7 is not available")
+requires_git = pytest.mark.skipif(not GIT, reason="git is not available")
+requires_ci = pytest.mark.skipif(
+    bool(CI_MISSING),
+    reason="local CI prerequisites unavailable: " + ", ".join(CI_MISSING),
+)
+requires_windows_ci = pytest.mark.skipif(
+    bool(CI_MISSING) or not WINDOWS,
+    reason="Windows Bash cache identity requires Windows local CI prerequisites",
+)
+
+UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def log(argv):
+    path = os.environ.get("FAKE_UV_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as stream:
+            print(json.dumps(argv), file=stream)
+
+
+def tool(name):
+    suffix = ".exe" if os.name == "nt" else ""
+    sibling = Path(sys.executable).parent / (name + suffix)
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise SystemExit("fake uv: missing tool " + name)
+
+
+def junit_path(args):
+    for index, item in enumerate(args):
+        if item.startswith("--junitxml="):
+            return Path(item.split("=", 1)[1])
+        if item == "--junitxml" and index + 1 < len(args):
+            return Path(args[index + 1])
+    raise SystemExit("fake uv: pytest without --junitxml")
+
+
+def run_pytest(args):
+    path = junit_path(args)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '<?xml version="1.0"?><testsuites><testsuite tests="1" failures="0" '
+        'errors="0" skipped="0"/></testsuites>',
+        encoding="utf-8",
+    )
+    print("1 passed in 0.01s")
+    return 0
+
+
+def run_coverage(args):
+    if not args:
+        raise SystemExit("fake uv: coverage without subcommand")
+    command = args[0]
+    if command == "run":
+        coverage_file = os.environ.get("COVERAGE_FILE")
+        if coverage_file:
+            Path(coverage_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(coverage_file).write_text("fake coverage data", encoding="utf-8")
+        return run_pytest(args)
+    if command in ("combine", "report"):
+        return 0
+    if command == "json":
+        output = None
+        for index, item in enumerate(args):
+            if item == "-o" and index + 1 < len(args):
+                output = args[index + 1]
+            elif item.startswith("-o") and len(item) > 2:
+                output = item[2:]
+        if output is None:
+            raise SystemExit("fake uv: coverage json without -o")
+        percent = float(os.environ.get("FAKE_UV_COVERAGE_PERCENT", "80"))
+        statements = int(os.environ.get("FAKE_UV_COVERAGE_STATEMENTS", "100"))
+        payload = {"totals": {"percent_covered": percent, "num_statements": statements}}
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        Path(output).write_text(json.dumps(payload), encoding="utf-8")
+        return 0
+    raise SystemExit("fake uv: unsupported coverage command " + command)
+
+
+def run_pip_audit(args):
+    mode = os.environ.get("FAKE_UV_PIP_AUDIT_MODE", "ok")
+    if mode == "network":
+        print("pip-audit: network failure", file=sys.stderr)
+        return 1
+    requirement = None
+    for index, item in enumerate(args):
+        if item == "--requirement" and index + 1 < len(args):
+            requirement = args[index + 1]
+    if requirement is None:
+        raise SystemExit("fake uv: pip-audit without --requirement")
+    text = Path(requirement).read_text(encoding="utf-8")
+    capture = os.environ.get("FAKE_UV_AUDIT_REQUIREMENTS")
+    if capture:
+        Path(capture).write_text(text, encoding="utf-8")
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    dependencies = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        req = Requirement(line)
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        (pin,) = req.specifier
+        dependencies.append(
+            {"name": canonicalize_name(req.name), "version": pin.version, "vulns": []}
+        )
+    if mode == "skip":
+        dependencies[0]["skip_reason"] = "network unavailable"
+    if mode == "drop":
+        dependencies = dependencies[:-1]
+    print(json.dumps({"dependencies": dependencies}))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    log(argv)
+    hang = os.environ.get("FAKE_UV_HANG_STAGE")
+    if hang and "--stage" in argv:
+        position = argv.index("--stage")
+        if position + 1 < len(argv) and argv[position + 1] == hang:
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(120)"]
+            )
+            pidfile = os.environ.get("FAKE_UV_PIDFILE")
+            if pidfile:
+                Path(pidfile).write_text(
+                    json.dumps({"shim": os.getpid(), "child": child.pid}),
+                    encoding="utf-8",
+                )
+            child.wait()
+            return 0
+    snapshot = os.environ.get("FAKE_UV_REPORT_SNAPSHOT")
+    if snapshot and "--stage" in argv:
+        report = Path.cwd() / ".ci_cache" / "report.json"
+        if report.is_file():
+            Path(snapshot).write_text(
+                report.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+    if argv == ["--version"]:
+        print("uv 0.13.5")
+        return 0
+    if len(argv) >= 2 and argv[0] == "python" and argv[1] == "find":
+        print(sys.executable)
+        return 0
+    if argv[:1] == ["export"]:
+        real_uv = os.environ.get("FAKE_REAL_UV")
+        if not real_uv:
+            raise SystemExit("fake uv: FAKE_REAL_UV is not set")
+        return subprocess.run([real_uv, *argv]).returncode
+    if argv[:2] == ["lock", "--check"]:
+        return 0
+    # * Only --check validates drift; a mutating sync leaves a marker for the stale-environment test.
+    if argv[:1] == ["sync"]:
+        if "--check" not in argv:
+            marker = os.environ.get("FAKE_UV_SYNC_WRITE_MARKER")
+            if marker:
+                Path(marker).write_text("sync without --check", encoding="utf-8")
+            return 0
+        if os.environ.get("FAKE_UV_SYNC_CHECK_STALE") == "1":
+            print("fake uv: environment is out of sync", file=sys.stderr)
+            return 1
+        return 0
+    if argv[:2] == ["run", "--no-project"]:
+        return 0
+    if argv[:3] == ["run", "--no-sync", "python"]:
+        rest = argv[3:]
+        if rest[:2] == ["-u", "tools/ci/build.py"]:
+            return subprocess.run([sys.executable, "-u", *rest[1:]]).returncode
+        if rest[:2] in (["-m", "py_compile"], ["-m", "compileall"]):
+            return subprocess.run([sys.executable, *rest]).returncode
+        if rest[:1] in (
+            ["../.github/scripts/npm_audit.py"],
+            [".github/scripts/ci.py"],
+            ["-c"],
+        ):
+            return subprocess.run([sys.executable, *rest]).returncode
+        raise SystemExit("fake uv: unsupported python run " + json.dumps(rest))
+    if argv[:3] == ["run", "--no-sync", "pyflakes"]:
+        return subprocess.run([tool("pyflakes"), *argv[3:]]).returncode
+    if argv[:3] == ["run", "--no-sync", "ruff"]:
+        return subprocess.run([tool("ruff"), *argv[3:]]).returncode
+    if argv[:3] == ["run", "--no-sync", "pytest"]:
+        return run_pytest(argv[3:])
+    if argv[:3] == ["run", "--no-sync", "coverage"]:
+        return run_coverage(argv[3:])
+    if argv[:3] == ["run", "--no-sync", "pip-audit"]:
+        return run_pip_audit(argv[3:])
+    print("fake uv: unsupported arguments " + json.dumps(argv), file=sys.stderr)
+    return 97
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+NPM_SHIM = '''"""Boundary npm shim for local CI contract tests."""
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def log(args):
+    path = os.environ.get("FAKE_NPM_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as stream:
+            print(json.dumps(args), file=stream)
+
+
+def main():
+    args = sys.argv[1:]
+    log(args)
+    if args == ["--version"]:
+        print("11.5.2")
+        return 0
+    if args == ["ci"]:
+        Path("node_modules").mkdir(parents=True, exist_ok=True)
+        return 0
+    if len(args) >= 2 and args[0] == "run" and args[1] in (
+        "test:build-deps",
+        "test:updates",
+    ):
+        print("> " + args[1])
+        return 0
+    if args[:2] == ["audit", "--json"]:
+        mode = os.environ.get("FAKE_NPM_MODE", "ok")
+        if mode == "netfail":
+            print("network down", file=sys.stderr)
+            return 1
+        if mode == "advisory":
+            report = {
+                "vulnerabilities": {
+                    "tar": {
+                        "severity": "high",
+                        "via": [
+                            {
+                                "name": "tar",
+                                "severity": "high",
+                                "url": "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz",
+                            }
+                        ],
+                    }
+                }
+            }
+            print(json.dumps(report))
+            return 1
+        print(json.dumps({"auditReportVersion": 2, "vulnerabilities": {}}))
+        return 0
+    print("fake npm: unsupported arguments " + json.dumps(args), file=sys.stderr)
+    return 97
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+LAUNCHER_TEMPLATE = """using System;
+using System.Diagnostics;
+using System.Text;
+
+public static class FakeUvLauncher
+{
+    private static string Quote(string value)
+    {
+        if (value.Length == 0) return "\\"\\"";
+        bool simple = true;
+        foreach (char c in value)
+        {
+            if (c == ' ' || c == '\\t' || c == '"') { simple = false; break; }
+        }
+        if (simple) return value;
+        StringBuilder builder = new StringBuilder("\\"");
+        int slashes = 0;
+        foreach (char c in value)
+        {
+            if (c == '\\\\') { slashes++; continue; }
+            if (c == '"')
+            {
+                builder.Append('\\\\', slashes * 2 + 1);
+                builder.Append('"');
+                slashes = 0;
+                continue;
+            }
+            if (slashes > 0) { builder.Append('\\\\', slashes); slashes = 0; }
+            builder.Append(c);
+        }
+        if (slashes > 0) builder.Append('\\\\', slashes * 2);
+        builder.Append('"');
+        return builder.ToString();
+    }
+
+    public static int Main(string[] args)
+    {
+        ProcessStartInfo info = new ProcessStartInfo();
+        info.FileName = __PYTHON__;
+        StringBuilder builder = new StringBuilder();
+        builder.Append(Quote(__SHIM__));
+        foreach (string arg in args)
+        {
+            builder.Append(' ').Append(Quote(arg));
+        }
+        info.Arguments = builder.ToString();
+        info.UseShellExecute = false;
+        using (Process process = Process.Start(info))
+        {
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+    }
+}
+"""
+
+FAKE_PSD1 = """@{
+    ModuleVersion = '1.25.0'
+    RootModule = 'PSScriptAnalyzer.psm1'
+    FunctionsToExport = @('Invoke-ScriptAnalyzer')
+}
+"""
+
+FAKE_PSM1 = """function Invoke-ScriptAnalyzer {
+    [CmdletBinding()]
+    param([string]$Path, [string]$Settings, [string[]]$Severity)
+    return @()
+}
+"""
+
+
+def _launcher_source(python: str, shim: str) -> str:
+    return LAUNCHER_TEMPLATE.replace("__PYTHON__", json.dumps(python)).replace(
+        "__SHIM__", json.dumps(shim)
+    )
+
+
+@pytest.fixture(scope="module")
+def ci_shims(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("ci-shims")
+    uv_shim = directory / "uv_shim.py"
+    uv_shim.write_text(UV_SHIM, encoding="utf-8")
+    npm_shim = directory / "npm_shim.py"
+    npm_shim.write_text(NPM_SHIM, encoding="utf-8")
+    psmodule = directory / "psmodules/PSScriptAnalyzer/1.25.0"
+    psmodule.mkdir(parents=True)
+    (psmodule / "PSScriptAnalyzer.psd1").write_text(FAKE_PSD1, encoding="utf-8")
+    (psmodule / "PSScriptAnalyzer.psm1").write_text(FAKE_PSM1, encoding="utf-8")
+    psmodules = directory / "psmodules"
+    if WINDOWS:
+        source = directory / "launcher.cs"
+        source.write_text(
+            _launcher_source(sys.executable, str(uv_shim)), encoding="utf-8"
+        )
+        compiler = _csharp_compiler()
+        assert compiler is not None
+        result = subprocess.run(
+            [
+                str(compiler),
+                "/nologo",
+                "/target:exe",
+                "/out:uv.exe",
+                "launcher.cs",
+            ],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        npm = directory / "npm.cmd"
+        # * Keep the .cmd file ASCII: cmd expands the interpreter from env and the shim from its folder.
+        npm.write_text(
+            "@echo off\r\n"
+            '"%FAKE_NPM_PYTHON%" "%~dp0npm_shim.py" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n",
+            encoding="ascii",
+        )
+        return {
+            "dir": directory,
+            "uv": directory / "uv.exe",
+            "npm": npm,
+            "psmodules": psmodules,
+        }
+    uv = directory / "uv"
+    uv.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{uv_shim}" "$@"\n', encoding="utf-8"
+    )
+    uv.chmod(0o755)
+    npm = directory / "npm"
+    npm.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{npm_shim}" "$@"\n', encoding="utf-8"
+    )
+    npm.chmod(0o755)
+    return {"dir": directory, "uv": uv, "npm": npm, "psmodules": psmodules}
+
+
+def _clean_env() -> dict[str, str]:
+    """Copy the ambient environment without host Git config injection or checkout overrides."""
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper.startswith("GIT_CONFIG_") or upper in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+        }:
+            env.pop(key)
+    return env
+
+
+def _copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _default_config() -> dict:
+    return {
+        "schema_version": 1,
+        "line_limit": 120,
+        "line_baseline_file": ".ci/line_limits_baseline.json",
+        "coverage": {
+            "source": "src/freehand",
+            "warn_percent": 75.0,
+            "fail_percent": None,
+        },
+    }
+
+
+def _make_fixture(
+    tmp_path: Path,
+    *,
+    config: dict | None = None,
+    baseline: dict | None = None,
+    lock: bool = False,
+) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    for relative in (
+        "ci.ps1",
+        "PSScriptAnalyzerSettings.psd1",
+        "tools/ci/build.ps1",
+        "tools/ci/build.py",
+        "tools/ci/inputs.py",
+        "tools/ci/self_check.ps1",
+        ".vscode/settings.json",
+        ".github/scripts/ci.py",
+        ".github/scripts/npm_audit.py",
+    ):
+        _copy(ROOT / relative, root / relative)
+    if lock:
+        for relative in ("pyproject.toml", "uv.lock", "src/freehand/__init__.py"):
+            _copy(ROOT / relative, root / relative)
+    _write_json(root / ".ci/config.json", config or _default_config())
+    _write_json(
+        root / ".ci/line_limits_baseline.json",
+        baseline or {"schema_version": 1, "limit": 120, "files": {}},
+    )
+    (root / "src").mkdir(exist_ok=True)
+    (root / "tests").mkdir(exist_ok=True)
+    desktop = root / "desktop"
+    desktop.mkdir()
+    _write_json(
+        desktop / "package.json",
+        {
+            "name": "fixture-desktop",
+            "private": True,
+            "scripts": {
+                "test:build-deps": "node -e ''",
+                "test:updates": "node -e ''",
+            },
+        },
+    )
+    _write_json(
+        desktop / "package-lock.json",
+        {
+            "name": "fixture-desktop",
+            "lockfileVersion": 3,
+            "packages": {"": {"name": "fixture-desktop"}},
+        },
+    )
+    result = subprocess.run(
+        [GIT, "init", "-q"], cwd=root, env=_clean_env(), capture_output=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    return root
+
+
+def _make_fake_bash(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    return path
+
+
+def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
+    env = _clean_env()
+    path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    env[path_key] = str(shims["dir"]) + os.pathsep + env.get(path_key, "")
+    module_key = next(
+        (key for key in env if key.upper() == "PSMODULEPATH"), "PSModulePath"
+    )
+    env[module_key] = str(shims["psmodules"]) + os.pathsep + env.get(module_key, "")
+    env["FREEHAND_BASH"] = str(bash)
+    env["UV_OFFLINE"] = "1"
+    env["FAKE_REAL_UV"] = REAL_UV or ""
+    env["FAKE_NPM_PYTHON"] = sys.executable
+    env["PYTHONUTF8"] = "1"
+    for key in (
+        "FAKE_UV_LOG",
+        "FAKE_UV_HANG_STAGE",
+        "FAKE_UV_PIDFILE",
+        "FAKE_UV_REPORT_SNAPSHOT",
+        "FAKE_UV_COVERAGE_PERCENT",
+        "FAKE_UV_COVERAGE_STATEMENTS",
+        "FAKE_UV_PIP_AUDIT_MODE",
+        "FAKE_UV_AUDIT_REQUIREMENTS",
+        "FAKE_UV_SYNC_CHECK_STALE",
+        "FAKE_UV_SYNC_WRITE_MARKER",
+        "FAKE_NPM_LOG",
+        "FAKE_NPM_MODE",
+        "FREEHAND_TEST_MSYS2",
+        "FREEHAND_TEST_WIN_BASH",
+    ):
+        env.pop(key, None)
+    env.update(extra)
+    return env
+
+
+def _run_ci(root: Path, env: dict[str, str], *args: str, timeout: int = 180):
+    return subprocess.run(
+        [PWSH, "-NoProfile", "-NonInteractive", "-File", str(root / "ci.ps1"), *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _run_build_stage(
+    root: Path,
+    tmp_path: Path,
+    stage: str,
+    env: dict[str, str],
+    *,
+    extra: tuple[str, ...] = (),
+    timeout: int = 120,
+):
+    result_path = tmp_path / f"result-{stage}.json"
+    result_path.unlink(missing_ok=True)
+    command = [
+        sys.executable,
+        str(root / "tools/ci/build.py"),
+        "--stage",
+        stage,
+        "--result",
+        str(result_path),
+        *extra,
+    ]
+    result = subprocess.run(
+        command,
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    data = json.loads(result_path.read_text(encoding="utf-8"))
+    return result, data
+
+
+def _load_report(root: Path) -> dict:
+    return json.loads((root / ".ci_cache/report.json").read_text(encoding="utf-8"))
+
+
+def _stages(report: dict) -> dict[str, dict]:
+    return {stage["name"]: stage for stage in report["stages"]}
+
+
+def _validate_report(report: dict) -> None:
+    """Validate the published AE2 v1 report shape and stage coverage."""
+    assert report["schema_version"] == 1
+    started = _parse_utc(report["started_at_utc"])
+    finished = _parse_utc(report["finished_at_utc"])
+    assert finished >= started
+    assert type(report["duration_ms"]) is int and report["duration_ms"] >= 0
+    assert report["status"] in ("ok", "warn", "fail")
+    assert report["profile"] in ("Full", "Fast")
+    ci = report["ci"]
+    assert isinstance(ci, dict)
+    assert ci["passed"] is (report["status"] != "fail")
+    assert isinstance(ci["flags"], dict)
+    assert ci["head"] is None or isinstance(ci["head"], str)
+    assert isinstance(ci["dirty"], bool)
+    assert [stage["name"] for stage in report["stages"]] == STAGES
+    for stage in report["stages"]:
+        assert stage["status"] in ("ok", "warn", "fail", "cached", "skip")
+        assert isinstance(stage["note"], str) and stage["note"].strip()
+        assert type(stage["duration_ms"]) is int and stage["duration_ms"] >= 0
+        assert isinstance(stage.get("details", {}), dict)
+    issues = report["issues"]
+    assert isinstance(issues, list)
+    for issue in issues:
+        assert isinstance(issue["language"], str) and issue["language"]
+        assert isinstance(issue["tool"], str) and issue["tool"]
+        assert isinstance(issue["rule"], str) and issue["rule"]
+        assert type(issue["count"]) is int and issue["count"] >= 1
+        if "message" in issue:
+            assert isinstance(issue["message"], str)
+    assert isinstance(report["metrics"], dict)
+    if "coverage" in report["metrics"]:
+        metric = report["metrics"]["coverage"]
+        assert metric["status"] in ("ok", "warn", "fail")
+        assert type(metric["lines_percent"]) in (int, float)
+        assert 0 <= metric["lines_percent"] <= 100
+
+
+def _parse_utc(value: str) -> datetime:
+    """Parse PowerShell round-trip UTC text on Python 3.10, which caps fractional digits at six."""
+    text = value[:-1] if value.endswith("Z") else value
+    if "." in text:
+        head, fraction = text.split(".", 1)
+        text = head + "." + fraction[:6]
+    return datetime.fromisoformat(text + "+00:00")
+
+
+def _uv_stage_count(log_path: Path, stage: str) -> int:
+    if not log_path.is_file():
+        return 0
+    count = 0
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        argv = json.loads(line)
+        if "--stage" in argv:
+            position = argv.index("--stage")
+            if position + 1 < len(argv) and argv[position + 1] == stage:
+                count += 1
+    return count
+
+
+def _npm_audit_count(log_path: Path) -> int:
+    if not log_path.is_file():
+        return 0
+    count = 0
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        if json.loads(line)[:2] == ["audit", "--json"]:
+            count += 1
+    return count
+
+
+def _process_alive(pid: int) -> bool:
+    if WINDOWS:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+        wait = kernel32.WaitForSingleObject
+        wait.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        wait.restype = ctypes.c_uint32
+        close = kernel32.CloseHandle
+        close.argtypes = [ctypes.c_void_p]
+        handle = open_process(0x00100000, 0, int(pid))
+        if not handle:
+            return False
+        try:
+            return wait(handle, 0) != 0
+        finally:
+            close(handle)
+    stat = Path(f"/proc/{pid}/stat")
+    try:
+        fields = stat.read_text(encoding="utf-8").split()
+        if len(fields) > 2 and fields[2] == "Z":
+            return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_process_gone(pid: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _process_alive(pid):
+            return
+        time.sleep(0.05)
+    assert not _process_alive(pid), f"process {pid} survived stage timeout"
+
+
+def _applicable_pins(path: Path) -> set[tuple[str, Version]]:
+    pins = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        requirement = Requirement(line)
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        (pin,) = requirement.specifier
+        assert pin.operator == "==", line
+        pins.add((canonicalize_name(requirement.name), Version(pin.version)))
+    return pins
+
+
+@requires_pwsh
+def test_ci_help_flags_exit_zero_without_running_stages(tmp_path):
+    script = tmp_path / "ci.ps1"
+    _copy(ROOT / "ci.ps1", script)
+    for flag in ("-Help", "-h", "-?"):
+        result = subprocess.run(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), flag],
+            cwd=tmp_path,
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        for option in (
+            "-Fast",
+            "-SkipLaunch",
+            "-SkipBrowser",
+            "-SkipCoverage",
+            "-SkipSecurity",
+            "-SkipBuild",
+            "-NoCache",
+            "-ForceAll",
+            "-Clean",
+            "-TestWorkers",
+            "-HeartbeatSec",
+            "-StageTimeoutSec",
+            "-Help",
+        ):
+            assert option in result.stdout
+        assert not (tmp_path / ".ci_cache").exists()
+        assert not (tmp_path / ".enforcer").exists()
+
+
+@requires_pwsh
+def test_ci_rejects_invalid_duplicate_positional_and_harness_arguments(tmp_path):
+    script = tmp_path / "ci.ps1"
+    _copy(ROOT / "ci.ps1", script)
+    cases = [
+        ["-Unknown"],
+        ["positional"],
+        ["-Fast", "-Fast"],
+        ["-TestWorkers"],
+        ["-TestWorkers", "0"],
+        ["-TestWorkers", "abc"],
+        ["-TestWorkers", "17"],
+        ["-HeartbeatSec", "0"],
+        ["-StageTimeoutSec", "-1"],
+        ["-Action", "status"],
+        ["-DryRun"],
+        ["-NoRestart"],
+        ["-Force"],
+    ]
+    for args in cases:
+        result = subprocess.run(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), *args],
+            cwd=tmp_path,
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+        assert not (tmp_path / ".ci_cache").exists(), args
+        assert not (tmp_path / ".enforcer").exists(), args
+
+
+@requires_git
+def test_line_limits_baseline_allows_moves_and_deletions_but_not_duplicates(tmp_path):
+    long_line = "value = '" + "x" * 130 + "'"
+    digest = hashlib.sha256(long_line.encode("utf-8")).hexdigest()
+    baseline = {
+        "schema_version": 1,
+        "limit": 120,
+        "files": {"pkg/sample.py": {digest: 1}},
+    }
+    root = _make_fixture(tmp_path, baseline=baseline)
+    sample = root / "pkg/sample.py"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    baseline_path = root / ".ci/line_limits_baseline.json"
+    baseline_bytes = baseline_path.read_bytes()
+    env = _clean_env()
+
+    sample.write_text("pass\n" + long_line + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok" and data["issues"] == []
+
+    sample.write_text("\n" * 12 + long_line + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+
+    sample.write_text("pass\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+
+    sample.write_text(long_line + "\n" + long_line + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 1
+    assert data["status"] == "fail"
+    assert data["issues"][0]["rule"] == "line_too_long"
+    assert data["issues"][0]["count"] == 1
+    assert baseline_path.read_bytes() == baseline_bytes
+
+
+@requires_git
+def test_line_limits_boundary_is_over_120_and_changed_long_line_fails(tmp_path):
+    old_line = "old = '" + "a" * 120 + "'"
+    digest = hashlib.sha256(old_line.encode("utf-8")).hexdigest()
+    baseline = {
+        "schema_version": 1,
+        "limit": 120,
+        "files": {"pkg/sample.py": {digest: 1}},
+    }
+    root = _make_fixture(tmp_path, baseline=baseline)
+    sample = root / "pkg/sample.py"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    baseline_path = root / ".ci/line_limits_baseline.json"
+    baseline_bytes = baseline_path.read_bytes()
+    env = _clean_env()
+
+    exact_120 = "v = '" + "b" * 114 + "'"
+    assert len(exact_120) == 120
+    sample.write_text(exact_120 + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+
+    sample.write_text(exact_120 + "x\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 1
+    assert data["status"] == "fail"
+    assert data["issues"][0]["rule"] == "line_too_long"
+
+    sample.write_text(old_line + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    changed = "new = '" + "c" * 120 + "'"
+    sample.write_text(changed + "\n", encoding="utf-8")
+    result, data = _run_build_stage(root, tmp_path, "line-limits", env)
+    assert result.returncode == 1
+    assert data["status"] == "fail"
+    assert data["issues"][0]["rule"] == "line_too_long"
+    assert data["issues"][0]["count"] == 1
+    assert baseline_path.read_bytes() == baseline_bytes
+
+
+@requires_ci
+def test_fast_run_report_cache_enforcer_logs_clean_whitelist_and_atomic_publish(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_LOG=str(uv_log))
+
+    enforcer = root / ".enforcer"
+    enforcer.mkdir()
+    stats = enforcer / "Enforcer_stats.log"
+    sentinel = "sentinel | prior | ok | duration_ms=1 | issues=0 | coverage=n/a | stages=old=ok"
+    stats.write_text(sentinel + "\n", encoding="utf-8")
+    (enforcer / "Enforcer_last_check.log").write_text("old report", encoding="utf-8")
+    cache = root / ".ci_cache"
+    for relative in (
+        "logs/stale.log",
+        "dist/stale.whl",
+        "coverage/stale.json",
+        "pycache/stale.pyc",
+        "temp/stale.txt",
+        "coverage.trusted",
+        "desktop_modules.sha256",
+    ):
+        path = cache / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("stale", encoding="utf-8")
+    unrelated = cache / "unrelated.txt"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    first = _run_ci(
+        root,
+        env,
+        "-Fast",
+        "-SkipLaunch",
+        "-Clean",
+        "-TestWorkers",
+        "2",
+        "-HeartbeatSec",
+        "30",
+        "-StageTimeoutSec",
+        "120",
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "ok"
+    assert report["profile"] == "Fast"
+    assert report["ci"]["passed"] is True
+    flags = report["ci"]["flags"]
+    assert flags["Fast"] is True and flags["SkipLaunch"] is True
+    assert flags["Clean"] is True and flags["TestWorkers"] == 2
+    assert flags["HeartbeatSec"] == 30 and flags["StageTimeoutSec"] == 120
+    stages = _stages(report)
+    assert [stages[name]["status"] for name in FAST_ACTIVE] == ["ok"] * len(FAST_ACTIVE)
+    assert [stages[name]["status"] for name in FAST_SKIPPED] == ["skip"] * len(
+        FAST_SKIPPED
+    )
+    counts = report["metrics"]["test_counts"]
+    assert counts["failed"] == 0 and counts["passed"] == counts["total"] > 0
+    assert stats.read_text(encoding="utf-8").splitlines()[0] == sentinel
+    assert not (cache / "logs/stale.log").exists()
+    assert not (cache / "dist/stale.whl").exists()
+    assert not (cache / "coverage/stale.json").exists()
+    assert not (cache / "pycache/stale.pyc").exists()
+    assert not (cache / "temp/stale.txt").exists()
+    assert not (cache / "coverage.trusted").exists()
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+    assert (
+        json.loads((enforcer / "Enforcer_last_check.log").read_text(encoding="utf-8"))
+        == report
+    )
+    lines_after_first = stats.read_text(encoding="utf-8").splitlines()
+    assert len(lines_after_first) == 2
+    assert lines_after_first[1].startswith(report["finished_at_utc"])
+
+    second = _run_ci(root, env, "-Fast", "-SkipLaunch", "-TestWorkers", "2")
+    assert second.returncode == 0, second.stdout + second.stderr
+    report2 = _load_report(root)
+    _validate_report(report2)
+    stages2 = _stages(report2)
+    assert [stages2[name]["status"] for name in FAST_ACTIVE] == ["cached"] * len(
+        FAST_ACTIVE
+    )
+    lines_after_second = stats.read_text(encoding="utf-8").splitlines()
+    assert len(lines_after_second) == 3
+    assert lines_after_second[0] == sentinel
+    assert lines_after_second[1] == lines_after_first[1]
+    assert "| Fast | ok |" in lines_after_second[2]
+
+    published = root / ".ci_cache/report.json"
+    previous = published.read_text(encoding="utf-8")
+    previous_stat = published.stat()
+    snapshot = tmp_path / "report-during-stage.json"
+    env_snapshot = dict(env, FAKE_UV_REPORT_SNAPSHOT=str(snapshot))
+    (root / "notes.txt").write_text("changed test inputs\n", encoding="utf-8")
+    third = _run_ci(root, env_snapshot, "-Fast", "-SkipLaunch", "-TestWorkers", "2")
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert snapshot.read_text(encoding="utf-8") == previous
+    report3 = _load_report(root)
+    _validate_report(report3)
+    stages3 = _stages(report3)
+    assert stages3["test"]["status"] == "ok"
+    assert stages3["self-check"]["status"] == "cached"
+    # * An in-place rewrite also changes the JSON, but leaves readers on the same file.
+    assert published.read_text(encoding="utf-8") != previous
+    assert not os.path.samestat(previous_stat, published.stat())
+    assert not list((root / ".ci_cache").glob(".report.*.tmp"))
+
+
+@requires_ci
+def test_cached_environment_drift_fails_without_implicit_sync(tmp_path, ci_shims):
+    """A cached ok must not hide a locked environment that no longer matches."""
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    write_marker = tmp_path / "implicit-sync.txt"
+    args = ("-Fast", "-SkipLaunch")
+    synced_env = _base_env(ci_shims, bash, FAKE_UV_LOG=str(uv_log))
+    first = _run_ci(root, synced_env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    first_report = _load_report(root)
+    _validate_report(first_report)
+    assert first_report["status"] == "ok"
+    assert _stages(first_report)["self-check"]["status"] == "ok"
+    assert (root / ".ci_cache/self-check.trusted").is_file()
+
+    stale_env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_SYNC_CHECK_STALE="1",
+        FAKE_UV_SYNC_WRITE_MARKER=str(write_marker),
+    )
+    stale = _run_ci(root, stale_env, *args)
+    assert stale.returncode == 1, stale.stdout + stale.stderr
+    assert not write_marker.exists(), (
+        "CI ran a mutating sync instead of rejecting drift"
+    )
+    stale_report = _load_report(root)
+    _validate_report(stale_report)
+    assert stale_report["status"] == "fail" and stale_report["ci"]["passed"] is False
+    stages = _stages(stale_report)
+    assert stages["self-check"]["status"] == "fail"
+    assert stages["fmt"]["status"] == "skip"
+    assert "self-check" in stages["fmt"]["note"]
+    assert not (root / ".ci_cache/self-check.trusted").exists()
+
+
+@requires_ci
+def test_warn_stage_is_not_trusted_and_reexecutes(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="50.0",
+    )
+    args = ("-SkipLaunch", "-SkipBrowser", "-SkipBuild", "-SkipSecurity")
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "warn" and report["ci"]["passed"] is True
+    stages = _stages(report)
+    assert stages["coverage"]["status"] == "warn"
+    assert report["metrics"]["coverage"] == {"status": "warn", "lines_percent": 50.0}
+    assert [(issue["rule"], issue["tool"]) for issue in report["issues"]] == [
+        ("below_warn", "coverage")
+    ]
+    assert not (root / ".ci_cache/coverage.trusted").exists()
+    assert not (root / ".ci_cache/coverage.sha256").exists()
+
+    second = _run_ci(root, env, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    report2 = _load_report(root)
+    assert report2["status"] == "warn"
+    assert _stages(report2)["coverage"]["status"] == "warn"
+    assert _uv_stage_count(uv_log, "coverage") == 2
+
+
+@requires_ci
+def test_fail_stage_stops_pipeline_and_is_not_trusted(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    long_line = "X = '" + "z" * 120 + "'"
+    (root / "src/sample.py").write_text(long_line + "\n", encoding="utf-8")
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_LOG=str(uv_log))
+
+    first = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert first.returncode == 1
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail" and report["ci"]["passed"] is False
+    stages = _stages(report)
+    assert stages["line-limits"]["status"] == "fail"
+    assert stages["compile"]["status"] == "skip"
+    assert "line-limits" in stages["compile"]["note"]
+    assert report["issues"][0]["rule"] == "line_too_long"
+    assert report["issues"][0]["tool"] == "line-limits"
+    assert not (root / ".ci_cache/line-limits.trusted").exists()
+    assert not (root / ".ci_cache/line-limits.sha256").exists()
+
+    second = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert second.returncode == 1
+    report2 = _load_report(root)
+    assert report2["status"] == "fail"
+    assert _stages(report2)["line-limits"]["status"] == "fail"
+    assert _stages(report2)["self-check"]["status"] == "cached"
+    assert _uv_stage_count(uv_log, "line-limits") == 2
+
+
+@requires_ci
+def test_coverage_thresholds_and_success_boundaries(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    config = _default_config()
+    path = root / ".ci/config.json"
+    cases = [
+        (80.0, 75.0, None, 100, "ok", 0, []),
+        (75.0, 75.0, None, 100, "ok", 0, []),
+        (74.99, 75.0, None, 100, "warn", 0, ["below_warn"]),
+        (60.0, 75.0, 60.0, 100, "warn", 0, ["below_warn"]),
+        (59.99, 75.0, 60.0, 100, "fail", 1, ["below_fail"]),
+        (80.0, 75.0, None, 0, "fail", 1, ["check_failed"]),
+    ]
+    for percent, warn, floor, statements, status, code, rules in cases:
+        config["coverage"] = {
+            "source": "src/freehand",
+            "warn_percent": warn,
+            "fail_percent": floor,
+        }
+        _write_json(path, config)
+        env = _base_env(
+            ci_shims,
+            bash,
+            FAKE_UV_COVERAGE_PERCENT=str(percent),
+            FAKE_UV_COVERAGE_STATEMENTS=str(statements),
+        )
+        result, data = _run_build_stage(
+            root, tmp_path, "coverage", env, extra=("--test-workers", "1")
+        )
+        assert result.returncode == code, result.stdout + result.stderr
+        assert data["status"] == status
+        assert [issue["rule"] for issue in data["issues"]] == rules
+        if status != "fail":
+            assert data["metrics"]["coverage"] == {
+                "status": status,
+                "lines_percent": percent,
+            }
+
+
+@requires_ci
+def test_security_audits_locked_dev_and_ci_pins(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    captured = tmp_path / "audited-requirements.txt"
+    env = _base_env(ci_shims, bash, FAKE_UV_AUDIT_REQUIREMENTS=str(captured))
+    result, data = _run_build_stage(root, tmp_path, "security", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert data["status"] == "ok"
+    oracle = tmp_path / "oracle-requirements.txt"
+    oracle_result = subprocess.run(
+        [
+            REAL_UV,
+            "export",
+            "--frozen",
+            "--no-default-groups",
+            "--extra",
+            "dev",
+            "--group",
+            "ci",
+            "--no-hashes",
+            "--no-emit-project",
+            "--no-header",
+            "--no-annotate",
+            "--output-file",
+            str(oracle),
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert oracle_result.returncode == 0, oracle_result.stdout + oracle_result.stderr
+    expected = _applicable_pins(oracle)
+    assert expected, "oracle export produced no pins"
+    audited = _applicable_pins(captured)
+    assert audited, "pip-audit received no pins"
+    missing = expected - audited
+    assert not missing, f"security audit omitted locked dev/ci pins: {sorted(missing)}"
+
+
+@requires_ci
+def test_security_stage_fails_on_network_or_incomplete_audits(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    cases = [
+        ("netfail", "ok"),
+        ("ok", "network"),
+        ("ok", "skip"),
+        ("ok", "drop"),
+    ]
+    for npm_mode, audit_mode in cases:
+        env = _base_env(
+            ci_shims,
+            bash,
+            FAKE_NPM_MODE=npm_mode,
+            FAKE_UV_PIP_AUDIT_MODE=audit_mode,
+        )
+        result, data = _run_build_stage(root, tmp_path, "security", env)
+        assert result.returncode == 1, (
+            npm_mode,
+            audit_mode,
+            result.stdout,
+            result.stderr,
+        )
+        assert data["status"] == "fail"
+        note = data["note"]
+        if npm_mode != "ok":
+            assert "npm audit" in note
+        else:
+            assert "pip-audit" in note
+
+
+@requires_ci
+def test_security_failure_is_not_trusted_and_pipeline_stops(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_log = tmp_path / "npm-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_NPM_LOG=str(npm_log),
+        FAKE_NPM_MODE="netfail",
+        FAKE_UV_COVERAGE_PERCENT="80.0",
+    )
+    args = ("-SkipLaunch", "-SkipBrowser")
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 1
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail" and report["ci"]["passed"] is False
+    stages = _stages(report)
+    assert stages["security"]["status"] == "fail"
+    assert stages["build"]["status"] == "skip"
+    assert "security" in stages["build"]["note"]
+    assert any(issue["tool"] == "security" for issue in report["issues"])
+    assert not (root / ".ci_cache/security.trusted").exists()
+    assert not (root / ".ci_cache/security.sha256").exists()
+    assert _npm_audit_count(npm_log) == 1
+
+    second = _run_ci(root, env, *args)
+    assert second.returncode == 1
+    report2 = _load_report(root)
+    assert report2["status"] == "fail"
+    assert _stages(report2)["security"]["status"] == "fail"
+    assert _stages(report2)["test"]["status"] == "cached"
+    assert _npm_audit_count(npm_log) == 2
+
+
+@requires_ci
+def test_manual_cache_overrides_revoke_preexisting_trust(tmp_path, ci_shims):
+    """A requested repeat audit must not reuse an earlier success or leave it trusted on failure."""
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    npm_log = tmp_path / "npm-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_NPM_LOG=str(npm_log))
+    args = ("-SkipLaunch", "-SkipBrowser", "-SkipBuild")
+    cache = root / ".ci_cache"
+
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    first_report = _load_report(root)
+    _validate_report(first_report)
+    assert _stages(first_report)["security"]["status"] == "ok"
+    assert (cache / "security.trusted").is_file()
+
+    unavailable = dict(env, FAKE_NPM_MODE="netfail")
+    second = _run_ci(root, unavailable, *args, "-NoCache")
+    assert second.returncode == 1, second.stdout + second.stderr
+    second_report = _load_report(root)
+    _validate_report(second_report)
+    stages = _stages(second_report)
+    assert stages["test"]["status"] == "ok"
+    assert stages["security"]["status"] == "fail"
+    assert not (cache / "security.trusted").exists()
+    assert _npm_audit_count(npm_log) == 2
+
+    # * ForceAll clears existing trust even for a stage that this run explicitly skips.
+    assert stages["coverage"]["status"] == "ok"
+    assert (cache / "coverage.trusted").is_file()
+    third = _run_ci(root, env, *args, "-ForceAll", "-SkipCoverage", "-SkipSecurity")
+    assert third.returncode == 0, third.stdout + third.stderr
+    third_report = _load_report(root)
+    _validate_report(third_report)
+    stages = _stages(third_report)
+    assert stages["test"]["status"] == "ok"
+    assert stages["coverage"]["status"] == "skip"
+    assert not (cache / "coverage.trusted").exists()
+    assert not (cache / "coverage.sha256").exists()
+
+
+@requires_windows_ci
+def test_windows_test_cache_key_includes_bash_selection_and_test_env(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash_a = _make_fake_bash(tmp_path / "bash-a/bash.exe")
+    bash_b = _make_fake_bash(tmp_path / "bash-b/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env_a = _base_env(ci_shims, bash_a, FAKE_UV_LOG=str(uv_log))
+    args = ("-Fast", "-SkipLaunch")
+
+    first = _run_ci(root, env_a, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+
+    second = _run_ci(root, env_a, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "cached"
+
+    env_b = _base_env(ci_shims, bash_b, FAKE_UV_LOG=str(uv_log))
+    third = _run_ci(root, env_b, *args)
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+
+    env_msys2 = _base_env(
+        ci_shims,
+        bash_b,
+        FAKE_UV_LOG=str(uv_log),
+        FREEHAND_TEST_MSYS2="1",
+    )
+    fourth = _run_ci(root, env_msys2, *args)
+    assert fourth.returncode == 0, fourth.stdout + fourth.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+
+    env_win_bash = _base_env(
+        ci_shims,
+        bash_b,
+        FAKE_UV_LOG=str(uv_log),
+        FREEHAND_TEST_MSYS2="1",
+        FREEHAND_TEST_WIN_BASH="1",
+    )
+    fifth = _run_ci(root, env_win_bash, *args)
+    assert fifth.returncode == 0, fifth.stdout + fifth.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+    assert _uv_stage_count(uv_log, "test") == 4
+
+
+@requires_ci
+def test_stage_timeout_kills_process_tree_and_writes_report(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    pidfile = tmp_path / "pids.json"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANG_STAGE="self-check",
+        FAKE_UV_PIDFILE=str(pidfile),
+    )
+    started = time.monotonic()
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch", "-StageTimeoutSec", "4")
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1
+    assert elapsed < 30
+    assert pidfile.is_file()
+    pids = json.loads(pidfile.read_text(encoding="utf-8"))
+    assert isinstance(pids["shim"], int) and isinstance(pids["child"], int)
+    _wait_process_gone(pids["shim"])
+    _wait_process_gone(pids["child"])
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail"
+    stages = _stages(report)
+    assert stages["self-check"]["status"] == "fail"
+    assert stages["fmt"]["status"] == "skip"
+    assert "self-check" in stages["fmt"]["note"]
+    assert not (root / ".ci_cache/self-check.trusted").exists()
+    assert (root / ".ci_cache/logs/self-check_last.log").is_file()

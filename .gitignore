@@ -17,3 +17,5 @@ node_modules/
 # Self-contained desktop CLI build output
 /desktop/runtime/
 /desktop/.pyinstaller/
+.ci_cache/
+.enforcer/
