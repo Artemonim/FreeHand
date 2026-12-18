@@ -75,3 +75,46 @@ def session_in_use(root: Path) -> bool:
         return False
     except BlockingIOError:
         return True
+
+
+def _probe_sessions() -> int:
+    import argparse
+    import json
+    import re
+    import stat
+
+    parser = argparse.ArgumentParser(description="List busy Freehand session IDs without creating locks.")
+    parser.add_argument("sessions", type=Path, help="Freehand sessions directory")
+    root = parser.parse_args().sessions
+    try:
+        try:
+            entries = list(root.iterdir())
+        except FileNotFoundError:
+            entries = []
+        busy = []
+        for path in entries:
+            if os.name == "nt":
+                if not (path.name.startswith(".") and path.name.endswith(".lock")):
+                    continue
+                name = path.name[1:-5]
+                if name in ("", ".", ".."):
+                    raise ValueError("invalid lock name")
+                path = root / name
+            else:
+                try:
+                    if not stat.S_ISDIR(path.stat().st_mode):
+                        continue
+                except FileNotFoundError:
+                    continue
+            if session_in_use(path):
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", path.name):
+                    raise ValueError("invalid session ID")
+                busy.append(path.name)
+    except (OSError, ValueError):
+        parser.error("cannot determine session lock ownership")
+    print(json.dumps({"busy": sorted(busy)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_probe_sessions())

@@ -21,6 +21,9 @@
 
 .PARAMETER NoRestart
     After a successful install, leave the app stopped even if it was running.
+
+.PARAMETER Force
+    Override confirmed activity during update. Never target standalone session processes.
 #>
 [CmdletBinding()]
 param(
@@ -29,7 +32,8 @@ param(
     [string]$Action = 'update',
     [switch]$SkipBuild,
     [switch]$DryRun,
-    [switch]$NoRestart
+    [switch]$NoRestart,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +65,7 @@ function Write-Field {
 
 function Get-HarnessHome {
     if ($env:FREEHAND_HOME) { return $env:FREEHAND_HOME }
-    return (Join-Path $env:USERPROFILE '.freehand')
+    return (Join-Path $HOME '.freehand')
 }
 
 function Protect-SecretText {
@@ -79,9 +83,15 @@ function Get-MatchingProcesses {
     if (-not $IsWindows) { return @() }
     if (-not $Executable -or -not (Test-Path -LiteralPath $Executable)) { return @() }
     $wanted = [System.IO.Path]::GetFullPath($Executable)
-    @(Get-CimInstance Win32_Process | Where-Object {
-        $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $wanted)
-    })
+    # * Both installed executables use the same image name. Query command lines only for matching process IDs.
+    $name = [IO.Path]::GetFileNameWithoutExtension($wanted)
+    foreach ($candidate in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        if ($candidate.Path -and $candidate.Path -ne $wanted) { continue }
+        $filter = 'ProcessId = {0}' -f $candidate.Id
+        Get-CimInstance Win32_Process -Filter $filter | Where-Object {
+            $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -eq $wanted)
+        }
+    }
 }
 
 function Get-MainApps {
@@ -128,11 +138,33 @@ function Invoke-HarnessApi {
         return Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' `
             -Body ($(if ($null -eq $Body) { '{}' } else { ($Body | ConvertTo-Json -Compress) })) -TimeoutSec 5
     } catch {
+        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException] -and
+            [int]$_.Exception.Response.StatusCode -eq 409) { throw 'HTTP_CONFLICT' }
         throw (Protect-SecretText $_.Exception.Message)
     }
 }
 
-function Get-OverviewBusyCount {
+function Get-BusyLeases {
+    $helper = Join-Path $RepoRoot 'src/freehand/runtime/filelock.py'
+    $sessions = Join-Path (Get-HarnessHome) 'sessions'
+    $python = Join-Path $RepoRoot $(if ($IsWindows) { '.venv/Scripts/python.exe' } else { '.venv/bin/python' })
+    if (-not (Test-Path -LiteralPath $python)) {
+        $python = if (Get-Command uv -ErrorAction SilentlyContinue) {
+            uv python find --offline --no-project '>=3.9' 2>$null
+        } elseif ($IsWindows) { 'python' } else { 'python3' }
+    }
+    $raw = & $python -IB $helper $sessions 2>$null
+    if ($LASTEXITCODE -ne 0 -or $raw -isnot [string]) { throw 'Lease probe failed' }
+    $probe = ConvertFrom-Json -InputObject $raw -NoEnumerate
+    if ($probe -isnot [pscustomobject] -or $probe.busy -isnot [array] -or
+        @($probe.PSObject.Properties).Count -ne 1) { throw 'Invalid lease report' }
+    foreach ($id in $probe.busy) {
+        if ($id -isnot [string] -or $id -cnotmatch '\A[A-Za-z0-9_.-]+\z') { throw 'Invalid lease ID' }
+        $id
+    }
+}
+
+function Get-OverviewBusySessions {
     param($State)
     $overview = Invoke-HarnessApi $State 'GET' '/api/state'
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -144,7 +176,13 @@ function Get-OverviewBusyCount {
     foreach ($project in @($overview.projects)) {
         foreach ($row in @($project.sessions)) { $rows.Add($row) }
     }
-    @(@($rows) | Where-Object { $_ -and $_.busy }).Count
+    foreach ($row in $rows) {
+        if ($row.busy -isnot [bool]) { throw 'Invalid session state' }
+        if ($row.busy) {
+            if ($row.id -isnot [string] -or $row.id -cnotmatch '\A[A-Za-z0-9_.-]+\z') { throw 'Invalid session ID' }
+            $row.id
+        }
+    }
 }
 
 function Get-ServiceReport {
@@ -157,6 +195,8 @@ function Get-ServiceReport {
         Busy           = 0
         Warming        = 0
         SessionBusy    = 0
+        LeaseBusy      = 'unknown'
+        ActiveSessions = @()
         BusyReason     = 'none'
         Version        = ''
         Build          = ''
@@ -171,26 +211,37 @@ function Get-ServiceReport {
     if (@($daemons).Count -eq 1) { $report.DaemonPid = [string]$daemons[0].ProcessId }
     elseif (@($daemons).Count -gt 1) { $report.DaemonPid = 'multiple' }
 
-    $state = Read-WebState
-    if ($null -eq $state) { return [pscustomobject]$report }
+    $unknown = $report.AppPid -eq 'multiple' -or $report.DaemonPid -eq 'multiple'
     try {
-        $ping = Invoke-HarnessApi $state 'GET' '/api/ping'
-        $report.Ping = 'ok'
-        $report.Busy = [int][bool]$ping.busy
-        if ($ping.PSObject.Properties['warming']) { $report.Warming = [int][bool]$ping.warming }
-        $report.Version = [string]$ping.version
-        $report.Build = [string]$ping.build
-        $report.ServerPid = [string]$ping.pid
-        try { $report.SessionBusy = Get-OverviewBusyCount $state } catch { $report.SessionBusy = 0 }
-    } catch {
-        $report.Ping = 'failed'
-        if ($report.AppRunning -or $report.DaemonRunning) {
-            $report.BusyReason = 'unknown'
-            $report.Busy = 1
+        $report.ActiveSessions = @(Get-BusyLeases)
+        $report.LeaseBusy = $report.ActiveSessions.Count
+    } catch { $unknown = $true }
+    $state = Read-WebState
+    if ($null -eq $state) {
+        if ($report.AppRunning -or $report.DaemonRunning) { $unknown = $true }
+    } else {
+        try {
+            $ping = Invoke-HarnessApi $state 'GET' '/api/ping'
+            $report.Ping = 'ok'
+            if ($ping.busy -isnot [bool]) { throw 'Invalid service state' }
+            $report.Busy = [int]$ping.busy
+            if ($ping.PSObject.Properties['warming']) {
+                if ($ping.warming -isnot [bool]) { throw 'Invalid warming state' }
+                $report.Warming = [int]$ping.warming
+            }
+            $report.Version = [string]$ping.version
+            $report.Build = [string]$ping.build
+            $report.ServerPid = [string]$ping.pid
+            $web = @(Get-OverviewBusySessions $state)
+            $report.ActiveSessions = @(($report.ActiveSessions + $web) | Sort-Object -CaseSensitive -Unique)
+        } catch {
+            if ($report.Ping -eq 'ok' -or $report.AppRunning -or $report.DaemonRunning) { $unknown = $true }
+            $report.Ping = 'failed'
         }
-        return [pscustomobject]$report
     }
-    if ($report.Busy) { $report.BusyReason = 'service' }
+    $report.SessionBusy = $report.ActiveSessions.Count
+    if ($unknown) { $report.BusyReason = 'unknown'; $report.Busy = 1 }
+    elseif ($report.Busy) { $report.BusyReason = 'service' }
     elseif ($report.Warming) { $report.BusyReason = 'keepalive' }
     elseif ($report.SessionBusy -gt 0) { $report.BusyReason = 'session' }
     return [pscustomobject]$report
@@ -199,6 +250,15 @@ function Get-ServiceReport {
 function Test-HarnessBusy {
     param($Report)
     return [bool]($Report.Busy -or $Report.Warming -or $Report.SessionBusy -gt 0)
+}
+
+function Test-UpdateBlocked {
+    param($Report)
+    if ($Report.BusyReason -eq 'unknown') { return $true }
+    if (-not (Test-HarnessBusy $Report)) { return $false }
+    if (-not $Force) { return $true }
+    Write-Field 'FORCE_SCOPE' 'installed-app-and-daemon-only'
+    return $false
 }
 
 function Write-ServiceReport {
@@ -211,6 +271,8 @@ function Write-ServiceReport {
     Write-Field 'BUSY' $Report.Busy
     Write-Field 'WARMING' $Report.Warming
     Write-Field 'SESSION_BUSY' $Report.SessionBusy
+    Write-Field 'LEASE_BUSY' $Report.LeaseBusy
+    Write-Field 'ACTIVE_SESSIONS' ($Report.ActiveSessions -join ',')
     Write-Field 'BUSY_REASON' $Report.BusyReason
     Write-Field 'VERSION' $Report.Version
     Write-Field 'BUILD' $Report.Build
@@ -220,17 +282,13 @@ function Write-ServiceReport {
 }
 
 function Stop-ProcessTree {
-    param([int[]]$ProcessIds, [int]$Seconds)
-    foreach ($id in $ProcessIds) {
-        if ($id -gt 0) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-    }
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    do {
-        Start-Sleep -Milliseconds 300
-        $left = @(Get-Process -Id $ProcessIds -ErrorAction SilentlyContinue)
-    } while (@($left).Count -gt 0 -and (Get-Date) -lt $deadline)
-    foreach ($id in $ProcessIds) {
-        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+    param($Instance, [string]$Executable)
+    $process = Get-Process -Id $Instance.ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return }
+    if ($process.Path -ne [IO.Path]::GetFullPath($Executable)) { throw 'Process identity changed' }
+    if ($Force) { $process.Kill($true) } else { $process.Kill() }
+    if (-not $process.WaitForExit($StopTimeoutSec * 1000)) {
+        throw 'Freehand process did not exit'
     }
 }
 
@@ -240,14 +298,6 @@ function Stop-Harness {
     if (@($mains).Count -gt 1 -or @($daemons).Count -gt 1) {
         throw 'More than one Freehand app or daemon is running; refusing to replace the shared service.'
     }
-    $mainIds = @($mains | ForEach-Object { [int]$_.ProcessId })
-    if (@($mainIds).Count) {
-        Stop-ProcessTree -ProcessIds $mainIds -Seconds $StopTimeoutSec
-        $leftApps = @(Get-MatchingProcesses (Get-AppExe))
-        if (@($leftApps).Count) {
-            Stop-ProcessTree -ProcessIds @($leftApps | ForEach-Object { [int]$_.ProcessId }) -Seconds 5
-        }
-    }
     $state = Read-WebState
     $shutdown = 'skipped'
     if ($state) {
@@ -255,27 +305,36 @@ function Stop-Harness {
             Invoke-HarnessApi $state 'POST' '/api/shutdown' @{} | Out-Null
             $shutdown = 'ok'
         } catch {
-            $status = 0
-            if ($_.Exception.PSObject.Properties['StatusCode']) {
-                $status = [int]$_.Exception.StatusCode
+            if ($_.Exception.Message -eq 'HTTP_CONFLICT') {
+                if (-not $Force) { throw 'BUSY:service refused shutdown because it is busy' }
+                Write-Field 'FORCE_SCOPE' 'installed-app-and-daemon-only'
+                $shutdown = 'forced'
+            } else {
+                if ($mains.Count -or $daemons.Count) { throw 'Cannot confirm service shutdown' }
+                $shutdown = 'failed'
             }
-            $msg = Protect-SecretText $_.Exception.Message
-            if ($status -eq 409 -or $msg -match '409') {
-                throw 'BUSY:service refused shutdown because it is busy'
-            }
-            $shutdown = 'failed'
         }
     } else {
+        if ($mains.Count -or $daemons.Count) { throw 'Cannot verify running service' }
         $shutdown = 'no-web-json'
     }
     Write-Field 'SHUTDOWN' $shutdown
+    foreach ($app in $mains) {
+        Stop-ProcessTree $app (Get-AppExe)
+        foreach ($child in @(Get-MatchingProcesses (Get-AppExe))) {
+            if ($child.CommandLine -match '--type=') { Stop-ProcessTree $child (Get-AppExe) }
+        }
+    }
     $deadline = (Get-Date).AddSeconds(12)
     do {
         Start-Sleep -Milliseconds 300
         $leftDaemons = @(Get-Daemons)
-    } while (@($leftDaemons).Count -gt 0 -and (Get-Date) -lt $deadline)
-    if (@(Get-Daemons).Count) {
-        Stop-ProcessTree -ProcessIds @((Get-Daemons) | ForEach-Object { [int]$_.ProcessId }) -Seconds 5
+    } while ($shutdown -ne 'forced' -and $leftDaemons.Count -gt 0 -and (Get-Date) -lt $deadline)
+    if ($leftDaemons.Count) {
+        if ($leftDaemons.Count -ne 1 -or !$daemons.Count -or $leftDaemons[0].ProcessId -ne $daemons[0].ProcessId) {
+            throw 'Daemon identity changed during shutdown'
+        }
+        Stop-ProcessTree $leftDaemons[0] (Get-DaemonExe)
     }
     if (@(Get-MainApps).Count -or @(Get-Daemons).Count) {
         throw 'Failed to stop Freehand app or daemon'
@@ -489,7 +548,7 @@ function Invoke-Update {
     Write-AutostartReport
     $wasRunning = [bool]$before.AppRunning
     Write-Field 'WAS_RUNNING' $([int]$wasRunning)
-    if (Test-HarnessBusy $before) {
+    if (Test-UpdateBlocked $before) {
         Write-Field 'STATUS' 'busy'
         return $BusyExitCode
     }
@@ -507,8 +566,8 @@ function Invoke-Update {
     }
     Write-Field 'UNPACKED' $UnpackedDir
     $afterBuild = Get-ServiceReport
-    if (Test-HarnessBusy $afterBuild) {
-        Write-ServiceReport $afterBuild
+    Write-ServiceReport $afterBuild
+    if (Test-UpdateBlocked $afterBuild) {
         Write-Field 'STATUS' 'busy'
         Write-Field 'BUILD' 'ready'
         return $BusyExitCode
@@ -541,6 +600,7 @@ function Invoke-Update {
 }
 
 Write-Field 'ACTION' $Action
+Write-Field 'FORCE' $([int][bool]$Force)
 Write-Field 'DRY_RUN' $([int][bool]$DryRun)
 Write-Field 'SKIP_BUILD' $([int][bool]$SkipBuild)
 try {

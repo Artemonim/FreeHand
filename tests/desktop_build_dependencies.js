@@ -39,6 +39,27 @@ for (const load of [builderRequire, universalRequire]) {
   assert.equal(minimatch("Frameworks/example.dylib", "*.node", { matchBase: true }), false);
   assert.equal(new Minimatch("**/*", { dot: true }).match("nested/.hidden"), true);
 }
+// * Keep every semver 7.x copy at or above the security override's 7.8.6 floor.
+const semver = desktopRequire("semver");
+const semverAtLeastSafe = (version) => semver.gte(version, "7.8.6");
+const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
+const semverPackages = Object.entries(lock.packages || {})
+  .filter(([location]) => location === "node_modules/semver"
+    || location.endsWith("/node_modules/semver"));
+assert.ok(semverPackages.length > 0, "Expected semver in the desktop lockfile");
+for (const [location, entry] of semverPackages) {
+  if (String(entry.version).startsWith("7.")) {
+    assert.ok(semverAtLeastSafe(entry.version),
+      `Vulnerable semver ${entry.version} at ${location}; expected >= 7.8.6`);
+  }
+}
+const updaterRequire = createRequire(desktopRequire.resolve("electron-updater"));
+for (const [consumer, load] of [["desktop", desktopRequire], ["app-builder-lib", builderRequire],
+  ["electron-updater", updaterRequire]]) {
+  const version = load("semver/package.json").version;
+  assert.ok(semverAtLeastSafe(version),
+    `${consumer} resolves semver ${version}; expected >= 7.8.6`);
+}
 const spawn = desktopRequire("cross-spawn");
 const child = spawn.sync(process.execPath, ["-e", "process.stdout.write(process.argv[1])", "literal a & b"],
   { encoding: "utf8" });

@@ -560,6 +560,9 @@
     "Routes the model can delegate to. Changes apply on the next turn you start.":
       "模型可以委派任务的路由。更改会在你开始下一轮时生效。",
     "Enable subagent tool": "启用子代理工具", "Default route": "默认路由",
+    "Move active subagents to the background": "将活跃的子代理转入后台",
+    "At the configured timeout. Only explicit call limits cap background launches.":
+      "达到配置的超时时间时转入后台。直接在后台启动的任务仅受调用时明确指定的时限约束。",
     "None (require explicit model)": "无（必须指定模型）",
     "AgentRelay script": "AgentRelay 脚本", "PowerShell executable": "PowerShell 可执行文件",
     "Maximum depth": "最大深度", "Default timeout (seconds)": "默认超时（秒）",
@@ -580,7 +583,7 @@
     "Enter non-blank instructions without NUL.": "请输入不含 NUL 的非空指令。",
     "Enter a JSON array of non-blank paths of up to 1024 characters each without NUL.":
       "请输入由非空路径组成的 JSON 数组。每条路径最多 1024 个字符，且不能包含 NUL。",
-    "Idle timeout (Dsh / Kimi, seconds)": "空闲超时（Dsh / Kimi，秒）", "Provider arguments": "服务商参数",
+    "Idle timeout (seconds)": "空闲超时（秒）", "Provider arguments": "服务商参数",
     "Enter arguments as a JSON array of strings.": "请以 JSON 字符串数组输入参数。",
     "Enter arguments as a JSON array of strings. Leave blank to clear.": "请以 JSON 字符串数组输入参数。留空即可清除。",
     "How the model refers to it": "模型如何称呼它", "Command or address": "命令或地址",

@@ -203,6 +203,9 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(done=True, output=clip(output), ok=ok, status=status, bash_job=_bash_event(e["bash_job"]))
             elif r.get("cancelled"):
                 entry.update(ok=False, status="stopped", output=clip(export.bash_output(e).rstrip("\n")))
+            elif k == "view_image" and r:
+                ok = r.get("ok") is True
+                entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
@@ -488,7 +491,9 @@ class Controller:
     def usage(self) -> dict[str, Any]:
         cost = self.agent.meta.get("run_cost_usd")
         prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
-        return {"context_tokens": self.agent.meta.get("last_context_tokens") or 0,
+        totals = self.agent.subagent_totals()
+        return {**totals, "subagents_text": ui.delegation_text(totals),
+                "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
                 "compacted_tokens": self.context_savings.tokens(),
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
@@ -778,7 +783,9 @@ class Controller:
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "subagent_job":
-            if data.get("background") and data.get("state") == "queued":
+            if data.get("state") == "terminal":
+                self.emit({"type": "usage", "usage": self.usage()})
+            if data.get("background") and data.get("state") in ("queued", "running"):
                 with self.lock:
                     self._journal_jobs.add(data["job_id"])
             if data.get("background") or data.get("batch_id"):
@@ -807,7 +814,7 @@ class Controller:
                 self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"), **view})
             elif data.get("name") == "subagent":
                 # * The summary is already bounded. Clipping the JSON string would cut it in the middle.
-                view = export.subagent_view(data.get("args"), data.get("result"))
+                view = export.subagent_view(data.get("args"), data.get("result"), usage=data.get("usage"))
                 self.emit({"type": "tool_end", "name": "subagent", "output": view["summary"], "ok": view["ok"],
                            "status": view["status_line"], "subagent": view["card"], "call_id": data.get("call_id"),
                            "parent_turn": self.agent.meta.get("turn")})
@@ -820,6 +827,8 @@ class Controller:
                     output, ok, status = "", False, "stopped"
                 elif data["name"] in COMMAND_TOOLS:
                     output, ok, status = ui.bash_parts(output)
+                elif data["name"] == "view_image" and not data.get("ok"):
+                    ok, status = False, "failed"
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
                            "status": status, "call_id": data.get("call_id")})
         elif kind == "compaction_start":
@@ -1143,7 +1152,7 @@ class Controller:
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, command_shell=self.agent.command_shell,
-                                         mcp_names=self.mcp_names) + text
+                                         mcp_names=self.mcp_names, model=self.agent.cfg.get("model")) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
@@ -1370,13 +1379,7 @@ class Controller:
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in ui.user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
+        return ui.rewind_cut_point(self.agent.items, record, text, nth)
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
@@ -1536,6 +1539,7 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
+        session.history_boundary(meta, items, self.agent.provider.name)
         session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False

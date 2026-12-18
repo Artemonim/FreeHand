@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from prompt_toolkit.key_binding import KeyPress
@@ -73,7 +74,7 @@ def test_finish_is_not_a_tool_and_a_reply_ends_the_turn(tmp_path):
         assert agent.submit("go") == ("replied", "all done")
     finally:
         srv.close()
-    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
+    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "view_image"]
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert outs == ["unknown tool finish"]
 
@@ -197,6 +198,55 @@ def test_project_instructions_from_repo_root_down_to_cwd(tmp_path):
     assert block.startswith("<context>\n<environment>\ncwd: ") and "git repository:" in block
     assert block.index("root rules") < block.index("pkg rules") < block.index("mod rules")
     assert "ignored" not in block
+
+
+@pytest.mark.parametrize(("offset", "expected_time"), [
+    (timedelta(hours=3), "time: 14:05 +03:00"),
+    (timedelta(hours=-3, minutes=-30), "time: 14:05 -03:30"),
+    (timedelta(hours=5, minutes=45), "time: 14:05 +05:45"),
+    (timedelta(0), "time: 14:05 +00:00"),
+])
+def test_environment_reports_date_local_time_and_utc_offset(tmp_path, monkeypatch, offset, expected_time):
+    zone = timezone(offset)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 14, 5, tzinfo=zone)
+
+        def astimezone(self, tz=None):
+            return self
+
+    monkeypatch.setattr(session, "datetime", FrozenDateTime)
+    repo = tmp_path / "repo"
+    sub = repo / "pkg"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    lines = session.environment(sub).splitlines()
+    assert lines[0] == f"cwd: {sub}"
+    assert "date: 2026-01-02" in lines
+    assert expected_time in lines
+    assert any(line.startswith("git repository:") for line in lines)
+
+
+def test_environment_uses_one_clock_snapshot_for_date_and_time(tmp_path, monkeypatch):
+    class CrossingDateTime(datetime):
+        calls = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.calls += 1
+            if cls.calls == 1:
+                return cls(2026, 1, 2, 23, 59, tzinfo=timezone(timedelta(hours=2)))
+            return cls(2026, 1, 3, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+
+        def astimezone(self, tz=None):
+            return self
+
+    monkeypatch.setattr(session, "datetime", CrossingDateTime)
+    lines = session.environment(tmp_path).splitlines()
+    assert "date: 2026-01-02" in lines
+    assert "time: 23:59 +02:00" in lines
 
 
 def test_sessions_are_listed_per_directory_most_recent_first(tmp_path):

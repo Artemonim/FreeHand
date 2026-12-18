@@ -922,6 +922,7 @@ function subagentFields(args, data) {
   fields.reason = plainText(card.reason);
   fields.artifact = plainText(card.artifact).trim();
   fields.metadata = plainText(card.metadata).trim();
+  fields.usage = plainText(card.usage_text);
   fields.underlying_status = plainText(card.underlying_status).trim();
   fields.exit_code = Number.isInteger(card.exit_code) ? card.exit_code : null;
   fields.duration_s = typeof card.duration_s === "number" && Number.isFinite(card.duration_s)
@@ -1013,11 +1014,12 @@ function paintSubagent(tool, fields, running) {
     meta.append(row);
   }
   add("Artifact", fields.artifact);
+  add("Usage", fields.usage);
   add("Metadata", fields.metadata);
   add("Underlying status", fields.underlying_status);
   add("Reason", fields.reason);
   const status = fields.status;
-  tool.box.classList.toggle("failed", !running && ["error", "violation", "timed_out"].includes(status));
+  tool.box.classList.toggle("failed", !running && ["error", "violation", "timed_out", "interrupted"].includes(status));
   tool.box.classList.toggle("violation", !running && status === "violation");
   tool.box.classList.toggle("timed", !running && status === "timed_out");
   tool.box.classList.toggle("stopped", !running && (status === "cancelled" || status === "stopped"
@@ -1111,36 +1113,38 @@ function jobCard(parent, job) {
   view.jobCards.set(job.job_id, card);
   card.box.dataset.jobId = job.job_id;
   if (job.batch_id) card.model.before(el("span", "job-index", `#${job.index + 1}`));
-  if (job.background) {
-    const badge = el("span", "badge background");
-    setChromeText(badge, "background", true);
-    card.status.before(badge);
-    if (job.state !== "terminal") {
-      const button = el("button", "cancel-job");
-      button.type = "button";
-      button.append(icon("stop"), chromeLabel("Stop subagent"));
-      const session = view.session, load = sessionLoad;
-      button.addEventListener("click", async () => {
-        const current = () => load === sessionLoad && view.session === session && button.isConnected;
-        if (!current() || button.disabled) return;
-        button.disabled = true;
-        try {
-          await api(`/api/sessions/${session}/cancel-subagent`, { job_id: job.job_id });
-        } catch (error) {
-          if (!current()) return;
-          button.disabled = false;
-          notice(error.message);
-        }
-      });
-      card.meta.before(button);
-      card.cancel = button;
-    }
-  }
   card.status.setAttribute("aria-live", "polite");
   return card;
 }
 
+function addBackgroundControls(card, job) {
+  const badge = el("span", "badge background");
+  setChromeText(badge, "background", true);
+  card.status.before(badge);
+  if (job.state !== "terminal") {
+    const button = el("button", "cancel-job");
+    button.type = "button";
+    button.append(icon("stop"), chromeLabel("Stop subagent"));
+    const session = view.session, load = sessionLoad;
+    button.addEventListener("click", async () => {
+      const current = () => load === sessionLoad && view.session === session && button.isConnected;
+      if (!current() || button.disabled) return;
+      button.disabled = true;
+      try {
+        await api(`/api/sessions/${session}/cancel-subagent`, { job_id: job.job_id });
+      } catch (error) {
+        if (!current()) return;
+        button.disabled = false;
+        notice(error.message);
+      }
+    });
+    card.meta.before(button);
+    card.cancel = button;
+  }
+}
+
 const jobLabels = new Map([
+  ["interrupted", "interrupted"],
   ["queued", "queued"], ["running", "running"], ["no_progress", "no recent progress"],
   ["finished", "process finished · checking"], ["ok", "ok"], ["error", "error"], ["violation", "violation"],
   ["timed_out", "timed out"], ["cancelled", "cancelled"], ["detached", "detached"], ["stopped", "stopped"],
@@ -1154,6 +1158,7 @@ function updateJob(job) {
       || previous.job.revision >= job.revision)) return;
   const stick = !view.replaying && nearBottom();
   const card = previous || jobCard(parent, job);
+  if (job.background && !previous?.job.background) addBackgroundControls(card, job);
   card.job = job;
   const done = job.state === "terminal";
   const state = done ? job.status : job.state;
@@ -3324,6 +3329,9 @@ function drawUsage() {
   $("session-compacted").textContent = compacted ? `≈${compacted.toLocaleString()}` : "0";
   $("run-cost").textContent = state.run_cost || "—";
   $("session-cost").textContent = state.cost || "—";
+  const delegates = $("session-subagents");
+  delegates.hidden = !state.subagents_count;
+  delegates.textContent = state.subagents_text || "";
 }
 
 const keepAliveMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -6398,6 +6406,12 @@ function renderSubagentSettings(pane, config, options, save) {
     enabled.setAttribute("aria-checked", String(config.enabled));
     void persist({ action: "update", values: { enabled: value } });
   }, enabledLabel);
+  const autoLabel = "Move active subagents to the background";
+  const auto = toggle(config.auto_background, (value) => {
+    auto.setAttribute("aria-checked", String(config.auto_background));
+    void persist({ action: "update", values: { auto_background: value } });
+  }, autoLabel);
+  auto.name = "auto_background";
   const defaultRoute = select([]);
   defaultRoute.setAttribute("aria-label", "Default route");
   defaultRoute.addEventListener("change", () => {
@@ -6405,7 +6419,9 @@ function renderSubagentSettings(pane, config, options, save) {
     defaultRoute.value = config.default_model ?? "";
     void persist({ action: "update", values: { default_model: value } });
   });
-  panel.append(card(enabledLabel, "", enabled), card("Default route", "", defaultRoute));
+  const autoHelp = "At the configured timeout. Only explicit call limits cap background launches.";
+  panel.append(card(enabledLabel, "", enabled), card("Default route", "", defaultRoute),
+    card(autoLabel, autoHelp, auto));
 
   const settings = el("form");
   advanced(panel).append(settings);
@@ -6479,11 +6495,8 @@ function renderSubagentSettings(pane, config, options, save) {
     details.addEventListener("invalid", () => { details.open = true; }, true);
     const timeout = input(details, "Total timeout (seconds)", "timeout_s", current.timeout_s, { min: 1, max: 86400 });
     timeout.placeholder = String(config.default_timeout_s);
-    const idle = input(details, "Idle timeout (Dsh / Kimi, seconds)", "idle_timeout_s", current.idle_timeout_s,
+    const idle = input(details, "Idle timeout (seconds)", "idle_timeout_s", current.idle_timeout_s,
       { min: 1, max: 86400 });
-    const syncIdle = () => { idle.disabled = !["Dsh", "Kimi"].includes(provider.value); };
-    provider.addEventListener("change", syncIdle);
-    syncIdle();
     const textArea = (label, name, value, placeholder = "") => {
       const area = el("textarea", "subagent-argv");
       area.name = name;
@@ -6528,7 +6541,6 @@ function renderSubagentSettings(pane, config, options, save) {
         return invalid("system_prompt", "Enter non-blank instructions without NUL.");
       }
       if (allowDelegation !== (current.allow_delegation ?? false)) route.allow_delegation = allowDelegation;
-      if (idle.disabled && (current.idle_timeout_s != null || "idle_timeout_s" in route)) route.idle_timeout_s = null;
       if (previous === null) Object.assign(route, { provider: provider.value, model: model.value });
       const modeArgs = { ...current.mode_args };
       for (const [name, text] of Object.entries(arrayChanges())) {
@@ -6562,6 +6574,7 @@ function renderSubagentSettings(pane, config, options, save) {
     defaultRoute.replaceChildren(...choices.children);
     defaultRoute.value = config.default_model ?? "";
     enabled.setAttribute("aria-checked", String(config.enabled));
+    auto.setAttribute("aria-checked", String(config.auto_background));
     list.replaceChildren();
     for (const [alias, route] of entries) {
       const controls = el("div", "subagent-route-actions");

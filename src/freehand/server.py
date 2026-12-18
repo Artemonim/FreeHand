@@ -1199,6 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
             keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
                     "keepalive", "background_jobs", "bash_jobs")
             usage = {key: state[key] for key in keys}
+            usage.update((key, value) for key, value in state.items() if key.startswith("subagents_"))
             for event in missed or ():
                 if event.get("type") in ("usage", "keepalive"):
                     continue

@@ -21,4 +21,5 @@ The adapter fixes a few settings so that runs are comparable with each other:
 - flat prices for the cost in the model's status line ($10 / $1 / $50 per million input / cached input / output
   tokens), whatever the built-in price table says.
 
-A benchmark session has no context window recorded, so the status line shows the context size without `/ <window>`.
+The runtime offers `bash` and `view_image` by default. Benchmark sessions record no context window, so the status
+line shows the previous request's context size without `/ <window>`.

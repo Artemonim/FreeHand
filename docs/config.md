@@ -79,6 +79,7 @@ for the child. For example, configure a reviewer with a shared guide and a route
 {
   "subagent": {
     "enabled": true,
+    "auto_background": false,
     "models": {
       "reviewer": {
         "provider": "Codex",
@@ -103,6 +104,32 @@ With `resume_id`, Freehand skips the role files and inline text already in the c
 and provider restrictions. Freehand still enforces `max_depth`, read-only access for nested delegations
 from `read_only`, and the tool ban in `no_tools`. See [Delegating to subagents](subagents.md) for relay
 setup, trust boundaries and artifacts.
+
+Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The total limit defaults to
+`subagent.default_timeout_s` (600). The idle limit is off by default. Dsh and Kimi count ACP text,
+thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
+This measures activity and can miss silent work, including Claude calls that emit only a final JSON result.
+
+With `subagent.auto_background: true` (default `false`), a foreground job reaching its inherited limit
+continues in the background if it made progress within the idle window, or the last 300 seconds
+when idle is unset. The same process keeps any hard idle limit. An idle timeout stops the job.
+An explicit `timeout_s` on the call always remains hard. Calls launched directly in the background
+ignore route idle limits. They ignore inherited total limits on Dsh and Kimi, and on every provider
+with `auto_background` enabled. Background waits can report `no_progress` every 300 seconds of silence
+without cancelling the job. See [Background limits and progress](subagents.md#background-limits-and-progress).
+
+### Image input
+
+The built-in `view_image(path)` accepts PNG, JPEG, GIF and WebP files. Relative paths start in the session working
+directory. Absolute paths can point outside it. The tool sends the original file without resizing.
+`image_max_bytes` (default 4,000,000 bytes per file) applies to `view_image` and terminal image attachments.
+Set it in the session's own `config.json` or the standalone runtime's `config.json`. New sessions do not inherit
+this setting from `~/.freehand/config.json`.
+Web and Desktop message attachments have a fixed limit of 4,000,000 bytes per image.
+
+When known, input modalities from the local model catalog appear in the first message. This hint can be stale or
+differ from the active route. It never disables the tool. If the API rejects image input, Freehand can remove
+images from the transcript and retry. Image usage is measured in visual tokens, independently of base64 length.
 
 ### Native file tools
 
@@ -245,8 +272,10 @@ Authentication differences (official documentation checked 2026-12-03; no live i
 
 Requests use exponential backoff starting at 200 ms with ±10% jitter. Server `Retry-After` seconds or HTTP dates
 are respected without shortening a long delay. After HTTP retries, only server advice permits another batch of
-5xx requests. Typed rate limits and interrupted streams use the stream retry count; quota, authentication and
-invalid-request errors stop. An expired ChatGPT access token is refreshed once.
+5xx requests. HTTP 429 responses and interrupted streams use `stream_max_retries`. A 429 without
+`Retry-After` uses the same backoff even when the provider omits the error code or sends a numeric code.
+Known terminal codes, including exhausted quota and billing errors, stop retries. An expired ChatGPT
+access token is refreshed once.
 
 When a remote connection cannot be established, the default is to keep the turn alive: after request retries,
 wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wait immediately. Set
@@ -266,6 +295,17 @@ For providers with an effort field, Freehand sends the selected `reasoning_effor
 upgrade or downgrade levels to fit a model. An unsupported level can return a provider error; choose a supported
 level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
 have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
+
+### Status line
+
+By default, `"status_line": true` adds one `[harness]` line to the model's context after each model step.
+It shows the turn, context size, token totals, cost when known and local time (`HH:MM`).
+`run` measures minutes on a monotonic clock from the first step of this run, across user turns.
+Each new agent instance starts a new run, for example when you launch a new CLI or headless process.
+Reusing a live agent or controller continues the current run.
+`session` measures minutes since the original start (`t0`), including idle time between runs.
+Once a subagent finishes, the line also shows cumulative usage as `subagents N (Z.Zm, $C)`,
+with `cost unknown` for partial or missing prices. Set `"status_line": false` to omit the line from model context.
 
 ### Progress updates
 
@@ -384,6 +424,15 @@ Before replacement, the entire original transcript is archived under
 `transcript.json` becomes a summary user message followed by the recent native messages, and the model can still
 edit it. Setting `enabled` back to `false` stops future automatic summaries; it does not undo past ones.
 
+For manual edits, Freehand appends unsaved tool calls, results and other pending items after the edited history.
+The edit report gives item and image counts, added image metadata and a token estimate excluding those pending
+items. The status line's `prev request` still refers to the previous completed main request after edits or compaction.
+
+Freehand stores ordered SHA-256 digests of original user messages in `.state/meta.json` under `user_origins`.
+It checks text and images after merging, counting repeated messages separately, and warns about missing or changed
+originals without restoring them. Older sessions track new messages only and label earlier history unverified.
+Compaction retires summarized originals. Rewinds and branches keep only originals present in the retained history.
+
 For different models, for example:
 
 ```json
@@ -433,6 +482,10 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
 hidden temporary file until it exits.
+
+A registered linked Git worktree inherits the main worktree's trust decision when it has no entry of its own.
+An explicit decision for the linked worktree takes precedence. A malformed entry or an unverifiable link
+leaves trust undecided. Changing trust saves the decision for the current worktree only.
 
 See [Trust and permissions](usage.md#trust-and-permissions).
 

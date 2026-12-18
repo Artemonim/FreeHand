@@ -101,7 +101,9 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
         a = agent(tmp_path, srv, provider)
         assert a.tools == tool_specs(a.user, a.command_shell)
         assert a.submit("hi")[0] == "replied"
-        spec = srv.requests[0]["tools"][0]
+        specs = srv.requests[0]["tools"]
+        assert [tool.get("function", tool)["name"] for tool in specs] == ["bash", "view_image"]
+        spec, image_spec = specs
         inner = spec.get("function", spec)
         schema = inner.get("parameters", inner.get("input_schema"))
         canonical = tool_specs(a.user, a.command_shell)[0]
@@ -112,7 +114,15 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
         assert "background" not in schema["properties"]
         if provider == "openai-responses":
             assert "strict" not in spec
-        assert [tool.get("function", tool)["name"] for tool in srv.requests[0]["tools"]] == ["bash"]
+        image_inner = image_spec.get("function", image_spec)
+        image_schema = image_inner.get("parameters", image_inner.get("input_schema"))
+        assert image_inner["name"] == "view_image"
+        assert image_schema == tool_specs(a.user, a.command_shell)[1]["parameters"]
+        assert image_schema["type"] == "object" and image_schema["additionalProperties"] is False
+        assert set(image_schema["properties"]) == {"path"}
+        assert image_schema["properties"]["path"]["type"] == "string"
+        assert image_schema["required"] == ["path"]
+        assert "max_width" not in image_schema["properties"]
     finally:
         srv.close()
 

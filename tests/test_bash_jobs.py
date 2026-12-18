@@ -408,13 +408,13 @@ def test_default_disabled_parity_keeps_schema_prompt_and_foreground_kill(make_ag
     agent, srv = make_agent([[say("hello")]], name="parity")
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert agent.tools == tool_specs(agent.user, agent.command_shell)
-    assert [tool["name"] for tool in agent.tools] == ["bash"]
+    assert [tool["name"] for tool in agent.tools] == ["bash", "view_image"]
     assert "background" not in agent.tools[0]["parameters"]["properties"]
     assert agent.prompt == expected_prompt(agent.h, agent.provider.image_part)
     assert agent.submit("hi") == ("replied", "hello")
     request = srv.requests[0]
     assert request["instructions"] == agent.prompt
-    assert [tool.get("function", tool)["name"] for tool in request["tools"]] == ["bash"]
+    assert [tool.get("function", tool)["name"] for tool in request["tools"]] == ["bash", "view_image"]
     assert "strict" not in request["tools"][0]
     assert not (agent.h / "bash_jobs").exists()
 
@@ -449,9 +449,11 @@ def test_no_tools_hides_and_rejects_bash_and_bash_jobs(tmp_path, isolated_home, 
     (work / "marker.py").write_text("from pathlib import Path\nPath('marker.txt').write_text('launched')\n",
                                     encoding="utf-8")
     marker = work / "marker.txt"
+    (work / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
     script = [[call("bash_jobs", 1, action="status", description="Disabled")],
               [call(tool_for(shell), 2, command=py_cmd(shell, "marker.py"), background=True,
                     description="Disabled")],
+              [call("view_image", 3, path="img.png")],
               [say("ok")]]
     srv = FakeResponses(script)
     monkeypatch.delenv(shellenv.ENV_DISABLE_TOOLS, raising=False)
@@ -475,6 +477,12 @@ def test_no_tools_hides_and_rejects_bash_and_bash_jobs(tmp_path, isolated_home, 
     assert len(sessions) == 1
     h = sessions[0]
     assert not (h / "bash_jobs").exists() and not (h / ".state" / "bash-pending.json").exists()
+    items = transcript(h)
+    assert not [c for item in items if isinstance(item.get("content"), list) for c in item["content"]
+                if c.get("type") == "input_image"]
+    output = next(item["output"] for item in items if item.get("type") == "function_call_output"
+                  and item.get("call_id") == "call_view_image_3")
+    assert output.startswith("view_image:")
 
     monkeypatch.setenv(shellenv.ENV_DISABLE_TOOLS, "1")
     agent = Agent(h)
@@ -1232,7 +1240,7 @@ def test_enabled_to_disabled_does_not_duplicate_delivered_result(tmp_path, make_
     assert agent.submit("disabled turn") == ("replied", "disabled turn")
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert [tool_item.get("function", tool_item)["name"]
-            for tool_item in srv.requests[3]["tools"]] == [tool]
+            for tool_item in srv.requests[3]["tools"]] == [tool, "view_image"]
     assert "background" not in srv.requests[3]["tools"][0]["parameters"]["properties"]
     assert len(request_note_texts(srv.requests[3])) == 1
     assert agent.submit("again") == ("replied", "again")

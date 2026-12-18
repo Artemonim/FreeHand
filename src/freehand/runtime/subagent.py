@@ -24,17 +24,21 @@ import time
 import uuid
 from contextlib import ExitStack
 from ctypes import wintypes
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from time import perf_counter
+from typing import Any, Callable, Generator, Iterator
 
 try:
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import shellenv as _shellenv
+    from . import subagent_usage as _usage
 except ImportError:
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
+    import subagent_usage as _usage
 
 if os.name == "nt":
     if __package__:
@@ -46,6 +50,7 @@ PROVIDERS = ("Freehand", "Cursor", "Dsh", "Codex", "Claude", "Kimi", "Pi")
 _ACP_PROVIDERS = ("Dsh", "Kimi")
 # * PowerShell starts before the provider timer. Allow startup, tree cleanup and report publication.
 _RELAY_EXIT_GRACE_S = 10
+_RUN_SCAN_BATCH = 4096
 _ACP_HEADER_BYTES = 512 * 1024
 _ACP_READ_BYTES = 256 * 1024
 _ACP_MAX_TOOLS = 8192
@@ -81,6 +86,9 @@ _LEGACY_REJECTION_LINES = frozenset(_FLAG_REJECTION + flag for flag in _FREEHAND
 _CURSOR_RETRY_INTERVAL = 0.75
 _CURSOR_RETRY_LOCK = threading.Lock()
 _cursor_next_retry = 0.0
+_ACP_START_INTERVAL = 0.5
+_ACP_START_LOCK = threading.Lock()
+_acp_next_start = 0.0
 _CURSOR_CONFIG_RENAME = re.compile(
     r"Error: EPERM: operation not permitted, rename "
     r"'(?P<config>[A-Za-z]:\\(?:[^\\\r\n:*?\"<>|]+\\)*\.cursor\\cli-config\.json)"
@@ -112,7 +120,9 @@ AUDIT_LIMITATIONS = (
     "does not follow symlinks or directory junctions",
     "records placeholder and other non-link reparse files by tag and ctime without opening them",
     "Git checks tracked and non-ignored files; ignored caches and artifacts are not scanned",
-    "the filesystem fallback compares metadata only for cache/build directories and large files",
+    "clean means no changes detected within the observed scope",
+    "the filesystem fallback checks large files by metadata and only the identity of opaque directories "
+    "(.git, caches, .venv, node_modules and build trees), not their contents",
     "Stop and time limits bound the turn's wait; a blocked OS filesystem operation can outlive the audit",
     "a blocked operation keeps its audit worker slot until it exits; audits are incomplete when all slots are busy",
 )
@@ -122,6 +132,7 @@ DEFAULT_SUBAGENT: dict[str, Any] = {
     "relay_script": None,
     "shell": None,
     "default_timeout_s": 600,
+    "auto_background": False,
     "max_depth": 1,
     "max_parallel": 16,
     "audit": "auto",
@@ -296,8 +307,9 @@ def validate_config(value: Any) -> None:
         return
     if not isinstance(value, dict):
         raise ValueError("subagent must be a JSON object")
-    if "enabled" in value and type(value["enabled"]) is not bool:
-        raise ValueError("subagent.enabled must be true or false")
+    for key in ("enabled", "auto_background"):
+        if key in value and type(value[key]) is not bool:
+            raise ValueError(f"subagent.{key} must be true or false")
     if "backend" in value and value["backend"] != "agentrelay":
         raise ValueError('subagent.backend must be "agentrelay"')
     for key in ("relay_script", "shell"):
@@ -353,8 +365,6 @@ def validate_config(value: Any) -> None:
         if "timeout_s" in entry and entry["timeout_s"] is not None:
             _int_between(entry["timeout_s"], f"subagent.models.{alias}.timeout_s", 1, 86400)
         if entry.get("idle_timeout_s") is not None:
-            if entry["provider"] not in _ACP_PROVIDERS:
-                raise ValueError(f"subagent.models.{alias}.idle_timeout_s requires Dsh or Kimi")
             _int_between(entry["idle_timeout_s"], f"subagent.models.{alias}.idle_timeout_s", 1, 86400)
         modes = entry.get("mode_args", {})
         if modes is None:
@@ -619,6 +629,12 @@ def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _matches_descriptor(fingerprint: tuple[int, ...], descriptor: int) -> bool:
+    # * Windows can report different ctimes for the same file through lstat and fstat.
+    opened = _fingerprint(os.fstat(descriptor))
+    return opened[:-1] == fingerprint[:-1] if os.name == "nt" else opened == fingerprint
+
+
 def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) -> str:
     # * Nonblocking open protects the scan when a regular file is replaced with a FIFO between stat and open.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -630,7 +646,7 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
     descriptor = os.open(path, flags)
     try:
         cooperate()
-        if _fingerprint(os.fstat(descriptor)) != fingerprint:
+        if not _matches_descriptor(fingerprint, descriptor):
             raise OSError("file changed before hashing")
         digest = hashlib.sha256()
         remaining = info.st_size
@@ -648,7 +664,8 @@ def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) 
         cooperate()
         latest = path.lstat()
         cooperate()
-        if _is_link(latest) or _fingerprint(latest) != fingerprint or _fingerprint(os.fstat(descriptor)) != fingerprint:
+        if (_is_link(latest) or _fingerprint(latest) != fingerprint
+                or not _matches_descriptor(fingerprint, descriptor)):
             raise OSError("file changed while hashing")
         cooperate()
         return digest.hexdigest()
@@ -738,19 +755,26 @@ def _scan_metadata(root: Path, exclude: set[Path], snap: _Snapshot) -> None:
                         listed = _entry_stat(entry)
                         snap.check()
                         flags = getattr(listed, "st_file_attributes", 0)
-                        if stat.S_ISDIR(listed.st_mode) and not _is_link(listed) and flags & (_REPARSE | _RECALL):
+                        directory_entry = stat.S_ISDIR(listed.st_mode) and not _is_link(listed)
+                        if directory_entry and entry.name.lower() in _BULKY:
+                            # * Windows directory listings can omit inode numbers. Avoid opening recall points.
+                            info = listed if flags & (_REPARSE | _RECALL) else path.lstat()
+                            snap.check()
+                            if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+                                raise OSError("directory changed during scan")
+                            snap.records[str(path)] = ("dir-opaque", info.st_dev, info.st_ino, info.st_mode,
+                                                       _reparse_tag(info))
+                            snap.metadata += 1
+                            continue
+                        if directory_entry and flags & (_REPARSE | _RECALL):
                             snap.records[str(path)] = ("dir-reparse", _reparse_tag(listed), *_fingerprint(listed))
                             snap.metadata += 1
                             continue
                         info = listed if _metadata_reparse(listed) else path.lstat()
                         snap.check()
                         if not _is_link(info) and stat.S_ISDIR(info.st_mode):
-                            if entry.name.lower() in _BULKY:
-                                snap.records[str(path)] = ("dir-meta", *_fingerprint(info))
-                                snap.metadata += 1
-                            else:
-                                stack.append(path)
-                                snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
+                            stack.append(path)
+                            snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
                         else:
                             snap.records[str(path)] = snap.fingerprint(path, info, AUDIT_MAX_HASH_FILE_BYTES)
                     except OSError:
@@ -1189,9 +1213,9 @@ def _scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate
 
 
 def _supervised_scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate: Callable[[], None],
-                     before: _Snapshot | None = None) -> _Snapshot:
+                     before: _Snapshot | None = None, *, limit: float = math.inf) -> _Snapshot:
     """Keep the turn responsive while a read-only OS operation is in flight."""
-    deadline = time.monotonic() + AUDIT_MAX_SECONDS
+    deadline = min(limit, time.monotonic() + AUDIT_MAX_SECONDS)
     stop = threading.Event()
     done = threading.Event()
     result = None
@@ -1336,6 +1360,7 @@ class _Call:
 
     def __init__(self) -> None:
         self.duration_s = 0.0
+        self.usage = _usage.normalize()
         self.call_dir: Path | None = None
         self.audit_mode = "auto"
         self.audit: _AuditGroup | None = None
@@ -1353,6 +1378,7 @@ class _Call:
         self.relay_session: str | None = None
         self.timeout_s = 600
         self.idle_timeout_s: int | None = None
+        self.can_handoff = False
         self.timeout_kind = ""
         self.acp_progress: dict[str, Any] | None = None
         self.diagnostic_session: str | None = None
@@ -1370,6 +1396,7 @@ class _Call:
         self.shell = ""
         self.relay_script = ""
         self.job_id = ""
+        self.start_meta: dict[str, Any] = {}
         self.index = 0
         self.batch_id: str | None = None
         self.background = False
@@ -1668,7 +1695,7 @@ def _run_dir(value: Any, root: Path) -> Path | None:
         return None
     try:
         path = Path(value)
-        if not path.is_absolute() or not _direct_child(path, root):
+        if not path.is_absolute() or path.name in ("", ".", "..") or not _direct_child(path, root):
             return None
         path = root / path.name
         info = path.lstat()
@@ -1679,42 +1706,111 @@ def _run_dir(value: Any, root: Path) -> Path | None:
     return None
 
 
-def _owned_run_dir(root: Path, attempt: dict[str, Any], *, max_entries: int | None = None) -> Path | None:
-    # * An interrupted relay may have written raw logs without finishing its report.
+def _owns_run(run: Path, attempt: dict[str, Any], ended_ns: int) -> bool:
+    try:
+        owner = run / "owner.pid"
+        info = owner.lstat()
+        low = attempt["started_ns"] - _OWNER_CLOCK_SLACK_NS
+        return (stat.S_ISREG(info.st_mode) and not _is_link(info)
+                and low <= info.st_mtime_ns <= ended_ns + _OWNER_CLOCK_SLACK_NS
+                and _pid_matches(owner, str(attempt["pid"]).encode("ascii")))
+    except (KeyError, OSError):
+        return False
+
+
+def _scan_run_dirs(root: Path, attempt: dict[str, Any], *, batch: int = 0) -> Generator[Path | None, None, None]:
+    # * Yield between live polls, but never bind a candidate until the entire scan proves it unique.
     if "pid" not in attempt or "started_ns" not in attempt or "ended_ns" not in attempt:
-        return None
-    pid = str(attempt["pid"]).encode("ascii")
-    low = attempt["started_ns"] - _OWNER_CLOCK_SLACK_NS
-    high = attempt["ended_ns"] + _OWNER_CLOCK_SLACK_NS
-    matches = []
+        return
+    match = None
     with os.scandir(root) as entries:
         for index, entry in enumerate(entries):
-            if max_entries is not None and index >= max_entries:
-                return None
+            if batch and index and index % batch == 0:
+                yield None
             if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", entry.name):
                 continue
+            run = _run_dir(entry.path, root)
+            if run is not None and _owns_run(run, attempt, attempt["ended_ns"]):
+                if match is not None:
+                    return
+                match = run
+    if match is not None:
+        yield match
+
+
+def _owned_run_dir(root: Path, attempt: dict[str, Any]) -> Path | None:
+    # * An interrupted relay may have written raw logs without finishing its report.
+    return next(_scan_run_dirs(root, attempt), None)
+
+
+class _RunProgress:
+    """Bind observations to one live relay attempt, independently of its eventual report."""
+
+    def __init__(self) -> None:
+        self.run: Path | None = None
+        self._scan: Generator[Path | None, None, None] | None = None
+
+    def close(self) -> None:
+        if self._scan is not None:
+            self._scan.close()
+            self._scan = None
+
+    def live_run(self, attempt: dict[str, Any]) -> Path | None:
+        if "pid" not in attempt or "ended_ns" in attempt:
+            return None
+        root = (Path(tempfile.gettempdir()) / "agent-runs").resolve(strict=True)
+        if self.run is None:
+            if self._scan is None:
+                self._scan = _scan_run_dirs(root, dict(attempt, ended_ns=time.time_ns()), batch=_RUN_SCAN_BATCH)
             try:
-                run = _run_dir(entry.path, root)
-                if run is None:
+                self.run = next(self._scan)
+            except StopIteration:
+                self._scan = None
+                return None
+        run = self.run
+        if run is None or _run_dir(str(run), root) != run:
+            return None
+        return run if _owns_run(run, attempt, time.time_ns()) else None
+
+
+class RawProgress(_RunProgress):
+    """Only growth of the provider's two streams counts as raw activity."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sizes: dict[str, int] = {}
+
+    def poll(self, attempt: dict[str, Any]) -> bool:
+        try:
+            run = self.live_run(attempt)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if run is None:
+            return False
+        advanced = False
+        for name in ("stdout.txt", "stderr.txt"):
+            try:
+                path = run / name
+                if not _regular_file(path):
                     continue
-                owner = run / "owner.pid"
-                info = owner.lstat()
-                if not stat.S_ISREG(info.st_mode) or _is_link(info) or not low <= info.st_mtime_ns <= high:
-                    continue
-                if _pid_matches(owner, pid):
-                    matches.append(run)
+                # * Query an open handle. Windows directory metadata can lag an active writer.
+                with path.open("rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size
             except OSError:
                 continue
-    return matches[0] if len(matches) == 1 else None
+            if size > self.sizes.get(name, 0):
+                self.sizes[name] = size
+                advanced = True
+        return advanced
 
 
-class AcpProgress:
+class AcpProgress(_RunProgress):
     """Read a bounded slice of an owned relay stream, retaining only protocol identity and tool stages."""
 
     def __init__(self, session: str | None) -> None:
+        super().__init__()
         self.session = session
         self.initialized = False
-        self.run: Path | None = None
         self.identity: tuple[int, int] | None = None
         self.offset = 0
         self.partial = b""
@@ -1767,18 +1863,11 @@ class AcpProgress:
         return True
 
     def _read(self, attempt: dict[str, Any]) -> bytes:
-        if "pid" not in attempt or "ended_ns" in attempt:
+        run = self.live_run(attempt)
+        if run is None:
             return b""
-        root = (Path(tempfile.gettempdir()) / "agent-runs").resolve(strict=True)
-        if self.run is None:
-            self.run = _owned_run_dir(root, dict(attempt, ended_ns=time.time_ns()), max_entries=4096)
-        run = self.run
-        if run is None or _run_dir(str(run), root) != run:
-            return b""
-        owner, path = run / "owner.pid", run / "stdout.txt"
-        if (not _regular_file(owner) or not _pid_matches(owner, str(attempt["pid"]).encode("ascii"))
-                or not attempt["started_ns"] - _OWNER_CLOCK_SLACK_NS <= owner.lstat().st_mtime_ns
-                <= time.time_ns() + _OWNER_CLOCK_SLACK_NS or not _regular_file(path)):
+        path = run / "stdout.txt"
+        if not _regular_file(path):
             return b""
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags)
@@ -1859,15 +1948,22 @@ def _acp_setup_session(path: Path) -> str | None:
     return None
 
 
-def _interrupted_acp(state: _Call, run: Path) -> None:
-    # * Only PID/time-bound runs reach this fallback. Neither file can authorize a continuation.
+def _read_acp_progress(run: Path) -> dict[str, Any] | None:
     try:
         snapshot = run / "acp-progress.json"
         if _regular_file(snapshot):
             with snapshot.open("rb") as source:
-                state.acp_progress = _acp_progress(json.loads(source.read(4096)))
+                raw = source.read(4097)
+                if len(raw) <= 4096:
+                    return _acp_progress(json.loads(raw))
     except (OSError, ValueError, RecursionError):
         pass
+    return None
+
+
+def _interrupted_acp(state: _Call, run: Path) -> None:
+    # * Only PID/time-bound runs reach this fallback. Neither file can authorize a continuation.
+    state.acp_progress = _read_acp_progress(run)
     try:
         if state.relay_session is None:
             state.diagnostic_session = _acp_setup_session(run / "stdout.txt")
@@ -1892,6 +1988,11 @@ def _capture_attempt(state: _Call, attempt: dict[str, Any], suffix: str, report:
         return
     try:
         run = _run_dir((state.report or {}).get("run_dir"), root)
+        if run is not None:
+            if "ended_ns" not in attempt or not _owns_run(run, attempt, attempt["ended_ns"]):
+                return
+            if state.provider in _ACP_PROVIDERS and run != _owned_run_dir(root, attempt):
+                return
         if run is None and state.report is None:
             run = _owned_run_dir(root, attempt)
         if run is None:
@@ -1923,6 +2024,79 @@ def _identity_error(report: dict[str, Any], state: _Call) -> str | None:
     if state.relay_session is not None and report.get("session_id") != state.relay_session:
         return "relay session id does not match the resumed session"
     return None
+
+
+def _reported_timeout(state: _Call, path: Path) -> bool:
+    # * AgentRelay stops its provider tree before publishing the report, then writes the exit marker last.
+    report = _load_report(path)
+    return bool(report and report["status"] == "failed" and report.get("timeout_kind") in ("idle", "wall")
+                and not _identity_error(report, state))
+
+
+def _acp_startup_failure(state: _Call, attempt: dict[str, Any]) -> bool:
+    """Only a failed setup response can prove that the relay never started the prompt write."""
+    report = state.report
+    if (state.provider not in _ACP_PROVIDERS or state.mode not in AUDITED or state.relay_session is not None
+            or state.resume_id is not None or state.cleanup_error or attempt.get("cleanup_error")
+            or attempt.get("timed_out") or attempt.get("exit_code") != 1 or attempt.get("relay_log_error")
+            or not report or report["status"] != "failed" or _identity_error(report, state)
+            or report.get("reasoning") != state.reasoning.lower()
+            or report.get("timeout_kind") or report.get("acp_progress")
+            or report.get("model_check") not in ("match", "unverified")):
+        return False
+    answer = report.get("answer", "")
+    if not isinstance(answer, str) or (answer and answer.splitlines()[0] != "DIAGNOSTICS (stderr tail):"):
+        return False
+    try:
+        marker = Path(attempt["report_exit_code"])
+        if not _regular_file(marker):
+            return False
+        with marker.open("rb") as source:
+            if source.read(2) != b"1":
+                return False
+        progress = _read_acp_progress(Path(attempt["relay_run_dir"]))
+    except (KeyError, OSError):
+        return False
+    if not progress or progress["phase"] != "await_response" or progress["prompt_written"]:
+        return False
+    method = progress["method"]
+    if method not in ("initialize", "session/new", "session/resume", "session/set_config_option", "session/set_mode"):
+        return False
+    # * The relay can report a session ID and resume hint after session/new, before the prompt write.
+    if method not in ("session/set_config_option", "session/set_mode"):
+        if report.get("session_id") != "" or report.get("resume_hint"):
+            return False
+    name = "DSH ACP" if state.provider == "Dsh" else "Kimi ACP"
+    reason = report.get("reason")
+    return isinstance(reason, str) and re.fullmatch(
+        rf"(?:the provider exited with code -?[0-9]+; )?{name} {method} returned "
+        r"(?:no response before (?:the provider )?output drained|JSON-RPC error -32603: [^\r\n]*)", reason
+    ) is not None
+
+
+def _wait_acp_start(agent: Any, deadline: float) -> None:
+    # * Reserve only the launch instant. A slow relay never holds the lock during its exchange.
+    global _acp_next_start
+    while True:
+        agent._check_cancel()
+        left = deadline - agent.clock.monotonic()
+        if left <= 0:
+            return
+        if not _ACP_START_LOCK.acquire(timeout=min(0.1, left)):
+            continue
+        try:
+            left = deadline - agent.clock.monotonic()
+            if left <= 0:
+                return
+            # * Process-wide launch spacing is independent of each invocation's deadline clock.
+            now = perf_counter()
+            if now >= _acp_next_start:
+                _acp_next_start = now + _ACP_START_INTERVAL
+                return
+            delay = min(left, _acp_next_start - now)
+        finally:
+            _ACP_START_LOCK.release()
+        agent._sleep(min(delay, 0.1))
 
 
 def _cursor_startup_collision(state: _Call, attempt: dict[str, Any]) -> bool:
@@ -1962,11 +2136,11 @@ def _cursor_startup_collision(state: _Call, attempt: dict[str, Any]) -> bool:
 def _wait_cursor_retry(agent: Any, deadline: float) -> None:
     # * Give the config writer time to finish and space out retries without locking running children.
     global _cursor_next_retry
-    ready = time.monotonic() + _CURSOR_RETRY_INTERVAL
+    ready = agent.clock.monotonic() + _CURSOR_RETRY_INTERVAL
     while True:
         agent._check_cancel()
         with _CURSOR_RETRY_LOCK:
-            now = time.monotonic()
+            now = agent.clock.monotonic()
             if now >= deadline:
                 return
             start = max(ready, _cursor_next_retry)
@@ -2106,11 +2280,11 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
     attempt: dict[str, Any] = {"number": len(state.attempts) + 1, "exit_code": None}
     state.attempts.append(attempt)
     suffix = "" if attempt["number"] == 1 else "-retry"
-    # * A failed Cursor launch has a real report. Keep it separate even if the retry produces nothing.
-    report = state.call_dir / ("report-retry.json" if suffix and state.provider == "Cursor" else "report.json")
+    # * Preserve a real startup failure report even if the retry produces nothing.
+    separate = suffix and (state.provider == "Cursor" or state.provider in _ACP_PROVIDERS)
+    report = state.call_dir / ("report-retry.json" if separate else "report.json")
     state.report = None
     envelope = state.call_dir / (".envelope-" + uuid.uuid4().hex + ".json")
-    wake = agent._cancel
     proc = job = None
     owned_envelope = False
     try:
@@ -2123,19 +2297,22 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                     stdout = log
                 else:
                     stderr = log
+            if state.provider in _ACP_PROVIDERS:
+                _wait_acp_start(agent, deadline)
             with envelope.open("x", encoding="utf-8", newline="") as handle:
                 owned_envelope = True
-                timeout = max(1, math.ceil(deadline - time.monotonic())) if state.timeout_s else 0
+                hard_wall = not state.can_handoff and math.isfinite(deadline)
+                timeout = max(1, math.ceil(deadline - agent.clock.monotonic())) if hard_wall else 0
                 json.dump({
                     "relay_script": state.relay_script, "provider": state.provider, "model": state.model,
                     "reasoning": state.reasoning, "prompt_file": str(state.call_dir / "prompt.md"),
                     "cwd": state.cwd, "timeout_s": timeout,
-                    "idle_timeout_s": state.idle_timeout_s,
+                    "idle_timeout_s": state.idle_timeout_s if state.provider in _ACP_PROVIDERS else None,
                     "output_file": str(report), "require_status": state.require_status,
                     "provider_args": args, "resume": state.relay_session or "",
                 }, handle)
             agent._check_cancel()
-            if time.monotonic() >= deadline:
+            if agent.clock.monotonic() >= deadline:
                 attempt["timed_out"] = True
                 return attempt
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
@@ -2150,25 +2327,19 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                     job = _attach_live_job(proc)
                 exited = _exit_check(proc, stack)
                 agent._check_cancel()
-                if time.monotonic() >= deadline:
+                if agent.clock.monotonic() >= deadline:
                     attempt["timed_out"] = True
                     return attempt
                 assert proc.stdin is not None
                 if not exited():
                     _release_stdin(proc, attempt)
-                # * Only the relay owns the provider timeout. Stop still interrupts the grace period.
-                watchdog = deadline + _RELAY_EXIT_GRACE_S
-                while not exited():
-                    agent._check_cancel()
-                    left = watchdog - time.monotonic()
-                    if left <= 0:
-                        attempt["timed_out"] = True
-                        break
-                    wake.wait(min(left, 0.1))
+                agent.wait_for_exit(attempt, exited, deadline, report)
             finally:
                 if proc is not None:
                     try:
                         problem = _reap(proc, job, attempt)
+                        if attempt.get("idle_expired") and attempt["exit_code"] != 124:
+                            attempt.update(timed_out=True, timeout_kind="idle")
                         if problem:
                             attempt["cleanup_error"] = state.cleanup_error = problem
                     finally:
@@ -2212,17 +2383,21 @@ def _run_child(agent: Any, state: _Call) -> str:
     assert state.call_dir is not None and state.provider is not None and state.mode is not None
     _write_text(state.call_dir / "prompt.md", _contract(state))
     args, legacy_args = _argument_plan(state)
-    deadline = time.monotonic() + state.timeout_s if state.timeout_s else math.inf
+    deadline = agent.clock.monotonic() + state.timeout_s if state.timeout_s else math.inf
     attempt = _attempt(agent, state, args, deadline)
     agent._check_cancel()
+    if attempt.get("handed_off"):
+        deadline = math.inf
     if (not state.cleanup_error and args != legacy_args and not attempt.get("timed_out")
             and _legacy_rejection(state, attempt)):
         attempt = _attempt(agent, state, legacy_args, deadline)
         agent._check_cancel()
-    elif _cursor_startup_collision(state, attempt):
-        _wait_cursor_retry(agent, deadline)
+    elif _cursor_startup_collision(state, attempt) or (
+            _acp_startup_failure(state, attempt) and agent.prepare_acp_retry(deadline)):
+        if state.provider == "Cursor":
+            _wait_cursor_retry(agent, deadline)
         agent._check_cancel()
-        if time.monotonic() >= deadline:
+        if agent.clock.monotonic() >= deadline:
             state.reason = "timed out"
             return "timed_out"
         attempt = _attempt(agent, state, args, deadline)
@@ -2252,7 +2427,11 @@ def _describe_timeout(state: _Call, attempt: dict[str, Any]) -> None:
     kind = report.get("timeout_kind")
     state.timeout_kind = "watchdog" if attempt.get("timed_out") else kind if kind in ("idle", "wall") else "relay"
     state.acp_progress = _acp_progress(report.get("acp_progress")) or state.acp_progress
-    if state.timeout_kind == "watchdog":
+    if attempt.get("timeout_kind") in ("idle", "wall"):
+        state.timeout_kind = attempt["timeout_kind"]
+        limit = state.idle_timeout_s if state.timeout_kind == "idle" else state.timeout_s
+        state.reason = f"Freehand {state.timeout_kind} timeout expired ({limit}s)"
+    elif state.timeout_kind == "watchdog":
         state.reason = f"Freehand relay watchdog expired (timeout_s={state.timeout_s}, grace_s={_RELAY_EXIT_GRACE_S})"
         if state.acp_progress:
             state.reason += " ACP " + " ".join(f"{key}={value}" for key, value in state.acp_progress.items())
@@ -2283,6 +2462,7 @@ def _resumable_timeout(state: _Call, integrity: dict[str, Any]) -> bool:
     report = state.report or {}
     progress = state.acp_progress or {}
     if (state.provider not in _ACP_PROVIDERS or state.timeout_kind not in ("idle", "wall")
+            or state.attempts[-1].get("timed_out")
             or state.exit_code != 124 or state.cleanup_error or integrity["incomplete"]
             or integrity["status"] not in ("clean", "observed") or report.get("status") != "failed"
             or report.get("model_check") != "match" or report.get("reasoning") != state.reasoning.lower()
@@ -2321,23 +2501,58 @@ def _resume_binding(state: _Call) -> dict[str, Any] | None:
     return binding
 
 
+def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
+    report = state.report
+    if (not report or state.provider in _ACP_PROVIDERS or _identity_error(report, state)
+            or not attempt.get("relay_run_dir") or "pid" not in attempt):
+        return _usage.normalize()
+    # * Only the captured copy belongs to this attempt. Never follow session paths in provider output.
+    try:
+        if not _owns_run(Path(attempt["relay_run_dir"]), attempt, attempt["ended_ns"]):
+            return _usage.normalize()
+        child = None
+        sid = report.get("session_id")
+        if state.provider == "Freehand":
+            if not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
+                return _usage.normalize()
+            home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
+            sessions = home / "sessions"
+            directory = _run_dir(str(sessions / sid), sessions)
+            if directory is not None:
+                child = directory / ".state" / "meta.json"
+        stdout = attempt.get("relay_stdout")
+        return _usage.read(state.provider, Path(stdout) if stdout else None, sid, child)
+    except (OSError, ValueError, RecursionError):
+        return _usage.normalize()
+
+
 def _remember(agent: Any, state: _Call) -> str | None:
-    """Add one catalog id. An existing resume keeps its id and catalog entry elsewhere."""
-    if state.resume_id is not None:
-        return state.resume_id
-    binding = _resume_binding(state)
-    if binding is None:
-        return None
-    opaque = uuid.uuid4().hex
+    """Serialize cumulative counter comparisons with the corresponding catalog replacement."""
+    opaque = state.resume_id or uuid.uuid4().hex
     path = _catalog_path(agent)
     try:
         with _CATALOG_LOCK:
             data = _load_catalog(path)
-            if opaque in data:
-                raise ValueError("resume id already exists")
-            data[opaque] = binding
+            if state.resume_id is not None:
+                binding = data.get(opaque)
+                if not isinstance(binding, dict) or binding.get("relay_session_id") != state.relay_session:
+                    raise ValueError("resume binding changed")
+                previous = binding.get("usage_baseline")
+            else:
+                binding = _resume_binding(state)
+                if binding is None:
+                    return None
+                if opaque in data:
+                    raise ValueError("resume id already exists")
+                data[opaque] = binding
+            if state.provider == "Freehand":
+                binding["usage_baseline"] = state.usage
             _write_json(path, data)
+            if state.resume_id is not None:
+                state.usage = _usage.delta(state.usage, previous)
     except (OSError, ValueError) as exc:
+        if state.resume_id is not None:
+            state.usage = _usage.normalize()
         state.catalog_error = str(exc)[:500]
         return None
     return opaque
@@ -2353,12 +2568,9 @@ def _drop_binding(agent: Any, opaque: str) -> None:
         _write_json(path, data)
 
 
-def _compose(agent: Any, state: _Call, status: str) -> str:
-    """Persist complete artifacts and apply the character budget only to model-facing answer text."""
+def _integrity(state: _Call, after: _Snapshot | None) -> dict[str, Any]:
     audit = state.audit
-    full = _diff(audit.before if audit else None, audit.after if audit else None,
-                 state.cleanup_error, audit.error if audit else "")
-    underlying = status
+    full = _diff(audit.before if audit else None, after, state.cleanup_error, audit.error if audit else "")
     mixed = audit is not None and (audit.mixed or audit.concurrent_writer)
     if mixed:
         full["concurrent_read_write_in_same_cwd"] = True
@@ -2377,10 +2589,23 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         full["status"] = "observed"
     elif full["status"] == "clean" and (parent or mixed):
         full["status"] = "observed"
-    elif full["status"] == "changed":
+    return full
+
+
+def _retry_integrity_ok(full: dict[str, Any]) -> bool:
+    return full["status"] in ("clean", "observed") and not full["incomplete"]
+
+
+def _compose(agent: Any, state: _Call, status: str) -> str:
+    """Persist complete artifacts and apply the character budget only to model-facing answer text."""
+    full = _integrity(state, state.audit.after if state.audit else None)
+    underlying = status
+    retried_acp = state.provider in _ACP_PROVIDERS and len(state.attempts) > 1
+    if full["status"] == "changed":
         status = "violation"
         state.reason = ("working directory changed" + (f" ({state.reason})" if state.reason else ""))
-    elif full["status"] == "incomplete" and status == "ok" and state.mode in AUDITED:
+    elif status == "ok" and state.mode in AUDITED and (
+            full["status"] == "incomplete" or (retried_acp and not _retry_integrity_ok(full))):
         status = "error"
         state.reason = "integrity audit incomplete"
     report = state.report or {}
@@ -2448,7 +2673,8 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
     def document() -> dict[str, Any]:
         # * Provider argv stays in the deleted envelope. Metadata keeps paths, not log text or secrets.
         return {
-            **result, "reasoning": state.reasoning, "requested_resume_id": state.resume_id,
+            **result, **state.start_meta, "reasoning": state.reasoning, "usage": state.usage,
+            "requested_resume_id": state.resume_id,
             "job_id": state.job_id, "background": state.background,
             "relay_session_id": report.get("session_id") or state.diagnostic_session,
             "process_exit_code": state.exit_code, "timeout_s": state.timeout_s, "idle_timeout_s": state.idle_timeout_s,
@@ -2587,12 +2813,14 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
         raise ValueError("resume route, provider or model does not match the saved call")
     state.route, state.provider, state.model = requested, entry["provider"], entry["model"]
     state.reasoning = entry.get("reasoning") or "high"
-    state.timeout_s = args.get("timeout_s", entry.get("timeout_s") or cfg["default_timeout_s"])
-    state.idle_timeout_s = entry.get("idle_timeout_s")
+    # * Decide before launch. A relay wall timer cannot be withdrawn from a live provider.
     state.background = args.get("background", False)
-    if state.background and state.provider in _ACP_PROVIDERS:
-        state.timeout_s = args.get("timeout_s", 0)
-        state.idle_timeout_s = None
+    state.can_handoff = cfg["auto_background"] and not state.background and "timeout_s" not in args
+    inherited = entry.get("timeout_s") or cfg["default_timeout_s"]
+    if state.background and (state.provider in _ACP_PROVIDERS or cfg["auto_background"]):
+        inherited = 0
+    state.timeout_s = args.get("timeout_s", inherited)
+    state.idle_timeout_s = None if state.background else entry.get("idle_timeout_s")
     state.cwd = _resolve_cwd(args.get("cwd"), str(agent.cfg.get("workdir") or os.getcwd()))
     if saved is not None and not _same_dir(state.cwd, saved["cwd"]):
         raise ValueError("resume cwd does not match the saved call")
@@ -2727,6 +2955,13 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
     started = time.monotonic()
     try:
         agent._check_cancel()
+        state.start_meta = dict(agent.info, session_id=agent.session_id, provider=state.provider, model=state.model,
+                                started_at=datetime.now(timezone.utc).isoformat())
+        try:
+            _write_json(state.call_dir / "meta.json", dict(state.start_meta, status="running"))
+        except (OSError, ValueError) as exc:
+            state.reason = f"cannot persist running subagent metadata: {exc}"
+            return None
         state.status = _run_child(agent, state)
     except (KeyboardInterrupt, cancelled) as exc:
         mark_cancelled(state)
@@ -2736,6 +2971,12 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
     finally:
         # * A shared audit can delay publication until the slowest child finishes.
         state.duration_s = time.monotonic() - started
+        if state.attempts:
+            latest = state.attempts[-1]
+            state.usage = _attempt_usage(state, latest)
+            if state.resume_id and state.provider == "Freehand" and "pid" in latest:
+                # * A failed attempt can also advance the session. Invalidate an unobservable baseline.
+                _remember(agent, state)
     return None
 
 

@@ -14,13 +14,14 @@ import subprocess
 import time
 import urllib.parse
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
 from freehand.runtime import (atomicfile, auth, bash_jobs, filelock, filetools, prompt_cache, providers, shellenv,
                               subagent)
-from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model
+from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model, user_origins
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -28,7 +29,7 @@ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "clau
                   providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
-                     "max_output_chars", "max_parallel", "audit")
+                     "max_output_chars", "max_parallel", "audit", "auto_background")
 SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
                          "allow_delegation")
@@ -40,8 +41,8 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "`![description](path/to/image.png)`.\n"
                 "Paths can be absolute or relative to the working directory. Images must be in the working directory, "
                 "session directory,\n"
-                "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
-                "display it in your\nreply.\n")
+                "or system temporary directory. Using view_image or adding an image to your transcript lets you "
+                "inspect it without displaying it in your reply.\n")
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
@@ -720,11 +721,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     else:
         config["subagent_source"] = "settings"
         config.pop("subagent", None)
-    # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
-    # project skills out of the context, wherever the session was started from.
-    # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
-    trusted_in = Path(worktree["project"]) if worktree else cwd
-    config.setdefault("project_instructions", trust(trusted_in) is True if project else False)
+    # * The selected project can differ from the worktree whose instructions the session loads.
+    config.setdefault("project_instructions", project and trust(cwd) is True)
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
@@ -852,6 +850,14 @@ def check_rewind(agent: Agent) -> None:
         raise ValueError("This conversation changed. Review it before rewinding.")
 
 
+def history_boundary(meta: dict[str, Any], items: list[dict[str, Any]], provider: str) -> None:
+    """Make the explicitly selected history the rollback baseline for subsequent edits."""
+    meta["user_origins"] = user_origins(meta, items, provider=provider)
+    meta["transcript_edit_pending"] = False
+    meta.pop("rollback_user_origins", None)
+    meta.pop("pending_edit_report", None)
+
+
 def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True) -> None:
     """Remove pending notifications by their launch position, not the time they completed."""
     from freehand import export
@@ -860,6 +866,7 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
     with agent._session_lock() if acquire_lock else contextlib.nullcontext():
         if acquire_lock:
             check_rewind(agent)
+        agent.subagent_jobs.reconcile(emit=False)
         discarded = set()
         commands = set()
         seen = 0
@@ -873,6 +880,9 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
         agent.subagent_jobs.forget(discarded)
         agent.bash_jobs.forget(commands)
         agent.items = agent.items[:cut]
+        history_boundary(agent.meta, agent.items, agent.provider.name)
+        agent.edited_pending = False
+        agent.context_est = None
         agent.save_transcript()
         agent.journal("rewind", users=users)
         agent.save_meta()
@@ -938,8 +948,9 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
-    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
+    history_boundary(meta, items, meta.get("transcript_provider") or copy._transcript_provider())
+    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy.log_to_stderr = False
     copy.start()
     copy.items = list(items)
@@ -1157,26 +1168,126 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
 GIT = ("git", "-c", "core.fsmonitor=false")
 
 
+def _project_git(cwd: Path, *args: str) -> bytes:
+    # * An inherited GIT_DIR or GIT_WORK_TREE must not redirect a trust lookup to another repository.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    return subprocess.run(shellenv.git_command(*GIT[1:], *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=5, check=True).stdout
+
+
+def _decode_git_path(raw: bytes) -> str:
+    return raw.decode("utf-8") if os.name == "nt" else os.fsdecode(raw)
+
+
+def _rev_parse_path(cwd: Path, option: str) -> Path:
+    # * A POSIX path can contain line breaks and end in a carriage return or spaces.
+    raw = _project_git(cwd, "rev-parse", option)
+    if not raw.endswith(b"\n") or b"\x00" in raw:
+        raise ValueError("invalid rev-parse output")
+    raw = raw[:-1]
+    if os.name == "nt":
+        raw = raw.removesuffix(b"\r")
+    path = _decode_git_path(raw)
+    if not path:
+        raise ValueError("empty rev-parse path")
+    return Path(path)
+
+
 def git_root(cwd: Path) -> Path | None:
     try:
-        out = subprocess.run(shellenv.git_command(*GIT[1:], "rev-parse", "--show-toplevel"),
-                             cwd=cwd, capture_output=True, text=True,
-                             encoding="utf-8" if os.name == "nt" else None, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        return _rev_parse_path(cwd, "--show-toplevel")
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def _validated_git_root(cwd: Path) -> Path | None:
+    try:
+        resolved_cwd = cwd.resolve(strict=True)
+        root = _rev_parse_path(resolved_cwd, "--show-toplevel")
+        if not root.is_absolute():
+            return None
+        resolved_root = root.resolve(strict=True)
+        if not resolved_cwd.is_relative_to(resolved_root):
+            return None
+        if resolved_root != resolved_cwd:
+            # * A nested repository can point core.worktree at an ancestor with a different Git directory.
+            cwd_git_dir = (resolved_cwd / _rev_parse_path(resolved_cwd, "--git-dir")).resolve(strict=True)
+            root_git_dir = (resolved_root / _rev_parse_path(resolved_root, "--git-dir")).resolve(strict=True)
+            if cwd_git_dir != root_git_dir:
+                return None
+        return root
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def project_key(cwd: Path) -> str:
     """What a trust decision is recorded for: the repository a folder is in, or the folder itself."""
-    return str(git_root(cwd.resolve()) or cwd.resolve())
+    resolved = cwd.resolve()
+    return str(_validated_git_root(resolved) or resolved)
+
+
+def _worktree_identity(root: Path) -> tuple[Path, Path, Path]:
+    top = _rev_parse_path(root, "--show-toplevel")
+    private = _rev_parse_path(root, "--git-dir")
+    common = _rev_parse_path(root, "--git-common-dir")
+    if not top.is_absolute() or top.resolve(strict=True) != root:
+        raise ValueError("inconsistent worktree root")
+    return top, (root / private).resolve(strict=True), (root / common).resolve(strict=True)
+
+
+def _main_project_key(root: Path) -> str | None:
+    """Only a live linked worktree registered alongside its main worktree can inherit trust."""
+    try:
+        root = root.resolve(strict=True)
+        _, private, common = _worktree_identity(root)
+        if private == common:
+            return None
+        raw = _project_git(root, "worktree", "list", "--porcelain", "-z")
+        if not raw.endswith(b"\0\0"):
+            return None
+        # * The first record identifies the main worktree. Never promote a later record if it is stale.
+        records: dict[Path, bool] = {}
+        for block in raw[:-2].split(b"\0\0"):
+            fields = block.split(b"\0")
+            if not fields[0].startswith(b"worktree "):
+                return None
+            keys = [field.partition(b" ")[0] for field in fields]
+            path = Path(_decode_git_path(fields[0][len(b"worktree "):]))
+            if (not path.is_absolute() or len(set(keys)) != len(keys)
+                    or not (b"HEAD" in keys or b"bare" in keys)):
+                return None
+            registered = path.resolve()
+            if registered in records:
+                return None
+            records[registered] = b"bare" not in keys and b"prunable" not in keys
+        main = next(iter(records))
+        if main == root or not records[main] or not records.get(root) or not main.is_dir():
+            return None
+        top, main_private, main_common = _worktree_identity(main)
+        if main_private != common or main_common != common:
+            return None
+        # * Use the verified --show-toplevel spelling, as project_key does, without a second Git lookup.
+        return str(top)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def trust(cwd: Path) -> bool | None:
     """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
     projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
-    # a value edited by hand into something else is asked about again, rather than stopping every session
+    if not isinstance(projects, dict) or not projects:
+        return None
+    cwd = cwd.resolve()
+    root = _validated_git_root(cwd)
+    key = str(root or cwd)
+    if key not in projects:
+        if root is None:
+            return None
+        key = _main_project_key(root)
+        if key is None:
+            return None
+    # * A malformed local decision also blocks inheritance.
+    level = projects.get(key)
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 
 
@@ -1203,12 +1314,20 @@ def project_files(cwd: Path) -> list[Path]:
     return found
 
 
-def environment(cwd: Path) -> str:
+def environment(cwd: Path, model: str | None = None) -> str:
+    now = datetime.now().astimezone()
+    offset = now.strftime("%z")
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = Path(os.environ.get("SHELL") or "sh").name
     lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
-             f"date: {time.strftime('%Y-%m-%d')}"]
+             f"date: {now:%Y-%m-%d}", f"time: {now:%H:%M} {offset[:3]}:{offset[3:5]}"]
+    modalities = model_metadata(model).get("input_modalities") if model else None
+    normalized = (str(value).strip().lower() for value in modalities or [])
+    valid = {value for value in normalized if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", value)}
+    if valid:
+        inputs = sorted(valid, key=lambda value: (value != "text", value))[:8]
+        lines.append(f"Input modalities (model catalog, session start): {', '.join(inputs)}")
     root = git_root(cwd)
     if root:
         lines.append(f"git repository: {root}")
@@ -1281,12 +1400,12 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, command_shell: str = "bash",
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None, model: str | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
-    parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
+    parts = [f"<environment>\n{environment(cwd, model=model)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
             (f, "project_instructions") for f in (project_files(cwd) if project else [])]:

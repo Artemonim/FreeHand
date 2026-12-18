@@ -193,14 +193,31 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     return f"${m['cost_usd']:.2f}"
 
 
+def delegation_text(meta: dict[str, Any]) -> str:
+    count = meta.get("subagents_count")
+    if not count:
+        return ""
+    total = meta.get("subagents_tokens")
+    tokens = f"{total:,} tokens" if total is not None else "tokens unknown"
+    if total is not None and not meta.get("subagents_tokens_known"):
+        tokens += " (partial)"
+    cost = meta.get("subagents_cost_usd")
+    price = f"${cost:.6g}" if cost is not None else "cost unknown"
+    if cost is not None and not meta.get("subagents_cost_known"):
+        price += " (partial)"
+    return f"{count} subagent{'s' if count != 1 else ''} · {meta['subagents_duration_s']:g}s · {tokens} · {price}"
+
+
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
     cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
+    if m.get("subagents_count"):
+        cost += " · " + delegation_text(m)
     window = cfg.get("context_window")
     used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
             if window else kfmt(m["last_context_tokens"]))
-    return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
+    return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · prev request: {used} input tokens · "
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 
@@ -216,6 +233,8 @@ def footer_parts(agent: Agent) -> tuple[str, str]:
     after = []
     if cost_text(agent, long=False) and m.get("cost_usd", 0) >= 0.01:
         after.append(cost_text(agent, long=False))
+    if m.get("subagents_count"):
+        after.append(delegation_text(m))
     return f"{cfg.get('model')} · {cfg.get('reasoning_effort')}", " · ".join(after)
 
 
@@ -288,13 +307,78 @@ def plan_text(agent: Agent) -> str:
 
 
 def user_item_text(item: Any) -> str:
-    """The text of a message the person sent (any provider's format); "" for other items."""
+    """Raw text of a user-role item in any provider's format."""
     if not isinstance(item, dict) or item.get("role") != "user":
         return ""
     content = item.get("content")
     if isinstance(content, str):
         return content
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
+
+
+def is_view_image_item(item: Any) -> bool:
+    """Recognize image captions with their attachment or its provider rejection marker."""
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    text_types = ("input_text", "text")
+    if isinstance(content, str):
+        caption = content
+    elif (isinstance(content, list) and len(content) in (1, 2) and isinstance(content[0], dict)
+          and content[0].get("type") in text_types and isinstance(content[0].get("text"), str)):
+        caption = content[0]["text"]
+    else:
+        return False
+    prefix = "[harness] view_image "
+    if not caption.startswith(prefix):
+        return False
+    if isinstance(content, list) and len(content) == 2:
+        part = content[1]
+        return (bool(caption[len(prefix):].strip()) and isinstance(part, dict)
+                and (part.get("type") in ("input_image", "image_url", "image")
+                     or (part.get("type") in text_types and part.get("text") == providers.IMAGE_REMOVED)))
+    # * Provider conversion can merge the caption and rejection marker into a single text block.
+    return (caption.endswith(providers.IMAGE_REMOVED)
+            and bool(caption[len(prefix):-len(providers.IMAGE_REMOVED)].strip()))
+
+
+def _is_harness_note(item: Any) -> bool:
+    if not isinstance(item, dict) or item.get("role") not in ("developer", "system", "user"):
+        return False
+    if is_view_image_item(item):
+        return False
+    content = item.get("content")
+    if isinstance(content, list) and content and all(
+        isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        content = "".join(part["text"] for part in content)
+    return isinstance(content, str) and content.startswith("[harness]")
+
+
+def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, text: str, nth: int) -> int | None:
+    text = text.strip()
+    snippet = text[:200]
+    if not snippet:
+        return None
+
+    def human_match(item: dict[str, Any]) -> bool:
+        return snippet in user_item_text(item) and not is_view_image_item(item)
+
+    at = int(record.get("items") or 0) if record is not None else -1
+    if 0 <= at < len(items):
+        for i in range(at, min(at + 3, len(items))):
+            if human_match(items[i]):
+                # * A checkpoint precedes flushed notes, but conversion can move it into the previous reply.
+                return at if all(_is_harness_note(item) for item in items[at:i]) else i
+    # * Provider conversion can shift the recorded index. The journal counts repeated requests without image captions.
+    found = [i for i, item in enumerate(items) if human_match(item)]
+    if found:
+        return found[min(nth, len(found) - 1)]
+    # * Only a full text match at the recorded index identifies a literal copy of an image caption.
+    if 0 <= at < len(items) and user_item_text(items[at]).strip() == text:
+        return at
+    return None
 
 
 def rewind_match(shown: list[dict[str, Any]], n: int) -> tuple[str, int]:
@@ -925,8 +1009,10 @@ class Renderer:
                 self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
             self._active_tools.pop(data.get("call_id"), None)
-            if data["name"] in filetools.NAMES:
+            if data["name"] in filetools.NAMES or data["name"] == "view_image":
                 result = data
+            elif data["name"] == "subagent" and "usage" in data:
+                result = dict(json.loads(data["result"]), usage=data["usage"])
             else:
                 result = STOPPED if data.get("cancelled") and data["name"] in COMMAND_TOOLS else str(data["result"])
             self.tool_end(data["name"], data["args"], result)
@@ -1209,6 +1295,9 @@ class Renderer:
         self.tool_file, self.heard = None, True
         if name in filetools.NAMES:
             self._show_file(name, args, result)
+            return
+        if name == "view_image":
+            self.result(name, args, result.get("ok") is True, clean(result["result"]).splitlines()[:4])
             return
         if name == "subagent":
             self._show_subagent(args, result)
@@ -2360,7 +2449,8 @@ class Interactive:
             parts.append(image_part(data))
         if self.fresh:
             text = session.context_block(self.cwd, project=self.trusted(),
-                                         command_shell=self.agent.command_shell) + text
+                                         command_shell=self.agent.command_shell,
+                                         model=self.agent.cfg.get("model")) + text
             self.fresh = False
         ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
                                             lock=self.snap_lock, agent=self.agent)
@@ -2498,13 +2588,7 @@ class Interactive:
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
         message is no longer in the transcript (a context edit took it out)."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
+        return rewind_cut_point(self.agent.items, record, text, nth)
 
     def rewind(self) -> None:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
@@ -2798,6 +2882,8 @@ class Interactive:
                                      f"{m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
+        if m.get("subagents_count"):
+            grid.add_row("Delegation", delegation_text(m))
         warming = self.agent.keepalive.state()["totals"]
         if warming["pings"]:
             cost = warming["cost_usd"]
@@ -3008,6 +3094,8 @@ class Interactive:
             calls = m["model_calls"]
             self.say(f"This session: {calls} model call{'s' * (calls != 1)} · in {m['input_tokens']:,}{cached} · "
                      f"out {m['output_tokens']:,}{cost}")
+            if m.get("subagents_count"):
+                self.say(delegation_text(m))
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
@@ -3837,7 +3925,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         renderer.emit({"type": "result", "status": status, "summary": summary,
                        "session": str(session_dir), "model": agent.cfg.get("model"),
                        "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
-                                                          "cache_write_tokens", "output_tokens", "cost_usd")}})
+                                                          "cache_write_tokens", "output_tokens", "reasoning_tokens",
+                                                          "cost_usd", "cost_known")}})
         return rc, ""
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end

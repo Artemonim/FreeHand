@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -14,14 +15,17 @@ from typing import Any, Callable, Iterator
 
 if __package__:
     from . import subagent as relay
+    from . import subagent_usage
 else:
     import subagent as relay
+    import subagent_usage
 
 
 NO_PROGRESS_S = 300
 _RECENT_JOBS = 128
 _POLL_S = 0.25
 _MAX_RECORD_BYTES = 32 * 1024 * 1024
+_TERMINAL = ("ok", "error", "cancelled", "timed_out", "violation", "interrupted")
 
 
 class _Pending:
@@ -93,7 +97,7 @@ class _Pending:
                                 or event.get("session_id") != self.agent.meta["session_id"]
                                 or event.get("background") is not True or event.get("state") != "terminal"
                                 or event.get("job_id") != key or result.get("job_id") != key
-                                or result.get("status") not in ("ok", "error", "cancelled", "timed_out", "violation")
+                                or result.get("status") not in _TERMINAL
                                 or result["status"] != event.get("status") or result.get("route") != event.get("route")
                                 or not isinstance(result.get("summary"), str) or self._digest(result) != digest):
                             raise ValueError("mismatched terminal record")
@@ -109,7 +113,11 @@ class _Job:
     def __init__(self, agent: Any, state: relay._Call, parent: str, description: str, now: float,
                  cancelled: type[Exception]) -> None:
         self.call = state
+        self.manager = agent.subagent_jobs
+        self.clock = self.manager.clock
+        self.h = agent.h
         self.id = state.job_id
+        self.session_id = agent.meta["session_id"]
         self.background = state.background
         self.call_id = self.id if state.batch_id else parent
         self.info = dict(job_id=self.id, parent_call_id=parent, parent_turn=agent.meta["turn"],
@@ -129,7 +137,7 @@ class _Job:
         self._parent_cancel = agent._cancel
         self.cancelled = cancelled
         self.exclude: set[Path] = set()
-        self.progress: relay.AcpProgress | None = None
+        self.progress: relay.AcpProgress | relay.RawProgress | None = None
         self.last_progress = self.next_warning = now
         self.publishing = threading.Lock()
 
@@ -142,18 +150,109 @@ class _Job:
         if self._cancel.wait(seconds):
             raise self.cancelled()
 
+    def prepare_acp_retry(self, deadline: float) -> bool:
+        audit = self.call.audit
+        remaining = deadline - self.clock.monotonic()
+        if (not audit or not audit.before or audit.before.strategy == "none" or audit.before.incomplete
+                or audit.error or remaining <= 0):
+            return False
+        snapshot = self.manager.workspace.scan(self, audit, self.exclude, before=False,
+                                               retry_deadline=relay.time.monotonic() + remaining)
+        if snapshot is None:
+            return False
+        full = relay._diff(audit.before, snapshot, self.call.cleanup_error, audit.error)
+        return full["status"] == "clean" and not full["incomplete"]
+
+    def _poll_progress(self, attempt: dict[str, Any]) -> bool:
+        assert self.progress is not None
+        advanced = self.progress.poll(attempt)
+        with self.manager.changed:
+            # * A wait can observe silence while a read is in flight, even if it finds fresh progress.
+            missed = self.next_warning > self.last_progress and self.event["state"] != "no_progress"
+        if missed:
+            self.manager._publish(self, "no_progress")
+        with self.manager.changed:
+            now = self.clock.monotonic()
+            if advanced:
+                self.last_progress = self.next_warning = now
+            silent = self.silent(now)
+            changed = self.background and silent != (self.event["state"] == "no_progress")
+        if changed:
+            self.manager._publish(self, "no_progress" if silent else "running")
+        return advanced
+
+    def wait_for_exit(self, attempt: dict[str, Any], exited: Callable[[], bool], deadline: float, report: Path) -> None:
+        """Keep the same worker, process handles and cancellation event across a change of delivery mode."""
+        acp = self.call.provider in relay._ACP_PROVIDERS
+        idle = self.call.idle_timeout_s
+        handoff = self.call.can_handoff and math.isfinite(deadline)
+        observed = False
+        if self.background or idle or handoff:
+            with self.manager.changed:
+                self.last_progress = self.next_warning = self.clock.monotonic()
+                self.progress = relay.AcpProgress(self.call.relay_session) if acp else relay.RawProgress()
+        try:
+            while not exited():
+                self._check_cancel()
+                if self.progress is not None:
+                    observed |= self._poll_progress(attempt)
+                now = self.clock.monotonic()
+                idle_deadline = self.last_progress + idle if idle else math.inf
+                if now >= min(idle_deadline, deadline) and exited():
+                    return
+                if now >= idle_deadline or (now >= deadline and not handoff):
+                    expiry = deadline if not handoff and now >= deadline else idle_deadline
+                    self._wait_report(attempt, exited, expiry, idle_deadline, report)
+                    return
+                if now >= deadline:
+                    # * Startup alone is never proof of progress, even with a short foreground budget.
+                    if not observed or now - self.last_progress >= (idle or NO_PROGRESS_S):
+                        attempt.update(timed_out=True, timeout_kind="wall")
+                        return
+                    if not self.background:
+                        self.manager.handoff(self)
+                    attempt["handed_off"] = True
+                    deadline = math.inf
+                    handoff = False
+                    continue
+                interval = _POLL_S if self.progress is not None else 0.1
+                self._sleep(min(interval, deadline - now, idle_deadline - now))
+        finally:
+            if self.progress is not None:
+                self.progress.close()
+            with self.manager.changed:
+                self.progress = None
+
+    def _wait_report(self, attempt: dict[str, Any], exited: Callable[[], bool], deadline: float,
+                     idle_deadline: float, report: Path) -> None:
+        while not exited():
+            self._check_cancel()
+            now = self.clock.monotonic()
+            if now >= idle_deadline:
+                # * ACP setup resets the relay's own timer. Local idle must stop a still-active provider immediately.
+                if self.call.provider not in relay._ACP_PROVIDERS or not relay._reported_timeout(self.call, report):
+                    attempt.update(timed_out=True, timeout_kind="idle")
+                    return
+                attempt["idle_expired"] = True
+                idle_deadline = math.inf
+            left = deadline + relay._RELAY_EXIT_GRACE_S - now
+            if left <= 0:
+                attempt.update(timed_out=True, timeout_kind="idle" if attempt.get("idle_expired") else "watchdog")
+                return
+            self._sleep(min(left, 0.1, idle_deadline - now))
+
     @property
     def ready(self) -> bool:
         return self.event["state"] == "terminal"
 
     def silent(self, now: float) -> bool:
-        return self.progress is not None and now - self.last_progress >= NO_PROGRESS_S
+        return self.background and self.progress is not None and now - self.last_progress >= NO_PROGRESS_S
 
     def view(self, now: float) -> dict[str, Any]:
         if self.ready:
             return dict(self.event)
-        out = dict(self.event, elapsed_s=round(now - self.created, 3))
-        if self.progress is not None:
+        out = dict(self.event, background=self.background, elapsed_s=round(now - self.created, 3))
+        if self.background and self.progress is not None:
             out["idle_s"] = round(now - self.last_progress, 3)
             if self.silent(now):
                 out.update(state="no_progress", status="no_progress", progress="no_progress")
@@ -246,20 +345,45 @@ class _Workspace:
         with self.lock:
             self.audits.discard(audit)
 
-    def scan(self, context: Any, audit: relay._AuditGroup, exclude: set[Path], *, before: bool) -> None:
+    def handoff(self, call: relay._Call) -> None:
+        # * Share the original baseline, but let the background worker take its own final snapshot.
+        shared = call.audit
+        if shared is None:
+            return
+        with self.lock:
+            private = relay._AuditGroup(call)
+            private.states.append(call)
+            private.before, private.error = shared.before, shared.error
+            private.concurrent_parent = shared.concurrent_parent
+            shared.concurrent_writer |= shared.mixed
+            private.concurrent_writer = shared.concurrent_writer
+            private.artifacts.update(shared.artifacts)
+            shared.states.remove(call)
+            self.audits.add(private)
+            call.audit = private
+
+    def scan(self, context: Any, audit: relay._AuditGroup, exclude: set[Path], *, before: bool,
+             retry_deadline: float | None = None) -> relay._Snapshot | None:
         while not self.scans.acquire(timeout=0.1):
             context._check_cancel()
+            if retry_deadline is not None and relay.time.monotonic() >= retry_deadline:
+                return None
         try:
             with self.lock:
                 if before:
                     self._open(audit)
                 ignored = exclude | audit.artifacts
-            scan = relay.audit_before if before else relay.audit_after
-            scan(context, audit.states, ignored)
+            if retry_deadline is not None:
+                # * A checkpoint never replaces the batch baseline or publishes the group's final snapshot.
+                snapshot = relay._supervised_scan(audit.root, ignored, audit.states[0].audit_mode, True,
+                                                  context._check_cancel, audit.before, limit=retry_deadline)
+            else:
+                scan = relay.audit_before if before else relay.audit_after
+                scan(context, audit.states, ignored)
+                snapshot = audit.before if before else audit.after
             # * An overlapping job can create its directory while the scanner is enumerating the session.
             with self.lock:
                 added = {path for path in audit.artifacts - ignored if path.is_relative_to(audit.root)}
-            snapshot = audit.before if before else audit.after
             if added and snapshot is not None:
                 for name in snapshot.records.keys() | snapshot.unreadable | snapshot.head_paths.keys():
                     path = Path(name)
@@ -267,14 +391,29 @@ class _Workspace:
                         snapshot.records.pop(name, None)
                         snapshot.head_paths.pop(name, None)
                         snapshot.unreadable.discard(name)
+            return snapshot
         finally:
             self.scans.release()
-            if not before:
+            if not before and retry_deadline is None:
                 self.close(audit)
 
 
 def _aggregate(jobs: list[_Job]) -> str:
-    results = [job.event["result"] for job in jobs]
+    results = [job.event["result"] for job in jobs if not job.background]
+    if len(results) < len(jobs):
+        # * A completed foreground sibling is returned here once. Only the other IDs enter pending delivery.
+        entries = [dict(job_id=j.id, call_id=j.call_id, route=j.info["route"], mode=j.info["mode"],
+                        cwd=j.info["cwd"], status="queued" if j.event["state"] == "queued" else "running")
+                   for j in jobs if j.background]
+        if not jobs[0].info.get("batch_id"):
+            return relay._dumps(dict(entries[0], status="started", background=True))
+        started = dict(status="started", background=True, batch_id=jobs[0].info["batch_id"],
+                       count=len(jobs), jobs=entries)
+        if results:
+            started["results"] = results
+            for entry, job in zip(entries, (j for j in jobs if j.background)):
+                entry["index"] = job.info["index"]
+        return relay._dumps(started)
     if not jobs[0].info.get("batch_id"):
         return relay._dumps(results[0])
     count = len(results)
@@ -299,10 +438,13 @@ class Manager:
         self.queue: deque[_Job] = deque()
         self.workers: set[threading.Thread] = set()
         self.limit = 1
-        self.watching = False
         self.local = threading.local()
 
     def _new(self, parent: str, args: dict[str, Any], states: list[relay._Call]) -> list[_Job]:
+        # * Persist the parent's UUID under the foreground lease before any child records it.
+        if (self.agent._foreground_owner == threading.get_ident()
+                and not (self.agent.state_dir / "meta.json").exists()):
+            self.agent.save_meta()
         return [_Job(self.agent, state, parent, args["description"], self.clock.monotonic(), self.cancelled)
                 for state in states]
 
@@ -322,13 +464,15 @@ class Manager:
             with self.changed:
                 if job.ready or (state == "no_progress" and job.progress is None):
                     return
+                if state == "queued" and job.event["state"] != "queued":
+                    return
                 if job.event["state"] == "finished" and state != "terminal":
                     return
                 event = dict(job.info, state=state, status=state, elapsed_s=round(now - job.created, 3),
                              revision=job.event.get("revision", 0) + 1)
-                if state == "running" and job.background and job.call.provider in relay._ACP_PROVIDERS:
+                if state == "running" and job.background:
                     event["progress"] = "active"
-                if job.progress is not None:
+                if job.background and job.progress is not None:
                     event["progress"] = "no_progress" if state == "no_progress" else "active"
                     event["idle_s"] = round(now - job.last_progress, 3)
                 event.update(fields)
@@ -341,7 +485,12 @@ class Manager:
                     except (OSError, ValueError, RecursionError) as exc:
                         event = dict(event, delivery_error=str(exc)[:500])
                 else:
-                    self.agent.journal("subagent_job", **event)
+                    # * The queue can outlive its owner before execute publishes the running document.
+                    binding = {}
+                    if state == "queued" and job.call.call_dir is not None:
+                        binding = dict(session_id=job.session_id, artifact_dir=job.call.call_dir.name,
+                                       provider=job.call.provider, model=job.call.model)
+                    self.agent.journal("subagent_job", **binding, **event)
             except (OSError, ValueError) as exc:
                 # * A journal failure must not abandon a child, its result, or the session lease.
                 event = dict(event, journal_error=str(exc)[:500])
@@ -355,54 +504,28 @@ class Manager:
             finally:
                 self.local.publishing = previous
 
-    def _watch(self) -> None:
-        # * A stalled launcher produces no stream at all. It uses the same soft deadline as a silent ACP tool.
-        while True:
-            with self.changed:
-                tracked = [(j, j.progress, j.call) for j in self.jobs.values() if j.progress is not None]
-                if not tracked:
-                    self.watching = False
-                    return
-            for job, reader, call in tracked:
-                try:
-                    advanced = bool(call.attempts and reader.poll(call.attempts[-1]))
-                except Exception:
-                    # * Telemetry is optional. A malformed or changing log cannot break the provider lifecycle.
-                    advanced = False
-                with self.changed:
-                    if job.progress is not reader:
-                        continue
-                    # * A wait can observe silence while poll is blocked, even if this read finds new progress.
-                    missed = job.next_warning > job.last_progress and job.event["state"] != "no_progress"
-                if missed:
-                    self._publish(job, "no_progress")
-                with self.changed:
-                    if job.progress is not reader:
-                        continue
-                    now = self.clock.monotonic()
-                    if advanced:
-                        job.last_progress = job.next_warning = now
-                    silent = now - job.last_progress >= NO_PROGRESS_S
-                    if silent == (job.event["state"] == "no_progress"):
-                        continue
-                self._publish(job, "no_progress" if silent else "running")
-            with self.changed:
-                self.changed.wait(_POLL_S)
-
-    def _track(self, job: _Job) -> None:
+    def handoff(self, job: _Job, *, queued: bool = False) -> None:
+        """Switch delivery ownership before waking the foreground collector. The worker keeps its slot."""
         with self.changed:
-            job.last_progress = job.next_warning = self.clock.monotonic()
-            job.progress = relay.AcpProgress(job.call.relay_session)
-            start = not self.watching
-            self.watching = True
-            self.changed.notify_all()
-        if start:
+            if job.background or (queued and job.claimed):
+                return
+            job._check_cancel()
+            self.agent._retain_session()
             try:
-                threading.Thread(target=self._watch, name="freehand-acp-progress", daemon=True).start()
-            except RuntimeError:
-                with self.changed:
-                    self.watching = False
-                    self.changed.notify_all()
+                call = job.call
+                if not queued:
+                    meta = dict(call.start_meta, background=True)
+                    relay._write_json(call.call_dir / "meta.json", dict(meta, status="running"))
+                    call.start_meta = meta
+                self.workspace.handoff(call)
+                job.background = call.background = job.info["background"] = True
+            except BaseException:
+                self.agent._release_session()
+                raise
+        try:
+            self._publish(job, "queued" if queued else "running")
+        finally:
+            job.worker.set_result((time.monotonic_ns(), None))
 
     def _settle(self, job: _Job) -> None:
         try:
@@ -412,7 +535,8 @@ class Manager:
                 result = relay._error_object(f"cannot publish subagent artifacts: {exc}", **job.info)
                 result["summary"] = result["summary"][:job.call.limit]
                 result.update(job_id=job.id, index=job.info["index"])
-            self._publish(job, "terminal", status=result["status"], result=result)
+            self._publish(job, "terminal", status=result["status"], result=result,
+                          usage=job.call.usage, duration_s=round(job.call.duration_s, 3))
         finally:
             self.workspace.release(job)
             try:
@@ -448,14 +572,9 @@ class Manager:
             self._publish(job, "running")
             if job.background:
                 relay._wait_gate(job)
-                if call.audit is not None:
+                if call.audit is not None and call.audit.before is None:
                     self.workspace.scan(job, call.audit, job.exclude, before=True)
-                if call.provider in relay._ACP_PROVIDERS:
-                    self._track(job)
             stop = relay.execute(job, call, self.cancelled)
-            if job.background:
-                with self.changed:
-                    job.progress = None
             if (stop is None and call.audit and (job.background or len(call.audit.states) > 1)
                     and call.audit.before.strategy != "none"):
                 # * The process has exited, but only the final workspace audit can authorize a success.
@@ -470,8 +589,6 @@ class Manager:
             call.status, call.reason = "error", str(exc)
         finally:
             if job.background:
-                with self.changed:
-                    job.progress = None
                 if call.audit:
                     self.workspace.close(call.audit)
                 if stop is not None:
@@ -521,6 +638,11 @@ class Manager:
                 self.jobs[job.id] = job
         for job in jobs:
             self._publish(job, "queued")
+        # * Persist every directory binding before a shared scan can stall. Workers must wait for its baseline.
+        for job in jobs:
+            audit = job.call.audit
+            if not job.background and audit is not None and audit.before is None:
+                self.workspace.scan(self.agent, audit, job.exclude, before=True)
         waiting = []
         with self.changed:
             self.limit = self.agent.cfg["subagent"].get("max_parallel", relay.DEFAULT_SUBAGENT["max_parallel"])
@@ -601,13 +723,7 @@ class Manager:
             raise
         self._enqueue(jobs)
         with self.changed:
-            entries = [dict(job_id=j.id, call_id=j.call_id, route=j.info["route"], mode=j.info["mode"],
-                            cwd=j.info["cwd"], status="queued" if j.event["state"] == "queued" else "running")
-                       for j in jobs]
-        if states[0].batch_id:
-            return relay._dumps(dict(status="started", background=True, batch_id=states[0].batch_id,
-                                     count=len(jobs), jobs=entries))
-        return relay._dumps(dict(entries[0], status="started", background=True))
+            return _aggregate(jobs)
 
     def foreground(self, requests: list[tuple[str, dict[str, Any], list[relay._Call]]],
                    publish: Callable[[int, str, bool], None]) -> BaseException | None:
@@ -616,23 +732,27 @@ class Manager:
         jobs = list(owners)
         groups: dict[relay._AuditGroup, list[_Job]] = {}
         completed: dict[relay._AuditGroup, list[_Job]] = {}
+        resolved: set[_Job] = set()
         stop = None
         started = False
 
-        def settle(job: _Job) -> None:
-            self._settle(job)
+        def resolve(job: _Job) -> None:
+            if not job.background:
+                self._settle(job)
+            resolved.add(job)
             owner = owners[job]
             batch = batches[owner]
-            if all(item.settled for item in batch):
-                publish(owner, _aggregate(batch), any(item.event["status"] == "cancelled" for item in batch))
+            if all(item in resolved for item in batch):
+                cancelled = any(not item.background and item.event["status"] == "cancelled" for item in batch)
+                publish(owner, _aggregate(batch), cancelled)
 
         try:
             exclude = relay.begin(self.agent, [(job.call_id, job.call) for job in jobs])
+            audits = {job: job.call.audit for job in jobs}
             for job in jobs:
+                job.exclude = exclude
                 if job.call.audit is not None:
                     groups.setdefault(job.call.audit, []).append(job)
-            for audit in groups:
-                self.workspace.scan(self.agent, audit, exclude, before=True)
             self._enqueue(jobs)
             started = True
             pending = {job.worker: job for job in jobs}
@@ -644,36 +764,47 @@ class Manager:
                     _, interrupted = future.result()
                     if interrupted is not None:
                         raise interrupted
-                    audit = job.call.audit
-                    if audit is None or audit.before.strategy == "none":
-                        if audit is not None and all(child.worker.done() for child in groups[audit]):
-                            self.workspace.close(audit)
-                        settle(job)
-                        continue
-                    finished = completed.setdefault(audit, [])
-                    finished.append(job)
-                    if len(finished) == len(groups[audit]):
-                        self.workspace.scan(self.agent, audit, exclude, before=False)
-                        for child in finished:
-                            settle(child)
+                    audit = audits[job]
+                    if job.background:
+                        # * A live handoff can occupy the last slot indefinitely. Leave queued siblings in
+                        # * the FIFO with their own launch budgets and return their IDs to the same caller.
+                        for sibling in pending.values():
+                            if not sibling.claimed:
+                                self.handoff(sibling, queued=True)
+                        resolve(job)
+                    elif audit is None or audit.before.strategy == "none":
+                        resolve(job)
+                    else:
+                        completed.setdefault(audit, []).append(job)
+                    if audit is not None:
+                        groups[audit].remove(job)
+                        if not groups[audit]:
+                            finished = completed.get(audit, [])
+                            if finished:
+                                self.workspace.scan(self.agent, audit, exclude, before=False)
+                                for child in finished:
+                                    resolve(child)
+                            else:
+                                self.workspace.close(audit)
             self.agent._check_cancel()
         except (KeyboardInterrupt, self.cancelled) as exc:
             stop = exc
         finally:
-            unfinished = [job for job in jobs if not job.settled]
+            unfinished = [job for job in jobs if job not in resolved]
             if unfinished:
                 if started:
                     self._signal(unfinished)
                     for job in unfinished:
                         job.worker.result()
-                relay.abandon_audit([job.call for job in unfinished])
+                relay.abandon_audit([job.call for job in unfinished if not job.background])
                 for job in unfinished:
-                    state = job.call
-                    if not started or state.status != "ok" or state.mode != "read_write":
-                        relay.mark_cancelled(state)
-                    if started and not state.released:
-                        state.audit = None
-                    settle(job)
+                    if not job.background:
+                        state = job.call
+                        if not started or state.status != "ok" or state.mode != "read_write":
+                            relay.mark_cancelled(state)
+                        if started and not state.released:
+                            state.audit = None
+                    resolve(job)
             for audit in groups:
                 self.workspace.close(audit)
         return stop
@@ -726,8 +857,8 @@ class Manager:
 
     def _wait(self, jobs: list[_Job], wait_for: str, timeout: int | None) -> dict[str, Any]:
         deadline = self.clock.monotonic() + timeout if timeout is not None else None
-        # * Polling a batch repeatedly for its next completion must not keep returning its first child.
-        if wait_for == "any" and any(not job.ready for job in jobs):
+        # * Explicit IDs include delivered children even after the last sibling finishes.
+        if wait_for == "any":
             jobs = [job for job in jobs if not job.delivered]
         while True:
             if self.agent._cancel.is_set():
@@ -779,6 +910,146 @@ class Manager:
         except (OSError, ValueError, RecursionError) as exc:
             self.agent.observe("log", message=f"Cannot acknowledge background results: {exc}")
 
+    def _running_records(self, known: set[str], missing: dict[str, Path],
+                         unreadable: dict[str, Exception]) -> dict[str, tuple[Path, dict[str, Any]]]:
+        records = {}
+        root = self.agent.h / "subagents"
+        try:
+            directories = list(root.iterdir())
+        except FileNotFoundError:
+            return records
+        for directory in directories:
+            path = directory / "meta.json"
+            try:
+                if not directory.is_dir():
+                    continue
+                with path.open("rb") as stream:
+                    # * Final documents start with status and may contain very large audit reports.
+                    prefix = stream.read(256)
+                    match = re.match(rb'\s*\{\s*"status"\s*:\s*"([a-z_]+)"', prefix)
+                    if match and match[1] != b"running":
+                        continue
+                    meta = json.loads(prefix + stream.read(_MAX_RECORD_BYTES))
+                if not isinstance(meta, dict) or meta.get("status") != "running":
+                    continue
+                key = meta.get("job_id")
+                if (isinstance(key, str) and re.fullmatch(r"job_[0-9a-f]{32}", key) and key not in known
+                        and meta.get("session_id", self.agent.meta["session_id"]) == self.agent.meta["session_id"]
+                        and isinstance(meta.get("background"), bool) and isinstance(meta.get("route"), str)):
+                    records[key] = path, meta
+            except FileNotFoundError:
+                missing[directory.name] = path
+            except (OSError, ValueError, RecursionError) as exc:
+                unreadable[directory.name] = exc
+        return records
+
+    def _journal_jobs(self) -> Iterator[tuple[int, dict[str, Any]]]:
+        try:
+            journal = (self.agent.log_dir / "journal.jsonl").open("rb")
+        except FileNotFoundError:
+            return
+        with journal:
+            while True:
+                offset = journal.tell()
+                raw = journal.readline()
+                if not raw:
+                    return
+                if b'"subagent_job"' not in raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and event.get("kind") == "subagent_job":
+                    yield offset, event
+
+    def reconcile(self, *, emit: bool = True) -> None:
+        """Retire interrupted jobs before rewind can remove their launch records."""
+        with self.changed:
+            known = set(self.jobs)
+        self._recover_interrupted(known, emit=emit, strict=True)
+
+    def _recover_interrupted(self, known: set[str], *, emit: bool = True, strict: bool = False) -> None:
+        # * Only the submitting thread holds the foreground lease. History readers never recover jobs.
+        if self.agent._foreground_owner != threading.get_ident():
+            return
+        missing: dict[str, Path] = {}
+        unreadable: dict[str, Exception] = {}
+        records = self._running_records(known, missing, unreadable)
+        if emit:
+            for name, exc in unreadable.items():
+                self.agent.observe("log", message=f"Cannot read subagent metadata {name}: {exc}")
+        if not records and not missing and not (strict and unreadable):
+            return
+        session_id = self.agent.meta["session_id"]
+        latest = {}
+        terminal = {}
+        unresolved = {}
+        fields = ("job_id", "background", "parent_call_id", "parent_turn", "call_id", "index",
+                  "description", "batch_id", "route", "mode", "cwd")
+        for offset, event in self._journal_jobs():
+            key = event.get("job_id")
+            if (not isinstance(key, str) or not re.fullmatch(r"job_[0-9a-f]{32}", key) or key in known
+                    or event.get("session_id", session_id) != session_id):
+                continue
+            directory = event.get("artifact_dir")
+            if (event.get("state") == "queued" and event.get("session_id") == session_id
+                    and isinstance(directory, str) and isinstance(event.get("background"), bool)):
+                if strict and directory in unreadable:
+                    unresolved[key] = unreadable[directory]
+                if directory in missing:
+                    meta = {k: event[k] for k in (*fields, "session_id", "provider", "model") if k in event}
+                    records[key] = missing.pop(directory), meta
+            # * Only interrupted terminal results can be indexed again from a stale running marker.
+            if key in unresolved and event.get("state") == "terminal":
+                result = event.get("result")
+                if isinstance(result, dict) and result.get("status") in _TERMINAL and result["status"] != "interrupted":
+                    del unresolved[key]
+            if key in records:
+                latest[key] = event
+                if event.get("state") == "terminal":
+                    terminal[key] = offset, event
+        if unresolved:
+            raise next(iter(unresolved.values()))
+        for key, (path, meta) in records.items():
+            previous = latest.get(key, {})
+            # * A queued sibling can move to background before its first running document exists.
+            if previous.get("background") is True:
+                meta["background"] = True
+            try:
+                if key in terminal:
+                    offset, event = terminal[key]
+                    result = event.get("result")
+                    if not isinstance(result, dict) or result.get("status") not in _TERMINAL:
+                        raise ValueError("invalid terminal subagent record")
+                else:
+                    info = {k: meta.get(k, previous.get(k)) for k in fields if k in meta or k in previous}
+                    info.setdefault("index", 0)
+                    result = relay._error_object("Subagent interrupted before completion", **meta)
+                    result.update(status="interrupted", job_id=key, metadata=str(path), index=info["index"])
+                    if info.get("batch_id"):
+                        result["batch_id"] = info["batch_id"]
+                    revision = previous.get("revision", 0)
+                    if type(revision) is not int:
+                        raise ValueError("invalid subagent revision")
+                    event = dict(info, state="terminal", status="interrupted", result=result,
+                                 usage=subagent_usage.normalize(),
+                                 revision=revision + 1, session_id=session_id)
+                    offset = self.agent.journal("subagent_job", **event)
+                    if emit:
+                        self.agent.observe("subagent_job", **event)
+                # * A crash between the terminal append and indexing leaves the running marker for retry.
+                if meta["background"] and result["status"] == "interrupted":
+                    self.pending.update(add=(offset, result))
+                relay._write_json(path, {**result, **meta, "status": result["status"], "result": result,
+                                         "usage": event.get("usage", subagent_usage.normalize())})
+            except (OSError, ValueError, RecursionError) as exc:
+                if strict:
+                    raise
+                # * Leave any indexed notification pending until its running marker is retired.
+                known.add(key)
+                self.agent.observe("log", message=f"Cannot recover subagent {key}: {exc}")
+
     def deliver(self, *, reopen: bool) -> None:
         """Acknowledge completed jobs only after the session has saved their notification."""
         with self.changed:
@@ -786,6 +1057,10 @@ class Manager:
             known = set(self.jobs) if reopen else set()
         results = []
         if reopen:
+            try:
+                self._recover_interrupted(known)
+            except (OSError, ValueError, RecursionError) as exc:
+                self.agent.observe("log", message=f"Cannot reconcile subagent jobs: {exc}")
             try:
                 pending, results = self.pending.recover(known)
             except (OSError, ValueError, RecursionError) as exc:

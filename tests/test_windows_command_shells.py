@@ -50,8 +50,9 @@ def test_windows_powershell_round_trip_and_resume_keep_the_shell(tmp_path, kind,
         resumed = run("--resume", saved.name, "--command-shell", "bash", "-p", "Continue.")
         assert resumed.returncode == 0, resumed.stderr.decode("utf-8")
         assert "Resumed." in resumed.stdout.decode("utf-8")
-        assert all([tool["name"] for tool in request["tools"]] == ["powershell"] for request in model.requests)
-        assert "Tool: powershell." in model.requests[0]["instructions"]
+        assert all([tool["name"] for tool in request["tools"]] == ["powershell", "view_image"]
+                   for request in model.requests)
+        assert "Tools: powershell, view_image." in model.requests[0]["instructions"]
         output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
         assert "표준 오류" in output and f"major={major}" in output and "[exit 7" in output
         assert "length=14000" in output
@@ -82,8 +83,8 @@ def test_windows_cmd_batch_round_trip_through_the_cli(tmp_path):
         result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=45)
         assert result.returncode == 0, result.stderr.decode("utf-8")
         assert (work / "한글 결과.txt").read_text(encoding="utf-8").strip() == "한글"
-        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd"]
-        assert "Tool: cmd." in model.requests[0]["instructions"]
+        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd", "view_image"]
+        assert "Tools: cmd, view_image." in model.requests[0]["instructions"]
         output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
         assert all(fragment in output for fragment in ("one & two", "loop-first", "loop-second", "stderr marker"))
         assert "[exit 8" in output
@@ -163,7 +164,7 @@ def test_windows_web_uses_the_selected_native_shell_from_settings(tmp_path, monk
         assert ctl.send("Run a command.") == "started"
         ctl.worker.join(30)
         assert not ctl.worker.is_alive()
-        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd"]
+        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd", "view_image"]
         output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
         assert "browser command" in output and "[exit 0" in output
     finally:

@@ -184,7 +184,8 @@ Windows falls back to the bell if playback fails. Set `"notify": "off"` to disab
 
 ## What the model is given
 
-The first message of a session carries the environment (cwd, OS, shell, date, git root), your own
+The first message of a session carries the environment (cwd, OS, shell, date, local start time with UTC offset,
+git root if available), your own
 `~/.freehand/AGENTS.md` if you keep one, every `AGENTS.md` from the repository root down to the current directory
 (`CLAUDE.md` where a directory has no `AGENTS.md`), and one line per skill. The system prompt is
 [`src/freehand/prompt.md`](../src/freehand/prompt.md): seven lines.
@@ -223,7 +224,7 @@ the `/` menu. It sends a message as you would type it; Freehand's own commands k
 
 ## MCP servers
 
-Freehand gives the model one tool, bash, and MCP does not change that: a server is reached with a command.
+Freehand gives the model a command tool and `view_image` by default. The model reaches MCP servers with commands.
 
 ```bash
 freehand mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a server started as a process
@@ -443,6 +444,20 @@ a thought, a tool call) and continues in a new response that has your message, s
 first finishing what it was doing. A response that ends in a command is not continued by the service; your message
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
 `true` turns it on for a gateway that supports it; headless runs never use it.
+
+### Image input and editable context
+
+The model can inspect a local file with `view_image(path)`. The result gives the path, format, dimensions when known
+and byte count. The next request includes the image after all results from that batch of calls. To show an image in
+the browser or desktop app, the model includes it in a Markdown reply.
+
+For advanced context management, the model can edit `transcript.json` directly. Edited items replace saved history.
+Freehand then appends the current assistant calls, results and other unsaved items. Preserve original user messages
+verbatim, including the initial `<context>` block. Freehand checks their digests after merging and warns about
+missing or changed originals without restoring them. The edit report counts items and images, describes added
+images and estimates input tokens for the edited history alone. It reports the appended items separately.
+The status line's `prev request` gives input usage for the previous completed main request. Editing or compacting
+the transcript changes the estimate while that usage stays the same until the next main request completes.
 
 ### Optional fixed-threshold context compaction
 

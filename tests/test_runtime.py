@@ -65,7 +65,7 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     out = next(i for i in items if i.get("type") == "function_call_output")
     assert "hello" in out["output"] and "[exit 0" in out["output"]
     status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
-    assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
+    assert status and "prev request: 1,000 input tokens" in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
     assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "enc0" for i in req2["input"])
     assert not [i for i in req2["input"] if "id" in i]                       # output items go back without their IDs
@@ -128,11 +128,15 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     sent = srv.requests[0]["instructions"]
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
-    assert (f"so you can stay more focused and do better work. To view an image, add it as an input_image part to "
-            f"{h / 'transcript.json'}; you will see it on the next turn.") in sent
-    assert "Tool: bash." in sent and "finish" not in sent
+    assert "as an input_image part" in sent
+    assert "view_image(path)" in sent and "visual tokens" in sent and "base64" in sent
+    lower = sent.lower()
+    assert lower.index("view_image") < lower.index("editable context")
+    assert "advanced" in lower and "edit its items" in lower and "after the edited items" in lower
+    assert "prev request" in lower and "previous completed main request" in lower
+    assert "Tool: bash." not in sent and "finish" not in sent
     assert "When the task is done, reply without calling a tool" in sent
-    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
+    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "view_image"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
 
 
@@ -401,12 +405,20 @@ def test_bash_timeout_kills_process_group(tmp_path):
     assert "[killed after 1s timeout]" in outs[0]
 
 
-def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
-    """No view_image tool: the model adds the image to transcript.json and the next request carries it."""
+PNG_VIEW_2X3 = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (2).to_bytes(4, "big") + (3).to_bytes(4, "big")
+                + b"\x08\x06\x00\x00\x00\x00\x00\x00\x00")
+
+
+@pytest.mark.parametrize(("png", "expected"), [
+    (b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, [{"kb": 0}]),
+    (PNG_VIEW_2X3, [{"kb": 0, "w": 2, "h": 3}]),
+], ids=["damaged", "valid"])
+def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path, png, expected):
+    """Manual transcript.json editing stays available: the next request carries the image."""
     srv = FakeResponses([[call("bash", 1, command=IMAGE_INTO_TRANSCRIPT)], [say("seen")]])
     try:
         h = make_session(tmp_path, srv.url)
-        (tmp_path / "work" / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+        (tmp_path / "work" / "img.png").write_bytes(png)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
@@ -414,7 +426,7 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
     assert any(c.get("type") == "input_image" and c["image_url"].startswith("data:image/png;base64,") for c in parts)
     assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
-    assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}]]     # an image viewed, not a context edit
+    assert [e["viewed"] for e in edits] == [expected]         # an image viewed, not a context edit
 
 
 def test_a_tool_that_raises_answers_the_model_instead_of_crashing(tmp_path):
@@ -494,15 +506,24 @@ def test_a_reply_cut_off_by_the_output_limit_does_not_end_the_run(tmp_path):
     assert hits == ["half a", "whole answer"] and m["status"] == "done" and m["finish_summary"] == "whole answer"
 
 
-def test_view_image_is_no_longer_a_tool(tmp_path):
+def test_view_image_is_a_builtin_tool_with_metadata_and_ordered_image(tmp_path):
     srv = FakeResponses([[call("view_image", 1, path="img.png")], [say("ok")]])
     try:
         h = make_session(tmp_path, srv.url)
+        (tmp_path / "work" / "img.png").write_bytes(PNG_VIEW_2X3)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
-    assert outs[0] == "unknown tool view_image"
+    assert outs[0].startswith("Image: img.png") and "Format: PNG" in outs[0]
+    assert "Dimensions: 2x3" in outs[0] and f"Size: {len(PNG_VIEW_2X3)} bytes" in outs[0]
+    assert "This image is included in the next request as an image input." in outs[0]
+    items = transcript(h)
+    call_index = next(i for i, item in enumerate(items) if item.get("name") == "view_image")
+    assert items[call_index + 1]["type"] == "function_call_output"
+    image = items[call_index + 2]
+    assert image["role"] == "user" and image["content"][0]["text"] == "[harness] view_image img.png"
+    assert image["content"][1]["type"] == "input_image"
 
 
 def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_path):
