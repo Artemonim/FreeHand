@@ -450,8 +450,11 @@ the browser or desktop app, the model includes it in a Markdown reply.
 
 For advanced context management, the model can edit `transcript.json` directly. Edited items replace saved history.
 Freehand then appends the current assistant calls, results and other unsaved items. Preserve original user messages
-verbatim, including the initial `<context>` block. The status line reports the last main request's context usage,
-which can differ from the size of the edited or summarized transcript.
+verbatim, including the initial `<context>` block. Freehand checks their digests after merging and warns about
+missing or changed originals without restoring them. The edit report counts items and images, describes added
+images and estimates input tokens for the edited history alone. It reports the appended items separately.
+The status line's `prev request` gives input usage for the previous completed main request. Editing or compacting
+the transcript changes the estimate while that usage stays the same until the next main request completes.
 
 ### Optional fixed-threshold context compaction
 

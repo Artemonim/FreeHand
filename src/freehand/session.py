@@ -21,7 +21,7 @@ from typing import Any, Iterator
 from freehand import modelmetadata
 from freehand.runtime import (atomicfile, auth, bash_jobs, filelock, filetools, prompt_cache, providers, shellenv,
                               subagent)
-from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model
+from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model, user_origins
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -850,6 +850,14 @@ def check_rewind(agent: Agent) -> None:
         raise ValueError("This conversation changed. Review it before rewinding.")
 
 
+def history_boundary(meta: dict[str, Any], items: list[dict[str, Any]], provider: str) -> None:
+    """Make the explicitly selected history the rollback baseline for subsequent edits."""
+    meta["user_origins"] = user_origins(meta, items, provider=provider)
+    meta["transcript_edit_pending"] = False
+    meta.pop("rollback_user_origins", None)
+    meta.pop("pending_edit_report", None)
+
+
 def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True) -> None:
     """Remove pending notifications by their launch position, not the time they completed."""
     from freehand import export
@@ -872,6 +880,9 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
         agent.subagent_jobs.forget(discarded)
         agent.bash_jobs.forget(commands)
         agent.items = agent.items[:cut]
+        history_boundary(agent.meta, agent.items, agent.provider.name)
+        agent.edited_pending = False
+        agent.context_est = None
         agent.save_transcript()
         agent.journal("rewind", users=users)
         agent.save_meta()
@@ -937,8 +948,9 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
-    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
+    history_boundary(meta, items, meta.get("transcript_provider") or copy._transcript_provider())
+    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy.log_to_stderr = False
     copy.start()
     copy.items = list(items)

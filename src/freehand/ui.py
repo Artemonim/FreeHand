@@ -217,7 +217,7 @@ def status_text(agent: Agent) -> str:
     window = cfg.get("context_window")
     used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
             if window else kfmt(m["last_context_tokens"]))
-    return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
+    return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · prev request: {used} input tokens · "
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 

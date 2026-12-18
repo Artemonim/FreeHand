@@ -42,10 +42,11 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 try:                                   # imported as freehand.runtime.agent
     from . import atomicfile as _atomicfile
@@ -520,23 +521,26 @@ class _ToolCall:
 IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
 
 
-def text_size(value: Any) -> tuple[int, int]:
+def text_size(value: Any, provider: str | None = None) -> tuple[int, int]:
     """(JSON characters without image data, number of images) of transcript items. An image is hundreds of KB of
     base64 but only a thousand or two tokens, so a context estimate scaled by bytes must leave images out."""
-    images = 0
+    if isinstance(value, list) and provider in (_providers.ANTHROPIC, _providers.RESPONSES):
+        value = _sendable_items(value, provider)
+    images = {id(block) for block in _image_parts(value, provider)}
+    count = 0
 
     def strip(v: Any) -> Any:
-        nonlocal images
+        nonlocal count
         if isinstance(v, dict):
-            if v.get("type") in ("input_image", "image", "image_url"):
-                images += 1
+            if id(v) in images:
+                count += 1
                 return {"type": v.get("type")}
             return {k: strip(x) for k, x in v.items()}
         if isinstance(v, list):
             return [strip(x) for x in v]
         return v
 
-    return len(json.dumps(strip(value), ensure_ascii=False)), images
+    return len(json.dumps(strip(value), ensure_ascii=False)), count
 
 
 def estimate_tokens(t0: int, before: list[Any], after: list[Any]) -> tuple[int | None, int, int]:
@@ -558,13 +562,193 @@ TEXT_TYPES = (None, "text", "input_text", "output_text")
 VIEW_LABEL_CHARS = 400                 # text a model may add beside the images it views ("[screenshot of ...]")
 
 
+def _image_block(part: dict[str, Any]) -> bool:
+    return part.get("type") in IMAGE_TYPES or isinstance(part.get("inlineData") or part.get("inline_data"), dict)
+
+
 def image_payload(part: dict[str, Any]) -> str:
     """An image part's data (a data: URL, base64, or a URL), whichever of the three formats it is in."""
-    if part.get("type") == "image":
-        src = part.get("source") or {}
+    src = part.get("source") or part.get("inlineData") or part.get("inline_data")
+    if isinstance(src, dict):
         return str(src.get("data") or src.get("url") or "")
     url = part.get("image_url")
-    return str((url.get("url") if isinstance(url, dict) else url) or "")
+    while isinstance(url, dict):
+        if isinstance(url.get("url"), str) and url["url"]:
+            return url["url"]
+        url = url.get("image_url")
+    return str(url or part.get("path") or "")
+
+
+def _image_identity(part: dict[str, Any]) -> tuple[str, bytes]:
+    """Use the bytes across provider conversions. Never resolve a URL or path from an edit."""
+    payload = image_payload(part)
+    src = part.get("source") or part.get("inlineData") or part.get("inline_data")
+    header, _, encoded = payload.partition(",")
+    if not (header.startswith("data:image/") and header.endswith(";base64")):
+        encoded = ""
+    if isinstance(src, dict) and src.get("data") and src.get("type", "base64") == "base64":
+        encoded = payload
+    if encoded:
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            return "bytes:" + sha(data), data
+        except ValueError:
+            pass
+    return "url:" + payload, b""
+
+
+def _classify_image(part: dict[str, Any], provider: str | None) -> tuple[str, bytes, str]:
+    """Use the adapter's input shape for both preservation checks and delivery reports."""
+    if provider == _providers.CHAT:
+        part = _providers.Chat.normalize_parts([{"content": [part]}])[0]["content"][0]
+    if provider in (_providers.CHAT, _providers.COPILOT):
+        wrapper = part.get("image_url")
+        url = wrapper.get("url") if isinstance(wrapper, dict) else None
+        if part.get("type") != "image_url" or not isinstance(url, str):
+            return "excluded", b"", "excluded"
+        if provider == _providers.COPILOT and not re.match(r"data:image/[\w.+-]+;base64,", url):
+            return "url:" + url, b"", "unconfirmed"
+        part = {"image_url": url}
+    elif provider == _providers.ANTHROPIC:
+        if part.get("type") != "image":
+            return "excluded", b"", "excluded"
+        source = part.get("source")
+        if not _providers.Anthropic.valid_image_source(source):
+            path = part.get("path")
+            if isinstance(path, str) and path:
+                return "path:" + path, b"", "unconfirmed"
+            return "excluded", b"", "excluded"
+        part = {"source": source}
+    elif provider == _providers.RESPONSES:
+        if part.get("type") != "input_image" or not isinstance(part.get("image_url"), str):
+            return "excluded", b"", "excluded"
+        part = {"image_url": part["image_url"]}
+    key, data = _image_identity(part)
+    return key, data, "inline" if data else "unconfirmed"
+
+
+def _sendable_items(items: Sequence[Any], provider: str | None) -> list[dict[str, Any]]:
+    """Apply the adapter's exclusions while preserving the block identities used by text_size."""
+    messages = [item for item in items if isinstance(item, dict)]
+    if provider == _providers.ANTHROPIC:
+        return _providers.Anthropic.sendable(messages)
+    if provider == _providers.RESPONSES:
+        return _providers.Responses.sendable(messages)
+    return messages
+
+
+def user_digest(item: dict[str, Any], provider: str | None = None) -> str:
+    """Fingerprint visible content independently of provider envelopes and block boundaries."""
+    content = item.get("content", item.get("parts") if provider is None else None)
+    parts = content if isinstance(content, list) else [content]
+    texts, images = [], []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+        elif isinstance(part, dict):
+            if _image_block(part):
+                images.append(_classify_image(part, provider)[0])
+            elif part.get("type") in TEXT_TYPES and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+    return sha(json.dumps(["freehand:user:v1", "".join(texts), images], separators=(",", ":")).encode())
+
+
+def _user_counts(items: list[dict[str, Any]], provider: str | None) -> Counter:
+    return Counter(user_digest(item, provider) for item in _sendable_items(items, provider)
+                   if item.get("role") == "user" and (provider is None or item.get("content") is not None))
+
+
+def user_origins(meta: dict[str, Any], retained: list[dict[str, Any]] | None = None, *,
+                 provider: str | None = None,
+                 before_compaction: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Unknown history stays unverified. Only intentional cuts retire tracked occurrences."""
+    registry = meta.get("user_origins")
+    if (not isinstance(registry, dict) or registry.get("version") != 1
+            or not isinstance(registry.get("digests"), list)):
+        return {"version": 1, "complete": False, "digests": []}
+    digests = [d for d in registry["digests"] if isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)]
+    complete = registry.get("complete") is True and len(digests) == len(registry["digests"])
+    if retained is not None:
+        remaining = _user_counts(retained, provider)
+        if before_compaction is not None:
+            # * An earlier manual deletion cannot be attributed to the summary.
+            remaining.update(Counter(digests) - _user_counts(before_compaction, provider))
+        kept = []
+        for digest in digests:
+            if remaining[digest]:
+                kept.append(digest)
+                remaining[digest] -= 1
+        digests = kept
+    return {"version": 1, "complete": complete, "digests": digests}
+
+
+def _origin_status(registry: dict[str, Any], items: list[dict[str, Any]],
+                   provider: str | None = None) -> tuple[str, dict[str, Any]]:
+    needed = Counter(registry["digests"])
+    count = len(registry["digests"])
+    missing = sum((needed - _user_counts(items, provider)).values())
+    lines = []
+    if not registry["complete"]:
+        lines.append("WARNING: original user messages: unverified (legacy history). "
+                     "Cannot confirm earlier messages remain.")
+    if missing:
+        lines.append(f"WARNING: {missing} of {count} tracked original user messages are missing or changed")
+    elif count or registry["complete"]:
+        lines.append(f"Original user messages: preserved ({count}/{count})")
+    return "\n".join(lines), dict(original_users_tracked=count, original_users_present=count - missing,
+                                 original_users_missing=missing, original_users_complete=registry["complete"])
+
+
+def _image_parts(items: Any, provider: str | None) -> Iterator[dict[str, Any]]:
+    """Only content blocks can carry visual input. Tool arguments are opaque JSON."""
+    def blocks(content: Any) -> Iterator[dict[str, Any]]:
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if _image_block(block):
+                    yield block
+                elif block.get("type") == "tool_result" and provider in (None, _providers.ANTHROPIC):
+                    yield from blocks(block.get("content"))
+
+    for item in _sendable_items(items if isinstance(items, list) else [items], provider):
+        if item.get("role") == "user":
+            yield from blocks(item.get("content", item.get("parts") if provider is None else None))
+        elif item.get("type") == "function_call_output" and provider in (None, _providers.RESPONSES):
+            yield from blocks(item.get("output"))
+
+
+def _images(items: list[Any], provider: str) -> Iterator[tuple[str, bytes, str]]:
+    for part in _image_parts(items, provider):
+        yield _classify_image(part, provider)
+
+
+def _added_images(before: list[Any], after: list[Any], provider: str) -> tuple[list[dict[str, Any]], list[str]]:
+    remaining = Counter(key for key, _, _ in _images(before, provider))
+    added = []
+    keys = []
+    for key, data, status in _images(after, provider):
+        if remaining[key]:
+            remaining[key] -= 1
+            continue
+        mime = _providers.image_mime(data)
+        keys.append(sha(key.encode("utf-8", "surrogatepass")))
+        added.append({"format": mime.split("/")[-1].upper() if mime else "unknown",
+                      "bytes": len(data) if data else None, "status": status, **_imagetool.dimensions(data)})
+    return added, keys
+
+
+def _image_report(added: list[dict[str, Any]], total: int) -> list[str]:
+    lines = []
+    for info in added[:4]:
+        size = f"{info['w']}x{info['h']}" if info.get("w") and info.get("h") else "unknown dimensions"
+        amount = f"{info['bytes']} bytes" if info["bytes"] is not None else "unknown size"
+        delivery = {"inline": "included in this request as an image input",
+                    "excluded": "not included", "unconfirmed": "unresolved, inclusion unconfirmed"}[info["status"]]
+        lines.append(f"Added image: {info['format']} {size}, {amount}, {delivery}.")
+    if total > 4:
+        lines.append(f"+{total - 4} more; total {total} added images.")
+    return lines
 
 
 def image_size(payload: str) -> dict[str, int]:
@@ -873,7 +1057,9 @@ class Agent:
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
+        self._saved_origins: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {
+            "user_origins": {"version": 1, "complete": True, "digests": []},
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
@@ -1064,7 +1250,22 @@ class Agent:
         if steer is not None:
             steer(text)
 
-    def steered(self, texts: list[str]) -> None:
+    def _human_message(self, text: str, images: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Register only at delivery. A pending edit's rollback must keep subsequent human input too."""
+        item = self.provider.user([{"type": "input_text", "text": text}, *(images or [])])
+        digest = user_digest(item, self.provider.name)
+        if self.edited_pending:
+            self._snapshot_origins()
+        rollback = self._pending_rollback()
+        if rollback is not None:
+            rollback["items"].append(item)
+            write_json(self._last_good, rollback)
+            if "rollback_user_origins" in self.meta:
+                self.meta["rollback_user_origins"]["digests"].append(digest)
+        self.meta["user_origins"]["digests"].append(digest)
+        return item
+
+    def steered(self, texts: list[str]) -> list[dict[str, Any]]:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         delivered = []
         with self._inbox_lock:
@@ -1076,9 +1277,36 @@ class Agent:
                 else:
                     del self._inbox[index]
                     delivered.append((text, self._inbox_meta.pop(index)))
+        items = []
         for text, meta in delivered:
+            items.append(self._human_message(text))
             self.journal("user", text=text, queued=True, steered=True, **meta)
             self.observe("delivered", text=text, steered=True)
+        return items
+
+    def _snapshot_origins(self) -> None:
+        """Keep the accepted registry independent of all subsequent draft mutations."""
+        self.meta.setdefault("rollback_user_origins", copy.deepcopy(self.meta["user_origins"]))
+
+    def _strip_images(self) -> int:
+        """Rekey only occurrences that actually lost a rejected attachment."""
+        provider = self.provider.name
+        # * Anthropic.sendable can return copies. Only the original messages reflect in-place image removal.
+        items = [item for item in self.items if isinstance(item, dict)]
+        users = [(item, user_digest(item, provider)) for item in items
+                 if item.get("role") == "user" and _sendable_items([item], provider)]
+        removed = self.provider.strip_images(items)
+        if removed:
+            if self.edited_pending:
+                self._snapshot_origins()
+            changes: dict[str, list[str]] = {}
+            for item, old in users:
+                new = user_digest(item, provider)
+                if old != new:
+                    changes.setdefault(old, []).append(new)
+            registry = self.meta["user_origins"]
+            registry["digests"] = [changes[d].pop() if changes.get(d) else d for d in registry["digests"]]
+        return removed
 
     def unqueue(self, text: str) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
@@ -1402,6 +1630,44 @@ class Agent:
             self.append_note("\n".join(self.notes))
             self.notes = []
 
+    @contextlib.contextmanager
+    def _with_edit_report(self) -> Iterator[None]:
+        """Only commit the report after a main request succeeds. Overflow retries may summarize again."""
+        if "pending_edit_report" not in self.meta:
+            yield
+            return
+        original = self.items
+        # * Anthropic can merge a note into the final system message in place.
+        self.items = original.copy()
+        if self.items:
+            self.items[-1] = dict(self.items[-1])
+        try:
+            self._deliver_edit_report(self.meta["pending_edit_report"])
+            yield
+        except BaseException:
+            self.items = original
+            raise
+        self.meta.pop("pending_edit_report", None)
+
+    def _deliver_edit_report(self, reports: list[dict[str, Any]]) -> None:
+        """Check the final main request after summaries, provider switches and further edits."""
+        lines = []
+        images = {}
+        if any(report["images"] for report in reports):
+            for key, _, state in _images(self.items, self.provider.name):
+                fingerprint = sha(key.encode("utf-8", "surrogatepass"))
+                images.setdefault(fingerprint, []).append(state)
+        for report in reports:
+            lines.extend(report["lines"])
+            added = []
+            for key, info in zip(report["keys"], report["images"]):
+                state = images[key].pop() if images.get(key) else "excluded"
+                added.append({**info, "status": state})
+            lines.extend(_image_report(added, report["total"]))
+        status, _ = _origin_status(self.meta["user_origins"], self.items, self.provider.name)
+        lines.append(status if lines else "[harness] " + status)
+        self.append_note("\n".join(lines))
+
     def repair_tool_pairs(self) -> int:
         """Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid."""
         added = self.provider.pair_calls(self.items, NO_RESULT)
@@ -1449,7 +1715,20 @@ class Agent:
             if good and not self.edited_pending:
                 shutil.copyfile(self.h / "transcript.json", self._last_good)
 
-    def load_transcript_if_edited(self, when: str = "before the call") -> None:
+    def _transcript_provider(self) -> str:
+        """Cold resume reads the transcript before startup selects the configured adapter."""
+        if "transcript_provider" in self.meta:
+            return self.meta["transcript_provider"]
+        if not self.state_loaded:
+            try:
+                cfg = read_json(self.h / "config.json", {})
+            except (OSError, ValueError, RecursionError):
+                cfg = {}
+            if isinstance(cfg, dict):
+                return cfg.get("provider") or self.provider.name
+        return self.provider.name
+
+    def load_transcript_if_edited(self, when: str = "before the call", *, baseline: str = "") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
         results, when the edit happened mid-turn through bash) are kept after the edited items."""
         p = self.h / "transcript.json"
@@ -1475,25 +1754,38 @@ class Agent:
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = items + tail
         self.transcript_sha = sha(raw)
+        self._snapshot_origins()
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
-        kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
-        self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
+        self.saved_len = len(items)
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        size_before, size_after = text_size(old), text_size(items)
+        provider = self._transcript_provider()
+        size_before, size_after = text_size(old, provider), text_size(items, provider)
         t1, i0, i1 = estimate_from_sizes(t0, size_before, size_after)
+        if t1 is None:
+            t1 = (size_after[0] + 3) // 4 + i1 * IMAGE_TOKENS_EST
         self.context_est = t1
+        _, fields = _origin_status(self.meta["user_origins"], self.items, provider)
+        added, keys = _added_images(old, items, provider)
+        lines = [f"[harness] loaded your edited transcript.json ({baseline}items {before} -> {len(items)}, "
+                 f"images {i0} -> {i1}, estimated ~{t1:,} input tokens for edited history)."]
+        if tail:
+            lines.append(f"Appended {len(tail)} unsaved items after edited history, excluded from the estimate.")
+        self.meta.setdefault("pending_edit_report", []).append({
+            "lines": lines, "images": added[:4], "keys": keys[:4], "total": len(added),
+        })
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      chars_before=size_before[0], chars_after=size_after[0],
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed)
+                     images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
-                     images_after=i1, viewed=viewed)
+                     images_after=i1, viewed=viewed, added_images=added, tail=len(tail), **fields)
+        self.saved_bytes = len(raw)
 
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
@@ -1537,16 +1829,19 @@ class Agent:
             if isinstance(disk, dict) and "transcript_provider" in disk:
                 self.meta["transcript_provider"] = disk["transcript_provider"]
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
-        if not theirs or theirs == self.transcript_sha:
+        foreground = self._foreground_owner == threading.get_ident()
+        changed_origins = foreground and theirs and disk.get("user_origins") != self._saved_origins
+        if not theirs or (theirs == self.transcript_sha and not changed_origins):
             return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
-                return False
+                # * Only the lease holder can adopt another client's snapshot and then apply a manual edit.
+                if not foreground or (theirs == self.meta.get("transcript_sha") and not changed_origins):
+                    return False
         except FileNotFoundError:
             return False
         self.keepalive.invalidate()
         self.load_state()
-        self.context_est = None
         return True
 
     def subagent_totals(self, *, persist: bool = False) -> dict[str, Any]:
@@ -1558,34 +1853,64 @@ class Agent:
                 path = self.state_dir / "meta.json"
                 disk = read_json(path, None)
                 write_json(path, {**(disk if isinstance(disk, dict) else self.meta), **totals})
+                if not isinstance(disk, dict):
+                    self._saved_origins = copy.deepcopy(self.meta["user_origins"])
             return totals
 
     def save_meta(self) -> None:
         with self._meta_lock:
             path = self.state_dir / "meta.json"
-            self.meta["session_id"] = self._saved_session_id(read_json(path, None))
+            disk = read_json(path, None)
+            if (isinstance(disk, dict)
+                    and disk.get("user_origins") not in (self._saved_origins, self.meta["user_origins"])):
+                raise SessionConfigError("Another client changed the conversation. Reload it before saving.")
+            self.meta["session_id"] = self._saved_session_id(disk)
             self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
             self.meta.update(self._delegations.snapshot())
             write_json(path, self.meta)
+            self._saved_origins = copy.deepcopy(self.meta["user_origins"])
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
         meta = read_json(self.state_dir / "meta.json", None)
         if not meta:
             return False
+        self._saved_origins = meta.get("user_origins")
+        self.meta.pop("pending_edit_report", None)
         self.meta.update(meta, session_id=self._saved_session_id(meta))
+        self.meta["user_origins"] = user_origins(meta)
+        self.meta.pop("rollback_user_origins", None)
+        if "rollback_user_origins" in meta:
+            self.meta["rollback_user_origins"] = user_origins({"user_origins": meta["rollback_user_origins"]})
         self.subagent_totals()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        self.context_est = None
         p = self.h / "transcript.json"
         if p.exists():
             raw = p.read_bytes()
+            if meta.get("transcript_sha") and sha(raw) != meta["transcript_sha"] and self._last_good.is_file():
+                good = self._last_good.read_bytes()
+                self.items = json.loads(good)["items"]
+                self.transcript_sha = meta["transcript_sha"]
+                self.saved_len, self.saved_bytes = len(self.items), len(good)
+                baseline = "compared with last accepted history: " if sha(good) != self.transcript_sha else ""
+                self.load_transcript_if_edited(when="between turns", baseline=baseline)
+                return True
             try:
-                self.items = json.loads(raw.decode("utf-8"))["items"]
+                data = json.loads(raw.decode("utf-8"))
+                self.items = data["items"] if isinstance(data, dict) else data
+                if not isinstance(self.items, list) or not all(isinstance(i, dict) for i in self.items):
+                    raise ValueError("invalid transcript items")
                 self.transcript_sha = sha(raw)
             except Exception:  # noqa: BLE001
                 self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
+            self.saved_bytes = len(raw)
+            _, fields = _origin_status(self.meta["user_origins"], self.items, self._transcript_provider())
+            if fields["original_users_missing"] or not fields["original_users_complete"]:
+                self.meta.setdefault("pending_edit_report", [])
+                self.journal("user_origin_check", **fields)
         return True
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
@@ -2053,14 +2378,15 @@ class Agent:
             self._summary_request = None
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
             self.save_meta()
+            # * An edit during a failed or ineffective summary also belongs in the next main request.
+            self.load_transcript_if_edited()
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
-        # A concurrent transcript edit must win over the summary of the old version.
-        self.load_transcript_if_edited()
+        # * A concurrent transcript edit must win over the summary of the old version.
         if self.transcript_sha != original_sha:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
@@ -2073,6 +2399,9 @@ class Agent:
         write_json(archive, {"items": original})
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
         self.items = replacement
+        self._snapshot_origins()
+        self.meta["user_origins"] = user_origins(self.meta, prepared["kept"], provider=self.provider.name,
+                                                 before_compaction=original)
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
@@ -2342,12 +2671,16 @@ class Agent:
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
-        window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+        window = f"/{int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+        edited = ""
+        if self.edited_pending:
+            estimate = f"; est. ~{self.context_est:,} tokens" if self.context_est is not None else ""
+            edited = f" (transcript edited since{estimate})"
         wall = now()
         hhmm = time.strftime("%H:%M", time.localtime(wall))
         run_min = max(0.0, monotonic() - self._run_started) / 60.0 if self._run_started is not None else 0.0
         session_min = max(0.0, wall - m["t0"]) / 60.0
-        line = (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens"
+        line = (f"[harness] turn {m['turn']} | prev request: {m['last_context_tokens']:,}{window} input tokens{edited}"
                 f" | total in {m['input_tokens']:,} (cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost}"
                 f" | {hhmm} | run {run_min:.1f}m (session {session_min:.1f}m)")
         count = m.get("subagents_count") or 0
@@ -2391,8 +2724,9 @@ class Agent:
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
-                self.items = [self.provider.user([{"type": "input_text", "text": task}])]
+                self.items = [self._human_message(task)]
                 self.save_transcript()
+                self.save_meta()
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
             else:
@@ -2409,7 +2743,7 @@ class Agent:
         with self._session_lock():
             self.sync()
             self.load_transcript_if_edited(when="between turns")
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
+            self.items.append(self._human_message(text))
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
             self.save_meta()
@@ -2435,10 +2769,11 @@ class Agent:
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.repair_tool_pairs()
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.items.append(self._human_message(text, images))
                 self.journal("user", text=text, images=len(images or []), **message_origin(display, source))
                 self.meta["status"] = "running"
                 self.save_transcript()
+                self.save_meta()
                 status, summary = self.run_turn(interactive=interactive)
             except (Cancelled, KeyboardInterrupt):
                 self.drain_background_jobs(cancel=True)
@@ -2772,10 +3107,14 @@ class Agent:
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
-            for text, images, meta in self.take_pending_with_meta():
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+            pending = self.take_pending_with_meta()
+            for text, images, meta in pending:
+                self.items.append(self._human_message(text, images))
                 self.journal("user", text=text, queued=True, images=len(images), **meta)
                 self.observe("delivered", text=text, images=images)
+            if pending:
+                self.save_transcript()
+                self.save_meta()
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
@@ -2790,10 +3129,12 @@ class Agent:
             self.subagent_jobs.deliver(reopen=m["turn"] == start_turn + 1)
             if not _subagent.tools_disabled():
                 self.bash_jobs.deliver(reopen=m["turn"] == start_turn + 1)
-            self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
-                resp = self.call_model()
+                self.observe("model_call", turn=m["turn"])
+                with self._with_edit_report():
+                    enabled = _compaction.settings(self.cfg)["enabled"]
+                    checkpoint = _compaction.usage_checkpoint(self) if enabled else None
+                    resp = self.call_model()
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
@@ -2807,10 +3148,13 @@ class Agent:
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 if self.edited_pending and exc.rejects_transcript_edit() and self._last_good.is_file():
                     self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
+                    self.meta["user_origins"] = m.pop("rollback_user_origins", m["user_origins"])
+                    m.pop("pending_edit_report", None)
+                    self.context_est = None
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
-                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
+                                     "the last accepted transcript was restored.")
+                    self.journal("transcript_revert", error=reason)
                     self.edited_pending = False
                     self.save_transcript()
                     self.save_meta()
@@ -2821,15 +3165,15 @@ class Agent:
                                    and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
                                         or image_input_error(exc.body)))
                                   or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self.provider.strip_images(self.items):
+                if image_rejected and self._strip_images():
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.
                     # strip_images already leaves the existing rejection marker in place of each image.
                     if exc.status in (400, 422):
                         self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
                                          "so every image attached so far was removed from your transcript. "
-                                         "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
-                    self.journal("image_strip", error=exc.body[:1000])
+                                         "Inspect such files with bash before viewing them.")
+                    self.journal("image_strip", error=f"HTTP {exc.status}")
                     self.save_transcript()
                     self.save_meta()
                     continue
@@ -2855,15 +3199,21 @@ class Agent:
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
+            accepted_edit = self.edited_pending
             self.edited_pending = False      # the API accepted what we sent
-            if resp.get("_steered"):
-                self.steered(list(resp["_steered"]))
+            m.pop("rollback_user_origins", None)
+            steering = self.steered(list(resp["_steered"])) if resp.get("_steered") else []
+            if accepted_edit or steering:
+                # * A tool can edit history before the next save. Unfinished calls never belong in rollback.
+                write_json(self._last_good, {"items": [*self.items, *steering]})
             self.account(resp)
             overflow_compacted = False
             if checkpoint is not None:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
+                # * A refused response discards model output, but accepted steering is still human input.
+                self.items.extend(steering)
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused

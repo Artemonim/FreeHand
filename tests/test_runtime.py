@@ -65,7 +65,7 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     out = next(i for i in items if i.get("type") == "function_call_output")
     assert "hello" in out["output"] and "[exit 0" in out["output"]
     status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
-    assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
+    assert status and "prev request: 1,000 input tokens" in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
     assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "enc0" for i in req2["input"])
     assert not [i for i in req2["input"] if "id" in i]                       # output items go back without their IDs
@@ -133,7 +133,7 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     lower = sent.lower()
     assert lower.index("view_image") < lower.index("editable context")
     assert "advanced" in lower and "edit its items" in lower and "after the edited items" in lower
-    assert "prev request" in lower and "last completed main request" in lower
+    assert "prev request" in lower and "previous completed main request" in lower
     assert "Tool: bash." not in sent and "finish" not in sent
     assert "When the task is done, reply without calling a tool" in sent
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "view_image"]

@@ -12,9 +12,10 @@ the active route. If the API rejects image input, the framework may remove the i
 Your editable context is stored in {transcript_path}. The framework writes it after every turn.
 For advanced context management, edit its items to shorten or reorganize history. Edited items replace saved history.
 The framework appends the current assistant tool call, its results and other unsaved items AFTER the edited items.
-Keep original user messages verbatim, including any initial <context> block. You can also add an image manually
-as {image_part}.
+Keep original user messages verbatim, including any initial <context> block. The framework checks their digests
+and warns about missing or changed originals. It reports item and image counts, added images and an estimate
+for edited history alone. You can also add an image manually as {image_part}.
 
-The status line gives the turn, context tokens, cumulative tokens and cost, and elapsed time. Context (prev request)
-is usage from the last completed main request, not an estimate of the edited or compacted transcript.
+The status line gives the turn, cumulative tokens and cost, and elapsed time. "prev request" reports input usage
+from the previous completed main request. An edited or compacted transcript can have a different estimated size.
 When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.

@@ -9,7 +9,9 @@ from http.server import BaseHTTPRequestHandler
 import pytest
 
 from fakes import FakeAuth, FakeResponses, call, developer_texts, say, load_runtime, make_session, send_json, transcript
+from edit_helpers import edit_transcript, expected_edit_estimate, read_transcript, user_item
 from freehand import session, ui
+from freehand.runtime import providers
 from test_runtime import serve
 
 
@@ -21,7 +23,7 @@ def test_the_model_sees_the_window_in_its_status_line(tmp_path):
     finally:
         srv.close()
     status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
-    assert "context 1,000 / 500,000 tokens" in status
+    assert "prev request: 1,000/500,000 input tokens" in status
 
 
 def test_benchmark_sessions_without_a_window_keep_the_old_status_line(tmp_path):
@@ -32,7 +34,7 @@ def test_benchmark_sessions_without_a_window_keep_the_old_status_line(tmp_path):
     finally:
         srv.close()
     status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
-    assert "context 1,000 tokens |" in status
+    assert "prev request: 1,000 input tokens |" in status
 
 
 def test_new_sessions_take_the_window_from_the_cache_then_the_table(tmp_path, monkeypatch):
@@ -119,7 +121,7 @@ def test_status_bar_shows_used_over_window(tmp_path):
     agent = load_runtime(h).Agent(h)
     agent.start()
     agent.meta["last_context_tokens"] = 450000
-    assert "context 450.0K/500.0K (90%)" in ui.status_text(agent)
+    assert "prev request: 450.0K/500.0K (90%) input tokens" in ui.status_text(agent)
 
 
 def test_every_current_claude_model_through_a_gateway_has_its_window():
@@ -299,3 +301,49 @@ def test_status_line_subagent_suffix_reports_unknown_price(
     tail = _status_subagent_tail(agent.status_line())
     assert tail == ("2", "1.5", expected_price)
     assert "$" not in tail[2]
+
+
+def test_status_line_marks_edited_transcript_with_estimate_and_clears_on_accept(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("one")], [say("two")]])
+    try:
+        h, _, agent, clock = _clocked_agent(tmp_path, monkeypatch, srv.url)
+        assert agent.submit("one") == ("replied", "one")
+        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
+        line = agent.status_line()
+        assert "prev request: 1,000 input tokens" in line
+        assert "transcript edited since" not in line
+        assert _status_clock_fields(line) == (expected_time, 0.0, 0.0)
+        assert "prev request:" in ui.status_text(agent) and "input tokens" in ui.status_text(agent)
+
+        baseline = read_transcript(h)
+        after = edit_transcript(h, lambda items: [
+            *items, user_item(providers.RESPONSES, "extra edited text", None)])
+        estimate, _, _, _, _ = expected_edit_estimate(1000, baseline, after, providers.RESPONSES)
+        agent.load_transcript_if_edited(when="between turns")
+        assert agent.edited_pending is True
+        agent.meta.update(subagents_count=2, subagents_duration_s=90.0, subagents_cost_usd=0.16,
+                          subagents_cost_known=True)
+        clock["wall"] += 60.0
+        line = agent.status_line()
+        assert "prev request: 1,000 input tokens" in line
+        assert f"(transcript edited since; est. ~{estimate:,} tokens)" in line
+        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
+        assert _status_clock_fields(line) == (expected_time, 0.0, 1.0)
+        assert _status_subagent_tail(line) == ("2", "1.5", "$0.16")
+
+        saved_estimate = agent.context_est
+        agent.context_est = None
+        without = agent.status_line()
+        assert "(transcript edited since)" in without and "est." not in without
+        agent.context_est = saved_estimate
+
+        assert agent.submit("two") == ("replied", "two")
+        assert agent.edited_pending is False and agent.context_est is None
+        line = agent.status_line()
+        assert "prev request: 1,001 input tokens" in line
+        assert "transcript edited since" not in line
+        statuses = [text for text in developer_texts(transcript(h)) if text.startswith("[harness] turn 2 |")]
+        assert statuses and "prev request: 1,001 input tokens" in statuses[-1]
+        assert "transcript edited since" not in statuses[-1]
+    finally:
+        srv.close()

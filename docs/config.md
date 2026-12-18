@@ -424,6 +424,15 @@ Before replacement, the entire original transcript is archived under
 `transcript.json` becomes a summary user message followed by the recent native messages, and the model can still
 edit it. Setting `enabled` back to `false` stops future automatic summaries; it does not undo past ones.
 
+For manual edits, Freehand appends unsaved tool calls, results and other pending items after the edited history.
+The edit report gives item and image counts, added image metadata and a token estimate excluding those pending
+items. The status line's `prev request` still refers to the previous completed main request after edits or compaction.
+
+Freehand stores ordered SHA-256 digests of original user messages in `.state/meta.json` under `user_origins`.
+It checks text and images after merging, counting repeated messages separately, and warns about missing or changed
+originals without restoring them. Older sessions track new messages only and label earlier history unverified.
+Compaction retires summarized originals. Rewinds and branches keep only originals present in the retained history.
+
 For different models, for example:
 
 ```json
