@@ -147,6 +147,25 @@ once, preserving the UTF-8 BOM and line endings. Each match must be unique unles
 These tools use your account's permissions and bypass shell hooks. Relative paths start in the working
 directory. Absolute paths and paths outside that directory are allowed. See the [security model](security.md).
 
+### Model-requested checkpoints
+
+Add `"checkpoint_tool": {"enabled": true}` to `~/.freehand/config.json` to let the model shorten its active
+history with `checkpoint`. The default is `false`. Managed sessions pick up the setting on the next turn unless
+their own `config.json` overrides it. The standalone runtime reads its local configuration only. Both
+`--no-tools` and `FREEHAND_DISABLE_TOOLS=1` disable the tool.
+
+The model calls `checkpoint` alone with a nonempty string `summary`. The optional `keep_recent_turns` is a
+non-negative integer (default `0`). Freehand keeps every original user message, including images and repeated
+messages, and retains the requested number of recent user turns in full. Older assistant output, tool pairs,
+notes and previous summaries can be discarded. The model should include any details it still needs in the
+summary. The summary remains in the tool call, paired with a `[harness] checkpoint` result. This requires no
+separate summarization request and works independently of [automatic compaction](#optional-context-compaction).
+
+Freehand refuses to compact history with missing tracked originals, unpaired tools, or a pending or concurrent
+manual edit. If there is nothing to remove, the tool reports `noop`. Freehand writes the new `transcript.json`
+atomically and keeps the previous accepted history for rollback if the API rejects the change. You and the
+model can still edit `transcript.json` manually.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

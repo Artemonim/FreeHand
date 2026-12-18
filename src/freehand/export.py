@@ -235,7 +235,7 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
                                        and ev.get("tool") not in ("subagent", "subagent_jobs", "bash_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
-                if kind == "tool_result" or ev.get("tool") in filetools.NAMES or ev.get("tool") == "view_image":
+                if kind == "tool_result" or ev.get("tool") in (*filetools.NAMES, "view_image", "checkpoint"):
                     call, _ = batch[i]
                     batch[i] = (call, dict(ev, ok=False) if kind == "tool_error" and ev["tool"] == "view_image" else ev)
                 if key is not None:
@@ -252,9 +252,9 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
 
 
 def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, subagent, write_file, edit_file,
-    finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the
-    message it went back before."""
+    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, checkpoint, subagent, write_file,
+    edit_file, finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything
+    from the message it went back before."""
     known = _known_calls(d)
     for ev, result in paired_journal(d):
         kind = ev.get("kind")
@@ -956,6 +956,10 @@ def export_html(d: Path) -> str:
             ok = r.get("ok") is True
             body = _img(path) if ok else html.escape(str(r.get("error") or ""))
             out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", body) + "</div>")
+        elif k == "checkpoint":
+            r = e.get("result") or {}
+            body = f'<pre class="out">{html.escape(str(r.get("summary") or ""))}</pre>'
+            out.append(_tool("" if r.get("ok") else "bad", k, "", str(r.get("status") or "incomplete"), body))
         elif k in filetools.NAMES:
             out.append('<div class="entry">' + file_html(e) + "</div>")
         elif k == "subagent":

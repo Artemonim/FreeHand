@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import (atomicfile, auth, bash_jobs, filelock, filetools, prompt_cache, providers, shellenv,
-                              subagent)
+from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache, providers,
+                              shellenv, subagent)
 from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model, user_origins
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -51,7 +51,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools",
-                 "bash_jobs")
+                 "bash_jobs", "checkpoint_tool")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -186,6 +186,8 @@ def read_settings() -> dict[str, Any]:
             subagent.validate_config(data["subagent"])
         if "file_tools" in data:
             filetools.settings(data["file_tools"])
+        if "checkpoint_tool" in data:
+            checkpointtool.settings(data["checkpoint_tool"])
         if "bash_jobs" in data:
             bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:
@@ -713,7 +715,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
-    for name in ("file_tools", "bash_jobs"):
+    for name in ("file_tools", "bash_jobs", "checkpoint_tool"):
         if name not in (overrides or {}):
             config.pop(name, None)
     if "subagent" in (overrides or {}):
@@ -1105,6 +1107,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             elif ev.get("tool") in filetools.NAMES:
                 out += export.file_markdown(ev["tool"], args, result, bool(ev.get("stopped")))
+            elif ev.get("tool") == "checkpoint":
+                out += ["### checkpoint", "", *export._fenced(str((result or {}).get("summary") or "incomplete")), ""]
             elif ev.get("tool") == "subagent":
                 out += export.subagent_markdown_call(args)
                 if result is None:

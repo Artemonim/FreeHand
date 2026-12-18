@@ -52,6 +52,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import bash_jobs as _bash_jobs
+    from . import checkpointtool as _checkpointtool
     from . import filelock as _filelock
     from . import filetools as _filetools
     from . import imagetool as _imagetool
@@ -72,6 +73,7 @@ except ImportError:                    # run as a script (container mode): its o
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
     import bash_jobs as _bash_jobs
+    import checkpointtool as _checkpointtool
     import filelock as _filelock  # noqa: E402
     import filetools as _filetools
     import imagetool as _imagetool
@@ -260,6 +262,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "accounts": None,
     "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
     "file_tools": {"enabled": False},
+    "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -309,6 +312,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
         "subagent": "optional AgentRelay delegation (enabled false). routes, timeouts and depth; unknown keys kept",
         "file_tools": "enable write_file and edit_file for UTF-8 text (enabled false by default)",
+        "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default false)",
     },
 }
 
@@ -411,8 +415,10 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> bytes:
+def write_json(path: Path, data: Any, *, expected_sha: str | None = None) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    if expected_sha is not None and sha(path.read_bytes()) != expected_sha:
+        raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
     _atomicfile.write_bytes(path, raw)
     return raw
 
@@ -441,6 +447,7 @@ REQUIRED_ARGS["subagent"] = ("description", "prompt")
 REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
+REQUIRED_ARGS["checkpoint"] = ("summary",)
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -456,7 +463,7 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     missing = [k for k in REQUIRED_ARGS.get(str(name), ())
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image") or name in _filetools.NAMES:
+        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint") or name in _filetools.NAMES:
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
     if name == "view_image":
@@ -467,6 +474,11 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     if name in _filetools.NAMES:
         try:
             _filetools.validate_arguments(name, args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
+    if name == "checkpoint":
+        try:
+            _checkpointtool.validate_arguments(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
     if name == "subagent":
@@ -511,11 +523,21 @@ class _ToolCall:
             return {}
         if self.name in _filetools.NAMES:
             return _filetools.display_args(self.name, self.args)
+        if self.name == "checkpoint":
+            # * The full summary belongs only in the native call, outside the journal and display events.
+            keep = self.args.get("keep_recent_turns") if isinstance(self.args, dict) else None
+            return {"keep_recent_turns": keep} if type(keep) is int else {}
         return self.args if isinstance(self.args, dict) else {}
 
     @property
     def call_id(self) -> str:
         return str(self.provider_id or self.number)
+
+
+@dataclass
+class _Checkpoint:
+    call: _ToolCall
+    prefix: list[dict[str, Any]]
 
 
 IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
@@ -1043,6 +1065,7 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=not local_windows, exist_ok=True)
         self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
+                                    "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
         self._stored_model: str | None = None
         self._subagent_loaded = False
@@ -1143,6 +1166,8 @@ class Agent:
             specs.append(_subagent.jobs_spec())
         if self.cfg["file_tools"]["enabled"]:
             specs.extend(_filetools.tool_specs())
+        if self.cfg["checkpoint_tool"]["enabled"]:
+            specs.append(_checkpointtool.tool_spec())
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -1402,6 +1427,7 @@ class Agent:
             effective = self.cfg["subagent"] if self._subagent_loaded else local
         self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
+                    "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
                     "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
         self._stored_model = self.cfg["model"]
         self._subagent_loaded = True
@@ -1453,7 +1479,8 @@ class Agent:
             data = read_json(self.h / "config.json", None)
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
-            for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings)):
+            for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings),
+                                   ("checkpoint_tool", _checkpointtool.settings)):
                 if bash_only and name != "bash_jobs":
                     continue
                 effective_settings = self._optional_settings(data, name, validate)
@@ -1505,6 +1532,8 @@ class Agent:
             self.prompt += _filetools.PROMPT_NOTE
         if not _subagent.tools_disabled() and self.cfg["bash_jobs"]["enabled"]:
             self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"].get("auto_background", False))
+        if not disabled and self.cfg["checkpoint_tool"]["enabled"]:
+            self.prompt += _checkpointtool.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1702,12 +1731,14 @@ class Agent:
         return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
                 + "; nothing from that response was kept or run")
 
-    def save_transcript(self, good: bool = True) -> None:
-        if self.bash_jobs.staged and not good:
+    def save_transcript(self, good: bool = True, *, checkpoint: bool = False) -> None:
+        # * A checkpoint draft has a shorter prefix, so only the original history can merge a competing edit.
+        if self.bash_jobs.staged and not good and not checkpoint:
             self.load_transcript_if_edited(when="mid-turn")
         self.meta["transcript_edit_pending"] = self.edited_pending
         with self.bash_jobs.saving():
-            raw = write_json(self.h / "transcript.json", {"items": self.items})
+            raw = write_json(self.h / "transcript.json", {"items": self.items},
+                             expected_sha=self.transcript_sha if checkpoint else None)
             self.saved_bytes = len(raw)
             self.transcript_sha = sha(raw)
             self.saved_len = len(self.items)
@@ -1729,16 +1760,16 @@ class Agent:
                 return cfg.get("provider") or self.provider.name
         return self.provider.name
 
-    def load_transcript_if_edited(self, when: str = "before the call", *, baseline: str = "") -> None:
+    def load_transcript_if_edited(self, when: str = "before the call", *, baseline: str = "") -> bool:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
         results, when the edit happened mid-turn through bash) are kept after the edited items."""
         p = self.h / "transcript.json"
         try:
             raw = p.read_bytes()
         except FileNotFoundError:
-            return
+            return False
         if sha(raw) == self.transcript_sha:
-            return
+            return False
         self.keepalive.invalidate()
         tail = self.items[self.saved_len:]
         try:
@@ -1749,7 +1780,7 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
             self.transcript_sha = sha(raw)
-            return
+            return False
         before = self.saved_len
         old = self.items[:before]
         self.trace.edit(self.meta["turn"], when, old, items)
@@ -1787,6 +1818,7 @@ class Agent:
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed, added_images=added, tail=len(tail), **fields)
         self.saved_bytes = len(raw)
+        return True
 
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
@@ -2825,7 +2857,7 @@ class Agent:
     def _tool_start(self, call: _ToolCall) -> None:
         self.meta["tool_calls"] += 1
         args = call.display_args
-        logged = args if call.name in _filetools.NAMES or call.name == "view_image" else call.args
+        logged = args if call.name in _filetools.NAMES or call.name in ("view_image", "checkpoint") else call.args
         self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
         output = None
         if call.name == self.command_tool and call.error is None:
@@ -2935,8 +2967,92 @@ class Agent:
         self._tool_end(call, result, cancelled=stop is not None, **details)
         return stop
 
-    def _run_tool(self, call: _ToolCall) -> BaseException | None:
+    def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
+        ok = details["status"] != "error"
+        self.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **details)
+        self._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
+
+    def _run_checkpoint_tool(self, call: _ToolCall) -> _Checkpoint | None:
+        error = call.error
+        if _subagent.tools_disabled() or not self.cfg["checkpoint_tool"]["enabled"]:
+            error = "checkpoint is disabled"
+        elif self.edited_pending:
+            error = "the API must accept the pending transcript edit before checkpointing"
+        if not error:
+            try:
+                provider = self.provider.name
+                origins = self.meta["user_origins"]
+                needed = Counter(origins["digests"])
+                # * A steered user message can already be registered while still in the unsaved tail.
+                if needed - _user_counts(self.items, provider):
+                    raise ValueError("original user messages are missing or changed")
+                prefix = _checkpointtool.build_prefix(
+                    self.items[:self.saved_len], call.args.get("keep_recent_turns", 0), complete=origins["complete"],
+                    is_original=lambda item: user_digest(item, provider) in needed)
+                tail = self.items[self.saved_len:]
+                _checkpointtool.validate_pairs([*tail, self.provider.tool_result(call.provider_id, "")])
+                if needed - _user_counts(prefix + tail, provider):
+                    raise ValueError("checkpoint would lose original user messages")
+                return _Checkpoint(call, prefix)
+            except (ValueError, TypeError, RecursionError) as exc:
+                error = str(exc)
+        self._checkpoint_end(call, _checkpointtool.receipt(error=error))
+        return None
+
+    def _turn_notes(self, *, checkpoint: bool = False) -> None:
+        self.flush_notes()
+        if checkpoint:
+            self.context_est = _compaction.context_tokens(self)
+        if self.cfg.get("status_line", True):
+            self.append_note(self.status_line())
+
+    def _apply_checkpoint(self, plan: _Checkpoint) -> bool:
+        """Publish the shorter history and the current pair together, or leave the saved prefix intact."""
+        before = self.saved_len
+        removed = before - len(plan.prefix)
+        try:
+            # * Check the actual bytes before replacement. The normal edit loader adopts a competing edit on failure.
+            raw = (self.h / "transcript.json").read_bytes()
+            if sha(raw) != self.transcript_sha or self.edited_pending:
+                raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
+            if removed:
+                self.bash_jobs.confirm_before_conversion()
+                if not self._last_good.exists():
+                    write_json(self._last_good, {"items": self.items[:before]})
+        except (OSError, ValueError, RecursionError) as exc:
+            self._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
+            return False
+        details = _checkpointtool.receipt(removed)
+        if not removed:
+            self._checkpoint_end(plan.call, details)
+            return False
+        self.keepalive.invalidate()
+        original, notes, estimate = self.items, self.notes, self.context_est
+        self.items = plan.prefix + original[before:]
+        self._insert_result(self.provider.tool_result(plan.call.provider_id, details["summary"]))
+        self.edited_pending = True
+        self._snapshot_origins()
+        try:
+            self._turn_notes(checkpoint=True)
+            self.save_transcript(good=False, checkpoint=True)
+        except (OSError, ValueError, RecursionError) as exc:
+            # * A failed atomic replacement must not leak the draft into a later ordinary save.
+            self.items, self.notes, self.context_est = original, notes, estimate
+            self.edited_pending = self.meta["transcript_edit_pending"] = False
+            self.meta.pop("rollback_user_origins", None)
+            self._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
+            return False
+        self.request_ends = []
+        self.meta.pop("compaction_usage", None)
+        self.save_meta()
+        self.trace.edit(self.meta["turn"], "checkpoint", original[:before], plan.prefix)
+        self._checkpoint_end(plan.call, details, append_result=False)
+        return True
+
+    def _run_tool(self, call: _ToolCall) -> BaseException | _Checkpoint | None:
         self._tool_start(call)
+        if call.name == "checkpoint":
+            return self._run_checkpoint_tool(call)
         if call.name == "view_image":
             self._run_image_tool(call)
             return None
@@ -3015,9 +3131,9 @@ class Agent:
             self._insert_result(self.provider.tool_result(call.provider_id, results[i]))
         return stop
 
-    def _run_tools(self, calls: list[dict[str, Any]]) -> None:
+    def _run_tools(self, calls: list[dict[str, Any]]) -> _Checkpoint | None:
         try:
-            self._run_tool_series(calls)
+            return self._run_tool_series(calls)
         except (Cancelled, KeyboardInterrupt):
             if self._first_image is not None:
                 self.load_transcript_if_edited(when="mid-turn")
@@ -3035,12 +3151,14 @@ class Agent:
         finally:
             self._first_image = None
 
-    def _run_tool_series(self, calls: list[dict[str, Any]]) -> None:
+    def _run_tool_series(self, calls: list[dict[str, Any]]) -> _Checkpoint | None:
         cursor = 0
         barrier = -1
         while cursor < len(calls):
             self._check_cancel()
             first = self._read_tool_call(cursor + 1, calls[cursor])
+            if first.name == "checkpoint" and len(calls) != 1:
+                first.error = "invoke checkpoint alone, without any other tool calls in the same response"
             cursor += 1
             wave = [first]
             if first.number - 1 != barrier and self._parallel_subagent(first):
@@ -3053,6 +3171,8 @@ class Agent:
                     cursor += 1
             if len(wave) == 1:
                 stop = self._run_tool(first)
+                if isinstance(stop, _Checkpoint):
+                    return stop
             else:
                 stop = self._run_subagent_wave(wave)
             if stop is not None:
@@ -3145,6 +3265,9 @@ class Agent:
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 if self.edited_pending and exc.rejects_transcript_edit() and self._last_good.is_file():
+                    # * The rejection applies only to the submitted revision. Validate a newer edit separately.
+                    if self.load_transcript_if_edited(when="mid-turn"):
+                        continue
                     self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
                     self.meta["user_origins"] = m.pop("rollback_user_origins", m["user_origins"])
                     m.pop("pending_edit_report", None)
@@ -3245,13 +3368,15 @@ class Agent:
             if calls or resp.get("status") != "incomplete":
                 self._retain_keepalive(resp, "tools" if calls else "idle")
             with progress.tool_work(self.has_background_jobs) if progress is not None else contextlib.nullcontext():
-                self._run_tools(calls)
-            self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
-            self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
-            self.save_transcript()
-            self.save_meta()
+                plan = self._run_tools(calls)
+            if plan is None or not self._apply_checkpoint(plan):
+                self.load_transcript_if_edited(when="mid-turn")
+                self._turn_notes()
+                # * A rejected or empty checkpoint stays in the unsaved tail until the next normal save.
+                # * Accepted steering and other tools still require their ordinary durable delivery.
+                if steering or len(calls) != 1 or calls[0].get("name") != "checkpoint":
+                    self.save_transcript()
+                    self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":

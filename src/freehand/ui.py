@@ -1003,7 +1003,7 @@ class Renderer:
                 self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
             self._active_tools.pop(data.get("call_id"), None)
-            if data["name"] in filetools.NAMES or data["name"] == "view_image":
+            if data["name"] in (*filetools.NAMES, "view_image", "checkpoint"):
                 result = data
             elif data["name"] == "subagent" and "usage" in data:
                 result = dict(json.loads(data["result"]), usage=data["usage"])
@@ -1290,7 +1290,7 @@ class Renderer:
         if name in filetools.NAMES:
             self._show_file(name, args, result)
             return
-        if name == "view_image":
+        if name in ("view_image", "checkpoint"):
             self.result(name, args, result.get("ok") is True, clean(result["result"]).splitlines()[:4])
             return
         if name == "subagent":
@@ -1498,6 +1498,10 @@ class Renderer:
         elif k in filetools.NAMES:
             self.tool_start(k, entry["args"])
             self.tool_end(k, entry["args"], STOPPED if entry.get("stopped") else entry.get("result"))
+        elif k == "checkpoint":
+            r = entry.get("result") or {}
+            self.tool_start(k, entry["args"])
+            self.tool_end(k, entry["args"], {"ok": r.get("ok"), "result": str(r.get("summary") or "incomplete")})
         elif k == "subagent":
             args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
             if set(args) <= {"_truncated"}:

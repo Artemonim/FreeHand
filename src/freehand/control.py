@@ -193,7 +193,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "tool", "name": k, "args": e["args"], "done": bool(result),
                         "at": (result or {}).get("ts"), **_tool_history_state(e),
                         **export.jobs_view(e["args"], result, stopped=bool(e.get("stopped")))})
-        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image"):
+        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image", "checkpoint"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -206,6 +206,8 @@ def history(d: Path) -> list[dict[str, Any]]:
             elif k == "view_image" and r:
                 ok = r.get("ok") is True
                 entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
+            elif k == "checkpoint" and r:
+                entry.update(ok=r.get("ok") is True, status=r.get("status"), output=clip(str(r.get("summary") or "")))
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
@@ -830,6 +832,8 @@ class Controller:
                     output, ok, status = ui.bash_parts(output)
                 elif data["name"] == "view_image" and not data.get("ok"):
                     ok, status = False, "failed"
+                elif data["name"] == "checkpoint":
+                    ok, status = data.get("ok") is True, data.get("status")
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
                            "status": status, "call_id": data.get("call_id")})
         elif kind == "compaction_start":

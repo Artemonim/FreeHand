@@ -332,7 +332,7 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         tools = []
         for spec in agent.tools:
-            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file")
+            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file", "checkpoint")
                     or spec.get("name") in ("bash", "powershell", "cmd")
                     and "background" in spec.get("parameters", {}).get("properties", {})):
                 # * Strict mode would require every property and drop the optional ones.
@@ -1675,7 +1675,8 @@ class Anthropic:
         for b in blocks:
             if b.get("type") == "tool_use":
                 cut = stop in ("max_tokens", "refusal") or (
-                    stop == "model_context_window_exceeded" and b.get("name") in ("write_file", "edit_file"))
+                    stop == "model_context_window_exceeded"
+                    and b.get("name") in ("write_file", "edit_file", "checkpoint"))
                 calls.append({"call_id": b.get("id"), "name": b.get("name"), "arguments": json.dumps(b.get("input")),
                               "invalid": "the response was cut off before this call was complete; it was not run"
                               if cut else None})
