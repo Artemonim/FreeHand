@@ -231,6 +231,12 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         raise ApiError(409, "The system could not open this file. Use Download or Copy path instead.") from None
 
 
+class _Opening:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.error: BaseException | None = None
+
+
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
@@ -239,6 +245,8 @@ class Hub:
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
+        self._opening: dict[str, _Opening] = {}
+        self._closing: set[Controller] = set()
         self.closed = False
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
@@ -320,17 +328,49 @@ class Hub:
         return self.folder(data.get("cwd"))
 
     def controller(self, sid: str) -> Controller:
-        with self.lock:
-            if self.closed:
-                raise ApiError(503, "The server is shutting down.")
-            if sid not in self.controllers:
-                d = session.sessions_dir() / sid
+        while True:
+            with self.lock:
+                if self.closed:
+                    raise ApiError(503, "The server is shutting down.")
+                c = self.controllers.get(sid)
+                if c is not None and not c.closed:
+                    return c
                 if not sid or any(char in sid for char in ("/", "\\", ":")) or sid in (".", ".."):
                     raise ApiError(404, "No such session.")
-                if not (d / "session.json").is_file():
-                    raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
-            return self.controllers[sid]
+                slot = self._opening.get(sid)
+                if slot is None:
+                    d = session.sessions_dir() / sid
+                    if not (d / "session.json").is_file():
+                        raise ApiError(404, "No such session.")
+                    slot = self._opening[sid] = _Opening()
+                    break
+            # * Removal can win the race after publication, so recheck the registry and disk on success.
+            slot.event.wait()
+            if slot.error is not None:
+                raise slot.error
+
+        controller = None
+        try:
+            controller = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
+            with self.lock:
+                if self.closed:
+                    raise ApiError(503, "The server is shutting down.")
+                self.controllers[sid] = controller
+                del self._opening[sid]
+                slot.event.set()
+                return controller
+        except BaseException as exc:
+            # * Shutdown waits on the slot until even an unpublished controller has finished closing.
+            try:
+                if controller is not None:
+                    controller.begin_close()
+                    controller.wait_closed()
+            finally:
+                with self.lock:
+                    slot.error = exc
+                    del self._opening[sid]
+                    slot.event.set()
+            raise
 
     def command_session(self, sid: str) -> Controller:
         """Check the directory before opening a controller, even when a copied session UUID matches."""
@@ -748,10 +788,16 @@ class Hub:
             for terminal in owned:
                 self.workbench.terminals.pop(terminal.id, None)
             c.closed = True
-        c.close()
-        c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
         with self.lock:
-            self.controllers.pop(sid, None)
+            if self.controllers.get(sid) is c:
+                self.controllers.pop(sid, None)
+            self._closing.add(c)
+        try:
+            c.close()
+            c.emit({"type": "deleted"})
+        finally:
+            with self.lock:
+                self._closing.discard(c)
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
@@ -806,6 +852,9 @@ class Hub:
         """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
         skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
         (code "needs_trust")."""
+        with self.lock:
+            if self.closed:
+                raise ApiError(503, "The server is shutting down.")
         if self.workbench.config_problem():
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
         if cwd is not None and session.trust(cwd) is None:
@@ -823,11 +872,8 @@ class Hub:
             d = session.create(cwd, interactive=True, web=True)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
-        with self.lock:
-            if self.closed:
-                raise ApiError(503, "The server is shutting down.")
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
-            return self.controllers[d.name]
+        # * The sidebar can discover the new session as soon as session.json exists.
+        return self.controller(d.name)
 
 
 def unexpected(exc: Exception) -> dict[str, Any]:
@@ -1498,7 +1544,13 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     def close_workbench() -> None:
         with hub.lock:
             hub.closed = True
-            controllers = list(hub.controllers.values())
+            controllers = list(dict.fromkeys([*hub.controllers.values(), *hub._closing]))
+            opening = list(hub._opening.values())
+        # * Publication and this snapshot share the lock. Later completions close themselves before signalling.
+        for slot in opening:
+            slot.event.wait()
+        with hub.lock:
+            controllers = list(dict.fromkeys([*controllers, *hub.controllers.values(), *hub._closing]))
         for controller in controllers:
             controller.begin_close()
         hub.cache_probe.close()

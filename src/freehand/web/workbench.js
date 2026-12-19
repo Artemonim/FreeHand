@@ -2543,7 +2543,11 @@
           }
           savedConnection = connectionState();
           await loadOverview();
-          if (!view.session) { view.models = null; drawModel(); log.replaceChildren(welcome()); }
+          if (!view.session && !view.loadingSession && !view.replaying) {
+            view.models = null;
+            drawModel();
+            log.replaceChildren(welcome());
+          }
           if (options.saved) await options.saved(result);
           toast(profile && !options.isDefault && !makeDefault ? tr("Connection saved", "连接已保存")
             : tr("Defaults saved for new conversations", "已保存新会话默认值"));

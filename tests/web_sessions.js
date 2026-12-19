@@ -9,18 +9,26 @@ function browser(render = false) {
   const requests = [], streams = [], shown = [];
   // Same tool-card map the page creates in app.js. Extracted show/drawHistory call it before any event.
   const view = { session: null, cwd: "/work", images: [], files: [], commands: [], unfolded: new Set(), state: null,
-                 stream: null, overview: null, text: null, tool: null, tools: new Map() };
+                 stream: null, overview: null, text: null, tool: null, tools: new Map(),
+                 loadingSession: null, failedSession: null, replaying: false, partialLog: false, sentPics: null };
   let visible = [], hash = "";
-  const input = { value: "", focus() {} };
+  const input = { value: "", disabled: false, focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
-  const node = { focus() {}, classList };
+  const node = { focus() {}, classList, dataset: {}, textContent: "", isContentEditable: false,
+                 setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; } };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, window: {freehandAuthHeaders: () => ({})},
+    view, input, console, setTimeout, clearTimeout, AbortController,
+    window: {freehandAuthHeaders: () => ({})},
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
-    api(url) {
-      return new Promise((resolve, reject) => requests.push({ url, resolve, reject, done: false }));
+    api(url, body, options) {
+      return new Promise((resolve, reject) => {
+        const entry = { url, body, options, signal: options?.signal, resolve, reject, done: false,
+                        aborted: false };
+        options?.signal?.addEventListener("abort", () => { entry.aborted = true; });
+        requests.push(entry);
+      });
     },
     fetch() { return Promise.resolve({}); },
     EventSource: class {
@@ -31,8 +39,10 @@ function browser(render = false) {
     },
     history: { replaceState(_a, _b, path) { hash = path; }, pushState(_a, _b, path) { hash = path; } },
     location: { pathname: "/" },
-    log: { classList, replaceChildren(...nodes) { visible = nodes; }, append(...nodes) { visible.push(...nodes); },
-           querySelector() { return null; }, querySelectorAll() { return []; } },
+    log: { classList, dataset: {}, inert: false, replaceChildren(...nodes) { visible = nodes; },
+           append(...nodes) { visible.push(...nodes); }, querySelector() { return null; },
+           querySelectorAll() { return []; }, setAttribute(k, v) { this[k] = v; },
+           removeAttribute(k) { delete this[k]; }, getAttribute(k) { return this[k]; } },
     welcome: () => "welcome", drawThumbs() {}, grow() {}, setWorking() {}, closeDrawer() {}, hidePopup() {},
     markSeen() {}, drawSessions() {}, refreshChanged() {}, applyTheme() {}, drawModel() {}, drawRetry() {},
     atWork: (state) => Boolean(state && (state.busy || state.elsewhere)), URLSearchParams,
@@ -45,7 +55,8 @@ function browser(render = false) {
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
     drawHistory(events) { visible = Array.from(events); },
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
-    document: { querySelector() { return null; } },   // no menu is open over the page
+    document: { querySelector() { return null; }, getElementById() { return null; },
+                querySelectorAll() { return []; } },   // no menu is open over the page
     dialog: { open: false }, notice() {}, guard: (fn) => (...args) => fn(...args),
     addEventListener() {}, backlog: { at: -1 },
     // the page's motion, which this stand-in for it does without
@@ -68,6 +79,7 @@ function browser(render = false) {
     const r = requests.find((entry) => entry.url === url && !entry.done);
     assert.ok(r, `missing request: ${url}`);
     r.done = true;
+    r.rejectWith = (err) => r.reject(err);
     return r;
   }
   const data = (id, cwd = "/work", busy = false) => ({ state: { id, cwd, busy }, history: render ? [] : [id],
@@ -210,6 +222,155 @@ const cases = {
     const next = await b.open("B");
     next.emit({ ...message, seq: 10 });
     assert.equal(b.users().length, 1, "message identities belong to their own session");
+  },
+  async superseded_abort() {
+    const b = browser();
+    await b.open("A");
+    const pendingB = b.context.openSession("B");
+    const reqB = b.request("/api/sessions/B");
+    assert.ok(reqB.signal instanceof AbortSignal);
+    assert.equal(reqB.signal.aborted, false);
+    const pendingC = b.context.openSession("C");
+    assert.equal(reqB.signal.aborted, true, "switching away must abort the superseded fetch");
+    assert.equal(reqB.aborted, true);
+    await b.answer("C");
+    b.greet(b.streams.at(-1), "C");
+    await pendingC;
+    reqB.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    assert.equal(await pendingB, false);
+    assert.equal(b.view.session, "C");
+    assert.equal(b.hash(), "#C");
+    assert.equal(b.visible()[0], "C");
+    assert.equal(b.streams.length, 2);          // * A closed, C open; B never gets a stream
+    assert.equal(b.streams.filter((stream) => !stream.closed).length, 1);
+    // * A late response from a superseded request cannot overwrite the chosen session either.
+    const pendingD = b.context.openSession("D");
+    const reqD = b.request("/api/sessions/D");
+    const pendingE = b.context.openSession("E");
+    assert.equal(reqD.signal.aborted, true);
+    await b.answer("E");
+    b.greet(b.streams.at(-1), "E");
+    await pendingE;
+    reqD.resolve(b.data("D", "/other", true));
+    assert.equal(await pendingD, false);
+    assert.equal(b.view.session, "E");
+    assert.equal(b.hash(), "#E");
+    assert.equal(b.view.state.busy, false);
+    assert.equal(b.visible()[0], "E");
+    assert.equal(b.streams.filter((stream) => !stream.closed).length, 1);
+  },
+  async chunked_replay_cancel() {
+    const b = browser(true);
+    const events = Array.from({ length: 96 }, (_, i) => ({ type: "user", n: i, text: `turn ${i}`, at: i + 1 }));
+    const replay = b.context.drawHistory(events, false, { chunked: true, chunkMs: -1 });
+    assert.equal(b.view.replaying, true);
+    assert.equal(b.context.log.dataset.replaying, "1");
+    assert.equal(b.context.log.inert, true);
+    b.context.cancelHistoryReplay();
+    assert.equal(await replay, false);
+    const stopped = b.visible().length;
+    assert.ok(stopped > 0 && stopped < events.length,
+      "the synchronous slice stops partway before the replay completes");
+    assert.equal(b.view.replaying, false);
+    await tick();
+    assert.equal(b.visible().length, stopped, "a canceled replay must not append more chunks");
+  },
+  async failed_load_recovery() {
+    const b = browser();
+    await b.open("A");
+    b.context.input.value = "draft in A";
+    b.context.keepDraft();
+    const failed = b.context.openSession("B").catch((err) => err);
+    const reqB = b.request("/api/sessions/B");
+    reqB.reject(Object.assign(new Error("B failed"), { httpStatus: 500 }));
+    const outcome = await failed;
+    assert.equal(outcome.message, "B failed");
+    assert.equal(b.view.loadingSession, null);
+    assert.equal(b.view.failedSession, "B");
+    assert.equal(b.view.session, null);
+    assert.equal(b.streams.filter((stream) => !stream.closed).length, 0);
+    const retry = b.context.openSession("B");
+    await b.answer("B");
+    b.greet(b.streams.at(-1), "B");
+    assert.equal(await retry, true);
+    assert.equal(b.view.session, "B");
+    assert.equal(b.view.failedSession, null);
+    assert.equal(b.view.loadingSession, null);
+    assert.equal(b.streams.filter((stream) => !stream.closed).length, 1);
+    await b.open("A");
+    assert.equal(b.context.input.value, "draft in A", "the draft of the original session survives a failure");
+    assert.equal(b.view.session, "A");
+  },
+  async sent_pics_leaks() {
+    const b = browser(true);
+    await b.open("A");
+    b.view.sentPics = ["data:image/png;base64,AAA"];
+    await b.open("B");
+    assert.equal(b.view.sentPics, null, "a non-carry switch clears the pending sent pictures");
+    let stream = b.streams.at(-1);
+    stream.emit({ type: "user", n: 0, text: "plain in B", seq: 20 });
+    assert.equal(b.users().length, 1);
+    assert.equal(b.users()[0].pics, undefined);
+    b.view.sentPics = ["data:image/png;base64,BBB"];
+    stream.emit({ type: "user", n: 0, text: "plain in B", seq: 20 });
+    assert.equal(b.view.sentPics, null, "a duplicate user echo consumes pending sent pictures");
+    stream.emit({ type: "user", n: 1, text: "text only after duplicate", seq: 21 });
+    assert.equal(b.users().length, 2);
+    assert.equal(b.users()[1].pics, undefined);
+    const pendingC = b.context.openSession("C");
+    b.request("/api/sessions/C").resolve({ ...b.data("C"), job_seq: 10 });
+    await tick();
+    stream = b.streams.at(-1);
+    stream.emit({ type: "hello", state: { id: "C", cwd: "/work", busy: false }, jobs_resync: true, seq: 10 });
+    await tick();
+    const snap = b.request("/api/sessions/C");
+    stream.emit({ type: "user", n: 0, text: "dup during resync", seq: 10 });
+    b.view.sentPics = ["data:image/png;base64,CCC"];
+    snap.resolve({ ...b.data("C"), job_seq: 10,
+                   history: [{ type: "user", n: 0, text: "dup during resync", at: 1 }] });
+    await pendingC;
+    assert.equal(b.view.sentPics, null, "a duplicate drained after resync clears pending sent pictures");
+    stream.emit({ type: "user", n: 1, text: "text only after resync", seq: 11 });
+    assert.equal(b.users().length, 2);
+    assert.equal(b.users()[1].text, "text only after resync");
+    assert.equal(b.users()[1].pics, undefined);
+  },
+  async jobs_resync_pending_drain() {
+    const b = browser(true);
+    const pending = b.context.openSession("A");
+    b.request("/api/sessions/A").resolve({ ...b.data("A"), job_seq: 12 });
+    await tick();
+    assert.equal(b.view.session, "A");
+    b.context.input.value = "draft kept";
+    b.context.keepDraft();
+    const stream = b.streams.at(-1);
+    stream.emit({ type: "hello", state: { id: "A", cwd: "/work", busy: false }, jobs_resync: true, seq: 12 });
+    await tick();
+    const snapshot = b.request("/api/sessions/A");
+    stream.emit({ type: "user", n: 0, text: "history one", seq: 12 });
+    stream.emit({ type: "user", queued: true, text: "already queued", seq: 12 });
+    stream.emit({ type: "user", n: 2, text: "live after", seq: 13 });
+    stream.emit({ type: "user", queued: true, text: "live queued", seq: 14 });
+    stream.emit({ type: "user", queued: true, text: "live queued", seq: 14 });
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false, title: "Live title" }, seq: 15 });
+    b.view.sentPics = ["data:image/png;base64,AAA"];
+    snapshot.resolve({ state: { id: "A", cwd: "/work", busy: false, title: "Snapshot" },
+                       history: [{ type: "user", n: 0, text: "history one", at: 1 },
+                                 { type: "user", n: 1, text: "history two", at: 2 }],
+                       asset_ticket: "test-ticket", job_seq: 12 });
+    assert.equal(await pending, true);
+    assert.deepEqual(b.users().map((node) => node.text),
+                     ["history one", "history two", "live after", "live queued"]);
+    assert.equal(b.view.state.title, "Live title");
+    assert.equal(b.view.sentPics, null);
+    assert.equal(b.context.input.value, "draft kept");
+    assert.equal(b.view.replaying, false);
+    assert.equal(b.view.partialLog, false);
+    assert.equal(b.view.loadingSession, null);
+    assert.equal(b.context.log.dataset.replaying, undefined);
+    assert.equal(b.context.log.inert, false);
+    stream.emit({ type: "user", n: 3, text: "plain later", seq: 16 });
+    assert.equal(b.users().at(-1).pics, undefined);
   },
   async history_race() {
     const b = browser();

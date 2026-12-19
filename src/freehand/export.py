@@ -12,7 +12,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import __version__, session, usercommands
 from freehand.runtime import filetools, subagent_usage
@@ -37,7 +37,7 @@ def journal(d: Path) -> Iterator[dict[str, Any]]:
         return
 
 
-def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
+def _args(raw: str, known: dict[str, Any] | Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
     """A tool call's arguments from the journal. Before 0.1 the journal kept only the first 3000 characters of their
     JSON (with non-ASCII escaped, so a few hundred characters of Chinese); such a call is found whole in transcript.json
     when it is still there (`known`), otherwise its first string value is read as far as it goes ("_partial")."""
@@ -46,6 +46,8 @@ def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
         return args if isinstance(args, dict) else {}
     except ValueError:
         pass
+    if callable(known):
+        known = known()
     if known and raw in known:
         return known[raw]
     m = re.match(r'\{"(\w+)": "', raw)
@@ -131,13 +133,14 @@ def _bind_command(ev: dict[str, Any], result: dict[str, Any] | None,
                 parent["bash_job"] = ev
 
 
-def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+def paired_journal(d: Path, *, pictures: dict[Any, list[str]] | None = None
+                   ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Keep child updates on their launching call, even across replies, other turns and reused call IDs."""
     pairs = []
     parents = {}
     commands = {}
     inherited = 0
-    for ev, result in _paired_tools(d):
+    for ev, result in _paired_tools(d, pictures=pictures):
         if ev.get("kind") == "fork":
             # * The source owns any unfinished workers. A copy cannot receive their future updates.
             for parent in parents.values():
@@ -198,7 +201,8 @@ def paired_journal(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | N
         yield ev, result
 
 
-def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+def _paired_tools(d: Path, *, pictures: dict[Any, list[str]] | None = None
+                  ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Attach results at the call's journal position, including when a later call finishes first."""
     batch: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     pending: dict[tuple[Any, Any], int] = {}
@@ -213,8 +217,14 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
         batch.clear()
         pending.clear()
 
+    stored = None
     for ev in journal(d):
         kind = ev.get("kind")
+        # * Rewound messages keep their files, so consume image slots before pairing discards any messages.
+        if pictures is not None and kind == "user" and (count := int(ev.get("images") or 0)) > 0:
+            if stored is None:
+                stored = iter(stored_images(d))
+            pictures[ev.get("ts")] = [p.name for _ in range(count) if (p := next(stored, None))]
         call_id = ev.get("call_id")
         key = (ev.get("turn"), call_id) if isinstance(call_id, str) and call_id else None
         boundary = kind in ("user", "interrupt", "assistant", "rewind", "fork", "model_call", "transcript_edit",
@@ -255,8 +265,29 @@ def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, checkpoint, subagent, write_file,
     edit_file, finish, edit, interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything
     from the message it went back before."""
-    known = _known_calls(d)
-    for ev, result in paired_journal(d):
+    yield from _timeline(d, for_rewind=for_rewind)
+
+
+def timeline_with_pictures(d: Path) -> Iterator[dict[str, Any]]:
+    """Include stored image names on visible user entries in the web history."""
+    pictures: dict[Any, list[str]] = {}
+    for entry in _timeline(d, pictures=pictures):
+        if entry["kind"] == "user":
+            entry["pictures"] = pictures.get(entry.get("ts"), [])
+        yield entry
+
+
+def _timeline(d: Path, *, for_rewind: bool = False,
+              pictures: dict[Any, list[str]] | None = None) -> Iterator[dict[str, Any]]:
+    calls = None
+
+    def known() -> dict[str, Any]:
+        nonlocal calls
+        if calls is None:
+            calls = _known_calls(d)
+        return calls
+
+    for ev, result in paired_journal(d, pictures=pictures):
         kind = ev.get("kind")
         if kind == "user":
             text = str(ev.get("text", ""))
@@ -274,7 +305,7 @@ def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
                 yield entry
         elif kind == "assistant":
             text = str(ev.get("text", ""))
-            whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None
+            whole = known().get("text:" + text) if len(text) == OLD_TEXT_CUT else None
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
         elif kind == "tool_call":
@@ -319,19 +350,119 @@ def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
 
 
-def bash_output(entry: dict[str, Any]) -> str:
-    """The command's full output from its output file, without the "$ command" line the file starts with."""
+def _clip_output(text: str, limit: int | None) -> str:
+    if limit is None or len(text) <= limit:
+        return text
+    half = limit // 2
+    tail = limit - half
+    return text[:half] + f"\n… {len(text) - limit:,} characters …\n" + (text[-tail:] if tail else "")
+
+
+def _body_start(text: str, prefix: str | None) -> int:
+    return len(prefix) if prefix and text.startswith(prefix) else text.find("\n") + 1
+
+
+def _edge_bytes(raw: bytes, chars: int, *, tail: bool = False) -> int:
+    """Count original bytes for a displayed span, including CRs consumed by universal newlines."""
+    if not chars:
+        return 0
+    text = raw.decode("utf-8", errors="surrogateescape")
+    if tail:
+        text = text[::-1]
+    end = chars
+    for match in re.finditer("\n\r" if tail else "\r\n", text):
+        if match.start() >= end:
+            break
+        end += 1
+    return len(text[:end].encode("utf-8", errors="surrogateescape"))
+
+
+def _trimmed_tail(stream: BinaryIO, size: int, window: int, floor: int) -> tuple[int, bytes]:
+    """Find the last non-newline byte beyond the cached head and reuse its chunk when possible."""
+    chunk_size = max(window, 65536)
+    while size > floor:
+        offset = max(floor, size - chunk_size)
+        stream.seek(offset)
+        trimmed = stream.read(size - offset).rstrip(b"\r\n")
+        if trimmed:
+            effective_end = offset + len(trimmed)
+            if len(trimmed) >= window:
+                return effective_end, trimmed[-window:]
+            tail_start = max(0, effective_end - window)
+            stream.seek(tail_start)
+            return effective_end, stream.read(effective_end - tail_start)
+        size = offset
+        chunk_size = 65536
+    return floor, b""
+
+
+def _large_output(path: Path, size: int, prefix: str | None, prefix_bytes: int, max_chars: int,
+                  threshold: int, *, rstrip: bool = False) -> str:
+    # * Four bytes cover one UTF-8 character or CRLF. Allow for Windows line endings in multiline commands.
+    half = max_chars // 2
+    tail_chars = max_chars - half
+    window = tail_chars * 4 + 4
+    with path.open("rb") as stream:
+        head = stream.read(prefix_bytes + 65536 + window)
+        first = head.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        if prefix is not None:
+            prefix = prefix.replace("\r\n", "\n").replace("\r", "\n")
+        start = _body_start(first, prefix)
+        if rstrip:
+            effective_end, tail = _trimmed_tail(stream, size, window, len(head))
+            # * A long newline suffix can leave a small body that needs exact character clipping.
+            if effective_end <= len(head):
+                return _clip_output(first[start:].rstrip("\n"), max_chars)
+            if effective_end <= threshold:
+                stream.seek(0)
+                text = stream.read(effective_end).decode("utf-8", errors="replace")
+                body = text.replace("\r\n", "\n").replace("\r", "\n")[start:]
+                return _clip_output(body.rstrip("\n"), max_chars)
+        else:
+            effective_end = size
+            stream.seek(max(0, size - window))
+            tail = stream.read(window)
+    skip = 0
+    while skip < 3 and skip < len(tail) and 0x80 <= tail[skip] <= 0xBF:
+        skip += 1
+    tail = tail[skip:]
+    last = tail.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    left = first[start:start + half]
+    end = last.rstrip("\n") if rstrip else last
+    right = end[-tail_chars:] if tail_chars else ""
+    tail_bytes = _edge_bytes(tail, len(right) + len(last) - len(end), tail=True)
+    omitted = max(1, effective_end - _edge_bytes(head, start + len(left)) - tail_bytes)
+    return left + f"\n… {omitted:,} bytes omitted …\n" + right
+
+
+def bash_output(entry: dict[str, Any], *, max_chars: int | None = None, rstrip: bool = False) -> str:
+    """Command output without the command line, optionally limited to a preview of both ends."""
+    if max_chars is not None and max_chars < 0:
+        max_chars = 0
     result = entry.get("result") or {}
     if entry.get("bash_job") or result.get("background") or "job_id" in result or "output_log" in result:
         # * A fork only owns the bounded journal copy. Never follow a background log path from history.
-        return _display((entry.get("bash_job") or {}).get("tail", result.get("tail")))
+        tail = _display((entry.get("bash_job") or {}).get("tail", result.get("tail")))
+        if rstrip:
+            tail = tail.rstrip("\n")
+        return _clip_output(tail, max_chars)
+    path = Path(str(result.get("output")))
+    command = (entry.get("args") or {}).get("command")
+    prefix = f"$ {command}\n" if isinstance(command, str) else None
     try:
-        text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
+        if max_chars is not None:
+            size = path.stat().st_size
+            prefix_bytes = len((prefix or "").encode("utf-8", errors="replace")) + (prefix or "").count("\n")
+            threshold = max(max_chars * 4 + prefix_bytes + 65536 + 64, 262_144)
+            if size > threshold:
+                return _large_output(path, size, prefix, prefix_bytes, max_chars, threshold, rstrip=rstrip)
+        text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
-    command = entry["args"].get("command")
-    prefix = f"$ {command}\n" if isinstance(command, str) else None
-    return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
+    body = text[_body_start(text, prefix):]
+    if rstrip:
+        body = body.rstrip("\n")
+    return _clip_output(body, max_chars)
 
 
 # * Child text stays plain. Exit code 0 does not turn a violation, timeout, or cancellation into success.

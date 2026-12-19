@@ -121,8 +121,10 @@ function conversationTimeline(log, beforeJump) {
     for (let b = 0; b < plan.bars; b++) marks.append(marker(b * plan.size, (b + 1) * plan.size - 1));
     for (let i = plan.bars * plan.size; i < turns.length; i++) marks.append(marker(i, i));
   }
+  const replaying = () => log.dataset?.replaying === "1";
   function update() {
     frame = 0;
+    if (replaying()) return;
     let changed = false;
     if (dirty) {
       dirty = false;
@@ -168,7 +170,10 @@ function conversationTimeline(log, beforeJump) {
     }
     placePreview();
   }
-  function schedule() { if (!frame) frame = requestAnimationFrame(update); }
+  function schedule() {
+    if (replaying()) return;
+    if (!frame) frame = requestAnimationFrame(update);
+  }
   rail.addEventListener("keydown", (event) => {
     const buttons = [...marks.children], index = buttons.indexOf(document.activeElement);
     let next;
@@ -203,8 +208,10 @@ function conversationTimeline(log, beforeJump) {
   new ResizeObserver(schedule).observe(log);
   new MutationObserver((changes) => {
     if (changes.some((change) => change.target === log)) dirty = true;
-    schedule();
-  }).observe(log, { childList: true, subtree: true, characterData: true });
+    if (!replaying()) schedule();
+  }).observe(log, {
+    childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-replaying"],
+  });
   log.addEventListener("load", schedule, true);
   log.addEventListener("toggle", schedule, true);
   schedule();

@@ -89,6 +89,7 @@
       "另一个会话正在使用此目录，本次仅回退对话。",
     "Search": "搜索", "Filter sessions": "筛选会话", "Navigation": "导航",
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
+    "Loading conversation…": "正在加载会话…", "Could not open this conversation.": "无法打开此会话。",
     "Copy transcript path": "复制会话记录路径", "Copy session folder path": "复制会话文件夹路径",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
     "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
@@ -635,9 +636,10 @@
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
-    + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
+    + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw,"
+    + "#session-loading .name";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
-    + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
+    + "#session-loading,#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest,#log .step [data-chrome]";
   function update() {
     scheduled = false;

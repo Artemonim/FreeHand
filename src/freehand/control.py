@@ -142,18 +142,11 @@ def history(d: Path) -> list[dict[str, Any]]:
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = 0
-    # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
-    # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
-    stored = iter(export.stored_images(d))
-    pictures: dict[Any, list[str]] = {}
-    for ev in export.journal(d):
-        if ev.get("kind") == "user" and int(ev.get("images") or 0):
-            pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
-    for e in export.timeline(d):
+    for e in export.timeline_with_pictures(d):
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
-                     "at": e.get("ts"), "pictures": pictures.get(e.get("ts"), [])}
+                     "at": e.get("ts"), "pictures": e["pictures"]}
             if not e.get("queued"):
                 entry["n"] = asked               # which of the person's messages this is: what a rewind names
                 asked += 1
@@ -202,7 +195,8 @@ def history(d: Path) -> list[dict[str, Any]]:
                 output, ok, status = export.background_parts(e["bash_job"])
                 entry.update(done=True, output=clip(output), ok=ok, status=status, bash_job=_bash_event(e["bash_job"]))
             elif r.get("cancelled"):
-                entry.update(ok=False, status="stopped", output=clip(export.bash_output(e).rstrip("\n")))
+                entry.update(ok=False, status="stopped",
+                             output=export.bash_output(e, max_chars=OUTPUT_MAX, rstrip=True))
             elif k == "view_image" and r:
                 ok = r.get("ok") is True
                 entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
@@ -211,7 +205,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
-                entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
+                entry.update(output=export.bash_output(e, max_chars=OUTPUT_MAX, rstrip=True), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r.get('exit_code')} · {took}"))
             elif not r:
@@ -387,7 +381,9 @@ class Controller:
             if not self.elsewhere:
                 self._sync_session()
             self._consume_journal(notify=False)
-        threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
+        self._watch_stop = threading.Event()
+        self._watch_thread = threading.Thread(target=self.watch, name="freehand-watch", daemon=True)
+        self._watch_thread.start()
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
@@ -584,6 +580,7 @@ class Controller:
         """Reject new work and signal cancellation before shutdown waits for any session's worker."""
         with self.lock:
             self.closed = True
+            self._watch_stop.set()
             self.stopping = self.busy
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
@@ -598,6 +595,8 @@ class Controller:
             shell = self.shell_proc[0] if self.shell_proc else None
         if shell is not None:
             inputs.stop_shell(shell)
+        if self._watch_thread is not threading.current_thread():
+            self._watch_thread.join()
         if worker and worker is not threading.current_thread() and worker.is_alive():
             # * A blocked provider may outlive the service grace period. Child cleanup still has to finish.
             worker.join(15)
@@ -764,8 +763,7 @@ class Controller:
 
     def watch(self) -> None:
         """Follow another process's turn and take up its transcript when the session lease is released."""
-        while not self.closed:
-            time.sleep(WATCH_EVERY_S)
+        while not self.closed and not self._watch_stop.wait(WATCH_EVERY_S):
             if self.busy:
                 continue
             self.agent.keepalive.expire()

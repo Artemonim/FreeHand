@@ -90,7 +90,7 @@ const view = {
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
-  assetTimer: null,
+  assetTimer: null, loadingSession: null, failedSession: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -106,7 +106,10 @@ view.next = recall("next", null);                     // the model and effort pi
 // (STALE), anything else not-ok raises the server's message. The group fetches share this so they cannot show
 // "The request failed." where api() would say the page is stale. Not named "answer": tests assign that global.
 const readResponse = async (response) => {
-  const data = await response.json().catch(() => ({ error: `The server answered ${response.status}.` }));
+  const data = await response.json().catch((err) => {
+    if (err?.name === "AbortError") throw err;
+    return { error: `The server answered ${response.status}.` };
+  });
   if (response.status === 401 || response.status === 403) throw Object.assign(new Error(STALE), { code: "stale" });
   if (!response.ok) {
     throw Object.assign(new Error(data.error || "The request failed."), data, { httpStatus: response.status });
@@ -114,14 +117,18 @@ const readResponse = async (response) => {
   return data;
 };
 
-async function api(path, body) {
+async function api(path, body = undefined, { signal } = {}) {
   const headers = { ...window.freehandAuthHeaders() };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
+  if (signal) options.signal = signal;
   let response;
   try {
     response = await fetch(path, options);
-  } catch {                                           // the browser's "Failed to fetch" says nothing to act on
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      throw Object.assign(new Error("Aborted"), { name: "AbortError", code: "aborted" });
+    }
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
   return readResponse(response);
@@ -321,6 +328,7 @@ const guard = (fn, scoped = false) => async (...args) => {
   try {
     return await fn(...args);
   } catch (err) {
+    if (err?.name === "AbortError" || err?.code === "aborted") return undefined;
     recordDiag("ui", err?.stack || err?.message || err);
     if (!scoped || load === sessionLoad) {
       notice(err?.message || "Something went wrong.", { copyDiag: !(err && err.code) });
@@ -718,13 +726,15 @@ function followScroll() {
 
 function add(node, where) {
   if (!node.dataset.seq) node.dataset.seq = String(view.seq = (view.seq || 0) + 1);   // the order things came in
-  const stick = nearBottom();
+  const stick = !view.replaying && nearBottom();
   const parent = where || log;
   // while the model works its line stays last, at the foot of the turn: what comes in goes in above it
   const line = parent === log ? view.working || (log.lastElementChild?.matches(".turn.live") ? log.lastElementChild
     : null) : null;
   if (line && line !== node) log.insertBefore(node, line); else parent.appendChild(node);
-  if (stick) toBottom(); else syncLatest();
+  if (!view.replaying) {
+    if (stick) toBottom(); else syncLatest();
+  }
   return node;
 }
 
@@ -774,7 +784,7 @@ function feed(p, delta) {
   view.paced.add(p);
   p.raw += delta;
   if (view.replaying || calm()) p.shown = p.raw.length;
-  pace();
+  if (!view.replaying) pace();
 }
 
 // *now*: shown in full at once, as when a reply is stopped
@@ -793,6 +803,7 @@ function pace() {
 
 function paceFrame(now) {
   pacer = 0;
+  if (view.replaying) { pace(); return; }
   // a frame long in coming (a tab in the background) does not turn into a burst
   const dt = pacedAt ? Math.min(now - pacedAt, 100) : 1000 / 60;
   pacedAt = now;
@@ -1125,7 +1136,7 @@ function addBackgroundControls(card, job) {
     const button = el("button", "cancel-job");
     button.type = "button";
     button.append(icon("stop"), chromeLabel("Stop subagent"));
-    const session = view.session, load = sessionLoad;
+    const session = (view.replaying ? view.loadingSession : null) || view.session, load = sessionLoad;
     button.addEventListener("click", async () => {
       const current = () => load === sessionLoad && view.session === session && button.isConnected;
       if (!current() || button.disabled) return;
@@ -1548,7 +1559,7 @@ function settle(change) {
 
 // *end*: when the turn's last event happened.
 function foldTurn(end = view.clock) {
-  const stick = nearBottom();
+  const stick = !view.replaying && nearBottom();
   const anchor = view.replaying ? null : log.lastElementChild;
   const top = anchor ? anchor.getBoundingClientRect().top : 0;
   const finished = end;
@@ -1575,8 +1586,10 @@ function foldTurn(end = view.clock) {
       answer.querySelector(":scope > .foot").before(changed);
     }
   }
-  if (stick) toBottom();                              // else what the person is reading stays where it is
-  else if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - top;
+  if (!view.replaying) {
+    if (stick) toBottom();
+    else if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - top;
+  }
 }
 
 function setWorking(on) {
@@ -1691,6 +1704,7 @@ function sentFileList(files, remove) {
   return list;
 }
 function userNode(ev) {
+  const session = view.replaying && view.loadingSession || view.session;
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
   const message = splitMessageFiles(ev.text);
@@ -1704,11 +1718,11 @@ function userNode(ev) {
     for (const url of ev.pics) { const img = el("img"); img.src = url; img.alt = "attached image"; pics.append(img); }
     pics.addEventListener("click", viewPicture);
     node.append(pics);
-  } else if (ev.pictures && ev.pictures.length && view.session) {
+  } else if (ev.pictures && ev.pictures.length && session) {
     const pics = el("div", "pics");
     for (const name of ev.pictures) {
       const img = el("img");
-      img.src = authURL(`/api/sessions/${view.session}/images/${name}`);
+      img.src = authURL(`/api/sessions/${session}/images/${name}`);
       img.alt = "attached image";
       img.loading = "lazy";
       pics.append(img);
@@ -1983,8 +1997,9 @@ function showPictures(pictures, at) {
 }
 
 function bindReplyImages(node) {
+  const session = view.replaying && view.loadingSession || view.session;
   for (const img of node.querySelectorAll("img.md-img:not([src])")) {
-    if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
+    if (!session) { img.replaceWith(img.alt || img.dataset.path); continue; }
     img.loading = "lazy";
     img.title = img.dataset.path;
     img.tabIndex = 0;
@@ -1999,7 +2014,7 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
+    img.src = authURL(`/api/sessions/${session}/file?path=${encodeURIComponent(img.dataset.path)}`);
   }
 }
 
@@ -2101,7 +2116,10 @@ function show(ev) {
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
       : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
     if (key !== null) {
-      if (view.userMessages.has(key)) return;
+      if (view.userMessages.has(key)) {
+        if (!view.replaying && !ev.queued && !ev.pics) view.sentPics = null;
+        return;
+      }
       view.userMessages.add(key);
     }
   }
@@ -2151,7 +2169,10 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       if (!view.replaying) removeWaiting(ev);
-      if (view.sentPics && !ev.queued && !ev.pics) { ev = { ...ev, pics: view.sentPics }; view.sentPics = null; }
+      if (!view.replaying && view.sentPics && !ev.queued && !ev.pics) {
+        ev = { ...ev, pics: view.sentPics };
+        view.sentPics = null;
+      }
       if (!ev.queued) {
         foldTurn(before);
         view.workDescription = "";
@@ -2175,7 +2196,7 @@ function showEvent(ev) {
       if (view.state && !view.state.title && !$("title").isContentEditable) {
         $("title").textContent = clipTitle(ev.text);
       }
-      toBottom();
+      if (!view.replaying) toBottom();
       break;
     case "returned": {
       if (view.replaying) break;
@@ -2224,7 +2245,7 @@ function showEvent(ev) {
         : "Not shared with the model"));
       view.group.classList.add("mine");               // the person's own command: no summary line over it
       endGroup();
-      toBottom();
+      if (!view.replaying) toBottom();
       break;
     }
     case "model_call":
@@ -2502,7 +2523,10 @@ function withLinks(node, text) {
   return node;
 }
 
-function drawHistory(history, busy = false) {
+function drawHistory(history, busy = false, options = null) {
+  cancelHistoryReplay();
+  cancelPacing();
+  const token = ++historyReplay;
   resetJobCards();
   clearTimeout(view.retryTimer);
   view.retry = null;
@@ -2519,9 +2543,20 @@ function drawHistory(history, busy = false) {
   view.clock = 0;
   setWorking(false);
   log.replaceChildren();
-  if (!history.length) { log.append(welcome()); toBottom(); return; }
+  if (!history.length) {
+    view.partialLog = false;
+    view.replaying = false;
+    if (log.dataset) delete log.dataset.replaying;
+    syncLogLock();
+    log.append(welcome());
+    if (!options?.deferScroll) toBottom();
+    return true;
+  }
   view.replaying = true;
-  for (const ev of history) {
+  view.partialLog = true;
+  if (log.dataset) log.dataset.replaying = "1";
+  syncLogLock();
+  function stepEvent(ev) {
     if (busy && ev.type === "tool" && ev.active) {
       show({ ...ev, type: "tool_start" });
       const tool = ev.call_id ? view.tools.get(ev.call_id) : view.tool;
@@ -2530,20 +2565,80 @@ function drawHistory(history, busy = false) {
       show(ev);
     }
   }
-  closeBlocks();
-  if (!busy) { endGroup(); foldTurn(); }
-  view.replaying = false;
-  if (view.background.size) drawBackground();
-  if (busy) { ensureLive(); foldLive(); }             // opened while the model works
-  if (busy) view.clock = Date.now();
-  toBottom();
-  log.classList.add("arriving");
-  clearTimeout(view.arriving);
-  view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
+  function finishReplay() {
+    if (token !== historyReplay) return false;
+    closeBlocks();
+    if (!busy) { endGroup(); foldTurn(); }
+    view.replaying = false;
+    view.partialLog = false;
+    if (log.dataset) delete log.dataset.replaying;
+    syncLogLock();
+    if (view.background.size) drawBackground();
+    if (busy) { ensureLive(); foldLive(); view.clock = Date.now(); }
+    if (view.paced.size) pace();
+    if (!options?.deferScroll) toBottom();
+    log.classList.add("arriving");
+    clearTimeout(view.arriving);
+    view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
+    return true;
+  }
+
+  // * Keep short histories synchronous and yield between batches so navigation can cancel a long replay.
+  let index = 0;
+  const chunkMs = options?.chunkMs || 12;
+  const isCurrent = options?.isCurrent || (() => true);
+  function slice() {
+    const start = replayNow();
+    while (index < history.length) {
+      stepEvent(history[index++]);
+      if (index >= 32 && (index & 15) === 0 && replayNow() - start >= chunkMs) break;
+    }
+  }
+  try {
+    if (!options?.chunked) {
+      for (const ev of history) stepEvent(ev);
+      return finishReplay();
+    }
+    slice();
+    if (index === history.length) return finishReplay();
+  } catch (error) {
+    if (token === historyReplay) cancelHistoryReplay();
+    throw error;
+  }
+  return new Promise((resolve, reject) => {
+    historyReplayResolve = resolve;
+    function runChunk() {
+      if (token !== historyReplay) { resolve(false); return; }
+      historyReplayTimer = 0;
+      try {
+        if (!isCurrent()) { cancelHistoryReplay(); return; }
+        slice();
+        if (index < history.length) {
+          historyReplayTimer = setTimeout(runChunk, 0);
+          return;
+        }
+        historyReplayResolve = null;
+        resolve(finishReplay());
+      } catch (error) {
+        if (token === historyReplay) {
+          historyReplayResolve = null;
+          cancelHistoryReplay();
+        }
+        reject(error);
+      }
+    }
+    historyReplayTimer = setTimeout(runChunk, 0);
+  });
 }
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
 function renderMarkdown(node, text) {
+  if (!node.firstChild) {
+    clearTimeout(node._renderTimer);
+    node.innerHTML = markdown(text);
+    bindReplyImages(node);
+    return;
+  }
   const selected = getSelection();
   if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
     clearTimeout(node._renderTimer);
@@ -3088,7 +3183,7 @@ function drawSendButton() {
                         || pendingAttachments().length);
   const stop = busy && !typed;
   const send = $("send");
-  send.disabled = (stop && stopping) || Boolean(pendingAttachments().length);
+  send.disabled = Boolean(view.loadingSession) || (stop && stopping) || Boolean(pendingAttachments().length);
   send.classList.toggle("stopping", stop && stopping);
   send.classList.toggle("empty", !busy && !typed);
   if (send.classList.contains("stop") !== stop || !send.firstChild) {
@@ -3548,7 +3643,7 @@ window.addEventListener("pagehide", silenceWarmReminder);
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 // Projects past the first few dozen, and the sessions of a project past its first few dozen, are asked for when the
 // person asks to see them ("Show more"): the list is complete, and what is polled stays small.
-async function loadOverview(cwd, current = () => true) {
+async function loadOverview(cwd, current = () => true, signal, onApplied = null) {
   const req = (loadOverview.req = (loadOverview.req || 0) + 1);
   const where = cwd === undefined ? view.cwd : cwd;
   const query = new URLSearchParams();
@@ -3557,7 +3652,7 @@ async function loadOverview(cwd, current = () => true) {
   if (view.projectsShown) query.set("projects", String(view.projectsShown));
   if (view.unfolded.size) query.set("all", [...view.unfolded].filter((p) => p !== null).join("\n"));
   if (view.unfolded.has(null)) query.set("all_no_project", "1");
-  const data = await api("/api/state" + (String(query) ? `?${query}` : ""));
+  const data = await api("/api/state" + (String(query) ? `?${query}` : ""), undefined, { signal });
   if (req !== loadOverview.req || !current()) return data;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
@@ -3577,6 +3672,7 @@ async function loadOverview(cwd, current = () => true) {
   if (!view.state) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
+  onApplied?.();
   return data;
 }
 
@@ -3674,13 +3770,14 @@ async function refreshWarming() {
 }
 
 function sessionRow(s, meta) {
-  if (!(s.id in seen) || (s.id === view.session && !document.hidden)) markSeen(s.id, s.updated);
+  if (s.id !== view.loadingSession && (!(s.id in seen) || (s.id === view.session && !document.hidden))) {
+    markSeen(s.id, s.updated);
+  }
   const unread = !s.busy && s.updated > seen[s.id] + 1;
   const drafted = !s.busy && !unread && hasDraft(s.id);
-  const row = el("div", "row" + (s.id === view.session ? " current" : "") + (s.busy ? " busy" : "")
-    + (s.pinned ? " pinned" : ""));
+  const row = el("div", "row" + (s.busy ? " busy" : "") + (s.pinned ? " pinned" : ""));
   row.setAttribute("role", "button");
-  if (s.id === view.session) row.setAttribute("aria-current", "page");
+  markSessionRow(row, s.id);
   row.classList.toggle("unread", unread);
   row.tabIndex = 0;
   if (s.busy || unread) {
@@ -4215,7 +4312,84 @@ function pickProject(anchor) {
 
 // ---- sessions -----------------------------------------------------------------------------------------------------
 let sessionLoad = 0;
+const ensuringLoads = new Map();
+let sessionAbort = null;
+let changesAbort = null;
+let changedTimer = 0;
 let sessionReady = null;
+let historyReplay = 0, historyReplayTimer = 0, historyReplayResolve = null;
+const replayNow = () => typeof performance !== "undefined" && typeof performance.now === "function"
+  ? performance.now() : Date.now();
+
+function cancelPacing() {
+  if (typeof pacer === "undefined") return;
+  if (pacer && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pacer);
+  pacer = pacedAt = 0;
+}
+
+function syncLogLock() {
+  if (typeof log !== "undefined" && "inert" in log) {
+    log.inert = Boolean(view.replaying || view.partialLog || view.loadingSession || view.failedSession);
+  }
+}
+
+function cancelHistoryReplay() {
+  historyReplay++;
+  if (historyReplayTimer) clearTimeout(historyReplayTimer);
+  historyReplayTimer = 0;
+  view.replaying = false;
+  // * An interrupted replay leaves incomplete turns visible until the next history replaces them.
+  if (!view.partialLog && log.dataset) delete log.dataset.replaying;
+  syncLogLock();
+  const done = historyReplayResolve;
+  historyReplayResolve = null;
+  done?.(false);
+}
+
+const switchingSession = () => Boolean(view.loadingSession && view.loadingSession !== view.session);
+
+function markSessionRow(row, id) {
+  const loading = id === view.loadingSession;
+  const current = id === view.session && (!view.loadingSession || loading);
+  row.classList.toggle("loading", loading);
+  row.classList.toggle("current", current);
+  if (loading) row.setAttribute("aria-busy", "true"); else row.removeAttribute("aria-busy");
+  if (current) row.setAttribute("aria-current", "page"); else row.removeAttribute("aria-current");
+}
+
+function showSessionLoad(failedId = null) {
+  view.failedSession = failedId;
+  syncLogLock();
+  const id = view.loadingSession;
+  const loading = switchingSession();
+  input.disabled = loading;
+  if (typeof document === "undefined") return;
+  const attachButton = document.getElementById?.("attach");
+  if (attachButton) attachButton.disabled = loading;
+  if (typeof drawSendButton === "function") drawSendButton();
+  for (const row of document.querySelectorAll?.("#sessions [data-session]") || []) {
+    markSessionRow(row, row.dataset.session);
+  }
+  const status = document.getElementById?.("session-loading");
+  const main = document.querySelector?.("main");
+  if (!status || !main) return;
+  status.hidden = !loading && !failedId;
+  main.classList.toggle("loading-session", !status.hidden);
+  if (loading) log.setAttribute("aria-busy", "true"); else log.removeAttribute("aria-busy");
+  status.replaceChildren();
+  if (failedId) {
+    const retry = el("button", "", "Try again");
+    retry.type = "button";
+    retry.addEventListener("click", () => guard(openSession)(failedId));
+    status.append(el("span", "", "Could not open this conversation."), retry);
+  } else if (loading) {
+    status.append(el("span", "session-spinner"), el("span", "", "Loading conversation…"));
+    const target = sessionGroups(view.overview).flatMap((group) => group.sessions).find((s) => s.id === id);
+    const title = document.getElementById("title");
+    if (title && !title.isContentEditable) title.textContent = target?.title || "";
+    if (target?.title) status.append(el("span", "name", target.title));
+  }
+}
 
 function resetJobCards() {
   if (view.background?.size) {
@@ -4228,7 +4402,16 @@ function resetJobCards() {
 }
 
 function stopListening() {
+  cancelHistoryReplay();
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  sessionAbort?.abort();
+  sessionAbort = null;
+  clearTimeout(changedTimer);
+  changedTimer = 0;
+  changesAbort?.abort();
+  changesAbort = null;
+  view.loadingSession = null;
+  view.failedSession = null;
   clearTimeout(view.assetTimer);
   view.assetTimer = null;
   view.assetTicket = "";
@@ -4248,7 +4431,8 @@ const draftImages = recall("freehand.draftImages", {}), draftFiles = recall("fre
 for (const images of Object.values(draftImages)) {
   for (const image of images) image.url = `data:image/${/\.png$/i.test(image.name) ? "png" : "jpeg"};base64,${image.data}`;
 }
-const draftKey = () => view.session || `new:${view.cwd || ""}`;
+// * The empty composer between conversations has no draft, even when thumbnails or layout refresh.
+const draftKey = () => view.session || (view.loadingSession ? null : `new:${view.cwd || ""}`);
 let draftTimer = 0;
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
 function saveDrafts() {
@@ -4278,6 +4462,7 @@ addEventListener("storage", (event) => {               // typed in another tab: 
 // a reload or a closed window within the wait would lose the last words typed
 addEventListener("pagehide", saveDrafts);
 function keepDraft() {
+  if (draftKey() === null) return;
   window.freehandSuggestions?.draftChanged();
   const key = draftKey(), had = hasDraft(key);
   if ((drafts[key] || "") !== input.value) draftsTouched.add(key);
@@ -4315,12 +4500,16 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {
+  cancelPacing();
   resetJobCards();
   if (!loading) silenceWarmReminder();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
   stopListening();
+  view.partialLog = false;
+  if (log.dataset) delete log.dataset.replaying;
+  showSessionLoad();
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, waiting: [],
@@ -4340,27 +4529,74 @@ function clearSession(loading = false) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
-async function openSession(id, carry = false) {
+async function openSession(id, carry = false, onCarry = null) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
+  const switching = view.session !== id;
+  // * At startup the empty input has not yet received the new conversation's stored draft.
+  if (switching && !carry && (view.session || input.value || view.images.length || view.files.length)) keepDraft();
   const load = stopListening();
   const current = () => load === sessionLoad;
-  let data;
-  try {
-    data = await api(`/api/sessions/${id}`);
-  } catch (err) {
-    if (!current()) return false;
-    window.freehandSuggestions?.resume();
-    throw err;
-  }
-  if (!current()) return false;
-  if (!data.asset_ticket) throw new Error("This page is from a server that does not issue session tickets; reload it.");
-  view.assetTicket = String(data.asset_ticket);
-  scheduleAssetTicket(id, data.asset_ticket_expires_in);
-  if (view.session !== id) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  sessionAbort = controller;
+  const signal = controller?.signal;
+  view.loadingSession = id;
+  if (!carry) view.sentPics = null;
+  if (switching && !carry) {
+    view.session = null;
     silenceWarmReminder();
     closeDrawer();
+    resetJobCards();
+    setState(null);
+    hidePopup();
+    input.value = "";
+    view.images = [];
+    view.files = [];
+    drawThumbs();
+    grow();
+  }
+  showSessionLoad();
+  let data;
+  try {
+    data = await api(`/api/sessions/${id}`, undefined, { signal });
+    if (!current()) return false;
+    if (!data.asset_ticket) {
+      throw new Error("This page is from a server that does not issue session tickets; reload it.");
+    }
+    view.assetTicket = String(data.asset_ticket);
+    const replayed = await drawHistory(data.history, atWork(data.state), {
+      chunked: true, deferScroll: true, isCurrent: current,
+    });
+    if (!current()) return false;
+    if (replayed === false) {
+      view.loadingSession = null;
+      showSessionLoad();
+      return false;
+    }
+  } catch (err) {
+    if (!current()) return false;
+    sessionAbort = null;
+    view.loadingSession = null;
+    const aborted = err?.name === "AbortError" || err?.code === "aborted";
+    if (!aborted) {
+      if (view.session) keepDraft();
+      view.session = null;
+      closeDrawer();
+      resetJobCards();
+      setState(null);
+      if (!carry) bringDraft();
+      if (view.overview) drawSessions();
+    }
+    showSessionLoad(aborted ? null : id);
+    window.freehandSuggestions?.resume();
+    if (aborted) return false;
+    throw err;
+  }
+  view.loadingSession = null;
+  if (switching) {
     if (carry) {
+      silenceWarmReminder();
+      closeDrawer();
       const from = draftKey();
       delete drafts[from];
       draftsTouched.add(from);
@@ -4368,18 +4604,20 @@ async function openSession(id, carry = false) {
       delete draftFiles[from];
       view.session = id;
       keepDraft();
+      onCarry?.(id);
     } else {
-      keepDraft();
       view.session = id;
       bringDraft();
     }
   }
+  scheduleAssetTicket(id, data.asset_ticket_expires_in);
   markSeen(id);
   keep("freehand.lastSession", id);
   if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
-  setState(null);
-  drawHistory(data.history, atWork(data.state));
   setState(data.state);
+  showSessionLoad();
+  // * The hidden log has no measurable scroll height until the loading overlay closes.
+  toBottom();
   window.freehandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.
   if (typeof document === "undefined" || document.activeElement === focusStart
@@ -4388,11 +4626,12 @@ async function openSession(id, carry = false) {
   loadCommands(project);
   // a session whose folder is gone still opens: the sidebar then stays where it was
   if (project !== view.cwd) {
-    await loadOverview(project, current).catch(() => { if (current()) drawSessions(); });
+    await loadOverview(project, current, signal).catch(() => { if (current()) drawSessions(); });
   }
   else drawSessions();
   if (!current()) return false;
-  refreshChanged();
+  if (typeof refreshChangedSoon === "function") refreshChangedSoon();
+  else refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
     const cursor = Number.isSafeInteger(data.job_seq) ? `?jobs_after=${data.job_seq}` : "";
     const stream = new EventSource(authURL(`/api/sessions/${id}/events${cursor}`));
@@ -4427,26 +4666,69 @@ async function openSession(id, carry = false) {
         pending = [];
         let snapshot;
         try {
-          snapshot = await api(`/api/sessions/${id}`);
+          snapshot = await api(`/api/sessions/${id}`, undefined, { signal });
         } catch (error) {
           if (current()) notice(error.message);
         }
-        if (!current() || view.stream !== stream) return;
+        if (!current() || view.stream !== stream) {
+          pending = null;
+          ready();
+          return;
+        }
         if (snapshot) {
           const top = log.scrollTop, stick = nearBottom();
-          drawHistory(snapshot.history, atWork(snapshot.state));
+          let replayed;
+          try {
+            replayed = await drawHistory(snapshot.history, atWork(snapshot.state), {
+              chunked: true, deferScroll: true, isCurrent: () => current() && view.stream === stream,
+            });
+          } catch (error) {
+            pending = null;
+            if (current() && view.stream === stream) {
+              stream.close();
+              view.stream = null;
+              showSessionLoad(id);
+              notice(error.message);
+            }
+            ready();
+            return;
+          }
+          if (!current() || view.stream !== stream) {
+            pending = null;
+            ready();
+            return;
+          }
+          if (replayed === false) {
+            const drained = pending || [];
+            pending = null;
+            for (const event of drained) {
+              if (!current() || view.stream !== stream) break;
+              if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) {
+                if (event.type === "user" && !event.queued && !event.pics) view.sentPics = null;
+                continue;
+              }
+              if (event.type !== "hello") show(event);
+            }
+            ready();
+            return;
+          }
           setState(snapshot.state);
-          if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }
+          if (stick) toBottom();
+          else { view.stuck = false; log.scrollTop = top; syncLatest(); }
         } else show(ev);
-        for (const event of pending) {
-          if (!current()) break;
-          if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) continue;
+        const drained = pending || [];
+        pending = null;
+        for (const event of drained) {
+          if (!current() || view.stream !== stream) break;
+          if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) {
+            if (event.type === "user" && !event.queued && !event.pics) view.sentPics = null;
+            continue;
+          }
           // * The cursor precedes the journal read, so a newly started delegation may already have a card.
           if (snapshot && event.type === "tool_start" && event.name === "subagent"
               && view.jobParents.has(parentKey(event.parent_turn, event.call_id))) continue;
           show(event);
         }
-        pending = null;
         ready();
         return;
       }
@@ -4512,23 +4794,37 @@ async function createSession() {
   }
 }
 
-async function ensureSession() {
+async function ensureSession(onSession = null) {
+  if (view.loadingSession) return false;
   if (view.session) return true;
-  if (view.opening) await view.opening.catch(() => {});   // the project just chosen, not the one before it
-  if (view.session) return true;
-  const id = await createSession();
-  if (!id) return false;
-  if (!(await openSession(id, true))) return false;
-  const chosen = view.next || {};                     // picked on the new-session page: now the session's
-  view.next = null;
-  keep("next", null);
-  for (const key of ["model", "reasoning_effort"]) {
-    if (chosen[key] && chosen[key] !== view.state[key]
-        && (key !== "model" || chosen.models_scope === view.state.models_scope)) {
-      setState((await api(at("config"), { key, value: chosen[key] })).state);
+  const load = sessionLoad;
+  ensuringLoads.set(load, (ensuringLoads.get(load) || 0) + 1);
+  try {
+    if (view.opening && (await view.opening.catch(() => false)) === false) return false;
+    if (load !== sessionLoad || view.loadingSession || view.session) return false;
+    // * A failed creation belongs to the selected folder's draft even before a session ID exists.
+    onSession?.(draftKey());
+    const id = await createSession();
+    if (!id || load !== sessionLoad) return false;
+    if (!(await openSession(id, true, onSession))) return false;
+    const opened = sessionLoad;
+    const chosen = view.next || {};
+    view.next = null;
+    keep("next", null);
+    for (const key of ["model", "reasoning_effort"]) {
+      if (chosen[key] && chosen[key] !== view.state[key]
+          && (key !== "model" || chosen.models_scope === view.state.models_scope)) {
+        const result = await api(at("config"), { key, value: chosen[key] });
+        if (opened !== sessionLoad) return false;
+        setState(result.state);
+      }
     }
+    return true;
+  } finally {
+    const left = (ensuringLoads.get(load) || 0) - 1;
+    if (left > 0) ensuringLoads.set(load, left);
+    else ensuringLoads.delete(load);
   }
-  return true;
 }
 
 // ---- the composer -------------------------------------------------------------------------------------------------
@@ -4734,6 +5030,7 @@ const attachmentReads = [];
 const pendingAttachments = () => attachmentReads.filter((r) => r.key === draftKey() && !r.error);
 const fileSize = (n) => n < 1000 ? `${n} B` : n < 1e6 ? `${(n / 1000).toFixed(1)} KB` : `${(n / 1e6).toFixed(1)} MB`;
 function attach(files, asPaths = false) {
+  if (switchingSession()) return;
   const paths = [], key = draftKey(), texts = view.files, images = view.images;
   // Hold the original draft's arrays, not view: a slow file read must never land in another conversation.
   draftFiles[key] = texts;
@@ -4947,7 +5244,25 @@ function syncWaiting(state) {
   syncOutbox();
 }
 
+// * A late failure belongs to the original draft even if another conversation has taken over the input.
+function returnToDraft(key, text, images = [], files = []) {
+  if (text) drafts[key] = text + (drafts[key] ? "\n\n" + drafts[key] : "");
+  // * Pending file reads retain references to the draft's arrays.
+  if (images.length) {
+    if (Array.isArray(draftImages[key])) draftImages[key].unshift(...images);
+    else draftImages[key] = [...images];
+  }
+  if (files.length) {
+    if (Array.isArray(draftFiles[key])) draftFiles[key].unshift(...files);
+    else draftFiles[key] = [...files];
+  }
+  draftsTouched.add(key);
+  saveDrafts();
+  if (view.overview) drawSessions();
+}
+
 async function send(mode = "steer") {
+  if (view.loadingSession) return;
   if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
@@ -4983,11 +5298,37 @@ async function send(mode = "steer") {
   view.sending = true;
   view.sentAt = Date.now();
   const images = view.images, files = view.files;
+  const initialOwner = draftKey();
+  let owner = initialOwner, connectedNew = false;
+  const setOwner = (id) => {
+    owner = id;
+    if (connectedNew || typeof id !== "string" || !id.startsWith("new:") || id === initialOwner) return;
+    connectedNew = true;
+    const savedText = drafts[id] || "";
+    const savedImages = draftImages[id] || [];
+    const savedFiles = draftFiles[id] || [];
+    // * Reads started in the previous folder must keep writing only to that folder's arrays.
+    const detached = draftImages[initialOwner] === view.images || draftFiles[initialOwner] === view.files;
+    if (savedText) {
+      const current = input.value;
+      const combined = savedText + (current.trim() ? "\n\n" + current : "");
+      setInput(combined, combined.length);
+    }
+    view.images = [...savedImages];
+    view.files = [...savedFiles];
+    if (savedImages.length) draftImages[id] = view.images;
+    if (savedFiles.length) draftFiles[id] = view.files;
+    if (savedText || savedImages.length || savedFiles.length || detached) {
+      drawThumbs();
+      grow();
+    }
+  };
   const giveBack = () => {
+    if (draftKey() !== owner) return returnToDraft(owner, text, images, files);
     view.popupDismissed = null;
-    input.value = text;
-    view.images = images;
-    view.files = files;
+    if (text) putInInput(text);
+    if (images.length) view.images.unshift(...images);
+    if (files.length) view.files.unshift(...files);
     drawThumbs();
     grow();
   };
@@ -4998,7 +5339,11 @@ async function send(mode = "steer") {
   drawThumbs();
   grow();
   try {
-    if (!(await ensureSession())) { giveBack(); return; }
+    if (!(await ensureSession(setOwner)) || view.loadingSession || !view.session) {
+      giveBack();
+      return;
+    }
+    owner = view.session;
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), prompt: text,
@@ -5033,21 +5378,35 @@ async function send(mode = "steer") {
 }
 
 const runShell = async (text) => {
+  if (view.loadingSession) return;
   const share = !text.startsWith("!!");
   const command = text.slice(share ? 1 : 2).trim();
   if (!command) {
     notice("Write a command after ! to run it in your shell (!! keeps its output from the model).");
     return;
   }
+  let owner = null;
   try {
-    if (!(await ensureSession())) return;
+    if (!(await ensureSession()) || view.loadingSession || !view.session) return;
+    owner = view.session;
     view.popupDismissed = null;
     input.value = "";
     grow();
     log.querySelector(".welcome")?.remove();
     await api(at("shell"), { command, share });
   } catch (err) {
-    if (!input.value.trim()) putInInput(text);       // not run: the command back, to try again
+    if (owner) {
+      const current = owner === draftKey();
+      // * A leading ! would turn newer draft text into part of the shell command.
+      if ((current ? input.value : drafts[owner] || "").trim()) {
+        notice(`${err.message} (The command is kept in ↑ history.)`);
+        return;
+      }
+      if (current) {
+        putInInput(text);
+        keepDraft();
+      } else returnToDraft(owner, text);
+    }
     notice(err.message);
   }
 };
@@ -5202,6 +5561,7 @@ async function suggest() {
 }
 
 function copyLast() {
+  if (view.replaying || view.partialLog || view.loadingSession) return;
   const says = log.querySelectorAll(".say:not(.think)");
   if (says.length) copy(says[says.length - 1].dataset.raw || says[says.length - 1].textContent, "reply copied");
   else toast("nothing to copy yet");
@@ -5766,14 +6126,19 @@ function setChanges(data) {
   dispatchEvent(new Event("freehand-changes"));
 }
 const refreshChanged = guard(async () => {
+  changesAbort?.abort();
+  changesAbort = null;
+  if (view.loadingSession) return;
   if (!view.session) { setChanges(null); return; }
   const load = sessionLoad, request = ++changesRequest;
-  const data = await api(at("changes")).catch(() => ({ files: [] }));
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  changesAbort = controller;
+  const data = await api(at("changes"), undefined, { signal: controller?.signal }).catch(() => ({ files: [] }));
+  if (changesAbort === controller) changesAbort = null;
   if (load !== sessionLoad || request !== changesRequest) return;
   setChanges({ files: data.files, label: data.label });
   if (view.drawer === "changes" && !view.drawerCommit) showChanges(null, null, true);
 });
-let changedTimer = 0;
 const refreshChangedSoon = () => { clearTimeout(changedTimer); changedTimer = setTimeout(refreshChanged, 700); };
 
 const diffPreferences = { split: recall("freehand.diffSplit", false), wrap: recall("freehand.diffWrap", false) };
@@ -5930,9 +6295,14 @@ function drawChanges(preserve = true) {
 }
 
 const undo = guard(async () => {
+  if (view.replaying || view.partialLog || view.loadingSession) return;
   if (!view.session || !view.state) { toast("no session yet"); return; }
   if (view.state.busy) { toast("this waits until the model is done"); return; }
+  const id = view.session, load = sessionLoad;
+  const current = () => load === sessionLoad && view.session === id
+    && !view.replaying && !view.partialLog && !view.loadingSession;
   const data = await api(at("changes"));
+  if (!current()) return;
   if (data.off) { notice(data.off); return; }
   if (!data.files.length) { toast("no file has changed since your last message"); return; }
   const verbs = { A: "remove ", M: "restore", D: "restore" };
@@ -5942,8 +6312,9 @@ const undo = guard(async () => {
   const about = `The files go back to how they were before “${data.label}”. `
     + "The model is told with your next message.";
   const sure = await confirmDialog("Undo these changes?", about, "Yes, restore these files", { extra: listing });
-  if (!sure) return;
+  if (!sure || !current()) return;
   const done = await api(at("undo"), {});
+  if (!current()) return;
   setState(done.state);
   toast(`${plural(done.files.length, "file")} restored`);
   await refreshChanged();
@@ -6115,7 +6486,7 @@ function restoreUserMessage(text) {
 }
 
 const rewind = guard(async (n, text) => {
-  if (!view.state) return;
+  if (view.replaying || view.partialLog || view.loadingSession || !view.session || !view.state) return;
   const id = view.session, load = sessionLoad;
   const current = () => load === sessionLoad && view.session === id;
   // The event stream can lag behind Stop (or a turn started in another window).
@@ -6160,6 +6531,8 @@ function putBack(id) {
 // "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
 // message's images. Not sent, the words and images go to the input.
 const tryAgain = guard(async (n, text) => {
+  if (view.replaying || view.partialLog || view.loadingSession || !view.session) return;
+  if (view.asked && view.asked.n !== n) return;
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
   const id = view.session, load = sessionLoad;
   const current = () => view.session === id && sessionLoad === load;
@@ -6187,6 +6560,7 @@ const tryAgain = guard(async (n, text) => {
 });
 
 const branch = guard(async (n) => {
+  if (view.replaying || view.partialLog || view.loadingSession || !view.session) return;
   if (view.state && view.state.busy) { toast("this waits until the model is done"); return; }
   const done = await api(at("branch"), { n });
   await openSession(done.id);
@@ -7069,7 +7443,9 @@ async function openSettings(tab = null, adding = null) {
         data = await api(path, { ...body, ...settingsLocation });
         if (data?.values) view.notify = data.values.notify;
         draw();
-        loadOverview().then(() => { if (!view.session) log.replaceChildren(welcome(true)); });
+        loadOverview().then(() => {
+          if (!view.session && !view.loadingSession && !view.replaying) log.replaceChildren(welcome(true));
+        });
         return true;
       } catch (err) {
         toast(err.message);
@@ -7482,7 +7858,11 @@ if (desktop) document.documentElement.classList.add("desktop", desktop.platform 
 // Safari/WebKit can emit keyCode 229 with isComposing === false when confirming an IME candidate.
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
-$("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (view.loadingSession) return;
+  send();
+});
 input.addEventListener("input", () => {
   if (view.settingInput) return;
   view.popupDismissed = null;
@@ -7757,12 +8137,15 @@ let folderLoad = 0;
 const openFolder = guard(async (folder) => {
   const load = ++folderLoad;
   clearSession();
+  const session = sessionLoad;
   const shown = input.value;
-  const loading = view.opening = loadOverview(folder);
-  try { await loading; } finally { if (view.opening === loading) view.opening = null; }
-  if (load !== folderLoad) return;                    // another project was chosen since
+  let applied = false;
+  const raw = loadOverview(folder, () => load === folderLoad, undefined, () => { applied = true; });
+  const opening = view.opening = raw.then(() => applied, () => false);
+  try { await raw; } finally { if (view.opening === opening) view.opening = null; }
+  if (load !== folderLoad || !applied) return;
   if (desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next time
-  if (view.session || view.sending) return;           // a message sent meanwhile: its conversation is the page
+  if (view.session || view.loadingSession || ensuringLoads.has(session)) return;
   const typed = input.value !== shown ? input.value : null;
   clearSession(true);                                 // again: the welcome names the folder, its draft back
   if (typed !== null) setInput(typed);
@@ -7953,11 +8336,19 @@ document.addEventListener("visibilitychange", () => {
 
 // A session's address pasted into a tab that has the page open, or Back and Forward, change the hash: that session
 // opens. (The page's own pushState fires no hashchange.)
-const missing = () => { clearSession(); notice("That session is not here: deleted, or from another machine."); };
+const missing = (err) => {
+  if (err?.httpStatus === 404) {
+    clearSession();
+    notice("That session is not here: deleted, or from another machine.");
+    return;
+  }
+  notice(err?.message || "Could not open this conversation.");
+};
 window.addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
-  if (id && id !== view.session) openSession(id).catch(missing);
-  else if (!id && view.session) clearSession();
+  const target = view.loadingSession || view.session || view.failedSession;
+  if (id && id !== target) openSession(id).catch(missing);
+  else if (!id && target) clearSession();
 });
 
 (async function start() {
@@ -7969,7 +8360,7 @@ window.addEventListener("hashchange", () => {
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
     const folder = last === "null" ? null : last || saved;
     await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
-    if (sessionLoad !== initialLoad || view.session) {
+    if (sessionLoad !== initialLoad || view.session || view.loadingSession) {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.
