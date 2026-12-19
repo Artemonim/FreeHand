@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -15,8 +16,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import test_web_e2e as e2e
+from browser_ui import click as ui_click
 from fakes import FakeResponses, call, say, send_json, send_sse, stream_events
-from freehand import server, session
+from freehand import server, session, workbench
 from freehand.runtime.agent import Agent
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5E"
@@ -1100,5 +1102,527 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         pick("gpt-other")
         assert offered("gpt-other")[0] == ["Low", "Medium", "High", "Extra high", "Max"]
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
+    finally:
+        stop(httpd, srv)
+
+def _ok_responses(count: int = 24, text: str = "ok") -> FakeResponses:
+    return FakeResponses([[say(text)] for _ in range(count)])
+
+
+def _install_gates(page):
+    """Record api calls and let a test hold, release or reject matching requests deterministically."""
+    page.eval("""(() => {
+      window.__gates = [];
+      window.__calls = [];
+      window.__done = [];
+      window.realApi = api;
+      window.__stateCwd = (path) => {
+        const p = String(path);
+        if (!p.startsWith('/api/state')) return undefined;
+        const params = new URLSearchParams(p.includes('?') ? p.slice(p.indexOf('?') + 1) : '');
+        if (params.has('cwd')) return params.get('cwd');
+        if (params.get('no_project') === '1') return null;
+        return undefined;
+      };
+      window.__hold = (match, limit = 1) => {
+        const gate = { match, limit, held: 0, items: [] };
+        window.__gates.push(gate);
+        return window.__gates.length - 1;
+      };
+      window.api = (path, body) => {
+        const p = String(path);
+        window.__calls.push({ path: p, post: body !== undefined, body: body === undefined ? null : body });
+        const tracked = () => window.realApi(path, body).then(
+          (data) => { window.__done.push(p); return data; },
+          (err) => { window.__done.push(p); throw err; });
+        const gate = window.__gates.find((g) => g.held < g.limit && g.match(p, body));
+        if (!gate) return tracked();
+        gate.held += 1;
+        return new Promise((resolve, reject) => {
+          gate.items.push({
+            path: p, body,
+            resolve: () => tracked().then(resolve, reject),
+            reject: (err) => reject(err),
+          });
+        });
+      };
+      window.__drain = async (n = 12) => {
+        for (let i = 0; i < n; i++) await Promise.resolve();
+        return true;
+      };
+      window.__release = async (index) => {
+        const item = window.__gates[index].items.shift();
+        if (!item) throw new Error('no held request');
+        await item.resolve();
+        await window.__drain();
+        return true;
+      };
+      window.__reject = async (index, message) => {
+        const item = window.__gates[index].items.shift();
+        if (!item) throw new Error('no held request');
+        item.reject(Object.assign(new Error(message || 'Simulated failure'), { httpStatus: 500 }));
+        await window.__drain();
+        return true;
+      };
+      return true;
+    })()""")
+
+
+def _hold(page, predicate: str, limit: int = 1) -> int:
+    return page.eval(f"window.__hold({predicate}, {limit})")
+
+
+def _hold_state(page, cwd: str | None, limit: int = 1) -> int:
+    target = "null" if cwd is None else json.dumps(cwd)
+    return _hold(page, f"(path) => window.__stateCwd(path) === {target}", limit)
+
+
+def _wait_gate(page, gate: int, count: int = 1):
+    page.wait_for(f"window.__gates[{gate}].items.length === {count}")
+
+
+def _wait_new_chat(page, cwd: str):
+    page.wait_for(f"view.cwd === {json.dumps(cwd)} && view.session === null && !view.opening")
+
+
+def _welcome_where(page):
+    return page.eval("""(() => {
+      const w = document.querySelector('.welcome .where');
+      if (!w) return null;
+      return { label: w.querySelector('b')?.textContent || '', title: w.title,
+               busy: w.getAttribute('aria-busy') };
+    })()""")
+
+
+def _saved_drafts(page) -> dict:
+    return page.eval("JSON.parse(localStorage.getItem('freehand.drafts') || '{}')")
+
+
+def _wait_saved_draft(page, key: str, text: str):
+    page.wait_for("JSON.parse(localStorage.getItem('freehand.drafts') || '{}')"
+                  f"[{json.dumps(key)}] === {json.dumps(text)}")
+
+
+def _project_name(page, path: str) -> str:
+    return page.eval(f"(view.overview.projects.find(p => p.path === {json.dumps(path)}) || {{}}).name")
+
+
+def _click_project_plus(page, name: str):
+    # The project head shows its tools on hover; move the pointer there before hitting the plus.
+    region = page.eval("""(() => {
+      const head = [...document.querySelectorAll('#sessions .proj-head')]
+        .find((h) => h.querySelector('.name')?.textContent === NAME);
+      if (!head) return null;
+      head.scrollIntoView({block: 'nearest'});
+      const r = head.getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()""".replace("NAME", json.dumps(name)))
+    assert region, f"project is not in the sidebar: {name}"
+    page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": region[0], "y": region[1]})
+    selector = f'button[aria-label="New conversation in {name}"]'
+    page.wait_for(f"Boolean(document.querySelector({json.dumps(selector)})) && "
+                  f"document.querySelector({json.dumps(selector)}).checkVisibility()")
+    ui_click(page, selector)
+
+
+def test_folder_switch_shows_target_pending_and_ignores_stale_or_queued_refresh(
+        tmp_path, isolated_home, page):
+    srv = _ok_responses(4)
+    a, b, c = tmp_path / "alpha", tmp_path / "beta", tmp_path / "gamma"
+    for folder in (a, b, c):
+        folder.mkdir()
+    a_path, b_path, c_path = (str(folder.resolve()) for folder in (a, b, c))
+    session.save_setting("web_projects", {"added": [b_path, c_path], "hidden": []})
+    session.set_trust(b, True)
+    session.set_trust(c, True)
+    httpd, hub = serve(a, srv.url, page)
+    try:
+        page.set_viewport(1280, 900)
+        page.wait_for(f"view.cwd === {json.dumps(a_path)} && Boolean(document.querySelector('.welcome .where'))")
+        initial = _welcome_where(page)
+        assert initial and initial["title"] == a_path and initial["busy"] is None
+        a_label = initial["label"]
+        b_name = _project_name(page, b_path)
+        assert b_name == "beta"
+
+        send(page, "hello in alpha")
+        page.wait_for(f"{IDLE} && !view.sending && Boolean(view.session) "
+                      f"&& view.cwd === {json.dumps(a_path)}")
+        _install_gates(page)
+
+        # A passive refresh started in A stays in flight while the person asks for B.
+        stale_gate = _hold_state(page, a_path)
+        page.eval("window.__staleA = loadOverview(); true")
+        _wait_gate(page, stale_gate, 1)
+        b_gate = _hold_state(page, b_path)
+        _click_project_plus(page, "beta")
+        _wait_gate(page, b_gate, 1)
+        page.wait_for("Boolean(document.querySelector('.welcome .where'))")
+
+        pending = _welcome_where(page)
+        assert pending is not None
+        assert pending["busy"] == "true", "the pending target chip must be marked busy"
+        assert pending["title"] == b_path
+        assert pending["label"] == b_name or pending["label"].endswith(b_name)
+        assert pending["label"] != a_label
+        assert page.eval("view.cwd") == a_path
+        assert page.eval("localStorage.getItem('freehand.cwd')") == a_path
+        assert page.eval("view.session") is None
+        assert page.eval("window.__calls.filter(c => c.post && c.path === '/api/sessions').length") == 0
+
+        # Passive refreshes arriving while B is pending must not fetch the old folder.
+        before = page.eval("window.__calls.filter(c => window.__stateCwd(c.path) !== undefined).length")
+        page.eval("window.__queued1 = loadOverview(); window.__queued2 = loadOverview(); true")
+        page.eval("window.__drain()")
+        after = page.eval("window.__calls.filter(c => window.__stateCwd(c.path) !== undefined).length")
+        assert after == before, "a passive refresh during pending B must not fetch A"
+        assert page.eval(f"window.__gates[{b_gate}].items.length") == 1
+
+        page.eval(f"window.__release({b_gate})")
+        page.wait_for(f"view.cwd === {json.dumps(b_path)} && !view.opening")
+        page.wait_for("Boolean(document.querySelector('.welcome .where')) && "
+                      "!document.querySelector('.welcome .where').hasAttribute('aria-busy')")
+        assert page.eval("localStorage.getItem('freehand.cwd')") == b_path
+        assert page.eval("view.session") is None
+        settled = _welcome_where(page)
+        assert settled and settled["title"] == b_path and settled["busy"] is None
+        assert settled["label"] == b_name or settled["label"].endswith(b_name)
+        page.wait_for(f"window.__done.filter(p => window.__stateCwd(p) === {json.dumps(b_path)}).length >= 2")
+        assert page.eval("window.__calls.filter(c => window.__stateCwd(c.path) === "
+                         f"{json.dumps(a_path)}).length") == 1
+        assert page.eval(f"Promise.all([window.__queued1, window.__queued2]).then(([x, y]) => x === y "
+                         f"&& x.cwd === {json.dumps(b_path)})") is True
+
+        # Releasing the stale passive A refresh afterwards changes nothing.
+        page.eval(f"window.__release({stale_gate})")
+        assert page.eval("window.__staleA.then(() => true)") is True
+        assert page.eval("view.cwd") == b_path
+        assert page.eval("view.overview.cwd") == b_path
+        assert page.eval("localStorage.getItem('freehand.cwd')") == b_path
+        still = _welcome_where(page)
+        assert still and still["title"] == b_path and still["busy"] is None
+
+        # Rapid B -> C then No project: the welcome says the pending target while C's stale answer is dropped.
+        c_gate = _hold_state(page, c_path)
+        np_gate = _hold_state(page, None)
+        _click_project_plus(page, "gamma")
+        _wait_gate(page, c_gate, 1)
+        chip_c = _welcome_where(page)
+        assert chip_c and chip_c["busy"] == "true" and chip_c["title"] == c_path
+        assert chip_c["label"] == "gamma" or chip_c["label"].endswith("gamma")
+        assert page.eval("view.cwd") == b_path
+        page.eval("document.getElementById('new-conversation').click()")
+        _wait_gate(page, np_gate, 1)
+        chip_np = _welcome_where(page)
+        assert chip_np is not None
+        assert chip_np["busy"] == "true"
+        assert chip_np["label"] == "Conversation"
+        assert page.eval("view.cwd") == b_path
+
+        page.eval(f"window.__release({c_gate})")
+        page.wait_for(f"window.__done.filter(p => window.__stateCwd(p) === {json.dumps(c_path)}).length >= 1")
+        assert page.eval("view.cwd") == b_path
+        chip_np2 = _welcome_where(page)
+        assert chip_np2 and chip_np2["label"] == "Conversation" and chip_np2["busy"] == "true"
+
+        page.eval(f"window.__release({np_gate})")
+        page.wait_for("view.cwd === null && view.session === null && !view.opening")
+        page.wait_for("Boolean(document.querySelector('.welcome .where')) && "
+                      "!document.querySelector('.welcome .where').hasAttribute('aria-busy')")
+        assert _welcome_where(page)["label"] == "Conversation"
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+def test_send_and_failed_send_across_folder_navigation(tmp_path, isolated_home, page):
+    srv = _ok_responses(20)
+    a, b, c = tmp_path / "alpha", tmp_path / "beta", tmp_path / "gamma"
+    for folder in (a, b, c):
+        folder.mkdir()
+    a_path, b_path, c_path = (str(folder.resolve()) for folder in (a, b, c))
+    session.save_setting("web_projects", {"added": [b_path, c_path], "hidden": []})
+    for folder in (b, c):
+        session.set_trust(folder, True)
+    httpd, hub = serve(a, srv.url, page)
+    try:
+        page.set_viewport(1280, 900)
+        page.wait_for(f"view.cwd === {json.dumps(a_path)} && Boolean(document.querySelector('.welcome .where'))")
+        _install_gates(page)
+
+        # (a) An older session A message POST still in flight must not block sending in B or hijack B later.
+        send(page, "seed A")
+        page.wait_for(f"{IDLE} && !view.sending && Boolean(view.session) "
+                      f"&& view.cwd === {json.dumps(a_path)}")
+        sid_a = page.eval("view.session")
+        msgs_a = _hold(page, f"(path) => path === {json.dumps(f'/api/sessions/{sid_a}/message')}", 1)
+        send(page, "slow from A")
+        _wait_gate(page, msgs_a, 1)
+        assert page.eval("view.sending") is True
+        assert page.eval("$('input').value") == ""
+
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        send(page, "hello from B")
+        page.wait_for(f"Boolean(view.session) && view.session !== {json.dumps(sid_a)} "
+                      f"&& view.cwd === {json.dumps(b_path)} && !view.sending && {IDLE}")
+        sid_b = page.eval("view.session")
+        info_b = session.info(session.sessions_dir() / sid_b)
+        assert os.path.realpath(info_b["project"]) == os.path.realpath(b)
+        assert page.eval("$('input').value") == ""
+        _type(page, "draft stays in B")
+        page.wait_for("$('input').value === 'draft stays in B'")
+        page.eval(f"window.__release({msgs_a})")
+        wait_idle(hub)
+        page.wait_for("!view.sending")
+        assert page.eval("view.session") == sid_b
+        assert page.eval("view.cwd") == b_path
+        assert page.eval("view.state?.id") == sid_b
+        assert page.eval("$('input').value") == "draft stays in B"
+        shown = page.eval("[...document.querySelectorAll('#log .you')].map(n => n.textContent)")
+        assert any("hello from B" in text for text in shown)
+        assert not any("slow from A" in text for text in shown)
+
+        # (b1) An older A send rejecting after switching to B keeps B's newer draft and restores A's unsent text
+        # when A is opened again.
+        ui_click(page, f'#sessions .row[data-session="{sid_a}"]')
+        page.wait_for(f"view.session === {json.dumps(sid_a)} && view.cwd === {json.dumps(a_path)} "
+                      "&& !view.opening && Boolean(view.state)")
+        page.wait_for("$('input').value === ''")
+        msgs_a2 = _hold(page, f"(path) => path === {json.dumps(f'/api/sessions/{sid_a}/message')}", 1)
+        send(page, "unsent from A")
+        _wait_gate(page, msgs_a2, 1)
+        assert page.eval("$('input').value") == ""
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        page.wait_for("$('input').value === ''")
+        _type(page, "draft for B")
+        page.wait_for("$('input').value === 'draft for B'")
+        _wait_saved_draft(page, "new:" + b_path, "draft for B")
+        page.eval(f"window.__reject({msgs_a2}, 'saved failure')")
+        page.wait_for("!view.sending")
+        assert page.eval("$('input').value") == "draft for B", "a late A failure must not overwrite B's newer draft"
+        _wait_saved_draft(page, sid_a, "unsent from A")
+        assert _saved_drafts(page).get("new:" + b_path) == "draft for B"
+        ui_click(page, f'#sessions .row[data-session="{sid_a}"]')
+        page.wait_for(f"view.session === {json.dumps(sid_a)} && view.cwd === {json.dumps(a_path)} "
+                      "&& !view.opening && Boolean(view.state)")
+        page.wait_for("$('input').value === 'unsent from A'")
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        page.wait_for("$('input').value === 'draft for B'")
+
+        # (b2) saveOriginalDraft must not overwrite a newer draft already saved under the same key.
+        _click_project_plus(page, "gamma")
+        _wait_new_chat(page, c_path)
+        page.wait_for("$('input').value === ''")
+        msg_old_c = _hold(page, "(path) => String(path).endsWith('/message')", 1)
+        send(page, "old C message")
+        _wait_gate(page, msg_old_c, 1)
+        assert page.eval("view.session") is not None
+        assert page.eval("view.sending") is True
+        _click_project_plus(page, "gamma")
+        _wait_new_chat(page, c_path)
+        _type(page, "newer C draft")
+        page.wait_for("$('input').value === 'newer C draft'")
+        _wait_saved_draft(page, "new:" + c_path, "newer C draft")
+        page.eval(f"window.__reject({msg_old_c}, 'old send failed')")
+        page.wait_for("!view.sending")
+        assert page.eval("$('input').value") == "newer C draft"
+        stored = _saved_drafts(page)
+        assert stored.get("new:" + c_path) == "newer C draft"
+        assert all(value != "old C message" for value in stored.values() if isinstance(value, str))
+
+        # (c) A -> +B -> send X while B is pending; B confirms; POST /api/sessions held; switch to C; release:
+        # X belongs to new:B, not new:A and not C.
+        _click_project_plus(page, "alpha")
+        _wait_new_chat(page, a_path)
+        page.wait_for("$('input').value === ''")
+        b_state = _hold_state(page, b_path)
+        _click_project_plus(page, "beta")
+        _wait_gate(page, b_state, 1)
+        sessions_gate = _hold(page, "(path, body) => path === '/api/sessions' && body !== undefined", 1)
+        _type(page, "probing message X")
+        _press(page, "Enter", 13)
+        page.wait_for("view.sending")
+        page.eval(f"window.__release({b_state})")
+        _wait_gate(page, sessions_gate, 1)
+        page.wait_for(f"view.cwd === {json.dumps(b_path)} && view.session === null && !view.opening")
+        create_body = page.eval(f"window.__gates[{sessions_gate}].items[0].body")
+        assert os.path.realpath(create_body["cwd"]) == os.path.realpath(b)
+        assert page.eval("drafts[" + json.dumps("new:" + a_path) + "] || ''") == ""
+        _click_project_plus(page, "gamma")
+        _wait_new_chat(page, c_path)
+        page.wait_for("$('input').value === 'newer C draft'")
+        page.eval(f"window.__release({sessions_gate})")
+        page.wait_for("!view.sending")
+        assert page.eval("view.session") is None
+        assert page.eval("view.cwd") == c_path
+        assert page.eval("$('input').value") == "newer C draft"
+        _wait_saved_draft(page, "new:" + b_path, "probing message X")
+        stored = _saved_drafts(page)
+        assert "probing message X" not in (stored.get("new:" + a_path) or "")
+        assert "probing message X" not in (stored.get("new:" + c_path) or "")
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        page.wait_for("$('input').value === 'probing message X'")
+
+        # (d) A send() error must not overwrite a newer text and attachment already in the active composer.
+        _click_project_plus(page, "alpha")
+        _wait_new_chat(page, a_path)
+        page.wait_for("$('input').value === ''")
+        msg_fail = _hold(page, "(path) => String(path).endsWith('/message')", 1)
+        send(page, "message that fails")
+        _wait_gate(page, msg_fail, 1)
+        page.wait_for("Boolean(view.session) && view.sending")
+        sid_fail = page.eval("view.session")
+        assert page.eval("$('input').value") == ""
+        _type(page, "newer text in composer")
+        page.wait_for("$('input').value === 'newer text in composer'")
+        data = base64.b64encode(PNG).decode()
+        page.eval(f"attach([new File([Uint8Array.from(atob('{data}'), c => c.charCodeAt(0))], "
+                  "'newer.png', {type: 'image/png'})])")
+        page.wait_for("view.images.length === 1 && !pendingAttachments().length")
+        assert page.eval("view.images[0].name") == "newer.png"
+        page.eval(f"window.__reject({msg_fail}, 'send failed')")
+        page.wait_for("!view.sending")
+        assert page.eval("view.session") == sid_fail
+        assert page.eval("$('input').value") == "newer text in composer"
+        assert page.eval("view.images.length") == 1
+        assert page.eval("view.images[0].name") == "newer.png"
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                           "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True,
+                          text=True, check=True).stdout
+
+
+def _init_repo(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    _git(folder, "init", "-b", "main")
+    (folder / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(folder, "add", ".")
+    _git(folder, "commit", "-m", "initial")
+
+
+def _choose_worktree(page, branch: str):
+    page.wait_for("Boolean(window.freehandPanels)")
+    page.eval("freehandPanels.refresh({pr:false})")
+    page.wait_for("Boolean(freehandPanels.summary()?.repo) && "
+                  "Boolean(document.querySelector('#composer .chip.branch')) && "
+                  "!document.querySelector('#composer .chip.branch').hidden")
+    ui_click(page, "#composer .chip.branch")
+    page.wait_for("Boolean(document.querySelector('.pop.branches-menu'))")
+    ui_click(page, ".branch-before button:nth-of-type(2)")
+    page.wait_for("dialog.open && Boolean(document.querySelector('dialog[open] input'))")
+    page.eval("document.querySelector('dialog[open] input').select()")
+    page.call("Input.insertText", {"text": branch})
+    ui_click(page, "dialog[open] form button.ink")
+    page.wait_for(f"!dialog.open && view.nextWorktree?.branch === {json.dumps(branch)}")
+
+
+def test_worktree_choice_resets_on_project_switch_and_setup_scripts_skip_after_navigation(
+        tmp_path, isolated_home, page):
+    srv = _ok_responses(8)
+    a, b = tmp_path / "alpha", tmp_path / "beta"
+    _init_repo(a)
+    _init_repo(b)
+    a_path, b_path = str(a.resolve()), str(b.resolve())
+    session.save_setting("web_projects", {"added": [a_path, b_path], "hidden": []})
+    session.set_trust(b, True)
+    workbench.save_scripts(a_path, [
+        {"name": "Setup A", "command": "echo SETUP_A", "setup": True},
+        {"name": "Manual A", "command": "echo MANUAL_A", "setup": False},
+    ])
+    httpd, hub = serve(a, srv.url, page)
+    try:
+        page.set_viewport(1280, 900)
+        page.wait_for(f"view.cwd === {json.dumps(a_path)} && Boolean(view.overview)")
+        _install_gates(page)
+
+        # (a1) A worktree chosen on new chat A must not leak into a session created in B via sidebar +.
+        _choose_worktree(page, "fh/leak")
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        assert page.eval("freehandNewSession()") == {}
+        send(page, "hello beta")
+        page.wait_for(f"{IDLE} && !view.sending && Boolean(view.session) "
+                      f"&& view.cwd === {json.dumps(b_path)}")
+        sid_b = page.eval("view.session")
+        info_b = session.info(session.sessions_dir() / sid_b)
+        assert os.path.realpath(info_b["project"]) == os.path.realpath(b)
+        assert os.path.realpath(info_b["cwd"]) == os.path.realpath(b)
+        assert not info_b.get("worktree")
+        assert "fh/leak" not in _git(a, "branch")
+        assert "fh/leak" not in _git(b, "branch")
+        worktrees_b = [line for line in _git(b, "worktree", "list", "--porcelain").splitlines()
+                       if line.startswith("worktree ")]
+        assert len(worktrees_b) == 1
+
+        # (a2) A worktree session POST for A still in flight when switching to B must be cancelled in the UI.
+        _click_project_plus(page, "alpha")
+        _wait_new_chat(page, a_path)
+        _choose_worktree(page, "fh/stale")
+        sessions_gate = _hold(page, "(path, body) => path === '/api/sessions' && body !== undefined", 1)
+        send(page, "worktree stale")
+        _wait_gate(page, sessions_gate, 1)
+        body = page.eval(f"window.__gates[{sessions_gate}].items[0].body")
+        assert body.get("worktree", {}).get("branch") == "fh/stale"
+        assert os.path.realpath(body["cwd"]) == os.path.realpath(a)
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        page.eval(f"window.__release({sessions_gate})")
+        page.wait_for("!view.sending")
+        assert page.eval("view.session") is None
+        assert page.eval("view.cwd") == b_path
+        assert page.eval("$('input').value") == ""
+        _wait_saved_draft(page, "new:" + a_path, "worktree stale")
+        assert not _saved_drafts(page).get("new:" + b_path)
+        assert "fh/stale" in _git(a, "branch")
+        assert not page.eval("Boolean(document.querySelector('#log .welcome .where[aria-busy]'))")
+
+        # (b) The worktree setup-script callback only starts terminals while its own session is still open.
+        _click_project_plus(page, "alpha")
+        _wait_new_chat(page, a_path)
+        page.eval("""(() => {
+          window.__timers300 = [];
+          const original = window.setTimeout;
+          window.setTimeout = function (fn, delay, ...args) {
+            if (delay === 300) { window.__timers300.push(() => fn(...args)); return 0; }
+            return original.call(window, fn, delay, ...args);
+          };
+          window.__starts = [];
+          window.freehandPanels.terminal.start = (...args) => {
+            window.__starts.push(args);
+            return Promise.resolve({ id: 'recorded-terminal', name: args[1] || '' });
+          };
+          return true;
+        })()""")
+        _choose_worktree(page, "fh/setup")
+        send(page, "setup worktree")
+        page.wait_for(f"{IDLE} && !view.sending && Boolean(view.session) "
+                      f"&& view.cwd === {json.dumps(a_path)}")
+        sid_setup = page.eval("view.session")
+        info_setup = session.info(session.sessions_dir() / sid_setup)
+        assert info_setup.get("worktree", {}).get("branch") == "fh/setup"
+        page.wait_for("window.__timers300.length >= 1")
+        page.eval("(async () => { for (const cb of window.__timers300) await cb(); return true; })()")
+        starts = page.eval("window.__starts")
+        assert starts == [["echo SETUP_A", "Setup A"]], f"unexpected setup script calls: {starts}"
+
+        _click_project_plus(page, "beta")
+        _wait_new_chat(page, b_path)
+        assert page.eval("view.session") is None
+        page.eval("window.__starts = []")
+        page.eval("(async () => { for (const cb of window.__timers300) await cb(); return true; })()")
+        assert page.eval("window.__starts.length") == 0, \
+            "a setup script callback must not start a terminal after navigating away"
+        assert page.eval("view.session") is None
+        assert page.eval("view.cwd") == b_path
+        assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)

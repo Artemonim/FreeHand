@@ -84,6 +84,7 @@ const activityGlyph = () => {
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
+  opening: null, openingCwd: undefined, sendNav: null,
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null, tools: new Map(),
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
@@ -3549,16 +3550,58 @@ window.addEventListener("pagehide", silenceWarmReminder);
 // Projects past the first few dozen, and the sessions of a project past its first few dozen, are asked for when the
 // person asks to see them ("Show more"): the list is complete, and what is polled stays small.
 async function loadOverview(cwd, current = () => true) {
-  const req = (loadOverview.req = (loadOverview.req || 0) + 1);
-  const where = cwd === undefined ? view.cwd : cwd;
+  const explicit = cwd !== undefined;
+  if (!explicit && loadOverview.navPromise) {
+    // * A refresh needs the confirmed folder, even when another navigation supersedes this one.
+    if (!loadOverview.queuedPassive) {
+      loadOverview.queuedPassive = (async () => {
+        while (loadOverview.navPromise) await loadOverview.navPromise;
+        loadOverview.queuedPassive = null;
+        return loadOverview(undefined);
+      })();
+    }
+    return loadOverview.queuedPassive;
+  }
+  if (explicit) {
+    const myNav = (loadOverview.navSeq = (loadOverview.navSeq || 0) + 1);
+    loadOverview.releaseNav?.();
+    loadOverview.navToken = myNav;
+    let releaseNav;
+    loadOverview.navPromise = new Promise((resolve) => { releaseNav = resolve; });
+    loadOverview.releaseNav = releaseNav;
+    try {
+      const data = await fetchOverview(cwd);
+      if (myNav === loadOverview.navSeq && current()) applyOverview(data);
+      return data;
+    } finally {
+      if (loadOverview.navToken === myNav) {
+        loadOverview.navToken = 0;
+        loadOverview.navPromise = null;
+        loadOverview.releaseNav = null;
+      }
+      releaseNav();
+    }
+  }
+  const seenNav = loadOverview.navSeq || 0;
+  const req = (loadOverview.passiveReq = (loadOverview.passiveReq || 0) + 1);
+  const data = await fetchOverview(view.cwd);
+  if (seenNav !== (loadOverview.navSeq || 0) || loadOverview.navPromise
+      || req !== loadOverview.passiveReq || !current()) return data;
+  applyOverview(data);
+  return data;
+}
+
+function fetchOverview(where) {
   const query = new URLSearchParams();
   if (where === null) query.set("no_project", "1");
   else if (where) query.set("cwd", where);
   if (view.projectsShown) query.set("projects", String(view.projectsShown));
   if (view.unfolded.size) query.set("all", [...view.unfolded].filter((p) => p !== null).join("\n"));
   if (view.unfolded.has(null)) query.set("all_no_project", "1");
-  const data = await api("/api/state" + (String(query) ? `?${query}` : ""));
-  if (req !== loadOverview.req || !current()) return data;
+  return api("/api/state" + (String(query) ? `?${query}` : ""));
+}
+
+function applyOverview(data) {
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
   view.overview = data;
@@ -3577,7 +3620,6 @@ async function loadOverview(cwd, current = () => true) {
   if (!view.state) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
-  return data;
 }
 
 function sessionGroups(data) {
@@ -4111,10 +4153,16 @@ function welcome(still = false) {
   if (view.overview) {                                // the next session's project, or its own persistent folder
     const where = el("button", "chip where");
     where.type = "button";
-    where.title = view.cwd === null ? "Each conversation has its own local folder" : short(view.cwd);
+    const pending = view.openingCwd !== undefined;
+    const shownCwd = pending ? view.openingCwd : view.cwd;
+    if (pending) {
+      where.classList.add("loading");
+      where.setAttribute("aria-busy", "true");
+    }
+    where.title = shownCwd === null ? "Each conversation has its own local folder" : short(shownCwd);
     // no project is just a conversation, not a place to "work in"
-    if (view.cwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
-    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(view.cwd)), icon("chev"));
+    if (shownCwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
+    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(shownCwd)), icon("chev"));
     where.addEventListener("click", () => pickProject(where));
     box.append(where);
   }
@@ -4227,7 +4275,16 @@ function resetJobCards() {
   view.background = new Map();
 }
 
-function stopListening() {
+function stopListening(cancelOverview = true) {
+  if (cancelOverview) {
+    loadOverview.navSeq = (loadOverview.navSeq || 0) + 1;
+    loadOverview.releaseNav?.();
+    loadOverview.navToken = 0;
+    loadOverview.navPromise = null;
+    loadOverview.releaseNav = null;
+    view.opening = null;
+    view.openingCwd = undefined;
+  }
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
   clearTimeout(view.assetTimer);
   view.assetTimer = null;
@@ -4314,13 +4371,15 @@ function putInInput(text) {
 
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
-function clearSession(loading = false) {
+function clearSession(loading = false, pendingCwd = undefined) {
   resetJobCards();
   if (!loading) silenceWarmReminder();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
-  stopListening();
+  const keepInitialOverview = pendingCwd === undefined && view.openingCwd === undefined && view.cwd === undefined;
+  stopListening(!keepInitialOverview);
+  view.openingCwd = pendingCwd;
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, waiting: [],
@@ -4340,10 +4399,13 @@ function clearSession(loading = false) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
-async function openSession(id, carry = false) {
+async function openSession(id, carry = false, owner = null) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
+  const hadOpening = view.openingCwd !== undefined;
   const load = stopListening();
+  if (owner) owner.load = load;
+  if (hadOpening && !view.session) log.replaceChildren(welcome());
   const current = () => load === sessionLoad;
   let data;
   try {
@@ -4486,9 +4548,16 @@ function watchServer(id, stream) {
   setTimeout(check, 1000);
 }
 
-async function createSession() {
+function navigationCancelled() {
+  const err = new Error("Cancelled because the selected conversation or project changed.");
+  err.cancelled = true;
+  return err;
+}
+
+async function createSession(expected = sessionLoad) {
   const extra = window.freehandNewSession?.() || {};      // a worktree of its own, chosen under the message
   const made = (id) => {
+    if (sessionLoad !== expected || view.session) throw navigationCancelled();
     dispatchEvent(new CustomEvent("freehand-session-created", { detail: { id, ...extra } }));
     return id;
   };
@@ -4496,6 +4565,7 @@ async function createSession() {
     return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
   } catch (err) {
     if (err.code !== "needs_trust") throw err;
+    if (sessionLoad !== expected) throw navigationCancelled();
     // the folder on a line of its own, where it can be read, and what trusting it does and does not mean
     const about = el("div");
     const folder = el("div", "trust-folder");
@@ -4507,25 +4577,42 @@ async function createSession() {
       { value: true, label: "Yes, I trust this folder", detail: "Its AGENTS.md and project skills are loaded" },
       { value: false, label: "No", detail: "Its AGENTS.md and project skills are left out" }]);
     if (trusted === null) return null;
+    if (sessionLoad !== expected) throw navigationCancelled();
     await api("/api/trust", { cwd: view.cwd, trusted });
+    if (sessionLoad !== expected) throw navigationCancelled();
     return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
   }
 }
 
-async function ensureSession() {
+async function ensureSession(owner = { load: sessionLoad }) {
+  while (view.opening) {
+    const loading = view.opening;
+    let failure;
+    try {
+      await loading;
+    } catch (err) {
+      failure = err;
+    }
+    if (sessionLoad !== owner.load || view.session) throw navigationCancelled();
+    if (failure && !view.opening) throw failure;
+  }
+  if (sessionLoad !== owner.load) throw navigationCancelled();
   if (view.session) return true;
-  if (view.opening) await view.opening.catch(() => {});   // the project just chosen, not the one before it
-  if (view.session) return true;
-  const id = await createSession();
+  if ("key" in owner) owner.key = draftKey();
+  const id = await createSession(owner.load);
   if (!id) return false;
-  if (!(await openSession(id, true))) return false;
+  if (sessionLoad !== owner.load || view.session) throw navigationCancelled();
+  if (!(await openSession(id, true, owner))) return false;
+  if (sessionLoad !== owner.load) throw navigationCancelled();
   const chosen = view.next || {};                     // picked on the new-session page: now the session's
   view.next = null;
   keep("next", null);
   for (const key of ["model", "reasoning_effort"]) {
     if (chosen[key] && chosen[key] !== view.state[key]
         && (key !== "model" || chosen.models_scope === view.state.models_scope)) {
-      setState((await api(at("config"), { key, value: chosen[key] })).state);
+      const result = await api(at("config"), { key, value: chosen[key] });
+      if (sessionLoad !== owner.load) throw navigationCancelled();
+      setState(result.state);
     }
   }
   return true;
@@ -4948,7 +5035,7 @@ function syncWaiting(state) {
 }
 
 async function send(mode = "steer") {
-  if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
+  if (view.sending && view.sendNav?.load === sessionLoad) return;
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
     notice("Some attachments could not be added. Remove or reattach the failed files before sending.");
@@ -4980,16 +5067,30 @@ async function send(mode = "steer") {
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough.");
     return;
   }
+  const sendNav = { load: sessionLoad, key: draftKey() };
+  view.sendNav = sendNav;
   view.sending = true;
   view.sentAt = Date.now();
   const images = view.images, files = view.files;
+  const saveOriginalDraft = () => {
+    const key = sendNav.key;
+    if (drafts[key] || draftImages[key]?.length || draftFiles[key]?.length) return false;
+    if (text) drafts[key] = text; else delete drafts[key];
+    draftsTouched.add(key);
+    if (images.length) draftImages[key] = images; else delete draftImages[key];
+    if (files.length) draftFiles[key] = files; else delete draftFiles[key];
+    saveDrafts();
+    return true;
+  };
   const giveBack = () => {
+    if (input.value || view.images.length || view.files.length || pendingAttachments().length) return false;
     view.popupDismissed = null;
     input.value = text;
     view.images = images;
     view.files = files;
     drawThumbs();
     grow();
+    return true;
   };
   view.popupDismissed = null;
   input.value = "";
@@ -4998,7 +5099,13 @@ async function send(mode = "steer") {
   drawThumbs();
   grow();
   try {
-    if (!(await ensureSession())) { giveBack(); return; }
+    const ensured = await ensureSession(sendNav);
+    if (!ensured) {
+      if (sendNav.load === sessionLoad) {
+        if (!giveBack()) notice("Cancelled; kept the newer text or attachments in the input.");
+      } else if (!saveOriginalDraft()) notice("Cancelled; the unsent message could not replace the newer draft.");
+      return;
+    }
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), prompt: text,
@@ -5023,16 +5130,27 @@ async function send(mode = "steer") {
       view.relist = true;                             // and again once it is on disk: see model_call
     }
   } catch (err) {
-    view.sentPics = null;
-    giveBack();
-    notice(err.message);
+    if (view.sendNav === sendNav) view.sentPics = null;
+    if (err.cancelled || sendNav.load !== sessionLoad) {
+      const saved = saveOriginalDraft();
+      notice(saved ? `${err.message} Your message was kept as a draft.`
+        : `${err.message} Kept the newer draft instead of restoring the unsent message.`);
+      return;
+    }
+    const restored = giveBack();
+    notice(restored ? err.message
+      : `${err.message} Kept the newer text or attachments instead of restoring the unsent message.`);
     if (/freehand login/.test(err.message)) connect("chatgpt");
   } finally {
-    view.sending = false;
+    if (view.sendNav === sendNav) {
+      view.sendNav = null;
+      view.sending = false;
+    }
   }
 }
 
 const runShell = async (text) => {
+  const owner = { load: sessionLoad };
   const share = !text.startsWith("!!");
   const command = text.slice(share ? 1 : 2).trim();
   if (!command) {
@@ -5040,14 +5158,14 @@ const runShell = async (text) => {
     return;
   }
   try {
-    if (!(await ensureSession())) return;
+    if (!(await ensureSession(owner))) return;
     view.popupDismissed = null;
     input.value = "";
     grow();
     log.querySelector(".welcome")?.remove();
     await api(at("shell"), { command, share });
   } catch (err) {
-    if (!input.value.trim()) putInInput(text);       // not run: the command back, to try again
+    if (!err.cancelled && owner.load === sessionLoad && !input.value.trim()) putInInput(text);
     notice(err.message);
   }
 };
@@ -7750,22 +7868,44 @@ $("title").addEventListener("click", () => {
   title.addEventListener("blur", () => finish(true), { once: true });
 });
 
-// A project chosen takes a moment to load (its sessions, its state). A message sent meanwhile waits for it and goes
-// there (ensureSession), and the conversation it opens is left open; what is typed meanwhile stays in the input.
-// Before, the message went to the project before, and the page went back to the new one's start, empty.
+// * Only the welcome label can use the requested folder before the server confirms it.
 let folderLoad = 0;
 const openFolder = guard(async (folder) => {
   const load = ++folderLoad;
-  clearSession();
+  clearSession(false, folder);
+  const nav = sessionLoad;
+  const current = () => load === folderLoad && nav === sessionLoad;
   const shown = input.value;
-  const loading = view.opening = loadOverview(folder);
-  try { await loading; } finally { if (view.opening === loading) view.opening = null; }
-  if (load !== folderLoad) return;                    // another project was chosen since
-  if (desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next time
-  if (view.session || view.sending) return;           // a message sent meanwhile: its conversation is the page
+  const loading = view.opening = loadOverview(folder, current);
+  try {
+    await loading;
+  } catch (err) {
+    if (current() && !view.session) {
+      view.openingCwd = undefined;
+      log.replaceChildren(welcome());
+      toBottom();
+      if (!document.querySelector(".pop")) $("input").focus();
+    }
+    throw err;
+  } finally {
+    if (view.opening === loading) {
+      view.opening = null;
+      view.openingCwd = undefined;
+    }
+  }
+  if (!current()) return;
+  if (desktop && desktop.rememberFolder && !view.session) desktop.rememberFolder(view.cwd);
+  if (view.session || (view.sending && view.sendNav?.load === nav)) {
+    const box = log.querySelector(".welcome");
+    if (box && !view.session) box.replaceWith(welcome(true));
+    return;
+  }
   const typed = input.value !== shown ? input.value : null;
-  clearSession(true);                                 // again: the welcome names the folder, its draft back
+  log.replaceChildren(welcome());
+  toBottom();
+  bringDraft();
   if (typed !== null) setInput(typed);
+  if (!document.querySelector(".pop")) $("input").focus();
 });
 const newConversation = () => {
   $("app").classList.remove("nav");
@@ -7962,15 +8102,28 @@ window.addEventListener("hashchange", () => {
 
 (async function start() {
   const initialLoad = sessionLoad;
+  const initialNav = loadOverview.navSeq || 0;
   const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
   try {
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("freehand.cwd"); } catch { return null; } })();
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
     const folder = last === "null" ? null : last || saved;
-    await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
+    if ((loadOverview.navSeq || 0) === initialNav && !view.session) {
+      const initialReq = loadOverview(folder);
+      const sentNav = loadOverview.navSeq || 0;
+      await initialReq.catch(() => {
+        if ((loadOverview.navSeq || 0) === sentNav && !view.session) {
+          return loadOverview(desktop ? null : undefined);
+        }
+        return null;
+      });
+    }
     if (sessionLoad !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.
+      if (log.querySelector(".welcome") && !view.session && !view.opening && view.overview) {
+        log.replaceChildren(welcome(true));
+      }
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.
     const initialNotify = (await api(withCwd("/api/settings")).catch(() => ({ values: {} }))).values.notify;
@@ -7983,6 +8136,7 @@ window.addEventListener("hashchange", () => {
   let last = Date.now();
   setInterval(() => {
     if (!document.hidden && !warmingRequest) refreshWarming();
+    if (view.opening || loadOverview.navPromise) return;
     const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;

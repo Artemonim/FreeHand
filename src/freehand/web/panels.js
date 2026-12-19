@@ -429,9 +429,15 @@
   window.freehandNewSession = () => (view.nextWorktree && view.cwd ? { worktree: view.nextWorktree } : {});
   addEventListener("freehand-session-created", (event) => {
     if (!event.detail.worktree) return;
+    const targetId = event.detail.id;
     view.nextWorktree = null;
     const setup = scripts.filter((s) => s.setup);
-    setTimeout(() => guard(async () => { for (const s of setup) await terminal.start(s.command, s.name); })(), 300);
+    setTimeout(() => guard(async () => {
+      for (const s of setup) {
+        if (!targetId || view.session !== targetId) return;
+        await terminal.start(s.command, s.name);
+      }
+    })(), 300);
   });
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
@@ -714,7 +720,7 @@
     const busy = Boolean(view.state?.busy);
     if (key !== lastKey) {
       lastKey = key; summary = null; scriptsFor = ""; scripts = [];
-      if (!view.session || key.startsWith("s:")) view.nextWorktree = view.session ? null : view.nextWorktree;
+      view.nextWorktree = null;
       drawAll(); soon(0); terminal.sessionChanged();
     } else if (wasBusy && !busy) soon(400);                 // a turn has ended: what it changed shows
     wasBusy = busy;
