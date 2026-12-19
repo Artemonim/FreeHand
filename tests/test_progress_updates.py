@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, expected_prompt, load_runtime, make_session, say, transcript
+from fakes import BASE_TOOL_SETTINGS, FakeResponses, call, expected_prompt, load_runtime, make_session, say, transcript
 from repl_driver import wait_until
 import test_subagent as delegation
 from freehand.runtime.agent import Agent
@@ -102,7 +102,7 @@ def runtime_agent(tmp_path, srv, provider=providers.RESPONSES, **cfg):
 def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_path, provider, enabled):
     srv = fake(provider, [None] * 6 + ["Done."])
     try:
-        a = agent(tmp_path, srv, provider, progress_updates=enabled)
+        a = agent(tmp_path, srv, provider, progress_updates=enabled, **BASE_TOOL_SETTINGS)
         original = expected_prompt(a.h, a.provider.image_part)
         assert a.prompt == original + (progress.PROMPT if enabled else "")
         assert a.submit("check it") == ("replied", "Done.")
@@ -121,7 +121,7 @@ def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_
 def test_unset_preserves_prompt_and_a_final_reply_does_not_trigger_continuation(tmp_path):
     srv = fake(providers.RESPONSES, ["Done."])
     try:
-        a = agent(tmp_path, srv)
+        a = agent(tmp_path, srv, **BASE_TOOL_SETTINGS)
         assert a.cfg["progress_updates"] is False
         assert a.prompt == expected_prompt(a.h)
         assert a.submit("hi") == ("replied", "Done.")
@@ -169,7 +169,7 @@ def test_elapsed_time_excludes_tool_work_and_never_interrupts_it(tmp_path, monke
 def test_prompt_reloads_do_not_duplicate_and_disabling_restores_original(tmp_path):
     srv = fake(providers.RESPONSES, ["Done."])
     try:
-        a = agent(tmp_path, srv, progress_updates=True)
+        a = agent(tmp_path, srv, progress_updates=True, **BASE_TOOL_SETTINGS)
         a.load_prompt()
         assert a.prompt.count("## Progress updates") == 1
         assert "## Progress updates" not in (a.h / "prompt.md").read_text()

@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from freehand.runtime import auth, filelock, privatefile
+from freehand.runtime import auth, filelock, privatefile, shellenv
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
@@ -60,7 +60,8 @@ def _call(state: dict[str, Any], path: str, body: dict[str, Any] | None = None, 
     base = state["url"].split("/?", 1)[0]
     req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
                                  method="GET" if body is None else "POST",
-                                 headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"})
+                                 headers={"Authorization": f"Bearer {state['token']}",
+                                          "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read() or b"{}")
 
@@ -82,12 +83,38 @@ def ensure(cwd: Path) -> dict[str, Any]:
         return _ensure(cwd)
 
 
+def _mode(source: dict[str, Any] | None = None) -> dict[str, bool]:
+    if source is None:
+        vanilla = shellenv.vanilla_enabled()
+        no_tools = os.environ.get(shellenv.ENV_DISABLE_TOOLS) == "1"
+        no_subagent = no_tools or os.environ.get(shellenv.ENV_DISABLE_SUBAGENT) == "1"
+    else:
+        vanilla = bool(source.get("vanilla", False))
+        no_tools = bool(source.get("no_tools", False))
+        no_subagent = no_tools or bool(source.get("no_subagent", False))
+    return {"vanilla": vanilla, "no_tools": no_tools, "no_subagent": no_subagent}
+
+
+def _check_mode(state: dict[str, Any]) -> None:
+    running, requested = _mode(state), _mode()
+    if running != requested:
+        differences = ", ".join(
+            f"--{key.replace('_', '-')} (running: {running[key]}, requested: {requested[key]})"
+            for key in running if running[key] != requested[key]
+        )
+        raise RuntimeError(
+            f"The background Freehand Web server has different settings for {differences}. "
+            "Let it stop when idle or run freehand web without --background on another port."
+        )
+
+
 def _ensure(cwd: Path) -> dict[str, Any]:
     from freehand import __version__
     build = build_id()
     state = read_state()
     answer = ping(state) if state else None
     if answer is not None:
+        _check_mode(state)
         if answer.get("build") == build:
             return {"url": state["url"], "version": __version__, "reused": True, "stale": False}
         if answer.get("busy"):
@@ -126,6 +153,7 @@ def _ensure(cwd: Path) -> dict[str, Any]:
     while time.time() < end:
         state = read_state()
         if state and state.get("build") == build and ping(state) is not None:
+            _check_mode(state)
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
         time.sleep(0.1)
     detail = ""
@@ -145,7 +173,7 @@ def serve(cwd: Path) -> int:
     build = build_id()
     hub.build = build
     state = {"url": server.address(httpd, hub), "token": hub.token, "pid": os.getpid(), "build": build,
-             "version": __version__, "started": time.time()}
+             "version": __version__, "started": time.time(), **_mode()}
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_lock = path.with_suffix(".lock")

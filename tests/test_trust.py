@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
+from fakes import BASE_TOOL_SETTINGS, FakeResponses, call, load_runtime, make_session, say, transcript
 from freehand import cli, session
 from freehand.inputs import FileIndex
 from freehand.runtime import agent as runtime
@@ -27,7 +27,8 @@ def test_the_tool_is_bash_with_a_command_description_and_timeout(tmp_path):
     bash = runtime.tool_specs("root")[0]
     assert sorted(bash["parameters"]["properties"]) == ["command", "description", "timeout_s"]
     assert runtime.tool_specs("root") == runtime.TOOLS
-    h = make_session(tmp_path, "http://127.0.0.1:1", sandbox="workspace-write", approval="on-request")
+    h = make_session(tmp_path, "http://127.0.0.1:1", sandbox="workspace-write", approval="on-request",
+                     **BASE_TOOL_SETTINGS)
     agent = load_runtime(h).Agent(h)
     agent.load_config()
     assert agent.tools == runtime.tool_specs(agent.user)          # an old session's sandbox setting changes nothing

@@ -261,7 +261,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_extra": None,
     "accounts": None,
     "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
-    "file_tools": {"enabled": False},
+    "file_tools": dict(_filetools.DEFAULTS),
     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
     "retry_budget_s": None,
     "request_max_retries": 4,
@@ -277,18 +277,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
                 "access token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
-        "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
-                            "every turn of the session to the same prompt cache",
+        "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider "
+                            "routes every turn of the session to the same prompt cache",
         "reasoning_effort": "low | medium | high: reasoning effort of every model call",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
-        "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
+        "keep_reasoning_items": "keep encrypted reasoning items in the transcript "
+                                "(continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
-        "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
-        "bash_jobs": "enable background commands and optionally move foreground commands to jobs on timeout",
+        "bash_timeout_s": "default foreground seconds before handoff or termination (overridable with timeout_s)",
+        "bash_jobs": "enable background commands and handoff on timeout (both default true)",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from a message or view_image",
@@ -301,7 +302,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shell_environment_policy": "Subprocess env filter: inherit (all|core|none), "
                                     "ignore_default_excludes, exclude, include_only, set",
         "send_reasoning": "openai-chat: auto | true | false: send earlier reasoning back where the model expects it",
-        "request_extra": "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
+        "request_extra": "openai-chat: extra request fields for the service, "
+                         "e.g. {\"reasoning\": {\"effort\": \"high\"}}",
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
@@ -310,13 +312,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
-        "subagent": "optional AgentRelay delegation (enabled false). routes, timeouts and depth; unknown keys kept",
-        "file_tools": "enable write_file and edit_file for UTF-8 text (enabled false by default)",
-        "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default false)",
+        "subagent": "optional AgentRelay delegation (enabled false, auto_background true). Unknown keys are kept",
+        "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
+        "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
     },
 }
 
 COMMAND_TOOLS = ("bash", "powershell", "cmd")
+VANILLA_TOOLS = {
+    "file_tools": {"enabled": False},
+    "bash_jobs": {"enabled": False, "auto_background": False},
+    "checkpoint_tool": {"enabled": False},
+}
+
+
+def apply_vanilla(config: dict[str, Any]) -> None:
+    """Apply the process policy to an in-memory configuration without changing its source settings."""
+    if _shellenv.vanilla_enabled():
+        config.update({name: dict(settings) for name, settings in VANILLA_TOOLS.items()})
+        if isinstance(config.get("subagent"), dict):
+            config["subagent"] = {**config["subagent"], "auto_background": False}
 
 
 def tool_specs(user: str = "root", command_shell: str = "bash", *,
@@ -465,7 +480,8 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     if missing:
         if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint") or name in _filetools.NAMES:
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
-        return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
+        return (f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. "
+                f"Received: {json.dumps(args)[:500]}")
     if name == "view_image":
         try:
             _imagetool.validate_arguments(args)
@@ -1067,6 +1083,7 @@ class Agent:
         self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
                                     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
+        apply_vanilla(self.cfg)
         self._stored_model: str | None = None
         self._subagent_loaded = False
         self._base_prompt = ""
@@ -1081,6 +1098,8 @@ class Agent:
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self._saved_origins: dict[str, Any] | None = None
+        # * A delegated session's directory UUID also identifies its metadata after an interrupted first turn.
+        child_id = re.fullmatch(r"[0-9a-f]{32}", root.name) and (root / "session.json").is_file()
         self.meta: dict[str, Any] = {
             "user_origins": {"version": 1, "complete": True, "digests": []},
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
@@ -1091,7 +1110,7 @@ class Agent:
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
             "subagents_count": 0, "subagents_priced_count": 0, "subagents_unpriced_count": 0,
-            "session_id": uuid.uuid4().hex, "auth": None,
+            "session_id": root.name if child_id else uuid.uuid4().hex, "auth": None,
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
@@ -1400,8 +1419,11 @@ class Agent:
             try:
                 raw = p.read_bytes()
             except FileNotFoundError:
-                raw = write_json(p, DEFAULT_CONFIG)
-            data = json.loads(raw.decode("utf-8"))
+                if not _shellenv.vanilla_enabled():
+                    write_json(p, DEFAULT_CONFIG)
+                data = copy.deepcopy(DEFAULT_CONFIG)
+            else:
+                data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
@@ -1420,11 +1442,7 @@ class Agent:
         except ValueError:
             self._subagent_config_note("session")
             return
-        try:
-            effective = self._effective_subagent(data, local)
-        except (OSError, ValueError, RecursionError):
-            self._subagent_config_note("home")
-            effective = self.cfg["subagent"] if self._subagent_loaded else local
+        effective = self._effective_subagent(data, local)
         self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
                     "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
@@ -1434,6 +1452,8 @@ class Agent:
 
     def _optional_settings(self, session: dict[str, Any], name: str,
                            validate: Callable[[Any], dict[str, bool]]) -> dict[str, bool]:
+        if _shellenv.vanilla_enabled():
+            return dict(VANILLA_TOOLS[name])
         try:
             source = session
             if name not in session:
@@ -1448,6 +1468,16 @@ class Agent:
             return self.cfg[name]
 
     def _effective_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+        try:
+            resolved = self._resolve_subagent(session, local)
+        except (OSError, ValueError, RecursionError):
+            self._subagent_config_note("home")
+            resolved = self.cfg["subagent"] if self._subagent_loaded else local
+        if _shellenv.vanilla_enabled():
+            return {**resolved, "auto_background": False}
+        return resolved
+
+    def _resolve_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
         source = session.get("subagent_source")
         raw = session.get("subagent")
         if source == "session" or ("subagent" in session and (source == "settings" or raw is None)):
@@ -1470,13 +1500,13 @@ class Agent:
                           "The previous settings stay in effect.")
 
     def refresh_bash_jobs(self) -> None:
-        """Pick up another client's opt-in without changing tool availability during a local turn."""
+        """Pick up another client's settings without changing tool availability during a local turn."""
         if self._foreground_owner is None:
             self._refresh_optional_tools(bash_only=True)
 
     def _refresh_optional_tools(self, *, bash_only: bool = False) -> None:
         try:
-            data = read_json(self.h / "config.json", None)
+            data = read_json(self.h / "config.json", DEFAULT_CONFIG if _shellenv.vanilla_enabled() else None)
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings),
@@ -1493,11 +1523,7 @@ class Agent:
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("session")
             return
-        try:
-            effective = self._effective_subagent(data, local)
-        except (OSError, ValueError, RecursionError):
-            self._subagent_config_note("home")
-            return
+        effective = self._effective_subagent(data, local)
         if effective != self.cfg["subagent"]:
             was_available = _subagent.available(self)
             self.cfg["subagent"] = effective
@@ -1528,10 +1554,10 @@ class Agent:
                                   if not line.startswith("Use view_image("))
         if _subagent.available(self):
             self.prompt += _subagent.PROMPT_NOTE
-        if not _subagent.tools_disabled() and self.cfg["file_tools"]["enabled"]:
+        if not disabled and self.cfg["file_tools"]["enabled"]:
             self.prompt += _filetools.PROMPT_NOTE
-        if not _subagent.tools_disabled() and self.cfg["bash_jobs"]["enabled"]:
-            self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"].get("auto_background", False))
+        if not disabled and self.cfg["bash_jobs"]["enabled"]:
+            self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"]["auto_background"])
         if not disabled and self.cfg["checkpoint_tool"]["enabled"]:
             self.prompt += _checkpointtool.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
@@ -1778,7 +1804,8 @@ class Agent:
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise ValueError("expected {\"items\": [ {...}, ... ]}")
         except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
+            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
+                              "the previous transcript is used.")
             self.transcript_sha = sha(raw)
             return False
         before = self.saved_len
@@ -1946,7 +1973,7 @@ class Agent:
                 self.journal("user_origin_check", **fields)
         return True
 
-    # ---- model ------------------------------------------------------------------------------------------------------ #
+    # * Model
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
         if self.provider.name == _providers.COPILOT:
@@ -2308,7 +2335,8 @@ class Agent:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
+                    + written * float(rate.get("cache_write", rate.get("input", 0)))
+                    + out * float(rate.get("output", 0)))
             has_cost = True
         elif reported_cost is not None:
             cost = reported_cost
@@ -2448,7 +2476,7 @@ class Agent:
                               reason=reason, fallback=not opts["enabled"])
         return True
 
-    # ---- tools ------------------------------------------------------------------------------------------------------ #
+    # * Tools
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
@@ -2625,7 +2653,8 @@ class Agent:
             if size <= 4_000_000:
                 raw = f.read()
             else:
-                raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
+                raw = f.read(2_000_000) + (
+                    f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode())
                 f.seek(size - 2_000_000)
                 raw += f.read()
         text = raw.decode("utf-8", errors="replace")
@@ -2700,7 +2729,7 @@ class Agent:
             finally:
                 self._prepared_submit = None
 
-    # ---- loop ----------------------------------------------------------------------------------------------------------- #
+    # * Loop
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
@@ -3360,7 +3389,8 @@ class Agent:
                 progress.observe(reply)
             self.items.extend(new_items)
             if resp.get("status") == "incomplete":
-                self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
+                self.notes.append(f"[harness] the model response was cut off: "
+                                  f"{json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)

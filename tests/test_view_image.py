@@ -16,7 +16,7 @@ import pytest
 from rich.console import Console
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, load_runtime, make_session, meta, say, transcript
+from fakes import FakeResponses, call, default_tool_names, load_runtime, make_session, meta, say, transcript
 from freehand import control, export, session, ui
 from freehand.runtime import compaction, imagetool, providers, shellenv
 import test_subagent as _delegation
@@ -594,7 +594,7 @@ def test_view_image_wire_order_for_chat_and_anthropic_servers(tmp_path, monkeypa
     if provider == "openai-chat":
         messages = request["messages"]
         assert messages[0]["role"] == "system" and "view_image" in messages[0]["content"]
-        assert [t["function"]["name"] for t in request["tools"]] == ["bash", "view_image"]
+        assert [t["function"]["name"] for t in request["tools"]] == default_tool_names()
         assistant_i = next(i for i, m in enumerate(messages)
                            if m.get("role") == "assistant" and m.get("tool_calls"))
         assert [c["function"]["name"] for c in messages[assistant_i]["tool_calls"]] == [
@@ -615,7 +615,7 @@ def test_view_image_wire_order_for_chat_and_anthropic_servers(tmp_path, monkeypa
                                        "image_url": {"url": "data:image/png;base64," + encoded}}
     else:
         assert "view_image" in request["system"]
-        assert [t["name"] for t in request["tools"]] == ["bash", "view_image"]
+        assert [t["name"] for t in request["tools"]] == default_tool_names()
         messages = request["messages"]
         assistant_i = next(i for i, m in enumerate(messages) if m.get("role") == "assistant")
         uses = [b for b in messages[assistant_i]["content"] if b.get("type") == "tool_use"]
@@ -1052,7 +1052,7 @@ def test_legacy_prompt_tool_line_is_rewritten_for_view_image(tmp_path):
     agent.log_to_stderr = False
     agent.start()
     assert "Tools: bash, view_image." in agent.prompt and "Tool: bash." not in agent.prompt
-    assert [tool["name"] for tool in agent.tools] == ["bash", "view_image"]
+    assert [tool["name"] for tool in agent.tools] == default_tool_names()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native command shells are Windows-only")
@@ -1064,7 +1064,7 @@ def test_command_shell_prompt_line_includes_view_image(tmp_path, shell):
     agent.log_to_stderr = False
     agent.start()
     assert f"Tools: {shell}, view_image." in agent.prompt and "Tool: bash." not in agent.prompt
-    assert [tool["name"] for tool in agent.tools] == [shell, "view_image"]
+    assert [tool["name"] for tool in agent.tools] == default_tool_names(shell)
 
 
 def test_display_note_mentions_view_image_and_interactive_note_is_unchanged():

@@ -2,7 +2,7 @@
 
 The loop, the editable context, the runner and the tools:
 API key header, /v1 base URL, the templated transcript path and per-model pricing, and the model-facing harness
-(two tools, images through the transcript, tool errors returned, tool calls without a result repaired).
+(tool schemas, images through the transcript, tool errors returned, tool calls without a result repaired).
 """
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import freehand
-from fakes import (FakeResponses, call, developer_texts, expected_prompt, load_runtime, make_session, meta, run_runner,
-                   say, send_sse, transcript)
+from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, developer_texts, expected_prompt, load_runtime,
+                   make_session, meta, run_runner, say, send_sse, transcript)
 
 
 def serve(handler_cls):
@@ -33,7 +33,7 @@ def reply(handler, status, payload):
     handler.wfile.write(data)
 
 
-# ---- basics --------------------------------------------------------------------------------------------------------- #
+# * Basics
 def test_versions_match(tmp_path):
     assert load_runtime(tmp_path / "s").VERSION == freehand.__version__
 
@@ -51,7 +51,7 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
         [say("hello.txt written")],
     ])
     try:
-        h = make_session(tmp_path, srv.url + "/v1")
+        h = make_session(tmp_path, srv.url + "/v1", **BASE_TOOL_SETTINGS)
         rc = load_runtime(h).Agent(h).run()
     finally:
         srv.close()
@@ -117,11 +117,11 @@ def test_max_turns_resets_for_each_submission_without_restarting(tmp_path):
     assert meta(h)["status"] == "idle"
 
 
-# ---- Freehand changes ----------------------------------------------------------------------------------------------- #
+# * Freehand changes
 def test_prompt_names_the_real_transcript_path(tmp_path):
     srv = FakeResponses([[say("ok")]])
     try:
-        h = make_session(tmp_path, srv.url)
+        h = make_session(tmp_path, srv.url, **BASE_TOOL_SETTINGS)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
@@ -210,7 +210,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
     assert meta(h2)["cost_known"] is True and meta(h2)["cost_usd"] > 0
 
 
-# ---- editable context ------------------------------------------------------------------------------------------------ #
+# * Editable context
 def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_path):
     def compact_and_try_self_edit(body):
         # Keep the complete first stage; replace only the second stage with a summary.
@@ -222,7 +222,8 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
             "h = Path(os.environ['FREEHAND_SESSION'])",
             "p = h / 'transcript.json'",
             "t = json.loads(p.read_text())",
-            "summary = {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Stage two complete; hello.txt verified.'}]}",
+            "summary = {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', "
+            "'text': 'Stage two complete; hello.txt verified.'}]}",
             f"t['items'] = t['items'][:{keep}] + [summary]",
             "p.write_text(json.dumps(t))",
             "(h / 'prompt.md').write_text('REPLACEMENT PROMPT')",
@@ -242,7 +243,7 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
         [say("hello.txt verified")],
     ])
     try:
-        h = make_session(tmp_path, srv.url)
+        h = make_session(tmp_path, srv.url, **BASE_TOOL_SETTINGS)
         approved_prompt = expected_prompt(h)
         result = run_runner(h)
     finally:
@@ -300,7 +301,8 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
         "from pathlib import Path",
         "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
         "t = json.loads(p.read_text())",
-        "t['items'] = t['items'][:1] + [{'type': 'function_call_output', 'call_id': 'orphan', 'output': 'invalid edit'}]",
+        "t['items'] = t['items'][:1] + [{'type': 'function_call_output', 'call_id': 'orphan', "
+        "'output': 'invalid edit'}]",
         "p.write_text(json.dumps(t))",
         "PY",
     ])
@@ -354,7 +356,7 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
     assert "; retrying in " not in (h / "log" / "harness.log").read_text()
 
 
-# ---- runner and failure handling ------------------------------------------------------------------------------------- #
+# * Runner and failure handling
 @pytest.mark.parametrize("exit_code", [1, 75])
 def test_runner_propagates_failure_without_restart(tmp_path, exit_code):
     h = make_session(tmp_path, "http://127.0.0.1:1")
@@ -379,7 +381,7 @@ def test_unhandled_runtime_error_is_recorded_as_stopped(tmp_path):
     assert "TypeError" in (h / ".state" / "last_error.txt").read_text()
 
 
-# ---- tools ----------------------------------------------------------------------------------------------------------- #
+# * Tools
 IMAGE_INTO_TRANSCRIPT = "\n".join([
     "python3 - <<'PY'",
     "import base64, json, os",
@@ -397,7 +399,7 @@ IMAGE_INTO_TRANSCRIPT = "\n".join([
 def test_bash_timeout_kills_process_group(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="sleep 30; echo late", timeout_s=1)], [say("ok")]])
     try:
-        h = make_session(tmp_path, srv.url)
+        h = make_session(tmp_path, srv.url, bash_jobs={"enabled": False})
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
@@ -425,7 +427,8 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path, png, 
     parts = [c for i in srv.requests[1]["input"] if isinstance(i.get("content"), list) for c in i["content"]]
     assert any(c.get("type") == "input_image" and c["image_url"].startswith("data:image/png;base64,") for c in parts)
     assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
-    edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
+    edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines()
+             if '"transcript_edit"' in ln]
     assert [e["viewed"] for e in edits] == [expected]         # an image viewed, not a context edit
 
 
@@ -553,7 +556,8 @@ def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_pat
     server, url = serve(Handler)
     try:
         h = make_session(tmp_path, url)
-        (tmp_path / "work" / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)   # valid magic, unusable payload
+        # * The magic is valid but the payload is unusable.
+        (tmp_path / "work" / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         server.shutdown()
@@ -567,7 +571,7 @@ def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_pat
     assert meta(h)["status"] == "done"
 
 
-# ---- Harbor adapter --------------------------------------------------------------------------------------------------- #
+# * Harbor adapter
 def test_harbor_adapter_points_at_the_packaged_runtime():
     pytest.importorskip("harbor")
     from freehand.integrations import harbor as adapter
@@ -623,7 +627,8 @@ def test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_e
               {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
               {"role": "user", "content": [{"type": "text", "text": "earlier"}, shown]}]
     labelled = [{"role": "user", "content": [{"type": "text", "text": "look at my screenshots"},
-                                             {"type": "text", "text": "[screenshots attached]"}, image, image]}, *before[1:]]
+                                             {"type": "text", "text": "[screenshots attached]"}, image, image]},
+                *before[1:]]
     assert mod.viewed_images(before, labelled) == [{"kb": 0, "w": 1400, "h": 954}] * 2
     swapped = [*before[:2], {"role": "user", "content": [{"type": "text", "text": "earlier"}, image]}]
     assert mod.viewed_images(before, swapped) == [{"kb": 0, "w": 1400, "h": 954}]

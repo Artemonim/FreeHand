@@ -26,38 +26,56 @@ replaced by defaults and never written over.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
-| `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
-| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
+| `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | API for new sessions |
+| `model` | model name | `gpt-6.1-sol`, or `claude-opus-5-5` for Anthropic | `--model` overrides `/model` |
+| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | set by `/effort`, overridden by `--effort` |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
-| `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
+| `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in if available, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
-| `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
-| `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
+| `mid_turn_steering` | `auto`, `true`, `false` | `auto` | [Steering](usage.md#steering-a-running-response) |
+| `bash_timeout_s` | seconds | `120` | foreground limit when the model omits the command timeout |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
-| `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
+| `stream_idle_timeout_ms` | milliseconds | `300000` | response timeout, quadrupled for keep-alives alone |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
-| `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
+| `mcp_servers` | `{"<name>": {...}}` | none | [MCP servers](usage.md#mcp-servers) set by `freehand mcp add` |
+
+`--provider` overrides the API for one session. In Responses WebSocket mode, steering sends a message typed
+during a response into that response. `auto` enables it for interactive GPT-6 sessions at `api.openai.com`.
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
+
+### Comparing tool configurations
+
+File tools, background commands, automatic command handoff and model-requested checkpoints are on by default.
+Delegation stays off by default. When enabled, it supports automatic handoff on every provider.
+
+Run `freehand --vanilla`, `freehand --vanilla -p "TASK"`, or `freehand web --vanilla` to disable file tools,
+background commands, checkpoints and automatic subagent handoff for this process. `freehand --vanilla web`
+works too. The switch preserves configured subagent routes and explicit background delegation.
+Use `--no-subagent` to disable delegation, or `--no-tools` to disable all tools, including shell and image access.
+
+The switch sets `FREEHAND_VANILLA=1` for the run. Child Freehand processes inherit it even with a restrictive
+shell environment policy. It also applies to resumed sessions and live settings refreshes. It leaves saved
+settings unchanged, so resuming without the flag or environment variable restores the configured behavior.
 
 ### Background commands
 
 The default setting in `~/.freehand/config.json` is:
 
 ```json
-{"bash_jobs": {"enabled": false, "auto_background": false}}
+{"bash_jobs": {"enabled": true, "auto_background": true}}
 ```
 
-With `enabled: false`, the tool schema and command behavior stay unchanged, including termination on timeout.
-Set `enabled` to `true` to allow `background: true` on `bash`, `powershell` or `cmd`. Set `auto_background` to
-`true` as well to hand off foreground commands when their timeout expires. Both settings must be booleans.
+The model can pass `background: true` on `bash`, `powershell` or `cmd`. A foreground command continues in the
+background when its timeout expires. Set `auto_background` to `false` to terminate it on timeout while retaining
+explicit background commands. Set `enabled` to `false` to restore the base command schema and termination on
+timeout, and hide `bash_jobs`. Both settings must be booleans.
 
 Ordinary foreground commands with `auto_background: false` use `<session>/log/outputs/tNNN_cK.txt` directly.
 Explicit background commands and foreground commands eligible for automatic handoff write directly to
@@ -79,7 +97,7 @@ for the child. For example, configure a reviewer with a shared guide and a route
 {
   "subagent": {
     "enabled": true,
-    "auto_background": false,
+    "auto_background": true,
     "models": {
       "reviewer": {
         "provider": "Codex",
@@ -110,12 +128,12 @@ Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The
 thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
 This measures activity and can miss silent work, including Claude calls that emit only a final JSON result.
 
-With `subagent.auto_background: true` (default `false`), a foreground job reaching its inherited limit
+With `subagent.auto_background: true` (the default), a foreground job reaching its inherited limit
 continues in the background if it made progress within the idle window, or the last 300 seconds
 when idle is unset. The same process keeps any hard idle limit. An idle timeout stops the job.
 An explicit `timeout_s` on the call always remains hard. Calls launched directly in the background
 ignore route idle limits. They ignore inherited total limits on Dsh and Kimi, and on every provider
-with `auto_background` enabled. Background waits can report `no_progress` every 300 seconds of silence
+with `auto_background` enabled. On all providers, waits can report `no_progress` every 300 seconds of silence
 without cancelling the job. See [Background limits and progress](subagents.md#background-limits-and-progress).
 
 ### Image input
@@ -133,9 +151,9 @@ images from the transcript and retry. Image usage is measured in visual tokens, 
 
 ### Native file tools
 
-Turn on **File tools** in **Settings → General** or add `"file_tools": {"enabled": true}` to `~/.freehand/config.json`.
-The default is `false`. Sessions inherit this setting at the start of each turn. A session's own
-`file_tools` object overrides it until removed. The standalone runtime reads only its local `config.json`.
+File tools are on by default. Turn off **File tools** in **Settings → General** or add
+`"file_tools": {"enabled": false}` to `~/.freehand/config.json`. Sessions inherit this setting on each turn.
+A session's `file_tools` object overrides it until removed. The standalone runtime reads only its local `config.json`.
 `--no-tools` disables both tools even when enabled here.
 
 `write_file` creates parent directories and writes UTF-8 text, replacing the file atomically by default.
@@ -149,9 +167,9 @@ directory. Absolute paths and paths outside that directory are allowed. See the 
 
 ### Model-requested checkpoints
 
-Add `"checkpoint_tool": {"enabled": true}` to `~/.freehand/config.json` to let the model shorten its active
-history with `checkpoint`. The default is `false`. Managed sessions pick up the setting on the next turn unless
-their own `config.json` overrides it. The standalone runtime reads its local configuration only. Both
+By default, the model can shorten its active history with `checkpoint`. To disable it, add
+`"checkpoint_tool": {"enabled": false}` to `~/.freehand/config.json`. Managed sessions pick up changes on the
+next turn unless their own `config.json` overrides it. The standalone runtime reads its local configuration only. Both
 `--no-tools` and `FREEHAND_DISABLE_TOOLS=1` disable the tool.
 
 The model calls `checkpoint` alone with a nonempty string `summary`. The optional `keep_recent_turns` is a
@@ -374,8 +392,8 @@ the conversation's token/cost counter. Cancelling cannot refund tokens already p
 
 A suggestion appears in grey, not in the draft or transcript. Only **Tab** or **Right** accepts it into the
 editor; clicking only focuses the editor. **Enter does not accept or send a grey suggestion**. Type, attach a file,
-use an IME, press Escape or disable the feature to dismiss it. Switching conversations only hides an already-generated suggestion: returning restores
-it from that conversation's cache, with no new model request. A still-pending request is cancelled when leaving.
+use an IME, press Escape or disable the feature to dismiss it. Switching conversations hides an existing suggestion.
+Returning restores it from the conversation's cache without a new model request. Leaving cancels a pending request.
 An accepted suggestion still needs a normal Send/Enter.
 If you clear the editor after accepting, the same suggestion reappears without another model request. Escape
 explicitly dismisses it for this turn.
@@ -479,7 +497,8 @@ tool description, or status-line format is changed by this setting.
 A key is looked up by the name in `api_key_env`: first in the environment, then among the keys saved with
 `freehand login openai`, `freehand login anthropic` or `freehand login --key-env NAME`. A saved key sits in
 `auth.json`, which only your account can read; a key in the environment is passed on to every command the model
-runs (unless `shell_environment_policy` leaves it out). `freehand status` shows which credentials are there without showing them.
+runs (unless `shell_environment_policy` leaves it out). `freehand status` lists available credentials without
+displaying their values.
 
 `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are sent only to OpenAI's and Anthropic's own addresses. With an `api_base`
 of your own (a gateway, a proxy, a local server, any `openai-chat` service) no key is sent unless `api_key_env`
@@ -493,11 +512,16 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
-| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
-| `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
-| `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+| `shell_environment_policy` | object | inherit all | controls the environment passed to subprocesses |
+| `hooks` | `{"<event>": [...]}` | none | user-only hooks for session, command and turn events |
+| `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | model catalog for `freehand models --sync` |
+| `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | whether to load `AGENTS.md` and project skills |
 
+The shell policy accepts `inherit` (`all`, `core` or `none`), `ignore_default_excludes`, `exclude`, `include_only`
+and `set`. Setting `ignore_default_excludes` to `false` removes `*KEY*`, `*SECRET*` and `*TOKEN*`.
+The model catalog supplies context windows and pricing. A `null` URL disables sync.
+
+Hook events include `on_session_start`, `pre_bash`, `post_bash` and `post_turn`. Nonzero `pre_bash` blocks the command.
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
 hidden temporary file until it exits.
@@ -512,7 +536,7 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `theme` | `dark`, `light`, `auto` | asked of the terminal | written by `/theme`; `auto` asks the terminal at every start |
+| `theme` | `dark`, `light`, `auto` | from terminal | set by `/theme`. `auto` asks the terminal at every start |
 | `editor_mode` | `emacs`, `vim` | `emacs` | the input's keys; written by `/vim` |
 | `mouse` | `true`, `false` | `true` | `false` leaves selection and scrolling to the terminal; written by `/mouse` |
 | `show_thinking` | `titles`, `full`, `off` | `titles` | terminal only (`/thinking`); ignored by web/desktop |
@@ -520,7 +544,10 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `web_projects` | lists `added`, `hidden` | none | folders added to, and taken off, the page's projects |
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | end-of-turn notifications (see below) |
-| `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+| `session_titles` | `auto`, `off` | `auto` | automatic session naming after the first exchange |
+
+Automatic titles use one small, low-effort call to the session's model, excluded from the session cost.
+`off` keeps the first line of your first message. Freehand preserves names you give.
 
 The terminal rings its bell after turns lasting at least 30 seconds by default. With `notify` set to `system`,
 Windows plays a WAV sound and macOS shows a notification after the same interval. Other terminals use the bell.

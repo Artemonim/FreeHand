@@ -326,7 +326,7 @@ def test_a_session_is_told_the_servers_names_and_how_bash_reaches_them(tmp_path)
 
 
 def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
-    from fakes import FakeResponses, call, say
+    from fakes import FakeResponses, call, default_tool_names, say
     from freehand import control
     work = tmp_path / "work"
     work.mkdir()
@@ -343,7 +343,7 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
         srv.close()
     first = srv.requests[0]["input"][0]["content"][0]["text"]
     assert "<mcp_servers>" in first and "\n- files\n" in first
-    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "view_image"]   # no tool was added
+    assert [t["name"] for t in srv.requests[0]["tools"]] == default_tool_names()
     output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
     lines = output.splitlines()
     assert lines[0] == "from the model | roots: -32601 | token: secret-1"

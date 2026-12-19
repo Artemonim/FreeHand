@@ -621,7 +621,8 @@ def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) ->
     rest = rest if rest is not None else Text(" " * mark.cell_len)
     screen = isinstance(console.file, tui.ScreenLog)
     rows = []
-    for line in console.render_lines(body, console.options.update(width=max(console.width - mark.cell_len, 10)), pad=False):
+    options = console.options.update(width=max(console.width - mark.cell_len, 10))
+    for line in console.render_lines(body, options, pad=False):
         segs = [seg for seg in line if not seg.control]
         while segs and not segs[-1].text.rstrip() and not _shaded(segs[-1]):
             segs.pop()
@@ -1445,8 +1446,8 @@ class Renderer:
         self.close_line()
         self.gap("edit")
         t = Text(" ◆ ")
-        t.append("You edited the context" if data.get("when") == "between turns" else "The model edited its own context",
-                 style="bold")
+        edited = data.get("when") == "between turns"
+        t.append("You edited the context" if edited else "The model edited its own context", style="bold")
         t.append(" · ", style="dim")
         t.append(edit_note(data))
         self.c.print(t)
@@ -1457,8 +1458,10 @@ class Renderer:
         self.close_line()
         self.gap("tool")
         t0, t1 = int(data.get("tokens_before") or 0), data.get("tokens_after_est")
-        meta = Text(f"≈{'+' if t1 >= t0 else '-'}{kfmt(abs(t1 - t0))} tokens", style="dim") if t0 and t1 is not None else None
-        self.c.print(self.header("view_image", {}, meta, parts=[("accent", "◉ "), ("", "Viewed " + viewed_note(data["viewed"]))]))
+        meta = (Text(f"≈{'+' if t1 >= t0 else '-'}{kfmt(abs(t1 - t0))} tokens", style="dim")
+                if t0 and t1 is not None else None)
+        parts = [("accent", "◉ "), ("", "Viewed " + viewed_note(data["viewed"]))]
+        self.c.print(self.header("view_image", {}, meta, parts=parts))
 
     # ---- replay of a resumed session ---------------------------------------------------------------------------- #
     def cut_note(self) -> None:
@@ -1574,7 +1577,8 @@ class Interactive:
         if console is None and sys.stdout.isatty() and sys.stdin.isatty():
             self.log = tui.ScreenLog(on_change=lambda: self.refresh())
             probe = Console()
-            console = Console(file=self.log, force_terminal=True, color_system=probe.color_system,  # type: ignore[arg-type]
+            console = Console(file=self.log, force_terminal=True,
+                              color_system=probe.color_system,  # type: ignore[arg-type]
                               width=probe.width, highlight=False)
             self.logc = tui.LogConsole(console, self.log)   # keeps every print, to draw the log again
         self.c = console or Console(highlight=False)
@@ -1758,7 +1762,7 @@ class Interactive:
             style._asked[:] = [name]
             self.apply_theme(name)
 
-    # ---- what the input area shows ---------------------------------------------------------------------------------- #
+    # * Input area contents
     def activity(self) -> tui.Fragments:
         """While the model works: a dot that breathes in the accent; what the model is doing (the reasoning
         step by its title, writing, running a command) with a band of light running along it; how long the turn
@@ -1946,7 +1950,7 @@ class Interactive:
         if self.prompt:
             self.prompt.flash(text)
 
-    # ---- loop ------------------------------------------------------------------------------------------------------- #
+    # * Interactive loop
     def make_prompt(self) -> tui.InputArea:
         auth.home().mkdir(parents=True, exist_ok=True)
         settings = session.load_settings()
@@ -2498,28 +2502,31 @@ class Interactive:
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": round(elapsed, 1)}, cwd=self.cwd, blocking=False)
         if status == "context_full":
-            self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
-                                          "you can cut it down (the model's own edits work the same way), /new starts a "
-                                          "fresh session, /model can switch to a model with a larger window.", style="err"))
+            self.renderer.close_turn(Text(
+                f"The conversation no longer fits: {summary}. /context opens the transcript so "
+                "you can cut it down (the model's own edits work the same way), /new starts a "
+                "fresh session, /model can switch to a model with a larger window.", style="err"))
         elif status not in ("replied", "done"):
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
             if not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
-                threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
+                threading.Thread(target=session.auto_title, args=(self.dir,),
+                                 name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
-            self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
-                                 "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
+            self.renderer.notice(
+                f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
+                "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
         success = status in ("replied", "done")
         if success and pastes:
             for n in pastes:
                 self.pastes.pop(n, None)
         return success
 
-    # ---- commands --------------------------------------------------------------------------------------------------- #
+    # * Commands
     def set_session_config(self, key: str, value: Any) -> None:
         self.agent.cfg[key] = value
         path = self.dir / "config.json"
@@ -2651,7 +2658,8 @@ class Interactive:
         if choice is None or options[choice][0] == "Never mind":
             return
         what = options[choice][0]
-        listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
+        listing = ", ".join(p for _, p in changes[:20]) + (
+            f" and {len(changes) - 20} more" if len(changes) > 20 else "")
         try:
             with self.agent._session_lock():
                 check_selection()
@@ -2872,7 +2880,8 @@ class Interactive:
         window = cfg.get("context_window")
         used = m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
-        grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
+        grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · "
+                     f"{cfg.get('provider') or 'openai-responses'}")
         grid.add_row("Account", plan_text(self.agent))
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
@@ -3915,9 +3924,13 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 # Another process may already own or have removed this session.
                 renderer.settle(finished=False)
                 renderer.close_line()
-        return 130, ""
-    renderer.settle()
-    renderer.close_line()
+        if not tidied or json_out is None:
+            return 130, ""
+        # * The relay maps provider exit codes to a generic failure, so the stream identifies this turn's stop.
+        rc, status, summary = 130, "interrupted", agent.meta.get("finish_summary")
+    else:
+        renderer.settle()
+        renderer.close_line()
     meta = agent.meta
     if json_out is not None:
         renderer.emit({"type": "result", "status": status, "summary": summary,

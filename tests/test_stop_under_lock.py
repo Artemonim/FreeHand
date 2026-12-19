@@ -168,6 +168,47 @@ def test_a_message_run_without_the_interface_is_tidied_once_under_the_lock(tmp_p
     assert json.loads((d / ".state" / "meta.json").read_text())["status"] == "interrupted" and free(d)
 
 
+@pytest.mark.parametrize("message", [None, "run a command"], ids=["initial-run", "message"])
+def test_headless_json_interrupt_emits_session_header_and_terminal_interrupted_result(
+        tmp_path, monkeypatch, message):
+    """A stopped headless --json stream must end with one interrupted result after the announced session."""
+    srv = FakeResponses([[call("bash", 1, command="echo one")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        if message is None:
+            (d / "task.md").write_text("run a command", encoding="utf-8")
+        console = Console(file=io.StringIO(), width=80, force_terminal=False)
+
+        def stop(self, kind, **data):
+            if kind == "tool_start":
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(ui.Agent, "observe", stop)
+        out = io.StringIO()
+        assert ui.run_headless(d, console=console, json_out=out, message=message) == (130, "")
+    finally:
+        srv.close()
+    lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    header = lines[0]
+    assert header["type"] == "session" and header["schema"] == ui.JSON_SCHEMA
+    assert header["id"] == d.name and header["path"] == str(d) and header["resumed"] is (message is not None)
+    results = [event for event in lines if event["type"] == "result"]
+    assert len(results) == 1 and lines[-1] is results[0]
+    terminal = results[0]
+    assert terminal["status"] == "interrupted" and terminal["session"] == str(d)
+    assert terminal["usage"]["model_calls"] == 1
+    assert set(terminal["usage"]) == {"model_calls", "tool_calls", "input_tokens", "cached_tokens",
+                                      "cache_write_tokens", "output_tokens", "reasoning_tokens", "cost_usd",
+                                      "cost_known"}
+    assert json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))["status"] == "interrupted"
+    kinds = [e["kind"] for e in journal(d)]
+    assert kinds.count("interrupt") == 1 and kinds[-1] == "finish"
+    outputs = [item["output"] for item in transcript(d) if item.get("type") == "function_call_output"]
+    assert outputs == ["[interrupted by the user before this finished]"]
+    assert free(d)
+
+
 def test_only_one_of_two_windows_gets_to_run_a_turn_at_a_time(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="sleep 30")]])
     try:

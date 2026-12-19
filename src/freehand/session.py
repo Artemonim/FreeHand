@@ -21,7 +21,8 @@ from typing import Any, Iterator
 from freehand import modelmetadata
 from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache, providers,
                               shellenv, subagent)
-from freehand.runtime.agent import COMMAND_TOOLS, DEFAULT_CONFIG, Agent, base_model, user_origins
+from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, VANILLA_TOOLS, Agent, apply_vanilla, base_model,
+                                    user_origins)
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -698,12 +699,16 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
+    apply_vanilla(config)
     return config
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
-    sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    # * A delegated headless child uses one UUID for both the relay session and the runtime's provider identity.
+    sid = uuid.uuid4().hex
+    if interactive or not os.environ.get(shellenv.ENV_SUBAGENT_DEPTH):
+        sid = time.strftime("%Y%m%d-%H%M%S") + "-" + sid[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
     if cwd is None:
@@ -715,10 +720,14 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
-    for name in ("file_tools", "bash_jobs", "checkpoint_tool"):
-        if name not in (overrides or {}):
+    # * Process-only controls never replace explicit session settings on disk.
+    for name in VANILLA_TOOLS:
+        if overrides and name in overrides:
+            config[name] = overrides[name]
+        else:
             config.pop(name, None)
-    if "subagent" in (overrides or {}):
+    if overrides and "subagent" in overrides:
+        config["subagent"] = overrides["subagent"]
         config["subagent_source"] = "session"
     else:
         config["subagent_source"] = "settings"

@@ -439,7 +439,8 @@ def test_web_e2e_vertex_ai_is_added_with_its_project_and_no_key(tmp_path, isolat
                 .find(b => b.textContent === 'Add connection').click();
         }})()""")
         chrome_page.wait_for("[...document.querySelectorAll('#dialog .model-conn')].some(c => "
-                             "c.textContent.includes('Google Vertex AI') && c.textContent.includes('Needs you to sign in'))")
+                             "c.textContent.includes('Google Vertex AI') && "
+                             "c.textContent.includes('Needs you to sign in'))")
         settings = session.load_settings()
         assert settings["provider"] == providers.CHAT and settings["auth"] == "google"
         assert settings["api_base"] == ("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
@@ -1704,6 +1705,7 @@ def test_web_e2e_file_tools_settings_live_cards_and_saved_history(tmp_path, isol
     ])
     session.save_setting("model", "fake")
     session.save_setting("auth", "none")
+    session.save_setting("file_tools", {"enabled": False})
     page = chrome_page
     httpd = _serve_page(project, srv, page)
     edit_card = "document.querySelector('.step.file-tool[data-tool=edit_file]:not(.failed)')"

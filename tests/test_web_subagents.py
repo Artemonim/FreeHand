@@ -942,17 +942,17 @@ def test_auto_background_setting_roundtrip_and_route_idle_all_providers(client, 
     start(chrome_page, client, sid)
     open_subagents(chrome_page)
     auto = "document.querySelector('.subagent-settings [name=auto_background]')"
-    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "false"
+    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "true"
     chrome_page.eval(f"{auto}.click()")
-    wait_until(lambda: session.read_settings().get("subagent", {}).get("auto_background") is True,
+    wait_until(lambda: session.read_settings().get("subagent", {}).get("auto_background") is False,
                what="the auto background switch")
-    chrome_page.wait_for(f"{auto}.getAttribute('aria-checked') === 'true' && "
+    chrome_page.wait_for(f"{auto}.getAttribute('aria-checked') === 'false' && "
                          "!document.querySelector('.subagent-settings').disabled")
     chrome_page.call("Page.reload")
     chrome_page.wait_for(f"document.readyState === 'complete' && view.session === {json.dumps(sid)} "
                          "&& Boolean(view.state) && Boolean(window.freehandWorkbench)")
     open_subagents(chrome_page)
-    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "true"
+    assert chrome_page.eval(f"{auto}.getAttribute('aria-checked')") == "false"
 
     click_panel_button(chrome_page, "Add route")
     chrome_page.wait_for(f"Boolean({ROUTE_FORM})")

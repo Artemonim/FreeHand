@@ -16,15 +16,16 @@ else:
     import atomicfile
 
 
+DEFAULTS = {"enabled": True}
 NAMES = ("write_file", "edit_file")
 PROMPT_NOTE = ("\nPrefer write_file to create, overwrite or append to UTF-8 files instead of using shell scripts.\n"
                "Use edit_file for precise text replacements, with enough context to match uniquely.\n")
 
 
 def settings(raw: Any) -> dict[str, bool]:
-    if not isinstance(raw, dict) or type(raw.get("enabled", False)) is not bool:
+    if not isinstance(raw, dict) or type(raw.get("enabled", DEFAULTS["enabled"])) is not bool:
         raise ValueError("file_tools must be an object with a boolean enabled setting")
-    return {"enabled": raw.get("enabled", False)}
+    return {"enabled": raw.get("enabled", DEFAULTS["enabled"])}
 
 
 def tool_specs() -> list[dict[str, Any]]:

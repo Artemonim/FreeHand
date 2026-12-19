@@ -15,13 +15,14 @@ from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.keys import Keys
 from rich.console import Console
 
-from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript
+from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, developer_texts, load_runtime,
+                   make_session, say, transcript)
 from repl_driver import Driver, wait_until
 from freehand import cli, session, ui
 from freehand.runtime import agent as runtime, progress
 
 
-# ---- turns ------------------------------------------------------------------------------------------------------------ #
+# * Turns
 def test_a_reply_without_tools_ends_the_turn_and_the_next_message_continues(tmp_path):
     srv = FakeResponses([[say("Hi! What should I do?")],
                          [call("bash", 2, command="echo hello > hello.txt")], [say("Created hello.txt.")]])
@@ -74,7 +75,7 @@ def test_finish_is_not_a_tool_and_a_reply_ends_the_turn(tmp_path):
         assert agent.submit("go") == ("replied", "all done")
     finally:
         srv.close()
-    assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash", "view_image"]
+    assert [t["name"] for t in srv.requests[0]["tools"]] == default_tool_names()
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert outs == ["unknown tool finish"]
 
@@ -147,7 +148,8 @@ def test_reasoning_items_rejected_after_a_model_switch_are_dropped(tmp_path):
         h = make_session(tmp_path, url, stream=False)
         agent = load_runtime(h).Agent(h)
         agent.start()
-        agent.items.append({"type": "reasoning", "id": "rs_old", "summary": [], "encrypted_content": "from-another-model"})
+        agent.items.append({"type": "reasoning", "id": "rs_old", "summary": [],
+                            "encrypted_content": "from-another-model"})
         assert agent.submit("hi") == ("replied", "fine")
     finally:
         server.shutdown()
@@ -163,7 +165,7 @@ def test_bash_tool_names_the_real_account(tmp_path):
     assert f"as {getpass.getuser()} in the workdir" in agent.tools[0]["description"]
 
 
-# ---- sessions --------------------------------------------------------------------------------------------------------- #
+# * Sessions
 def test_interactive_session_layout_and_user_settings(tmp_path):
     session.save_setting("model", "gpt-6.1-sol")
     session.save_setting("reasoning_effort", "medium")
@@ -271,7 +273,7 @@ def test_sessions_are_listed_per_directory_most_recent_first(tmp_path):
     assert found[1]["title"] == "first task"
 
 
-# ---- display ------------------------------------------------------------------------------------------------------------ #
+# * Display
 def test_renderer_shows_text_commands_output_and_context_edits():
     buf = io.StringIO()
     r = ui.Renderer(Console(file=buf, force_terminal=False, width=100, highlight=False))
@@ -279,7 +281,8 @@ def test_renderer_shows_text_commands_output_and_context_edits():
     r("stream", {"event": "response.output_text.delta", "data": {"delta": "the tests."}})
     r("stream", {"event": "response.output_item.done", "data": {}})
     r("tool_start", {"name": "bash", "args": {"command": "pytest -q", "timeout_s": 600}})
-    r("tool_end", {"name": "bash", "args": {}, "result": "\n".join(f"line {i}" for i in range(20)) + "\n[exit 1, 2.0s]"})
+    r("tool_end", {"name": "bash", "args": {},
+                   "result": "\n".join(f"line {i}" for i in range(20)) + "\n[exit 1, 2.0s]"})
     r("transcript_edit", {"when": "mid-turn", "before": 40, "after": 12})
     out = buf.getvalue()
     assert " ├─ Checking the tests." in out and " ├─ $ pytest -q · timeout 10m 00s" in out
@@ -293,7 +296,8 @@ def test_live_commands_fold_into_one_summary_line_and_thinking_stays_out():
     stays in sight under the summary, with how it ended and the end of its output."""
     buf = io.StringIO()
     r = ui.Renderer(Console(file=buf, force_terminal=False, width=100, highlight=False), live=True)
-    r("stream", {"event": "response.reasoning_summary_text.delta", "data": {"delta": "**Looking around**\n\nI will list."}})
+    r("stream", {"event": "response.reasoning_summary_text.delta",
+                 "data": {"delta": "**Looking around**\n\nI will list."}})
     r("stream", {"event": "response.reasoning_summary_part.done", "data": {}})
     for cmd, result in [("cd /x && ls -la", "a\n[exit 0, 0.1s]"), ("cat a.txt", "hi\n[exit 0, 0.1s]"),
                         ("pytest -q", "boom\n[exit 1, 2.0s]")]:
@@ -322,12 +326,12 @@ def test_a_command_that_writes_a_file_is_not_summed_up_as_reading_it(command, ki
     assert ui.command_kind(command) == kind
 
 
-# ---- REPL and CLI ------------------------------------------------------------------------------------------------------- #
+# * REPL and CLI
 def test_repl_sends_a_message_with_context_runs_a_command_and_quits(tmp_path):
     srv = FakeResponses([[say("Hello from the model.")]])
     try:
         session.save_setting("api_base", srv.url)
-        d = session.create(tmp_path, interactive=True)
+        d = session.create(tmp_path, interactive=True, overrides=BASE_TOOL_SETTINGS)
         drv = Driver(d, tmp_path)
         drv.turn("hello there")
         drv.send("/status\r")

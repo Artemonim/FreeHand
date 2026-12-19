@@ -1026,7 +1026,9 @@ class Manager:
                     info = {k: meta.get(k, previous.get(k)) for k in fields if k in meta or k in previous}
                     info.setdefault("index", 0)
                     result = relay._error_object("Subagent interrupted before completion", **meta)
-                    result.update(status="interrupted", job_id=key, metadata=str(path), index=info["index"])
+                    # * A running marker has no verified terminal report or final audit for a new continuation.
+                    result.update(status="interrupted", resume_id=None, job_id=key, metadata=str(path),
+                                  index=info["index"])
                     if info.get("batch_id"):
                         result["batch_id"] = info["batch_id"]
                     revision = previous.get("revision", 0)

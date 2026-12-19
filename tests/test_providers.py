@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, thinking, tool_use
-from fakes import expected_prompt, load_runtime, make_session, meta, transcript
+from fakes import BASE_TOOL_SETTINGS, default_tool_names, expected_prompt, load_runtime, make_session, meta, transcript
 from freehand import session, ui
 from freehand.runtime import providers
 
@@ -15,7 +15,8 @@ from freehand.runtime import providers
 def anthropic_session(tmp_path, url, monkeypatch, **cfg):
     monkeypatch.setenv("FH_ANTHROPIC_KEY", "sk-ant-test")
     cfg = {"model": "claude-opus-5-5", **cfg}
-    return make_session(tmp_path, url, provider="anthropic", api_key_env="FH_ANTHROPIC_KEY", pricing_per_token=None, **cfg)
+    return make_session(tmp_path, url, provider="anthropic", api_key_env="FH_ANTHROPIC_KEY",
+                        pricing_per_token=None, **cfg)
 
 
 # ---- Anthropic ---------------------------------------------------------------------------------------------------- #
@@ -23,7 +24,7 @@ def test_anthropic_loop_sends_the_documented_request_and_keeps_thinking_verbatim
     srv = FakeAnthropic([[thinking("Check the file first.", "sig-abc"), tool_use("bash", 1, command="echo hi")],
                          [text("printed hi")]])
     try:
-        h = anthropic_session(tmp_path, srv.url, monkeypatch)
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, **BASE_TOOL_SETTINGS)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
@@ -39,7 +40,8 @@ def test_anthropic_loop_sends_the_documented_request_and_keeps_thinking_verbatim
     assert body["output_config"] == {"effort": "high"} and body["cache_control"] == {"type": "ephemeral"}
     assert [t["name"] for t in body["tools"]] == ["bash", "view_image"]
     bash, view_image = body["tools"]
-    assert bash["name"] == "bash" and bash["eager_input_streaming"] is True and "command" in bash["input_schema"]["properties"]
+    assert bash["name"] == "bash" and bash["eager_input_streaming"] is True
+    assert "command" in bash["input_schema"]["properties"]
     assert view_image["name"] == "view_image" and view_image["input_schema"]["required"] == ["path"]
 
     second = srv.requests[1]["messages"]
@@ -100,9 +102,10 @@ def test_a_rejected_thinking_signature_is_stripped_and_the_turn_retried(tmp_path
 
 
 def test_overloaded_and_rate_limited_calls_are_retried(tmp_path, monkeypatch):
-    srv = FakeAnthropic([("error", 529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
-                         ("error", 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}),
-                         [text("ok")]])
+    srv = FakeAnthropic([
+        ("error", 529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        ("error", 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}),
+        [text("ok")]])
     try:
         h = anthropic_session(tmp_path, srv.url, monkeypatch)
         mod = load_runtime(h)
@@ -164,10 +167,13 @@ def test_anthropic_without_a_key_says_which_variable_to_set(tmp_path, monkeypatc
 
 def test_anthropic_transcript_helpers():
     p = providers.Anthropic()
-    msg = p.user([{"type": "input_text", "text": "look"}, {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}])
-    assert msg == {"role": "user", "content": [{"type": "text", "text": "look"},
-                                                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]}
-    items = [msg, {"role": "assistant", "content": [thinking("x", "s"), tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
+    msg = p.user([{"type": "input_text", "text": "look"},
+                  {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}])
+    assert msg == {"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]}
+    items = [msg, {"role": "assistant", "content": [
+                 thinking("x", "s"), tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
              p.tool_result("toolu_bash_1", "ok"),
              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": [msg["content"][1]]}]}]
     assert p.open_calls(items) == ["toolu_bash_2"]
@@ -177,7 +183,8 @@ def test_anthropic_transcript_helpers():
         return type("A", (), {"cfg": {"model": model, "reasoning_effort": "high"}, "prompt": "p", "items": list(items),
                               "tools": []})()
     haiku = providers.Anthropic().params(agent("claude-haiku-4-5"))
-    assert "thinking" not in haiku and "output_config" not in haiku and "betas" not in haiku and haiku["max_tokens"] == 64000
+    assert "thinking" not in haiku and "output_config" not in haiku and "betas" not in haiku
+    assert haiku["max_tokens"] == 64000
     # notes: a system message after a user message, merged into one that ends the list; user text where not taken
     a = agent("claude-opus-5-5", [{"role": "user", "content": "hi"}])
     p.add_note(a, "one")
@@ -198,8 +205,8 @@ def test_anthropic_transcript_helpers():
     calls = [{"role": "user", "content": "go"}, {"role": "assistant", "content": [tool_use("bash", 1, command="a")]},
              {"role": "system", "content": "status"}]
     assert p.pair_calls(calls, "none") == 1 and p.pair_calls(calls, "none") == 0
-    assert calls[2] == {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "none",
-                                                      "is_error": True}]}
+    assert calls[2] == {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "none", "is_error": True}]}
     # cache breakpoints: where earlier requests ended, never on the last message or a thinking block
     msgs = [{"role": "user", "content": [{"type": "text", "text": "a"}]},
             {"role": "assistant", "content": [thinking("t", "s")]},
@@ -380,7 +387,8 @@ def chat_session(tmp_path, url, **cfg):
 
 
 def test_chat_loop_streams_tool_calls_and_keeps_reasoning_out_of_requests(tmp_path):
-    srv = FakeChat([{"reasoning": "let me look", "content": "Checking.", "tool_calls": [("bash", {"command": "echo hi"})]},
+    srv = FakeChat([{"reasoning": "let me look", "content": "Checking.",
+                     "tool_calls": [("bash", {"command": "echo hi"})]},
                     {"content": "said hi"}])
     try:
         h = chat_session(tmp_path, srv.url)
@@ -390,13 +398,16 @@ def test_chat_loop_streams_tool_calls_and_keeps_reasoning_out_of_requests(tmp_pa
     assert srv.paths[0] == "/v1/chat/completions"
     first = srv.requests[0]
     assert first["messages"][0]["role"] == "system" and first["stream_options"] == {"include_usage": True}
-    assert first["tools"][0] == {"type": "function", "function": {"name": "bash", "description": first["tools"][0]["function"]["description"],
-                                                                  "parameters": first["tools"][0]["function"]["parameters"]}}
+    assert first["tools"][0] == {"type": "function", "function": {
+        "name": "bash", "description": first["tools"][0]["function"]["description"],
+        "parameters": first["tools"][0]["function"]["parameters"]}}
     second = srv.requests[1]["messages"]
     assistant = second[2]
-    assert assistant["role"] == "assistant" and assistant["content"] == "Checking." and "reasoning_content" not in assistant
+    assert assistant["role"] == "assistant" and assistant["content"] == "Checking."
+    assert "reasoning_content" not in assistant
     assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"command": "echo hi"}
-    assert second[3]["role"] == "tool" and second[3]["tool_call_id"] == assistant["tool_calls"][0]["id"] and "hi" in second[3]["content"]
+    assert second[3]["role"] == "tool" and second[3]["tool_call_id"] == assistant["tool_calls"][0]["id"]
+    assert "hi" in second[3]["content"]
     stored = [i for i in transcript(h) if i.get("role") == "assistant"][0]
     assert stored["reasoning_content"] == "let me look"           # kept in the transcript, not sent back by default
     m = meta(h)
@@ -416,7 +427,8 @@ def test_chat_service_that_ignores_stream_still_works(tmp_path):
 def test_chat_transcript_helpers():
     p = providers.Chat()
     assert p.user([{"type": "input_text", "text": "hi"}]) == {"role": "user", "content": "hi"}
-    img = p.user([{"type": "input_text", "text": "see"}, {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}])
+    img = p.user([{"type": "input_text", "text": "see"},
+                  {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}])
     assert img["content"][1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
     items = [{"role": "assistant", "content": None, "reasoning_content": "r",
               "tool_calls": [{"id": "a", "function": {}}, {"id": "b", "function": {}}]}, p.tool_result("a", "ok"), img]
@@ -427,7 +439,8 @@ def test_chat_transcript_helpers():
 def test_sessions_take_defaults_from_their_provider(tmp_path):
     session.save_setting("model", "gpt-6.1-sol")                  # set for the default provider
     session.save_setting("reasoning_effort", "medium")
-    cfg = json.loads((session.create(tmp_path, interactive=True, overrides={"provider": "anthropic"}) / "config.json").read_text())
+    root = session.create(tmp_path, interactive=True, overrides={"provider": "anthropic"})
+    cfg = json.loads((root / "config.json").read_text())
     assert cfg["provider"] == "anthropic" and cfg["model"] == "claude-opus-5-5"
     assert cfg["api_base"] == "https://api.anthropic.com" and cfg["api_key_env"] == "ANTHROPIC_API_KEY"
     assert cfg["context_window"] == 1000000 and cfg["reasoning_effort"] == "medium"
@@ -442,7 +455,8 @@ def test_transcripts_convert_between_responses_and_messages():
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"},
                                                         {"type": "input_image", "image_url": img}]},
         {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": []},
-        {"type": "message", "role": "assistant", "id": "msg_1", "content": [{"type": "output_text", "text": "Checking."}]},
+        {"type": "message", "role": "assistant", "id": "msg_1",
+         "content": [{"type": "output_text", "text": "Checking."}]},
         {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": '{"command": "ls"}'},
         {"type": "function_call_output", "call_id": "call_1", "output": "a.txt\n[exit 0, 0.0s]"},
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "[harness] turn 1"}]},
@@ -768,7 +782,7 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
     body = claude.requests[0]
     assert (body["model"] == "claude-opus-5-5" and "view_image" in body["system"]
             and "an image block" in body["system"])
-    assert [t["name"] for t in body["tools"]] == ["bash", "view_image"]
+    assert [t["name"] for t in body["tools"]] == default_tool_names()
     msgs = body["messages"]
     tool_use = [b for m in msgs if m["role"] == "assistant" for b in m["content"] if b.get("type") == "tool_use"]
     assert tool_use and tool_use[0]["id"] == "call_bash_1"
@@ -778,7 +792,8 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
     back = gpt.requests[-1]
     assert "view_image" in back["instructions"] and "an input_image part" in back["instructions"]
     assert any(i.get("type") == "function_call" and i["call_id"] == "call_bash_1" for i in back["input"])
-    assert "Claude here." in json.dumps(back["input"]) and "converted to the OpenAI Responses API format" in json.dumps(back["input"])
+    assert "Claude here." in json.dumps(back["input"])
+    assert "converted to the OpenAI Responses API format" in json.dumps(back["input"])
     assert json.loads((d / "config.json").read_text())["provider"] == "openai-responses"
     assert session.load_settings()["model"] == "gpt-6-astra" and "Claude here." in drv.out
 

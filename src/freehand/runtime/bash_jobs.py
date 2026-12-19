@@ -30,7 +30,7 @@ if os.name == "nt":
         import winprocess
 
 
-DEFAULTS = {"enabled": False, "auto_background": False}
+DEFAULTS = {"enabled": True, "auto_background": True}
 JOB_ID = re.compile(r"bjob_[0-9a-f]{32}")
 TAIL_LINES = 80
 TAIL_BYTES = 16384

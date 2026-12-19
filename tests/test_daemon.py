@@ -4,12 +4,21 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import signal
 import time
 import urllib.error
 
 import pytest
 
-from freehand import daemon
+from freehand import __version__, daemon
+from freehand.runtime import shellenv
+
+
+@pytest.fixture(autouse=True)
+def clean_mode_env(monkeypatch):
+    """Keep delegated-session guards and vanilla mode out of daemon mode checks."""
+    for key in (shellenv.ENV_VANILLA, shellenv.ENV_DISABLE_TOOLS, shellenv.ENV_DISABLE_SUBAGENT):
+        monkeypatch.delenv(key, raising=False)
 
 
 def stop(state, request):
@@ -104,6 +113,104 @@ def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, 
         with pytest.raises(urllib.error.HTTPError) as error:
             daemon.ensure(tmp_path)
         assert error.value.code == status
+
+
+@pytest.mark.parametrize("recorded,environment,ok", [
+    pytest.param({}, {shellenv.ENV_VANILLA: "1"}, False, id="legacy-vs-vanilla"),
+    pytest.param({"vanilla": True}, {}, False, id="vanilla-running-vs-default"),
+    pytest.param({"no_tools": True, "no_subagent": True}, {}, False, id="no-tools-running-vs-default"),
+    pytest.param({"no_tools": False, "no_subagent": True}, {shellenv.ENV_DISABLE_TOOLS: "1"}, False,
+                 id="no-subagent-vs-no-tools"),
+    pytest.param({"no_tools": True, "no_subagent": True}, {shellenv.ENV_DISABLE_TOOLS: "1"}, True,
+                 id="no-tools-equivalent"),
+    pytest.param({}, {}, True, id="legacy-default"),
+    pytest.param({"vanilla": True}, {shellenv.ENV_VANILLA: "1"}, True, id="vanilla-matching"),
+])
+def test_ensure_rejects_different_mode_without_shutdown_or_state_rewrite(
+        tmp_path, monkeypatch, recorded, environment, ok):
+    """Reusing a server with a different tool mode must fail before any endpoint call or state rewrite."""
+    url = "http://127.0.0.1:1/?token=fixture"
+    state = {"url": url, "token": "fixture", "pid": 1, "build": daemon.build_id(), "version": "test",
+             **recorded}
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state), encoding="utf-8")
+    before = path.read_bytes()
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    calls = []
+    monkeypatch.setattr(daemon, "_call", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(daemon.subprocess, "Popen", lambda *a, **k: pytest.fail("must not start a server"))
+    monkeypatch.setattr(daemon, "ping", lambda s: {"build": daemon.build_id(), "busy": False, "version": "test"})
+    if ok:
+        assert daemon.ensure(tmp_path) == {"url": url, "version": __version__, "reused": True, "stale": False}
+    else:
+        with pytest.raises(RuntimeError):
+            daemon.ensure(tmp_path)
+    assert calls == []
+    assert path.read_bytes() == before
+
+
+def test_ensure_checks_mode_of_server_discovered_after_spawn(tmp_path, monkeypatch):
+    """A server first discovered after launch must also match the requested mode instead of being reused."""
+    started, calls = [], []
+    snapshot = {}
+
+    def start(*args, **kwargs):
+        started.append((args, kwargs))
+        state = {"url": "http://127.0.0.1:1/?token=fixture", "token": "fixture", "pid": 1,
+                 "build": daemon.build_id(), "version": "test", "vanilla": True, "no_tools": False,
+                 "no_subagent": False}
+        daemon.state_path().write_text(json.dumps(state), encoding="utf-8")
+        snapshot["bytes"] = daemon.state_path().read_bytes()
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", start)
+    monkeypatch.setattr(daemon, "_call", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(daemon, "ping", lambda s: {"build": daemon.build_id(), "busy": False, "version": "test"})
+    with pytest.raises(RuntimeError):
+        daemon.ensure(tmp_path)
+    assert len(started) == 1
+    assert calls == []
+    assert daemon.state_path().read_bytes() == snapshot["bytes"]
+
+
+def stop_background_server():
+    state = daemon.read_state()
+    if not state:
+        return
+    try:
+        if os.name == "nt":
+            daemon._call(state, "/api/shutdown", {})
+        else:
+            os.kill(state["pid"], signal.SIGTERM)
+    except (OSError, KeyError, TypeError, http.client.HTTPException, urllib.error.URLError):
+        pass
+    end = time.time() + 20
+    while time.time() < end and daemon.read_state() is not None:
+        time.sleep(0.1)
+
+
+def test_background_server_records_mode_and_reuses_only_matching_requests(
+        tmp_path, isolated_home, monkeypatch):
+    """A real background server records its tool mode and only reuses requests that match that mode."""
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "daemon-mode-test")
+    first = daemon.ensure(tmp_path)
+    state = daemon.read_state()
+    try:
+        assert state is not None and first["reused"] is False and state["build"] == "daemon-mode-test"
+        assert state["vanilla"] is False and state["no_tools"] is False and state["no_subagent"] is False
+        assert daemon.ensure(tmp_path) == {**first, "reused": True}
+        before = daemon.state_path().read_bytes()
+        monkeypatch.setenv(shellenv.ENV_VANILLA, "1")
+        with pytest.raises(RuntimeError):
+            daemon.ensure(tmp_path)
+        assert daemon.ping(state) is not None
+        assert daemon.state_path().read_bytes() == before
+        monkeypatch.delenv(shellenv.ENV_VANILLA)
+        again = daemon.ensure(tmp_path)
+        assert again["reused"] is True and again["url"] == first["url"]
+    finally:
+        stop_background_server()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows console flags")

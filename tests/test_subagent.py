@@ -105,6 +105,7 @@ $trace = [ordered]@{
     depth = $env:FREEHAND_SUBAGENT_DEPTH
     max_depth = $env:FREEHAND_SUBAGENT_MAX_DEPTH
     read_only = $env:FREEHAND_SUBAGENT_READ_ONLY
+    vanilla = $env:FREEHAND_VANILLA
     envelope = $env:FREEHAND_SUBAGENT_ENVELOPE
     powershell = $PSVersionTable.PSVersion.ToString()
 }
@@ -198,6 +199,17 @@ if ($env:FREEHAND_TEST_STUB_RUN_DIR -eq '1') {
         [IO.File]::WriteAllText((Join-Path $progressRunDir 'stdout.txt'), "provider ready`n", $utf8)
     }
     [IO.File]::WriteAllText((Join-Path $progressRunDir 'stderr.txt'), '', $utf8)
+    if ($env:FREEHAND_TEST_STUB_EMPTY_STDOUT -eq '1') {
+        [IO.File]::WriteAllText((Join-Path $progressRunDir 'stdout.txt'), '', $utf8)
+    }
+    if ($env:FREEHAND_TEST_STUB_FREEHAND_STDOUT) {
+        [IO.File]::WriteAllText((Join-Path $progressRunDir 'stdout.txt'),
+            $env:FREEHAND_TEST_STUB_FREEHAND_STDOUT, $utf8)
+    }
+}
+if ($scenario -eq 'freehand-hang') {
+    $never = [Threading.ManualResetEvent]::new($false)
+    $never.WaitOne()
 }
 
 $acpPhase = @{ phase = 'await_response'; method = 'session/prompt'; request_id = 5; prompt_written = $true
@@ -425,9 +437,15 @@ if ($cursorCollision) {
     [IO.File]::WriteAllText($OutputFile + '.exit_code', '1', $utf8)
     exit 1
 }
+if ($env:FREEHAND_TEST_STUB_REPORT_JSON) {
+    $reportOverrides = ConvertFrom-Json -InputObject $env:FREEHAND_TEST_STUB_REPORT_JSON -AsHashtable
+    foreach ($reportName in $reportOverrides.Keys) { $report[$reportName] = $reportOverrides[$reportName] }
+}
+$exitCode = 0
+if ($env:FREEHAND_TEST_STUB_REPORT_EXIT) { $exitCode = [int]$env:FREEHAND_TEST_STUB_REPORT_EXIT }
 Write-JsonFile $OutputFile $report
-[IO.File]::WriteAllText($OutputFile + '.exit_code', '0', $utf8)
-exit 0
+[IO.File]::WriteAllText($OutputFile + '.exit_code', [string]$exitCode, $utf8)
+exit $exitCode
 '''
 
 
@@ -572,11 +590,11 @@ def test_descendant_guards_survive_restrictive_shell_environment_policy():
     """An environment exclusion rule must not strip the flags that prevent nested tools, delegation or escalation."""
     env = {shellenv.ENV_DISABLE_SUBAGENT: "1", shellenv.ENV_DISABLE_TOOLS: "1",
            shellenv.ENV_SUBAGENT_DEPTH: "2", shellenv.ENV_SUBAGENT_MAX_DEPTH: "2",
-           shellenv.ENV_SUBAGENT_READ_ONLY: "1", "UNRELATED": "drop"}
+           shellenv.ENV_SUBAGENT_READ_ONLY: "1", shellenv.ENV_VANILLA: "1", "UNRELATED": "drop"}
     filtered = shellenv.filter_env(env, {"inherit": "none", "exclude": ["*SUBAGENT*", "*TOOLS*", "*READ_ONLY*"]})
     assert filtered == {key: env[key] for key in
                         (shellenv.ENV_DISABLE_SUBAGENT, shellenv.ENV_DISABLE_TOOLS, shellenv.ENV_SUBAGENT_DEPTH,
-                         shellenv.ENV_SUBAGENT_MAX_DEPTH, shellenv.ENV_SUBAGENT_READ_ONLY)}
+                         shellenv.ENV_SUBAGENT_MAX_DEPTH, shellenv.ENV_SUBAGENT_READ_ONLY, shellenv.ENV_VANILLA)}
 
 
 @pytest.mark.parametrize("flag", ["--no-subagent", "--no-tools"])
@@ -805,7 +823,7 @@ def test_agent_dispatches_one_to_one_routes_and_exact_typed_provider_args(tmp_pa
         [say("parent finished")],
     ])
     try:
-        agent = make_agent(tmp_path, relay_config(relay.script, models), url=srv.url)
+        agent = make_agent(tmp_path, relay_config(relay.script, models, auto_background=False), url=srv.url)
         assert agent.submit("delegate") == ("replied", "parent finished")
     finally:
         srv.close()
@@ -2635,7 +2653,7 @@ def test_acp_timeout_preserves_report_and_only_resumes_verified_turns(tmp_path, 
 
     monkeypatch.setattr(subagent, "time", SimpleNamespace(monotonic=monotonic, time_ns=time.time_ns, sleep=time.sleep))
     models = {"route": {"provider": "Dsh", "model": "fixture/model", "idle_timeout_s": 5}}
-    agent = make_agent(tmp_path, relay_config(relay.script, models, default_model="route"))
+    agent = make_agent(tmp_path, relay_config(relay.script, models, default_model="route", auto_background=False))
     args = {"description": "Audit", "prompt": "inspect"}
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -4757,6 +4775,431 @@ def test_freehand_jsonl_usage_fills_when_child_meta_unavailable(job_session, rel
     assert abs(parent["subagents_cost_usd"] - 0.04) < 1e-12
 
 
+def write_child_session_tree(home: Path, sid: str, cwd: Path, model: str = "fh/model", *,
+                             session_info: dict | None = None, config: dict | None = None,
+                             meta: dict | None = None, transcript: object = None,
+                             omit: tuple[str, ...] = ()) -> Path:
+    """Write a saved Freehand child session tree under FREEHAND_HOME/sessions/<sid>."""
+    directory = home / "sessions" / sid
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {
+        "session.json": session_info if session_info is not None else {"id": sid, "cwd": str(cwd)},
+        "config.json": config if config is not None else {"model": model, "workdir": str(cwd)},
+        ".state/meta.json": meta if meta is not None else {"session_id": sid, "model": model},
+        "transcript.json": transcript if transcript is not None else {
+            "items": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "child task"}]}]},
+    }
+    for name, data in files.items():
+        if name in omit:
+            continue
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    return directory
+
+
+def freehand_session_header(sid: str, directory: Path, *, resumed: bool = False) -> dict:
+    return {"type": "session", "schema": 1, "id": sid, "path": str(Path(directory).absolute()),
+            "resumed": resumed}
+
+
+def freehand_terminal_result(sid: str, directory: Path, *, status: str = "interrupted") -> dict:
+    return {"type": "result", "status": status, "session": str(Path(directory).absolute()),
+            "model": "fh/model", "usage": {"model_calls": 1, "input_tokens": 1, "output_tokens": 1}}
+
+
+def set_freehand_stream(monkeypatch, *records: dict) -> None:
+    monkeypatch.setenv("FREEHAND_TEST_STUB_FREEHAND_STDOUT",
+                       "".join(json.dumps(record) + "\n" for record in records))
+
+
+def set_freehand_report(monkeypatch, *, exit_code: int, **fields) -> None:
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_JSON", json.dumps(fields))
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_EXIT", str(exit_code))
+
+
+class _FreehandTestClock:
+    """Manual subagent clock so a report-less timeout does not wait for the wall limit."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def make_freehand_timeout_agent(base: Path, relay, *, clock=None) -> Agent:
+    models = {"route": {"provider": "Freehand", "model": "fh/model"}}
+    h = make_session(base, "http://127.0.0.1:1",
+                     subagent=relay_config(relay.script, models, default_model="route", auto_background=False),
+                     auth="none")
+    agent = Agent(h, subagent_clock=clock)
+    agent.log_to_stderr = False
+    agent.start()
+    return agent
+
+
+def wait_child_stdout(root: Path, text: str) -> None:
+    def present() -> bool:
+        runs = root / "agent-runs"
+        if not runs.is_dir():
+            return False
+        for run in runs.iterdir():
+            try:
+                raw = (run / "stdout.txt").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if raw.strip() == text.strip():
+                return True
+        return False
+
+    wait_until(present, what="the child session header")
+
+
+def test_freehand_timeout_report_with_empty_hint_issues_resume_id_after_disk_verification(
+        tmp_path, relay, monkeypatch, isolated_home):
+    """A verified Freehand timeout report with an empty hint still issues a resumable continuation."""
+    sid = uuid.uuid4().hex
+    agent = make_freehand_timeout_agent(tmp_path, relay)
+    work = Path(agent.cfg["workdir"]).resolve()
+    write_child_session_tree(isolated_home, sid, work)
+    _stub_env(monkeypatch, SCENARIO="none", RUN_DIR="1")
+    set_freehand_report(monkeypatch, exit_code=124, status="failed", session_id=sid, timeout_kind="wall",
+                        resume_hint="")
+    args = {"description": "Timeout", "prompt": "wait", "model": "route", "mode": "read_only"}
+    result = invoke(agent, args, "timeout")
+    assert result["status"] == "timed_out" and result["exit_code"] == 124
+    assert result["timeout_kind"] == "wall"
+    resume_id = result["resume_id"]
+    assert isinstance(resume_id, str) and resume_id
+    catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+    binding = catalog[resume_id]
+    assert binding["relay_session_id"] == sid and binding["provider"] == "Freehand"
+    assert binding["route"] == "route" and binding["model"] == "fh/model"
+    assert binding["cwd"] == str(work)
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["relay_session_id"] == sid and metadata["resume_id"] == resume_id
+    assert Path(result["artifact"]).is_file()
+    _stub_env(monkeypatch, SCENARIO="none")
+    resumed = invoke(agent, {**args, "prompt": "continue", "resume_id": resume_id}, "resume")
+    assert resumed["status"] == "ok" and resumed["resume_id"] == resume_id
+    resume_trace = next(trace for trace in traces(relay) if trace["prompt"].endswith("continue\n"))
+    assert resume_trace["resume"] == sid and resume_trace["new"] is False
+
+
+@pytest.mark.parametrize("case", ["missing-dir", "session-id", "session-cwd", "config-model", "meta-session",
+                                  "no-user-text"])
+def test_freehand_timeout_rejects_unverified_saved_session(
+        tmp_path, relay, monkeypatch, isolated_home, case):
+    """A Freehand timeout only becomes resumable when its saved child tree matches the verified session."""
+    sid = uuid.uuid4().hex
+    other = uuid.uuid4().hex
+    agent = make_freehand_timeout_agent(tmp_path, relay)
+    work = Path(agent.cfg["workdir"]).resolve()
+    directory = isolated_home / "sessions" / sid
+    if case == "missing-dir":
+        assert not directory.exists()
+    else:
+        changes = {
+            "session-id": {"session_info": {"id": other, "cwd": str(work)}},
+            "session-cwd": {"session_info": {"id": sid, "cwd": str(tmp_path / "elsewhere")}},
+            "config-model": {"config": {"model": "fh/other", "workdir": str(work)}},
+            "meta-session": {"meta": {"session_id": other, "model": "fh/model"}},
+            "no-user-text": {"transcript": {"items": [{"type": "message", "role": "assistant",
+                                                         "content": [{"type": "output_text",
+                                                                      "text": "ready"}]}]}},
+        }[case]
+        write_child_session_tree(isolated_home, sid, work, **changes)
+    _stub_env(monkeypatch, SCENARIO="none")
+    set_freehand_report(monkeypatch, exit_code=124, status="failed", session_id=sid, timeout_kind="wall",
+                        resume_hint="")
+    result = invoke(agent, {"description": "Timeout", "prompt": "wait", "model": "route", "mode": "read_only"},
+                    "timeout")
+    assert result["status"] == "timed_out" and result["exit_code"] == 124
+    assert result["resume_id"] is None
+    assert not (agent.h / "subagents" / "sessions.json").exists()
+
+
+@pytest.mark.parametrize("provider,hint,exit_code,report_status,extra", [
+    pytest.param("Freehand", "   ", 124, "failed", {"timeout_kind": "wall"}, id="freehand-whitespace"),
+    pytest.param("Freehand", None, 124, "failed", {"timeout_kind": "wall"}, id="freehand-null"),
+    pytest.param("Freehand", 123, 124, "failed", {"timeout_kind": "wall"}, id="freehand-number"),
+    pytest.param("Pi", "", 0, "ok", {}, id="non-freehand-empty"),
+    pytest.param("Dsh", "", 124, "failed", {"timeout_kind": "wall", "acp_progress": {
+        "phase": "await_response", "method": "session/prompt", "request_id": 5, "prompt_written": True}},
+        id="acp-empty"),
+])
+def test_freehand_whitespace_or_nonstring_resume_hint_remains_unresumable(
+        tmp_path, relay, monkeypatch, isolated_home, provider, hint, exit_code, report_status, extra):
+    """Freehand needs an empty string hint, and non-Freehand or ACP routes still reject an empty hint."""
+    model = {"Freehand": "fh/model", "Pi": "pi/model", "Dsh": "fixture/model"}[provider]
+    sid = uuid.uuid4().hex if provider == "Freehand" else "session-" + uuid.uuid4().hex[:8]
+    models = {"route": {"provider": provider, "model": model}}
+    h = make_session(tmp_path, "http://127.0.0.1:1",
+                     subagent=relay_config(relay.script, models, default_model="route", auto_background=False),
+                     auth="none")
+    agent = Agent(h)
+    agent.log_to_stderr = False
+    agent.start()
+    if provider == "Freehand":
+        write_child_session_tree(isolated_home, sid, Path(agent.cfg["workdir"]).resolve(), model=model)
+    _stub_env(monkeypatch, SCENARIO="none")
+    set_freehand_report(monkeypatch, exit_code=exit_code, status=report_status, session_id=sid, resume_hint=hint,
+                        **extra)
+    result = invoke(agent, {"description": "Hint", "prompt": "wait", "model": "route", "mode": "read_only"},
+                    "hint")
+    assert result["status"] == ("ok" if provider == "Pi" else "timed_out")
+    assert result["resume_id"] is None
+    assert not (agent.h / "subagents" / "sessions.json").exists()
+
+
+@pytest.mark.parametrize("case,expected_status", [
+    ("valid", "interrupted"),
+    ("no-stream", "error"),
+    ("missing-result", "error"),
+    ("event-after-result", "error"),
+    ("second-session-event", "error"),
+    ("header-id-mismatch", "error"),
+    ("header-path-mismatch", "error"),
+    ("result-session-mismatch", "error"),
+    ("result-status-error", "error"),
+    ("disk-no-user", "interrupted"),
+])
+def test_freehand_interrupted_exit1_requires_owned_jsonl_result(
+        tmp_path, relay, monkeypatch, isolated_home, case, expected_status):
+    """Exit 1 marks a Freehand child interrupted only with an owned stream ending in one valid result."""
+    sid = uuid.uuid4().hex
+    agent = make_freehand_timeout_agent(tmp_path, relay)
+    work = Path(agent.cfg["workdir"]).resolve()
+    directory = isolated_home / "sessions" / sid
+    transcript = None
+    if case == "disk-no-user":
+        transcript = {"items": [{"type": "message", "role": "assistant",
+                                 "content": [{"type": "output_text", "text": "partial"}]}]}
+    write_child_session_tree(isolated_home, sid, work, transcript=transcript)
+    _stub_env(monkeypatch, SCENARIO="none", RUN_DIR="1")
+    if case == "no-stream":
+        monkeypatch.setenv("FREEHAND_TEST_STUB_EMPTY_STDOUT", "1")
+    else:
+        header = freehand_session_header(sid, directory)
+        event = {"type": "text", "delta": "working"}
+        terminal = freehand_terminal_result(sid, directory)
+        if case in ("valid", "disk-no-user"):
+            records = (header, event, terminal)
+        elif case == "missing-result":
+            records = (header, event)
+        elif case == "event-after-result":
+            records = (header, event, terminal, {"type": "text", "delta": "late"})
+        elif case == "second-session-event":
+            records = (header, freehand_session_header(sid, directory), event, terminal)
+        elif case == "header-id-mismatch":
+            records = (freehand_session_header(uuid.uuid4().hex, directory), event, terminal)
+        elif case == "header-path-mismatch":
+            records = (freehand_session_header(sid, tmp_path / "elsewhere"), event, terminal)
+        elif case == "result-session-mismatch":
+            records = (header, event, freehand_terminal_result(sid, tmp_path / "elsewhere"))
+        else:
+            records = (header, event, freehand_terminal_result(sid, directory, status="error"))
+        set_freehand_stream(monkeypatch, *records)
+    set_freehand_report(monkeypatch, exit_code=1, status="failed", session_id=sid, resume_hint="")
+    result = invoke(agent, {"description": "Stopped", "prompt": "wait", "model": "route", "mode": "read_only"},
+                    "stopped")
+    assert result["status"] == expected_status
+    if case == "valid":
+        assert result["exit_code"] == 1
+        resume_id = result["resume_id"]
+        assert isinstance(resume_id, str) and resume_id
+        catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+        assert catalog[resume_id]["relay_session_id"] == sid
+        metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+        assert metadata["relay_session_id"] == sid and metadata["resume_id"] == resume_id
+        assert Path(result["artifact"]).is_file() and Path(result["report"]).is_file()
+    else:
+        assert result["resume_id"] is None
+        assert not (agent.h / "subagents" / "sessions.json").exists()
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "meta-absent", "resumed-true", "timestamped-sid", "path-mismatch", "no-user",
+    "missing-transcript", "unowned",
+])
+def test_freehand_reportless_timeout_recovers_only_owned_header_session(
+        tmp_path, relay, monkeypatch, isolated_home, case):
+    """A killed Freehand child identities only from its owned first header line and a verified saved tree."""
+    clock = _FreehandTestClock()
+    agent = make_freehand_timeout_agent(tmp_path, relay, clock=clock)
+    work = Path(agent.cfg["workdir"]).resolve()
+    sid = uuid.uuid4().hex
+    header_id = sid
+    header_path = isolated_home / "sessions" / sid
+    resumed = False
+    transcript = None
+    omit: tuple[str, ...] = ()
+    if case == "timestamped-sid":
+        header_id = "20261219-031751-" + sid[:6]
+        header_path = isolated_home / "sessions" / header_id
+    elif case == "path-mismatch":
+        header_path = tmp_path / "elsewhere"
+    elif case == "resumed-true":
+        resumed = True
+    elif case == "no-user":
+        transcript = {"items": [{"type": "message", "role": "assistant",
+                                 "content": [{"type": "output_text", "text": "partial"}]}]}
+    elif case == "missing-transcript":
+        omit = ("transcript.json",)
+    elif case == "meta-absent":
+        omit = (".state/meta.json",)
+    write_child_session_tree(isolated_home, header_id, work, transcript=transcript, omit=omit)
+    header = freehand_session_header(header_id, header_path, resumed=resumed)
+    header_text = json.dumps(header) + "\n"
+    env = {"SCENARIO": "freehand-hang", "RUN_DIR": "1", "FREEHAND_STDOUT": header_text}
+    if case == "unowned":
+        env["OWNER_PID"] = "0"
+    _stub_env(monkeypatch, **env)
+    args = {"description": "Hang", "prompt": "hang", "model": "route", "mode": "read_only", "timeout_s": 1}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(invoke, agent, args, "hang")
+        try:
+            wait_child_stdout(tmp_path, header_text)
+            clock.now = 20.0
+            result = running.result(timeout=20)
+        finally:
+            if not running.done():
+                agent.cancel()
+    assert result["status"] == "timed_out" and "report" not in result
+    if case in ("valid", "meta-absent"):
+        resume_id = result["resume_id"]
+        assert isinstance(resume_id, str) and resume_id
+        metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+        assert metadata["relay_session_id"] == sid and metadata["resume_id"] == resume_id
+        assert Path(result["artifact"]).is_file()
+        catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+        assert catalog[resume_id]["relay_session_id"] == sid
+    else:
+        assert result["resume_id"] is None
+        assert not (agent.h / "subagents" / "sessions.json").exists()
+
+
+def test_freehand_reportless_timeout_preserves_resumed_usage_baseline(
+        tmp_path, relay, monkeypatch, isolated_home):
+    """A report-less timeout on a resumed Freehand session must not replace its usage baseline with zeros."""
+    clock = _FreehandTestClock()
+    agent = make_freehand_timeout_agent(tmp_path, relay, clock=clock)
+    work = Path(agent.cfg["workdir"]).resolve()
+    sid = uuid.uuid4().hex
+    usage_meta = {"session_id": sid, "model": "fh/model", "input_tokens": 100, "cached_tokens": 0,
+                  "cache_write_tokens": 0, "output_tokens": 20, "reasoning_tokens": 0, "cost_usd": 0.10,
+                  "cost_known": True}
+    write_child_session_tree(isolated_home, sid, work, meta=usage_meta)
+    _stub_env(monkeypatch, SCENARIO="none", SESSION_ID=sid, RUN_DIR="1")
+    first = invoke(agent, {"description": "First", "prompt": "first", "model": "route", "mode": "read_only"},
+                   "first")
+    assert first["status"] == "ok" and first["resume_id"]
+    catalog_path = agent.h / "subagents" / "sessions.json"
+    baseline = json.loads(catalog_path.read_text(encoding="utf-8"))[first["resume_id"]]["usage_baseline"]
+    assert baseline["input_tokens"] == 100 and baseline["output_tokens"] == 20
+    assert abs(baseline["cost_usd"] - 0.10) < 1e-12 and baseline["cost_known"] is True
+    before_catalog = catalog_path.read_bytes()
+    header = freehand_session_header(sid, isolated_home / "sessions" / sid, resumed=True)
+    header_text = json.dumps(header) + "\n"
+    _stub_env(monkeypatch, SCENARIO="freehand-hang", RUN_DIR="1", FREEHAND_STDOUT=header_text)
+    args = {"description": "Resume", "prompt": "again", "model": "route", "mode": "read_only",
+            "timeout_s": 1, "resume_id": first["resume_id"]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(invoke, agent, args, "resume")
+        try:
+            wait_child_stdout(tmp_path, header_text)
+            clock.now = 20.0
+            result = running.result(timeout=20)
+        finally:
+            if not running.done():
+                agent.cancel()
+    assert result["status"] == "timed_out" and result["resume_id"] == first["resume_id"]
+    assert "report" not in result
+    assert catalog_path.read_bytes() == before_catalog
+    after = json.loads(catalog_path.read_text(encoding="utf-8"))[first["resume_id"]]
+    assert after["usage_baseline"] == baseline
+
+
+def test_freehand_legacy_timestamped_continuation_preserves_resume_id(
+        tmp_path, relay, monkeypatch, isolated_home):
+    """A legacy timestamped child resume keeps its id only while metadata holds the legacy provider UUID."""
+    sid = "20261219-031751-abc123"
+    legacy_meta = uuid.uuid4().hex
+    models = {"route": {"provider": "Freehand", "model": "fh/model"}}
+    agent = make_agent(tmp_path, relay_config(relay.script, models, default_model="route", auto_background=False))
+    work = Path(agent.cfg["workdir"]).resolve()
+    _stub_env(monkeypatch, SCENARIO="none", SESSION_ID=sid)
+    first = invoke(agent, {"description": "First", "prompt": "first", "model": "route", "mode": "read_only"},
+                   "first")
+    resume_id = first["resume_id"]
+    assert first["status"] == "ok" and isinstance(resume_id, str) and resume_id
+    write_child_session_tree(isolated_home, sid, work,
+                             meta={"session_id": legacy_meta, "model": "fh/model"})
+    _stub_env(monkeypatch, SCENARIO="none")
+    set_freehand_report(monkeypatch, exit_code=124, status="failed", session_id=sid, timeout_kind="wall",
+                        resume_hint="")
+    args = {"description": "Resume", "prompt": "continue", "model": "route", "mode": "read_only",
+            "resume_id": resume_id}
+    resumed = invoke(agent, args, "legacy-resume")
+    assert resumed["status"] == "timed_out" and resumed["resume_id"] == resume_id
+    metadata = json.loads(Path(resumed["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["relay_session_id"] == sid
+    _stub_env(monkeypatch, SCENARIO="none")
+    set_freehand_report(monkeypatch, exit_code=124, status="failed", session_id=sid, timeout_kind="wall",
+                        resume_hint="")
+    write_child_session_tree(isolated_home, sid, work,
+                             meta={"session_id": "legacy-provider", "model": "fh/model"})
+    broken = invoke(agent, {**args, "prompt": "continue again"}, "broken-resume")
+    assert broken["status"] == "timed_out" and broken["resume_id"] is None
+
+
+def test_headless_delegated_child_uses_uuid_for_directory_relay_and_meta(
+        tmp_path, isolated_home, monkeypatch):
+    """A delegated headless child uses one UUID for its directory, relay header and metadata."""
+    srv = FakeResponses([[say("first")], [say("second")], [say("third")]])
+    try:
+        for key in shellenv.GUARD_ENV:
+            monkeypatch.delenv(key, raising=False)
+        session.save_setting("api_base", srv.url)
+        session.save_setting("model", "fake")
+        session.save_setting("auth", "none")
+        session.save_setting("command_shell", "bash")
+        work = tmp_path / "work"
+        work.mkdir()
+        console = Console(file=io.StringIO(), width=80, force_terminal=False)
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_DEPTH, "1")
+        child = session.create(work, interactive=False)
+        assert re.fullmatch(r"[0-9a-f]{32}", child.name)
+        assert json.loads((child / "session.json").read_text(encoding="utf-8"))["id"] == child.name
+        (child / "task.md").write_text("hello", encoding="utf-8")
+        out = io.StringIO()
+        assert ui.run_headless(child, console=console, json_out=out)[0] == 0
+        header = json.loads(out.getvalue().splitlines()[0])
+        assert header["type"] == "session" and header["id"] == child.name and header["resumed"] is False
+        meta = json.loads((child / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["session_id"] == child.name
+        resumed_out = io.StringIO()
+        assert ui.run_headless(child, console=console, json_out=resumed_out, message="again")[0] == 0
+        resumed_header = json.loads(resumed_out.getvalue().splitlines()[0])
+        assert resumed_header["id"] == child.name and resumed_header["resumed"] is True
+        meta = json.loads((child / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["session_id"] == child.name
+        monkeypatch.delenv(shellenv.ENV_SUBAGENT_DEPTH)
+        legacy = session.create(work, interactive=False)
+        assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", legacy.name)
+        (legacy / "task.md").write_text("hello", encoding="utf-8")
+        legacy_out = io.StringIO()
+        assert ui.run_headless(legacy, console=console, json_out=legacy_out)[0] == 0
+        assert json.loads(legacy_out.getvalue().splitlines()[0])["id"] == legacy.name
+        legacy_meta = json.loads((legacy / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert re.fullmatch(r"[0-9a-f]{32}", legacy_meta["session_id"])
+        assert legacy_meta["session_id"] != legacy.name
+    finally:
+        srv.close()
+
+
 def test_running_meta_exists_before_process_and_final_keeps_it(job_session, relay_gate):
     """A held child exposes complete running metadata before completion and the final document keeps its fields."""
     script = [[call("subagent", 1, description="Hold meta", prompt="hold metadata", model="route")],
@@ -4987,6 +5430,8 @@ _STUB_ENV_KEYS = (
     "FREEHAND_TEST_STUB_ACP_SESSION_ID", "FREEHAND_TEST_STUB_ACP_MUTATE", "FREEHAND_TEST_STUB_ACP_REASON",
     "FREEHAND_TEST_STUB_HOLD_MODELS", "FREEHAND_TEST_STUB_MARKER_KEY", "FREEHAND_TEST_STUB_ANSWER",
     "FREEHAND_TEST_STUB_SESSION_ID", "FREEHAND_TEST_STUB_REPORT_USAGE", "FREEHAND_TEST_STUB_OWNER_PID",
+    "FREEHAND_TEST_STUB_EMPTY_STDOUT", "FREEHAND_TEST_STUB_FREEHAND_STDOUT", "FREEHAND_TEST_STUB_REPORT_JSON",
+    "FREEHAND_TEST_STUB_REPORT_EXIT",
 )
 
 
@@ -5466,7 +5911,8 @@ def test_raw_provider_idle_timeout_and_background_no_progress(tmp_path, relay, r
         routes = {"raw": {"provider": provider, "model": "test/raw", "idle_timeout_s": 10,
                           "timeout_s": 600}}
         h = make_session(case_dir, "http://127.0.0.1:1",
-                         subagent=relay_config(relay.script, routes, default_model="raw", audit="off"),
+                         subagent=relay_config(relay.script, routes, default_model="raw", audit="off",
+                                               auto_background=False),
                          auth="none")
         clock = _WorkerClock()
         agent = Agent(h, subagent_clock=clock)
@@ -5516,7 +5962,8 @@ def test_raw_provider_idle_timeout_and_background_no_progress(tmp_path, relay, r
         [call("subagent_jobs", 4, action="wait")],
         [say("complete")],
     ]
-    agent_bg, server, pool = job_session(script, routes, clock=bg_clock, settings={"audit": "off"})
+    agent_bg, server, pool = job_session(script, routes, clock=bg_clock,
+                                         settings={"audit": "off", "auto_background": False})
     no_progress, active = threading.Event(), threading.Event()
     waiting_final = threading.Event()
     seen_silence = {"value": False}
@@ -5592,7 +6039,7 @@ def test_auto_background_handoff_policy_mixed_batch_and_lease(tmp_path, relay, r
         routes = {"route": {"provider": "Pi", "model": "test/raw", "timeout_s": 5}}
         script = [[call("subagent", 1, description="Long", prompt="long task", model="route")],
                   [say("started receipt")], [say("collected")], [say("again")]]
-        agent, server, pool = job_session(script, routes, clock=clock, settings={"auto_background": True})
+        agent, server, pool = job_session(script, routes, clock=clock)
         running = pool.submit(agent.submit, "hand off")
         try:
             child = relay_gate.next()

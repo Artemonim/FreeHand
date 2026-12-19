@@ -795,7 +795,7 @@ def test_t08_noop_when_nothing_is_removable(tmp_path, monkeypatch):
 
 
 # ---- T09: disabled paths ------------------------------------------------------------------------------------------- #
-def test_t09_default_config_hides_rejects_and_leaves_transcript(tmp_path, monkeypatch):
+def test_t09_disabled_config_hides_rejects_and_leaves_transcript(tmp_path, monkeypatch):
     holder = {}
 
     def hallucinated(body):
@@ -812,8 +812,8 @@ def test_t09_default_config_hides_rejects_and_leaves_transcript(tmp_path, monkey
 
     srv = FakeResponses([hallucinated, after])
     try:
-        h = make_session(tmp_path / "default", srv.url, provider=RESPONSES, model="fake", auth="none",
-                         status_line=False)
+        h = make_session(tmp_path / "disabled", srv.url, provider=RESPONSES, model="fake", auth="none",
+                         status_line=False, checkpoint_tool={"enabled": False})
         agent = Agent(h)
         agent.log_to_stderr = False
         agent.start()
@@ -868,7 +868,8 @@ def test_t10_settings_validation_read_settings(tmp_path, isolated_home):
     for invalid in ([], None, {"enabled": "yes"}, {"enabled": 1}, "true"):
         with pytest.raises(ValueError):
             checkpointtool.settings(invalid)
-    assert checkpointtool.settings({}) == {"enabled": False}
+    assert checkpointtool.settings({}) == {"enabled": True}
+    assert checkpointtool.settings({"enabled": False}) == {"enabled": False}
     assert checkpointtool.settings({"enabled": True}) == {"enabled": True}
     assert checkpointtool.settings({"enabled": True, "future_setting": {"keep": "value"}}) == {"enabled": True}
     for invalid in ([], None, {"enabled": "yes"}, {"enabled": 1}, "true"):
@@ -885,8 +886,7 @@ def test_t10_settings_validation_read_settings(tmp_path, isolated_home):
 def test_t10_managed_session_inherits_refreshes_and_keeps_previous_on_invalid(tmp_path, isolated_home):
     srv = FakeResponses([[say("one")], [say("two")], [say("three")], [say("four")], [say("five")]])
     try:
-        session.write_settings({"api_base": srv.url, "model": "fake", "auth": "none",
-                                "checkpoint_tool": {"enabled": True}})
+        session.write_settings({"api_base": srv.url, "model": "fake", "auth": "none"})
         work = tmp_path / "work"
         work.mkdir()
         directory = session.create(work, interactive=False, overrides={"status_line": False})

@@ -550,7 +550,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     else:
         report(done and meta["model_calls"] >= 2,
                f"multi-turn tool + status round trip accepted ({meta['model_calls']} model calls)")
-    print(f"  tokens: input {meta['input_tokens']:,} (cached {meta['cached_tokens']:,}), output {meta['output_tokens']:,}")
+    print(f"  tokens: input {meta['input_tokens']:,} (cached {meta['cached_tokens']:,}), "
+          f"output {meta['output_tokens']:,}")
     print("All checks passed." if ok and rc == 0 else "Some checks failed.")
     return 0 if ok and rc == 0 else 1
 
@@ -736,7 +737,8 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
         root = session.sessions_dir()
         matches = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(wanted)) if root.is_dir() else []
         if len(matches) != 1:
-            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.", file=sys.stderr)
+            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.",
+                  file=sys.stderr)
             return None
         return matches[0]
     found = session.for_cwd(cwd)
@@ -782,7 +784,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     if resumed:
         bound = [k for k in ("provider", "api_base", "api_key_env", "command_shell") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
+            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.",
+                  file=sys.stderr)
         for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
             if key not in bound:
                 app.agent.cfg[key] = value
@@ -806,7 +809,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             else:
                 print(text)
             return 0
-        if not args.yes and input(f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
+        if not args.yes and input(
+                f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
             return 1
         import shutil
         from freehand.runtime import calltrace
@@ -884,7 +888,8 @@ def cmd_trace(args: argparse.Namespace) -> int:
         o = outs[-1]
         u = o.get("usage") or {}
         what = (f"ok · {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
-                else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}" if o else "no outcome (cut short)")
+                else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}" if o
+                else "no outcome (cut short)")
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.")
     return 0
@@ -1298,8 +1303,9 @@ def main(argv: list[str] | None = None) -> int:
     if windows:
         _windows_utf8(sys.stdout)
         _windows_utf8(sys.stderr)
-    parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
-                                     "Run without a command for an interactive session in the current directory.")
+    parser = argparse.ArgumentParser(prog="freehand", description=(
+        "An agent harness that leaves the decisions to the model. "
+        "Run without a command for an interactive session in the current directory."))
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
     parser.add_argument("--command-shell", choices=("bash", *winshell.WINDOWS_COMMAND_SHELLS),
                         help="command shell for a new Windows session (default: Bash)")
@@ -1326,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not offer or run the subagent tool in this process")
     parser.add_argument("--no-tools", action="store_true",
                         help="do not offer or run tools in this process, including subagent")
+    vanilla_help = "disable file tools, background commands, checkpoints and automatic subagent handoff for this run"
+    parser.add_argument("--vanilla", action="store_true", help=vanilla_help)
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1404,6 +1412,7 @@ def main(argv: list[str] | None = None) -> int:
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
+    p.add_argument("--vanilla", action="store_true", default=argparse.SUPPRESS, help=vanilla_help)
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
@@ -1441,6 +1450,8 @@ def main(argv: list[str] | None = None) -> int:
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     flags = []
+    if args.vanilla:
+        flags.append(shellenv.ENV_VANILLA)
     if args.no_tools:
         flags.append(shellenv.ENV_DISABLE_TOOLS)
     if args.no_tools or args.no_subagent:
@@ -1485,8 +1496,9 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env), ("command_shell", args.command_shell)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
+        print("--provider openai-chat needs --api-base and --model (for example "
+              "--api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
+              file=sys.stderr)
         return 2
     if args.session_effort and not (args.cont or args.resume is not None):
         probe = session.new_config(cwd, interactive=False,

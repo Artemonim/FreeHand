@@ -21,6 +21,16 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "freehand"
 RUNTIME = PKG / "runtime"
 PROMPT = PKG / "prompt.md"
 TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
+BASE_TOOL_SETTINGS = {
+    "file_tools": {"enabled": False},
+    "bash_jobs": {"enabled": False, "auto_background": False},
+    "checkpoint_tool": {"enabled": False},
+}
+
+
+def default_tool_names(command="bash"):
+    """Expected wire order for a session without optional delegation."""
+    return [command, "view_image", "bash_jobs", "write_file", "edit_file", "checkpoint"]
 
 
 def load_runtime(session: Path):

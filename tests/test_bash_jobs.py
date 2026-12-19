@@ -25,7 +25,8 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from fake_providers import FakeAnthropic, text as anthropic_text
-from fakes import FakeResponses, call, expected_prompt, make_session, say, transcript
+from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, expected_prompt, make_session, say,
+                   transcript)
 from repl_driver import Driver, wait_until
 from freehand import cli, control, session, ui
 from freehand.runtime import bash_jobs, providers, shellenv
@@ -402,10 +403,15 @@ def web(tmp_path):
         client.close()
 
 
-# * ---- default-off parity, configuration, tool gating --------------------------------- -------------------------- #
-def test_default_disabled_parity_keeps_schema_prompt_and_foreground_kill(make_agent, tmp_path):
-    """Default disabled bash_jobs changes no schema, prompt, tool list or timeout kill behavior."""
-    agent, srv = make_agent([[say("hello")]], name="parity")
+# * Defaults, explicit opt-out and tool gating.
+def test_default_background_and_disabled_parity_keep_schema_prompt_and_foreground_kill(make_agent, tmp_path):
+    """Default handoff is advertised. Opting out retains the base schema, prompt and foreground kill behavior."""
+    default, _ = make_agent([], name="defaults")
+    assert default.cfg["bash_jobs"] == {"enabled": True, "auto_background": True}
+    assert [tool["name"] for tool in default.tools] == default_tool_names()
+    assert default.tools[0]["parameters"]["properties"]["background"]["type"] == "boolean"
+    assert bash_jobs.prompt_note(True) in default.prompt
+    agent, srv = make_agent([[say("hello")]], name="parity", **BASE_TOOL_SETTINGS)
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert agent.tools == tool_specs(agent.user, agent.command_shell)
     assert [tool["name"] for tool in agent.tools] == ["bash", "view_image"]
@@ -505,7 +511,9 @@ def test_settings_validation_and_load_config_fallback(tmp_path, isolated_home, m
     for invalid in ({"enabled": "yes"}, {"unknown": True}, [], {"auto_background": 1}, None):
         with pytest.raises(ValueError):
             bash_jobs.settings(invalid)
-    assert bash_jobs.settings({}) == {"enabled": False, "auto_background": False}
+    assert bash_jobs.settings({}) == {"enabled": True, "auto_background": True}
+    assert bash_jobs.settings({"enabled": False, "auto_background": False}) == {
+        "enabled": False, "auto_background": False}
     assert bash_jobs.settings({"enabled": True, "auto_background": True}) == {"enabled": True, "auto_background": True}
 
     for invalid in ({"enabled": "yes"}, {"enabled": True, "unknown": True}, [], {"auto_background": 1}):
@@ -518,7 +526,7 @@ def test_settings_validation_and_load_config_fallback(tmp_path, isolated_home, m
     srv = FakeResponses([[say("ok")], [say("inherited")], [say("still")]])
     try:
         h = make_session(tmp_path / "session", srv.url, auth="none", status_line=False,
-                         bash_jobs={"enabled": True})
+                         bash_jobs={"enabled": True, "auto_background": False})
         agent = Agent(h)
         agent.log_to_stderr = False
         agent.start()
@@ -1032,7 +1040,7 @@ def test_auto_background_false_foreground_timeout_kills_tree(tmp_path, make_agen
     command = py_cmd(shell, "worker.py", "tree", "ready.txt", "release.txt")
     agent, _ = make_agent([[call(tool_for(shell), 1, command=command, timeout_s=1,
                                   description="Time out a tree")], [say("killed")]],
-                          bash_jobs={"enabled": True}, command_shell=shell, bash_timeout_s=10)
+                          bash_jobs={"enabled": True, "auto_background": False}, command_shell=shell, bash_timeout_s=10)
     with ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(agent.submit, "run a tree")
         pids = wait_ready(work)
@@ -1235,12 +1243,12 @@ def test_enabled_to_disabled_does_not_duplicate_delivered_result(tmp_path, make_
     assert pending_index(agent)["pending"] == {}
 
     config = json.loads((agent.h / "config.json").read_text(encoding="utf-8"))
-    config["bash_jobs"] = {"enabled": False}
+    config["bash_jobs"] = {"enabled": False, "auto_background": False}
     (agent.h / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert agent.submit("disabled turn") == ("replied", "disabled turn")
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert [tool_item.get("function", tool_item)["name"]
-            for tool_item in srv.requests[3]["tools"]] == [tool, "view_image"]
+            for tool_item in srv.requests[3]["tools"]] == [tool, "view_image", "write_file", "edit_file", "checkpoint"]
     assert "background" not in srv.requests[3]["tools"][0]["parameters"]["properties"]
     assert len(request_note_texts(srv.requests[3])) == 1
     assert agent.submit("again") == ("replied", "again")

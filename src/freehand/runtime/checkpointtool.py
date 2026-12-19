@@ -10,7 +10,7 @@ else:
     import compaction
 
 
-DEFAULTS = {"enabled": False}
+DEFAULTS = {"enabled": True}
 PROMPT_NOTE = ("\nCall checkpoint alone with a summary to shorten history while preserving all user messages. "
                "Include decisions, unfinished work and any earlier summary you still need.\n")
 

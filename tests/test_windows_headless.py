@@ -284,6 +284,7 @@ def test_windows_bash_timeout_or_cancel(tmp_path, bash, monkeypatch, mode):
         monkeypatch.setattr(winprocess, "start_bash", start_then_wait_for_cancel)
 
     agent = bash_agent(tmp_path, bash, monkeypatch)
+    agent.cfg["bash_jobs"]["auto_background"] = False
     script = ("import os, subprocess, sys, time\n"
               "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
               "with open('pids.tmp', 'w') as f: f.write(f'{os.getpid()} {p.pid}')\n"
@@ -334,6 +335,8 @@ def test_windows_cancel_wins_before_background_handoff(tmp_path, bash, monkeypat
     from freehand.runtime.agent import Cancelled
 
     agent = bash_agent(tmp_path, bash, monkeypatch)
+    # * This race concerns a foreground shell releasing its own nohup child.
+    agent.cfg["bash_jobs"]["auto_background"] = False
     (tmp_path / "worker.py").write_text(
         "import os, time\nwith open('pid.tmp', 'w') as f: f.write(str(os.getpid()))\n"
         "os.replace('pid.tmp', 'ready')\ntime.sleep(60)\n", encoding="utf-8")

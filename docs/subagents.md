@@ -135,8 +135,8 @@ start there. Synchronous calls inherit the route's `timeout_s` or `default_timeo
 sets a limit. Set `require_status` to ask AgentRelay to require the child to end with
 `STATUS: complete`.
 
-An explicit `timeout_s` on a call is always a hard limit. Progress never extends it. By default
-(`subagent.auto_background: false`), the inherited limit is also hard. An optional `idle_timeout_s`
+An explicit `timeout_s` on a call is always a hard limit. Progress never extends it. Set
+`subagent.auto_background: false` to make the inherited limit hard too. An optional `idle_timeout_s`
 on any route sets a separate limit of 1–86400 seconds without progress. For example, with
 `idle_timeout_s: 300` and `timeout_s: 4800`, a foreground job can run for up to 80 minutes with
 gaps shorter than five minutes. Leave the idle field empty to disable this limit.
@@ -148,6 +148,11 @@ gaps shorter than five minutes. Leave the idle field empty to disable this limit
   attempt's `stdout.txt` or `stderr.txt`. This is a signal of activity. Repeated diagnostics can keep a
   job active, while a productive tool can stay silent. Claude's JSON output can arrive only at the end.
   Changes to other files do not reset the timer. Choose a limit longer than the longest expected gap.
+
+Automatic handoff defaults to `true` on every provider. Delegation itself stays off until you enable
+`subagent.enabled`. For one run, `freehand --vanilla` or `freehand web --vanilla` disables automatic handoff,
+file tools, background shell commands and checkpoints. The flag leaves routes and explicit background
+delegation available. Child Freehand sessions inherit the flag. `--no-tools` blocks delegation as well.
 
 With `subagent.auto_background: true`, a foreground call reaching its **inherited** limit moves to
 the background only if Freehand has observed progress within the route's idle window, or within
@@ -181,6 +186,15 @@ the timeout report and exit marker agree, and the workspace audit completed with
 The status remains `timed_out`. Check for partial effects before continuing. Freehand never automatically
 repeats a timed-out prompt. If the watchdog interrupts the relay before a report, a session ID recovered
 from the matching run's ACP log is diagnostic only and cannot create a resume binding.
+
+A Freehand child can return a `resume_id` with terminal status `timed_out` or `interrupted`. The process tree
+must be stopped and the audit complete with `clean` or `observed`. Freehand checks the relay's provider, model,
+working directory and session ID against the saved child, including a user message in its transcript.
+New delegated headless sessions use the same UUID in the directory name and runtime metadata.
+For these verified stops the relay may omit the resume hint or send an empty string. Whitespace-only and
+non-string hints remain invalid. If the relay maps an interrupt to a generic failure, Freehand checks the
+current attempt's session header and terminal JSONL result. No session is inferred after a parent
+crash or from a live `no_progress` warning. Check for partial changes before resuming.
 
 Freehand records the dispatched prompt, tool result and process logs under `<session>/subagents/<call_id>/`.
 The result includes the status, model and mode, a summary, and paths to the full answer and `meta.json`.
@@ -258,10 +272,10 @@ leave partial effects on disk. Check the files and the artifact before running t
 
 ### Background limits and progress
 
-Calls launched with `background: true` ignore route idle limits. Dsh and Kimi also ignore the route
-and default total timeouts. For the other providers, the configured total timeout still applies
-unless `subagent.auto_background` is enabled. With that setting on, only an explicit `timeout_s` on
-the launch sets a hard total limit for any background provider.
+Calls launched with `background: true` ignore route idle limits. By default they also ignore inherited
+total timeouts on every provider. With automatic handoff disabled, non-ACP providers inherit the total
+limit. ACP providers (Dsh and Kimi) always ignore inherited total limits in the background.
+An explicit `timeout_s` on the launch sets a hard total limit for every provider.
 
 After 300 seconds without observed progress on any provider, `wait` returns `status: "timed_out"`
 with `reason: "no_progress"`. The job stays alive and reports `progress: "no_progress"` and `idle_s`.

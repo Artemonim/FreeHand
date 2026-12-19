@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, default_tool_names, say
 from freehand.runtime.winshell import quote_powershell
 
 
@@ -50,10 +50,11 @@ def test_windows_powershell_round_trip_and_resume_keep_the_shell(tmp_path, kind,
         resumed = run("--resume", saved.name, "--command-shell", "bash", "-p", "Continue.")
         assert resumed.returncode == 0, resumed.stderr.decode("utf-8")
         assert "Resumed." in resumed.stdout.decode("utf-8")
-        assert all([tool["name"] for tool in request["tools"]] == ["powershell", "view_image"]
+        assert all([tool["name"] for tool in request["tools"]] == default_tool_names("powershell")
                    for request in model.requests)
         assert "Tools: powershell, view_image." in model.requests[0]["instructions"]
-        output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
+        output = next(item["output"] for item in model.requests[1]["input"]
+                      if item.get("type") == "function_call_output")
         assert "표준 오류" in output and f"major={major}" in output and "[exit 7" in output
         assert "length=14000" in output
     finally:
@@ -83,9 +84,10 @@ def test_windows_cmd_batch_round_trip_through_the_cli(tmp_path):
         result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=45)
         assert result.returncode == 0, result.stderr.decode("utf-8")
         assert (work / "한글 결과.txt").read_text(encoding="utf-8").strip() == "한글"
-        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd", "view_image"]
+        assert [tool["name"] for tool in model.requests[0]["tools"]] == default_tool_names("cmd")
         assert "Tools: cmd, view_image." in model.requests[0]["instructions"]
-        output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
+        output = next(item["output"] for item in model.requests[1]["input"]
+                      if item.get("type") == "function_call_output")
         assert all(fragment in output for fragment in ("one & two", "loop-first", "loop-second", "stderr marker"))
         assert "[exit 8" in output
     finally:
@@ -103,8 +105,8 @@ def test_windows_native_shell_reaps_the_command_tree(tmp_path, kind, stop):
 
     directory = tmp_path / "session"
     directory.mkdir()
-    (directory / "config.json").write_text(json.dumps({"command_shell": kind, "workdir": str(tmp_path)}),
-                                           encoding="utf-8")
+    config = {"command_shell": kind, "workdir": str(tmp_path), "bash_jobs": {"auto_background": False}}
+    (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (tmp_path / "worker.py").write_text(
         "import os, subprocess, sys, time\n"
         "from pathlib import Path\n"
@@ -164,8 +166,9 @@ def test_windows_web_uses_the_selected_native_shell_from_settings(tmp_path, monk
         assert ctl.send("Run a command.") == "started"
         ctl.worker.join(30)
         assert not ctl.worker.is_alive()
-        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["cmd", "view_image"]
-        output = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
+        assert [tool["name"] for tool in model.requests[0]["tools"]] == default_tool_names("cmd")
+        output = next(item["output"] for item in model.requests[1]["input"]
+                      if item.get("type") == "function_call_output")
         assert "browser command" in output and "[exit 0" in output
     finally:
         model.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, say
+from fakes import BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, say
 from test_progress_updates import agent
 from freehand.control import doing
 from freehand.runtime.agent import tool_specs
@@ -33,7 +33,7 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
               "anthropic": [[tool_use("bash", 1, **args)], [text("Done")]]}[provider]
     srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script * 2)
     try:
-        a = agent(tmp_path, srv, provider, progress_updates=enabled)
+        a = agent(tmp_path, srv, provider, progress_updates=enabled, **BASE_TOOL_SETTINGS)
         seen = []
         a.observer = lambda kind, data: seen.append((kind, data))
         assert a.submit("check") == ("replied", "Done")
@@ -56,14 +56,15 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
 
 
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
-def test_enabled_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_providers(tmp_path, provider):
+def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_providers(tmp_path, provider):
     script = {"openai-responses": [[say("Done")]],
               "openai-chat": [{"content": "Done"}],
               "anthropic": [[text("Done")]]}[provider]
     srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
     try:
-        a = agent(tmp_path, srv, provider, bash_jobs={"enabled": True})
+        a = agent(tmp_path, srv, provider)
         assert a.submit("hi")[0] == "replied"
+        assert [spec.get("function", spec)["name"] for spec in srv.requests[0]["tools"]] == default_tool_names()
         tools = {}
         for spec in srv.requests[0]["tools"]:
             inner = spec.get("function", spec)
@@ -98,7 +99,7 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
               "anthropic": [[text("Done")]]}[provider]
     srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
     try:
-        a = agent(tmp_path, srv, provider)
+        a = agent(tmp_path, srv, provider, **BASE_TOOL_SETTINGS)
         assert a.tools == tool_specs(a.user, a.command_shell)
         assert a.submit("hi")[0] == "replied"
         specs = srv.requests[0]["tools"]

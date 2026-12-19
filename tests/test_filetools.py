@@ -75,7 +75,8 @@ def test_write_file_creates_parents_overwrites_large_utf8_and_appends(tmp_path, 
         script.extend([[call("write_file", index, description="Записать отчёт", path=path, content=content, **options)],
                        [say("Done")]])
     model = offline_model(script)
-    agent = _standalone(tmp_path, model)
+    agent = _standalone(tmp_path, model, enabled=None)
+    assert agent.cfg["file_tools"] == {"enabled": True}
     events = []
     agent.observer = lambda kind, data: events.append((kind, data)) if kind.startswith("tool_") else None
 
@@ -415,7 +416,7 @@ def test_file_tool_waits_for_snapshot_and_honors_cancellation(tmp_path, offline_
         assert target.read_bytes() == b"after"
 
 
-@pytest.mark.parametrize("no_tools", [False, True], ids=["default-off", "no-tools"])
+@pytest.mark.parametrize("no_tools", [False, True], ids=["explicit-off", "no-tools"])
 def test_file_tool_guards_block_unadvertised_calls(tmp_path, offline_model, monkeypatch, no_tools):
     model = offline_model([[
         call("write_file", 1, description="Create an item", path="unexpected", content="check"),
@@ -426,7 +427,8 @@ def test_file_tool_guards_block_unadvertised_calls(tmp_path, offline_model, monk
         monkeypatch.setenv(shellenv.ENV_DISABLE_TOOLS, "1")
     else:
         session.write_settings({"file_tools": {"enabled": True}})
-    agent = _standalone(tmp_path, model, enabled=True if no_tools else None)
+    agent = _standalone(tmp_path, model, enabled=no_tools, bash_jobs={"enabled": False},
+                        checkpoint_tool={"enabled": False})
     target = tmp_path / "work" / "existing"
     target.write_bytes(b"keep")
     assert agent.tools == ([] if no_tools else tool_specs(agent.user))
@@ -443,8 +445,9 @@ def test_file_tool_guards_block_unadvertised_calls(tmp_path, offline_model, monk
 
 def test_managed_session_refreshes_file_tools_between_turns_with_local_override(tmp_path, offline_model):
     model = offline_model([[say("Done")]] * 4)
-    home_files = {"enabled": True, "future_setting": {"keep": "value"}}
-    session.write_settings({"api_base": model.url, "model": "fake", "auth": "none", "file_tools": home_files})
+    home_files = {"future_setting": {"keep": "value"}}
+    session.write_settings({"api_base": model.url, "model": "fake", "auth": "none", "file_tools": home_files,
+                            "bash_jobs": {"enabled": False}, "checkpoint_tool": {"enabled": False}})
     work = tmp_path / "work"
     work.mkdir()
     root = session.create(work, interactive=False)

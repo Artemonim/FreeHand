@@ -259,7 +259,8 @@ def test_model_icons_are_public_but_static_files_still_check_the_host(client):
 def test_a_short_lived_ticket_authorizes_only_asset_routes(client):
     session.set_trust(client.hub.cwd, True)
     (client.hub.cwd / "dot.png").write_bytes(
-        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAC"
+                         "hwGA60e6kgAAAABJRU5ErkJggg=="))
     status, made = client.request("/api/sessions", {})
     assert status == 200
     sid = made["id"]
@@ -285,7 +286,8 @@ def test_a_short_lived_ticket_authorizes_only_asset_routes(client):
 def test_a_ticket_expires_and_a_new_one_works(client, monkeypatch):
     session.set_trust(client.hub.cwd, True)
     (client.hub.cwd / "dot.png").write_bytes(
-        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAC"
+                         "hwGA60e6kgAAAABJRU5ErkJggg=="))
     status, made = client.request("/api/sessions", {})
     assert status == 200
     sid = made["id"]
@@ -714,7 +716,7 @@ def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(clie
         "shell": subagent.DEFAULT_SUBAGENT["shell"],
         "max_depth": 4,
         "default_timeout_s": subagent.DEFAULT_SUBAGENT["default_timeout_s"],
-        "auto_background": False,
+        "auto_background": True,
         "max_output_chars": subagent.DEFAULT_SUBAGENT["max_output_chars"],
         "max_parallel": subagent.DEFAULT_SUBAGENT["max_parallel"],
         "audit": subagent.DEFAULT_SUBAGENT["audit"],
@@ -1726,13 +1728,14 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
 def test_subagent_auto_background_roundtrip_and_idle_timeout_providers(client):
     """The API stores the boolean flag only and accepts the idle limit on every provider route."""
     status, shown = client.request("/api/settings")
-    assert status == 200 and shown["subagent"]["auto_background"] is False
-    endpoint = "/api/settings/subagent"
-    status, saved = client.request(endpoint, {"action": "update", "values": {"auto_background": True}})
-    assert status == 200 and saved["subagent"]["auto_background"] is True
-    assert session.read_settings()["subagent"]["auto_background"] is True
-    status, shown = client.request("/api/settings")
     assert status == 200 and shown["subagent"]["auto_background"] is True
+    endpoint = "/api/settings/subagent"
+    for enabled in (False, True):
+        status, saved = client.request(endpoint, {"action": "update", "values": {"auto_background": enabled}})
+        assert status == 200 and saved["subagent"]["auto_background"] is enabled
+        assert session.read_settings()["subagent"]["auto_background"] is enabled
+        status, shown = client.request("/api/settings")
+        assert status == 200 and shown["subagent"]["auto_background"] is enabled
 
     path = session.settings_path()
     before = path.read_bytes()
