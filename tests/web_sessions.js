@@ -4,9 +4,17 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const app = fs.readFileSync(process.argv[3], "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const flush = async (n = 6) => { for (let i = 0; i < n; i++) await tick(); };
+const startApp = (b) => vm.runInContext(app.slice(app.indexOf("(async function start()")), b.context);
 
 function browser(render = false) {
   const requests = [], streams = [], shown = [];
+  const stored = new Map();
+  const localStorage = {
+    getItem(key) { const k = String(key); return stored.has(k) ? stored.get(k) : null; },
+    setItem(key, value) { stored.set(String(key), String(value)); },
+    removeItem(key) { stored.delete(String(key)); },
+  };
   // Same tool-card map the page creates in app.js. Extracted show/drawHistory call it before any event.
   const view = { session: null, cwd: "/work", images: [], files: [], commands: [], unfolded: new Set(), state: null,
                  stream: null, overview: null, text: null, tool: null, tools: new Map(),
@@ -17,10 +25,11 @@ function browser(render = false) {
   const node = { focus() {}, classList, dataset: {}, textContent: "", isContentEditable: false,
                  setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; } };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, AbortController,
+    view, input, console, setTimeout, clearTimeout, AbortController, localStorage,
+    queueMicrotask: (fn) => Promise.resolve().then(fn), Event: class { constructor(type) { this.type = type; } },
+    dispatchEvent() {}, prefetchModels() {},
     window: {freehandAuthHeaders: () => ({})},
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
-    localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
     api(url, body, options) {
       return new Promise((resolve, reject) => {
@@ -103,6 +112,197 @@ function browser(render = false) {
 }
 
 const cases = {
+  async overview_stale_passive() {
+    const b = browser();
+    const state = (cwd, extra = {}) => ({ cwd, projects: [], ...extra });
+    const toA = b.context.loadOverview("/A");
+    b.request("/api/state?cwd=%2FA").resolve(state("/A"));
+    await toA;
+    assert.equal(b.view.cwd, "/A");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/A");
+
+    // A no-argument refresh started in A is still in flight when the person moves to B.
+    const stalePassive = b.context.loadOverview();
+    const passiveA = b.request("/api/state?cwd=%2FA");
+    const toB = b.context.loadOverview("/B");
+    b.request("/api/state?cwd=%2FB").resolve(state("/B"));
+    await toB;
+    assert.equal(b.view.cwd, "/B");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+
+    passiveA.resolve(state("/A"));
+    await stalePassive;
+    assert.equal(b.view.cwd, "/B", "a stale passive refresh must not move the folder back to A");
+    assert.equal(b.view.overview.cwd, "/B");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+
+    // An older explicit lookup of A arriving after explicit B cannot replace B either.
+    const olderA = b.context.loadOverview("/A");
+    const explicitA = b.request("/api/state?cwd=%2FA");
+    const newerB = b.context.loadOverview("/B");
+    b.request("/api/state?cwd=%2FB").resolve(state("/B", { newer: true }));
+    await newerB;
+    assert.equal(b.view.cwd, "/B");
+    explicitA.resolve(state("/A"));
+    await olderA;
+    assert.equal(b.view.cwd, "/B", "an older explicit lookup must not replace the confirmed folder");
+    assert.equal(b.view.overview.newer, true);
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+  },
+  async overview_passive_queued() {
+    const b = browser();
+    const state = (cwd, extra = {}) => ({ cwd, projects: [], ...extra });
+    const toA = b.context.loadOverview("/A");
+    b.request("/api/state?cwd=%2FA").resolve(state("/A"));
+    await toA;
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state")).map((r) => r.url);
+    const before = stateCalls().length;
+
+    const toB = b.context.loadOverview("/B");
+    const pendingB = b.request("/api/state?cwd=%2FB");
+    const first = b.context.loadOverview();
+    const second = b.context.loadOverview();
+    await flush();
+    assert.deepEqual(stateCalls().slice(before), ["/api/state?cwd=%2FB"],
+      "passive refreshes must not fetch the old folder while B is pending");
+
+    pendingB.resolve(state("/B"));
+    await toB;
+    await flush();
+    const trailing = state("/B", { trailing: true });
+    b.request("/api/state?cwd=%2FB").resolve(trailing);
+    const results = await Promise.all([first, second]);
+    assert.equal(results[0], results[1], "concurrent passive refreshes share one trailing request");
+    assert.equal(results[0].trailing, true);
+    assert.equal(b.view.cwd, "/B");
+    assert.equal(b.view.overview.trailing, true);
+    assert.equal(stateCalls().filter((url) => url === "/api/state?cwd=%2FA").length, 1);
+    assert.equal(stateCalls().filter((url) => url === "/api/state?cwd=%2FB").length, 2);
+  },
+  async startup_overview_keep_and_user_navigation() {
+    const fresh = (desktop = null) => {
+      const b = browser();
+      Object.assign(b.view, { cwd: undefined, overview: null, session: null });
+      b.context.desktop = desktop;
+      b.context.withCwd = (path) => path;
+      b.context.setInterval = () => 0;
+      b.context.location.hash = "";
+      return b;
+    };
+    const resolveSettings = (b) => b.request("/api/settings").resolve({ values: {} });
+    const loadOpenFolder = (b) => vm.runInContext(
+      app.slice(app.indexOf("let folderLoad = 0;"), app.indexOf("const newConversation =")), b.context);
+
+    // (a) clearSession while the initial Desktop no-project state request is held.
+    {
+      const b = fresh({ lastFolder: async () => null, rememberFolder() {} });
+      b.context.localStorage.setItem("freehand.lastSession", JSON.stringify("OLDER"));
+      const startup = startApp(b);
+      await flush();
+      const initial = b.request("/api/state?no_project=1");
+      b.context.clearSession();
+      initial.resolve({ cwd: null, projects: [], no_project: { path: null, name: "No project", sessions: [] } });
+      await flush();
+      assert.equal(b.view.session, null, "clearSession during startup must not reopen the remembered session");
+      assert.equal(b.view.cwd, null);
+      assert.equal(b.view.overview.cwd, null);
+      resolveSettings(b);
+      await startup;
+      assert.equal(b.streams.length, 0);
+      assert.equal(b.requests.filter((r) => r.url.startsWith("/api/sessions/")).length, 0);
+    }
+
+    // (b) clearSession while desktop.lastFolder() is still pending: the initial overview still runs.
+    {
+      let releaseFolder;
+      const folder = new Promise((resolve) => { releaseFolder = resolve; });
+      const b = fresh({ lastFolder: () => folder, rememberFolder() {} });
+      const startup = startApp(b);
+      await flush();
+      b.context.clearSession();
+      releaseFolder(null);
+      await flush();
+      const initial = b.request("/api/state?no_project=1");
+      initial.resolve({ cwd: null, projects: [] });
+      await flush();
+      assert.equal(b.view.session, null);
+      assert.equal(b.view.cwd, null);
+      assert.notEqual(b.view.overview, null, "the initial overview still loads after clearSession during lastFolder");
+      resolveSettings(b);
+      await startup;
+    }
+
+    // (c) clearSession during the initial request, then the server rejects it (a moved/gone folder):
+    // the Desktop fallback still loads No project.
+    {
+      const b = fresh({ lastFolder: async () => "/saved", rememberFolder() {} });
+      const startup = startApp(b);
+      await flush();
+      const initial = b.request("/api/state?cwd=%2Fsaved");
+      b.context.clearSession();
+      initial.reject(Object.assign(new Error("That folder is gone"), { httpStatus: 400 }));
+      await flush();
+      const fallback = b.request("/api/state?no_project=1");
+      fallback.resolve({ cwd: null, projects: [] });
+      await flush();
+      assert.equal(b.view.session, null);
+      assert.equal(b.view.cwd, null, "the Desktop fallback still loads No project after clearSession");
+      assert.notEqual(b.view.overview, null);
+      resolveSettings(b);
+      await startup;
+    }
+
+    // (d1) openFolder during the held initial overview wins over the remembered folder.
+    {
+      const b = fresh({ lastFolder: async () => "/A", rememberFolder() {} });
+      loadOpenFolder(b);
+      const startup = startApp(b);
+      await flush();
+      const stale = b.request("/api/state?cwd=%2FA");
+      const openingB = vm.runInContext('openFolder("/B")', b.context);
+      await flush();
+      const wantedB = b.request("/api/state?cwd=%2FB");
+      stale.resolve({ cwd: "/A", projects: [] });
+      await flush();
+      assert.equal(b.view.cwd, undefined, "a stale initial overview must not apply while B is pending");
+      wantedB.resolve({ cwd: "/B", projects: [] });
+      await openingB;
+      await flush();
+      assert.equal(b.view.cwd, "/B");
+      assert.equal(b.view.overview.cwd, "/B");
+      assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+      assert.equal(b.requests.filter((r) => r.url === "/api/state?no_project=1").length, 0);
+      resolveSettings(b);
+      await startup;
+      assert.equal(b.view.cwd, "/B");
+      assert.equal(b.view.overview.cwd, "/B");
+    }
+
+    // (d2) openFolder while desktop.lastFolder() is still pending wins over the remembered folder.
+    {
+      let releaseFolder;
+      const folder = new Promise((resolve) => { releaseFolder = resolve; });
+      const b = fresh({ lastFolder: () => folder, rememberFolder() {} });
+      loadOpenFolder(b);
+      const startup = startApp(b);
+      await flush();
+      const openingB = vm.runInContext('openFolder("/B")', b.context);
+      await flush();
+      const wantedB = b.request("/api/state?cwd=%2FB");
+      releaseFolder("/A");
+      await flush();
+      assert.equal(b.requests.some((r) => r.url === "/api/state?cwd=%2FA"), false,
+        "startup must not load the remembered folder after the person chose B");
+      wantedB.resolve({ cwd: "/B", projects: [] });
+      await openingB;
+      await flush();
+      assert.equal(b.view.cwd, "/B");
+      assert.equal(b.view.overview.cwd, "/B");
+      resolveSettings(b);
+      await startup;
+      assert.equal(b.view.cwd, "/B");
+    }
+  },
   async status_order() {
     const context = vm.createContext({
       localStorage: { getItem() { return null; }, setItem() {} },
