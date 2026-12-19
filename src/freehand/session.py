@@ -805,13 +805,21 @@ def _connection_model_options(settings: dict[str, Any], provider: str, target: s
             matches.append(cfg)
     if len(matches) != 1:
         return {}
+
+    def chat_defaults(source: dict[str, Any]) -> dict[str, Any]:
+        extra = source.get("request_extra")
+        if provider == providers.CHAT and isinstance(extra, dict):
+            return {"request_extra": copy.deepcopy(extra)}
+        return {}
+
     options = {}
     for model, entry in _mapping(matches[0].get("model_options")).items():
         if isinstance(entry, dict):
             fields = {k: copy.deepcopy(entry[k]) for k in INHERITED_MODEL_OPTIONS if k in entry}
+            fields.update(chat_defaults(entry))
             if fields:
                 options[model] = fields
-    return options
+    return {"model_options": options, **chat_defaults(matches[0])}
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
@@ -859,7 +867,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
             config.pop(key, None)
         config["model_options"] = {}
         if overrides.get("provider") and not overrides.get("connection_id") and "model_options" not in overrides:
-            config["model_options"] = _connection_model_options(settings, name, target)
+            config.update(_connection_model_options(settings, name, target))
     if "model_options" in overrides:
         config["model_options"] = overrides["model_options"]
     if interactive:

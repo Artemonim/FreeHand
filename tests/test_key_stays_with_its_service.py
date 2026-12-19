@@ -341,6 +341,88 @@ def test_equivalent_normalized_api_base_keeps_inherited_key_and_settings(tmp_pat
     assert cfg["model_options"] == {"some-model": {"max_output_tokens": 500}}
 
 
+DEFAULT_CHAT_EXTRA = {"service_tier": "flex", "provider": {"only": ["DeepInfra"]}, "temperature": 0.2}
+
+
+def chat_parent_settings(connections):
+    """Active ChatGPT Responses settings with saved Chat connections, as a parent session leaves them."""
+    return {
+        "provider": "openai-responses",
+        "api_base": "https://api.openai.com/v1",
+        "auth": "chatgpt",
+        "model": "gpt-6.3-astra",
+        "connections": connections,
+    }
+
+
+def chat_profile(url, **extra):
+    return {"name": "OpenRouter", "config": {
+        "provider": "openai-chat", "api_base": url + "/", "api_key_env": "OPENROUTER_API_KEY",
+        "auth": "api_key", "model": "some/model", **extra}}
+
+
+@pytest.fixture()
+def chat_server():
+    srv = FakeChat([{"content": "ok"}])
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def chat_child_body(tmp_path, srv, profiles, **overrides):
+    """Run a child turn against saved Chat profiles and return the JSON body it sent."""
+    session.write_settings(chat_parent_settings(profiles))
+    d = session.create(tmp_path, interactive=True, overrides={
+        "provider": "openai-chat", "api_base": srv.url, "model": "some/model", **overrides})
+    agent = Agent(d)
+    agent.start()
+    assert agent.submit("hi")[0] == "replied"
+    return srv.requests[0]
+
+
+@pytest.mark.parametrize("profile, explicit, expected, absent", [
+    pytest.param(
+        {"request_extra": DEFAULT_CHAT_EXTRA}, {},
+        {"service_tier": "flex", "provider": {"only": ["DeepInfra"]}, "temperature": 0.2}, (),
+        id="connection_default",
+    ),
+    pytest.param(
+        {"request_extra": DEFAULT_CHAT_EXTRA, "model_options": {"some/model": {"request_extra": {
+            "service_tier": "default", "provider": {"only": ["Other"]}}}}},
+        {}, {"service_tier": "default", "provider": {"only": ["Other"]}}, ("temperature",),
+        id="model_override_replaces_default",
+    ),
+    pytest.param(
+        {"request_extra": DEFAULT_CHAT_EXTRA}, {"request_extra": {"temperature": 0.9}},
+        {"temperature": 0.9}, ("service_tier", "provider"),
+        id="explicit_child_wins",
+    ),
+])
+def test_chat_child_session_inherits_its_connections_request_extra_in_the_request_body(
+        tmp_path, chat_server, profile, explicit, expected, absent):
+    body = chat_child_body(
+        tmp_path, chat_server, {"openrouter": chat_profile(chat_server.url, **profile)}, **explicit)
+    for field, value in expected.items():
+        assert body.get(field) == value
+    for field in absent:
+        assert field not in body
+
+
+@pytest.mark.parametrize("case", ["foreign_endpoint", "ambiguous_connection"])
+def test_chat_child_does_not_inherit_request_extra_from_an_unmatched_or_ambiguous_profile(
+        tmp_path, chat_server, case):
+    if case == "foreign_endpoint":
+        profiles = {"other": chat_profile(
+            chat_server.url, api_base=chat_server.url + "/v1", request_extra=DEFAULT_CHAT_EXTRA)}
+    else:
+        profiles = {"first": chat_profile(chat_server.url, request_extra={"service_tier": "flex"}),
+                    "second": chat_profile(
+                        chat_server.url, request_extra={"provider": {"only": ["DeepInfra"]}})}
+    body = chat_child_body(tmp_path, chat_server, profiles)
+    assert "service_tier" not in body and "provider" not in body and "temperature" not in body
+
+
 # ---- cmd_check sends a preset key only to that preset's own host and valid endpoint ------------------------ #
 OPENROUTER_KEY = "sk-openrouter-fixture"
 AZURE_KEY = "sk-azure-fixture"
