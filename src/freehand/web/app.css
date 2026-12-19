@@ -217,6 +217,8 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
                        font-size: 13.5px; color: var(--soft); }
 #sessions .row.current { background: var(--press); }
 #sessions .row.current .name { color: var(--ink); font-weight: 500; }
+#sessions .row.loading { background: var(--press); border-inline-start: 3px solid var(--accent); }
+#sessions .row.loading .name { color: var(--accent); }
 #sessions .row .meta { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
                        color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 #sessions .row .x { position: absolute; right: 3px; top: 3px; width: 24px; height: 24px; display: none; }
@@ -282,6 +284,7 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
 #menu { display: none; }
 #log { flex: 1; overflow-y: auto; padding: 20px 32px 32px; min-height: 0; }
+#log[data-replaying="1"] { pointer-events: none; }
 #log > * { max-width: 760px; margin-left: auto; margin-right: auto; }
 #latest { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 10px);
           box-shadow: var(--shadow); z-index: 2; }
@@ -311,6 +314,19 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .welcome .where .i:last-child { width: 13px; height: 13px; transform: rotate(90deg); color: var(--faint); }
 main:has(#log > .welcome) #log { flex: 0 1 auto; margin-top: auto; padding-bottom: 24px; }
 main:has(#log > .welcome) #dock { margin-bottom: auto; }
+main.loading-session #log, main.loading-session .timeline, main.loading-session #latest { display: none; }
+main.loading-session #dock { margin-bottom: 0; }
+main.loading-session #composer:has(#input:disabled) { opacity: .6; }
+main.loading-session #composer :disabled { cursor: wait; }
+#session-loading:not([hidden]) { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px;
+  align-items: center; justify-content: center; color: var(--ink); }
+#session-loading .name { max-width: 80%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; opacity: .7; }
+.session-spinner { width: 20px; height: 20px; border: 2px solid var(--press); border-top-color: var(--accent);
+  border-radius: 50%; }
+@keyframes session-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: no-preference) {
+  .session-spinner { animation: session-spin .8s linear infinite; }
+}
 /* a new person's first page: the services in two columns, each with its brand, a line above and one below */
 .setup { margin: 28px auto 0; max-width: 520px; text-align: left; color: var(--ink); }
 .setup .setup-lede { margin: 0 0 14px; text-align: center; font-size: 14px; color: var(--soft); }
