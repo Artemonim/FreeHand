@@ -1726,11 +1726,11 @@ def test_probe_consecutive_400s_keep_single_rollback_and_single_notice(tmp_path,
     assert len(journal_records(h, "transcript_revert")) == 1
 
 
-# ---- T21: Python 3.9 compatibility and runtime import hygiene ------------------------------------------------------ #
-def test_t21_runtime_files_parse_on_python39_and_checkpointtool_imports_only_stdlib():
+# * T21 covers Python 3.12 syntax and runtime import hygiene.
+def test_t21_runtime_files_parse_on_python312_and_checkpointtool_imports_only_stdlib():
     runtime = Path(__file__).resolve().parents[1] / "src" / "freehand" / "runtime"
     for name in ("checkpointtool.py", "agent.py", "providers.py"):
-        ast.parse((runtime / name).read_text(encoding="utf-8"), filename=name, feature_version=(3, 9))
+        ast.parse((runtime / name).read_text(encoding="utf-8"), filename=name, feature_version=(3, 12))
     tree = ast.parse((runtime / "checkpointtool.py").read_text(encoding="utf-8"))
     modules = set()
     for node in ast.walk(tree):

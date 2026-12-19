@@ -33,7 +33,7 @@ STAGES = [
     "lint",
     "line-limits",
     "compile",
-    "runtime-python39",
+    "runtime-stdlib",
     "desktop",
     "test",
     "coverage",
@@ -52,7 +52,7 @@ FAST_ACTIVE = [
     "lint",
     "line-limits",
     "compile",
-    "runtime-python39",
+    "runtime-stdlib",
     "desktop",
     "test",
 ]
@@ -294,9 +294,6 @@ def main():
     if argv == ["--version"]:
         print("uv 0.13.5")
         return 0
-    if len(argv) >= 2 and argv[0] == "python" and argv[1] == "find":
-        print(sys.executable)
-        return 0
     if argv[:1] == ["export"]:
         real_uv = os.environ.get("FAKE_REAL_UV")
         if not real_uv:
@@ -336,7 +333,7 @@ def main():
             print("fake uv: environment is out of sync", file=sys.stderr)
             return 1
         return 0
-    if argv[:2] == ["run", "--no-project"]:
+    if argv == ["run", "--no-sync", "python", "-I", "-S", ".github/scripts/check_runtime.py"]:
         return 0
     if argv[:3] == ["run", "--no-sync", "python"]:
         rest = argv[3:]
@@ -935,7 +932,7 @@ def _validate_report(report: dict) -> None:
 
 
 def _parse_utc(value: str) -> datetime:
-    """Parse PowerShell round-trip UTC text on Python 3.10, which caps fractional digits at six."""
+    """Normalize PowerShell round-trip UTC text to microsecond precision."""
     text = value[:-1] if value.endswith("Z") else value
     if "." in text:
         head, fraction = text.split(".", 1)

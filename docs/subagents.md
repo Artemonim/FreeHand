@@ -1,7 +1,7 @@
 # Delegating to subagents
 
 This fork offers an optional `subagent` tool, off by default. The model chooses whether to delegate.
-The runtime remains standard-library-only and importable on Python 3.9.
+The runtime uses only the standard library and requires Python 3.12 or later.
 
 ## Configure routes
 

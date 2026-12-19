@@ -41,7 +41,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
     assert "os: [ubuntu-latest, macos-latest]" in tests
-    assert 'python: ["3.10", "3.14"]' in tests
+    assert 'python: ["3.12", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
     for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):
@@ -51,7 +51,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "os: [ubuntu-latest, macos-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
-    assert "--python 3.9" in job(source, "runtime-python39")
+    assert "--python 3.12 python -I -S .github/scripts/check_runtime.py" in job(source, "runtime-stdlib")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
     commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")

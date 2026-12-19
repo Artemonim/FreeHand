@@ -222,8 +222,8 @@ def tools() -> dict:
         "$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'\n"
         "uv sync --locked --extra dev --group ci --python 3.13"
     )
-    if sys.version_info < (3, 11):
-        raise RuntimeError(f"Local CI needs Python 3.11 or newer. {setup}")
+    if sys.version_info < (3, 12):
+        raise RuntimeError(f"Local CI needs Python 3.12 or newer. {setup}")
     executable("pwsh")
     result = {"python": platform.python_version(), "platform": platform.platform()}
     for name in ("uv", "node", "npm", "git"):
@@ -281,15 +281,6 @@ def inventory() -> dict:
     changes = subprocess.check_output(
         ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"]
     )
-    runtime = subprocess.run(
-        ["uv", "python", "find", "--no-project", "--no-python-downloads", "3.9"],
-        text=True,
-        capture_output=True,
-    )
-    if runtime.returncode == 0:
-        versions["python39"] = subprocess.check_output(
-            [runtime.stdout.strip(), "-I", "--version"], text=True
-        ).strip()
     chrome = find_chrome()
     return {
         "head": head.stdout.strip() if not head.returncode else None,

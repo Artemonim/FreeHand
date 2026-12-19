@@ -9,7 +9,8 @@
   <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
   <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12+"
+    src="https://img.shields.io/badge/python-3.12+-D43DD0?style=for-the-badge&logo=python&logoColor=white"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
@@ -58,6 +59,17 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 - **[2026.12]** ⭐ Thank you to everyone who starred Freehand! See them all on the [stargazers page](https://microsoft.github.io/FreeHand/stargazers/).
 - **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
 
+## Fork roadmap
+
+This fork now develops independently and brings in selected upstream fixes. It requires **Python 3.12 or later**,
+including the standard-library-only runtime copied into [Harbor containers](docs/benchmarks.md). The project stays
+under the MIT license with Microsoft attribution.
+
+[Track 2 Reborn](TODO.md) introduces the internal Superhand architecture in stages. It targets three ecosystems
+through two protocols: ChatGPT and the OpenAI API via Responses, and OpenRouter and Kimi Coding via Chat Completions.
+The latter also supports local compatible servers. R.6 will replace the current browser interface with modular
+TypeScript, React and Vite. The `freehand` command, `~/.freehand` data directory and saved sessions stay in place.
+
 ## Install
 
 macOS and Linux support the CLI and web interface, including Linux under WSL2. This fork supports the interactive
@@ -72,7 +84,7 @@ On macOS or Linux:
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-Or install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
+Or install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.12+ for this fork):
 
 ```bash
 pip install freehand-ai

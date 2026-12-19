@@ -180,8 +180,8 @@ def test_prompt_reloads_do_not_duplicate_and_disabling_restores_original(tmp_pat
         srv.close()
 
 
-def test_progress_module_parses_on_python_39():
-    ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 9))
+def test_progress_module_parses_on_python_312():
+    ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 12))
 
 
 def test_progress_pause_for_tools_and_background_jobs(tmp_path, monkeypatch, job_session, relay_gate):

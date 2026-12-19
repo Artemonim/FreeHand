@@ -51,9 +51,9 @@ def evaluate_pr(changed_files: list[str], body: str, head_ref: str) -> list[str]
     core = [path for path in changed_files if is_core_file(path)]
     if core:
         notes.append(
-            "**Model-facing / runtime core:** This PR touches benchmark-sensitive or Python 3.9 stdlib runtime files "
+            "**Model-facing / runtime core:** This PR touches benchmark-sensitive or Python 3.12 stdlib runtime files "
             f"(`{', '.join(core[:4])}`{' ...' if len(core) > 4 else ''}). "
-            "Please make sure Python 3.9 stdlib imports still pass and attach benchmark evidence if model-visible "
+            "Please make sure Python 3.12 stdlib imports still pass and attach benchmark evidence if model-visible "
             "behaviour changed."
         )
     return notes

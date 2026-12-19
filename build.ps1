@@ -144,14 +144,21 @@ function Invoke-HarnessApi {
     }
 }
 
+function Test-LeasePython([string]$Python) {
+    if (-not $Python) { return $false }
+    $valid = & $Python -IS -c 'import sys; print(sys.version_info >= (3, 12))' 2>$null
+    return $LASTEXITCODE -eq 0 -and $valid -ceq 'True'
+}
+
 function Get-BusyLeases {
     $helper = Join-Path $RepoRoot 'src/freehand/runtime/filelock.py'
     $sessions = Join-Path (Get-HarnessHome) 'sessions'
     $python = Join-Path $RepoRoot $(if ($IsWindows) { '.venv/Scripts/python.exe' } else { '.venv/bin/python' })
-    if (-not (Test-Path -LiteralPath $python)) {
+    if (-not (Test-Path -LiteralPath $python) -or -not (Test-LeasePython $python)) {
         $python = if (Get-Command uv -ErrorAction SilentlyContinue) {
-            uv python find --offline --no-project '>=3.9' 2>$null
+            uv python find --offline --no-project '>=3.12' 2>$null
         } elseif ($IsWindows) { 'python' } else { 'python3' }
+        if (-not (Test-LeasePython $python)) { throw 'Lease probe requires Python 3.12 or newer' }
     }
     $raw = & $python -IB $helper $sessions 2>$null
     if ($LASTEXITCODE -ne 0 -or $raw -isnot [string]) { throw 'Lease probe failed' }

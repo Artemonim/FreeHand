@@ -19,12 +19,10 @@ separate entry point (`ci.ps1`); the harness scripts remain byte-for-byte unchan
 3. **Locked CI tools.** CI-only Python tools (`ruff`, `coverage`, `pip-audit`) live in the separate
    `ci` dependency group in `pyproject.toml` and are locked in `uv.lock`. The project `dev` extra and
    runtime dependencies remain unchanged. CI runs with `uv run --no-sync`; it never mutates the lock or
-   environment implicitly. The CI group requires Python 3.11 or newer because `pip-audit` uses
-   `filelock` through `cachecontrol`. Python 3.10 resolves to a vulnerable version. This constraint
-   applies only to the CI tools. The CLI supports Python 3.10 and the copied runtime supports 3.9.
+   environment implicitly. The CI tools, CLI and copied runtime share a Python 3.12 minimum.
 4. **No mass formatting.** The upstream tree is not `ruff format`-clean (248 files would be reformatted)
    and has 155 lines longer than 120 characters across 38 tracked files in the baseline.
-   Mass reformatting would violate `additive-first`.
+   Mass reformatting would obscure functional changes.
    `fmt` is scoped to CI-owned Python files; `line-limits` is a 120-character ratchet that blocks new
    violations while tolerating the existing baseline.
 5. **Coverage policy.** `coverage` always runs in `Full` and is skipped in `-Fast`. Target thresholds
@@ -64,7 +62,7 @@ report so an aborted run still shows which planned checks were not reached.
 | 2 | `lint` | Implement | Run | Run |
 | 3 | `line-limits` | Ratchet | Run | Run |
 | 4 | `compile` | Implement | Run | Run |
-| 5 | `runtime-python39` | Implement | Run | Run |
+| 5 | `runtime-stdlib` | Implement | Run | Run |
 | 6 | `desktop` | Implement | Run | Run |
 | 7 | `test` | Implement | Run | Run |
 | 8 | `coverage` | Implement | Run | Skip |
@@ -91,8 +89,8 @@ report so an aborted run still shows which planned checks were not reached.
   the line and its multiplicity. Moving a line within a file or deleting it is allowed. New violations fail.
 - `compile` runs `python -m compileall -q` with `PYTHONPYCACHEPREFIX` under `.ci_cache/pycache` and
   `node --check` on each JavaScript file in the working-tree inventory.
-- `runtime-python39` uses the isolated Python 3.9 command in `AGENTS.md` to import all 12 modules
-  plus `winprocess` on Windows.
+- `runtime-stdlib` runs the isolated import check from `AGENTS.md` with the CI interpreter (Python 3.12+).
+  It checks the copied runtime without site packages and includes `winprocess` only on Windows.
 - `desktop` uses stamps for `desktop/package-lock.json` and the installed tree: the cache stamp,
   `desktop/node_modules/.ci-install.sha256`, and `.ci_cache/desktop_tree.sha256` over the hidden
   npm install lock. Missing, stale, or partially pruned dependencies trigger `npm ci` with
@@ -125,8 +123,8 @@ report so an aborted run still shows which planned checks were not reached.
 |------|----------------|----------|---------|
 | PowerShell | 7.6.11 local; scripts require >= 7.0 | all | Entry point and orchestrator. |
 | PSScriptAnalyzer | Highest installed (1.24.0/1.25.0) | `self-check` | `PSScriptAnalyzerSettings.psd1` |
-| `uv` | 0.13.5 local | all | Locked Python environment; Python 3.9 isolation. |
-| Python | 3.11+ for CI, 3.9 for runtime imports | all | Stage runner and isolated runtime checks |
+| `uv` | 0.13.5 local | all | Locked Python environment. |
+| Python | 3.12+ | all | Stage runner and isolated runtime checks |
 | `pyflakes` | `dev` extra (4.0.3) | `lint`, `self-check` | Unused names, imports and syntax. Must stay silent. |
 | `ruff` | `ci` dependency group / `uv.lock` | `fmt` | Format check for CI-owned Python only. |
 | `coverage` | `ci` dependency group / `uv.lock` | `coverage` | Per-shard line counts, combined data and JSON report. |
@@ -147,7 +145,7 @@ they are available and fails with an actionable message when a required tool is 
 | `lint` | `pyflakes` prints nothing, exit 0 | — | Any output or error |
 | `line-limits` | Within existing budgets | — | New fingerprints or extra occurrences |
 | `compile` | All Python and JS files compile | — | Missing runtime, syntax or compiler errors |
-| `runtime-python39` | Exact import command exits 0 | — | Non-zero, missing Python 3.9, or import failure |
+| `runtime-stdlib` | Isolated imports exit 0 | — | Unsupported Python, non-zero exit or import failure |
 | `desktop` | Current lock stamp and both test scripts pass | — | Missing tools, bootstrap or test errors |
 | `test` | Selected suite exits 0 | — | Any test failure/timeout |
 | `coverage` | At least 75% | Below 75% and above or at any enabled floor | Test/collection error or below floor |
@@ -238,7 +236,7 @@ Every documented command includes the explicit `ci.ps1` entry point.
 
 ## Commands and Verification
 
-Use a separate CI environment to keep an existing Python 3.10 development environment intact.
+Use a separate CI environment to keep the development environment intact.
 When `UV_PROJECT_ENVIRONMENT` is unset, `ci.ps1` automatically selects
 `.ci_cache/venv313` if that prepared environment exists; an explicit
 `UV_PROJECT_ENVIRONMENT` always wins. Missing environment, including an explicit path without an

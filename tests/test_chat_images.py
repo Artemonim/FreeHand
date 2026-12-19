@@ -294,6 +294,6 @@ def test_a_schema_error_naming_image_url_is_not_an_image_rejection(tmp_path):
     assert not [e for e in journal(h) if e["kind"] == "image_strip"]
 
 
-def test_runtime_changes_stay_python39_compatible():
+def test_runtime_changes_stay_python312_compatible():
     for name in ("providers.py", "agent.py"):
-        ast.parse(Path(providers.__file__).with_name(name).read_text(), feature_version=(3, 9))
+        ast.parse(Path(providers.__file__).with_name(name).read_text(), feature_version=(3, 12))

@@ -1,13 +1,16 @@
 # Benchmark runs (Harbor)
 
-The runtime in `src/freehand/runtime/` is standard-library Python that runs on 3.9, so it can be copied into a task
-container as it is. `freehand.integrations.harbor:FreehandAgent` is the Harbor adapter.
+The runtime in `src/freehand/runtime/` needs Python 3.12+ and only the standard library. The Harbor adapter,
+`freehand.integrations.harbor:FreehandAgent`, copies it into the task container. During setup the adapter checks
+for a compatible interpreter and provisions one if necessary. For offline tasks, prepare a compatible Python in
+the image first. The launcher verifies the interpreter selected by setup (`FREEHAND_PYTHON`) and runs the agent
+with it. When called directly without that variable, `run.sh` looks for a compatible Python and never installs one.
 
-Harbor is not a dependency of Freehand; install it next to Freehand in the environment that runs the benchmark
-(it needs Python 3.12 or later):
+Harbor is not a dependency of Freehand. From the root of the checkout you want to benchmark, install both
+packages in a dedicated Python 3.12+ environment:
 
 ```bash
-pip install git+https://github.com/microsoft/FreeHand harbor
+python -m pip install . harbor
 harbor run -p tasks/<task> -a freehand.integrations.harbor:FreehandAgent -m gpt-6-astra \
   --ak reasoning_effort=high --ak api_base=http://<proxy>/v1
 ```

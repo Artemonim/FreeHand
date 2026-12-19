@@ -198,16 +198,10 @@ def compile_sources() -> dict:
     return outcome(f"{len(python)} Python and {len(javascript)} JavaScript files")
 
 
-def runtime_python39() -> dict:
-    """Exercise the complete AGENTS.md isolated runtime import contract."""
-    code = (
-        "import os, sys; sys.path.insert(0, 'src/freehand/runtime'); "
-        "import agent, providers, auth, shellenv, wsclient, calltrace, filetools, "
-        "subagent, subagent_jobs, compaction, keepalive, winshell; "
-        "os.name == 'nt' and __import__('winprocess')"
-    )
-    run(["uv", "run", "--no-project", "--python", "3.9", "python", "-I", "-c", code])
-    return outcome("Python 3.9 isolated runtime imports verified")
+def runtime_stdlib() -> dict:
+    """Check the standalone runtime with the selected CI Python."""
+    run([*UV, "python", "-I", "-S", ".github/scripts/check_runtime.py"])
+    return outcome("Isolated standard library runtime imports verified")
 
 
 def desktop_tree_digest() -> bytes:
@@ -566,7 +560,7 @@ CHECKS = {
     "lint": lint,
     "line-limits": line_limits,
     "compile": compile_sources,
-    "runtime-python39": runtime_python39,
+    "runtime-stdlib": runtime_stdlib,
     "desktop": desktop,
     "build": build,
     "launch": launch,

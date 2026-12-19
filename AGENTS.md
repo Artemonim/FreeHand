@@ -17,15 +17,11 @@ uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no
 While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full
 browser suite to GitHub CI rather than running single-threaded `uv run pytest -q` after every edit.
 
-When changing `src/freehand/runtime/`, verify stdlib-only Python 3.9 imports (POSIX-safe; `winprocess` is
-Windows-only and imported conditionally under `os.name == "nt"`):
+When changing `src/freehand/runtime/`, verify stdlib-only imports on the minimum Python version, without site
+packages (`winprocess` is Windows-only):
 
 ```bash
-uv run --no-project --python 3.9 python -I -c \
-  "import os, sys; sys.path.insert(0, 'src/freehand/runtime'); \
-  import agent, providers, auth, shellenv, wsclient, calltrace, filetools, \
-  subagent, subagent_jobs, compaction, keepalive, winshell; \
-  os.name == 'nt' and __import__('winprocess')"
+uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
 ```
 
 When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and
@@ -35,9 +31,9 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 
 - `src/freehand/runtime/`: the agent loop, providers, and fork runtime tools (`filetools.py`, `subagent.py`,
   `subagent_jobs.py`, `compaction.py`, `keepalive.py`, `winshell.py`, plus Windows-only `winprocess.py`). Standard
-  library only, and it must import on Python 3.9, because it is copied into benchmark containers. Do not add a
-  dependency or 3.10+ syntax here (`from __future__ import annotations` is what makes the type hints work).
-- `src/freehand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.10+.
+  library only, Python 3.12+. Harbor copies this directory without the installed package. Only Harbor setup may
+  provision Python; it passes the checked interpreter to `run.sh`, which validates it and never installs packages.
+- `src/freehand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.12+.
 - `src/freehand/control.py`, `server.py`, `workbench.py`, `web/`: the browser interface (`freehand web`), including
   `panels.js` and `workbench.js`. Standard library and plain JavaScript, no build step and no dependency.
   `desktop/` is an Electron shell around it and holds no agent code.
@@ -72,9 +68,12 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 
 ## Fork & Self-Hosting Policy
 
-- **Additive-first (preserve `upstream/main` mergeability):** do not delete or artificially restrict upstream providers,
-  settings, or existing UI panels. Place fork features in dedicated modules (e.g., `runtime/bash_jobs.py`,
-  `runtime/todotool.py`, `web/agents_panel.js`) with minimal, well-tested wiring seams in core upstream files.
+- **Superhand (Track 2 Reborn):** this is an independent MIT fork. Port selected upstream fixes instead of designing
+  for regular upstream merges. Preserve Microsoft attribution and third-party notices. Python 3.12+ is the baseline
+  for the entire project, including CI. Follow `TODO.md` in order: move consumers, builds and tests before removals.
+- **Target architecture:** ChatGPT / OpenAI via Responses, OpenRouter and Kimi Coding via Chat Completions (also
+  for local compatible servers). R.6 replaces the current Web UI with modular TypeScript, React and Vite behind a
+  desktop bridge. Keep `freehand`, `FREEHAND_HOME`, existing sessions and exports compatible throughout Reborn.
 - **Live editable root vs development worktree:** on this machine, `G:\GitHub\FreeHand` (`dev`) is the live editable
   install root backing the installed `freehand` CLI (`uv tool` editable). When developing FreeHand code from inside a
   running FreeHand session (especially with `provider: "Freehand"` subagents), do NOT edit Python/JS code directly in

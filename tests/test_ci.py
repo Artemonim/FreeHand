@@ -172,7 +172,7 @@ def test_shard_numbers_are_one_based():
 
 def test_core_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    for job, next_job in [('core', 'browser'), ('browser', 'runtime-python39')]:
+    for job, next_job in [('core', 'browser'), ('browser', 'runtime-stdlib')]:
         section = workflow.split(f'\n  {job}:', 1)[1].split(f'\n  {next_job}:', 1)[0]
         assert '-o faulthandler_timeout=120' in section
 
@@ -363,6 +363,6 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     prepared = tmp_path / 'runner/Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
     assert output.read_text() == f'FREEHAND_CHROME={prepared}\n'
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    browser = workflow.split('\n  browser:\n', 1)[1].split('\n  runtime-python39:\n', 1)[0]
+    browser = workflow.split('\n  browser:\n', 1)[1].split('\n  runtime-stdlib:\n', 1)[0]
     assert browser.index('ci.py chrome') < browser.index('-k browser_connects') < browser.index('--suite=browser')
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in browser

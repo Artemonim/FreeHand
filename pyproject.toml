@@ -22,9 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Software Development",
 ]
-requires-python = ">=3.10"
-# The runtime (src/freehand/runtime) stays stdlib-only and Python 3.9-compatible so it can run inside task
-# containers; anthropic is imported only when the Anthropic provider is used.
+requires-python = ">=3.12"
+# * Harbor copies the stdlib-only runtime without project dependencies. Only the Anthropic provider imports its SDK.
 # SDK 2.x changes API-key authentication; compatible endpoints still require x-api-key.
 dependencies = ["prompt_toolkit>=3.0.43", "rich>=13.7", "anthropic>=1.13,<2"]
 
@@ -42,10 +41,6 @@ vertex = ["google-auth[requests]>=2,<3"]
 
 [dependency-groups]
 ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "ruff>=0.14,<1"]
-
-[tool.uv.dependency-groups]
-# * The filelock fixes required by pip-audit's cache dependency need Python 3.11 or later.
-ci = {requires-python = ">=3.11"}
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }

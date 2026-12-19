@@ -156,7 +156,11 @@ def make_session(tmp_path: Path, url: str, **config) -> Path:
 
 
 def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(h / "src" / "run.sh")], env={**os.environ, "FREEHAND_SESSION": str(h)},
+    shell = "bash"
+    if os.name == "nt":
+        from freehand.runtime.shellenv import resolve_windows_bash
+        shell = resolve_windows_bash(os.environ)
+    return subprocess.run([shell, str(h / "src" / "run.sh")], env={**os.environ, "FREEHAND_SESSION": str(h)},
                           capture_output=True, text=True, timeout=timeout)
 
 

@@ -233,5 +233,5 @@ def test_recovery_does_not_loop_or_strip_images_for_unrelated_422(tmp_path, monk
     assert any(b["type"] == "image" for b in blocks(transcript(h))) == (has_image and not stripped)
 
 
-def test_providers_stay_python39_compatible():
-    ast.parse(Path(providers.__file__).read_text(), feature_version=(3, 9))
+def test_providers_stay_python312_compatible():
+    ast.parse(Path(providers.__file__).read_text(), feature_version=(3, 12))

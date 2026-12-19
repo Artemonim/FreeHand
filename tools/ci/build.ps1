@@ -48,7 +48,7 @@ $inputs = [ordered]@{
     'lint' = '^(src|tests|\.github/scripts)/.*\.py$'
     'line-limits' = '\.(py|js|ps1)$|^\.ci/line_limits_baseline\.json$'
     'compile' = '\.(py|js)$'
-    'runtime-python39' = '^src/freehand/runtime/'
+    'runtime-stdlib' = '^(src/freehand/runtime/|\.github/scripts/check_runtime\.py$)'
     'desktop' = '^(desktop/|tests/desktop_.*\.js$|src/freehand/|\.github/)'
     'test' = '.*'
     'coverage' = '.*'
@@ -200,7 +200,6 @@ function Test-StageOutput([string]$Name, $Result) {
         }
         'launch' { return $inventory.cli }
         'browser' { return $null -ne $inventory.chrome }
-        'runtime-python39' { return $inventory.tools.Contains('python39') }
     }
     return $true
 }

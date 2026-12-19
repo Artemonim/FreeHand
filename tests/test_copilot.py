@@ -347,9 +347,9 @@ def test_adapter_cancellation_kills_child(monkeypatch):
     assert bridge.process is None
 
 
-def test_runtime_module_imports_on_python39_syntax():
+def test_runtime_module_imports_on_python312_syntax():
     import ast
-    ast.parse(Path(copilot.__file__).read_text(), feature_version=(3, 9))
+    ast.parse(Path(copilot.__file__).read_text(), feature_version=(3, 12))
 
 
 def test_web_device_login_exposes_only_verification_fields(monkeypatch, tmp_path):

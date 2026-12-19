@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = ["pillow==12.3.0", "resvg-py==0.5.0"]
 # ///
 """Render desktop assets from the browser's canonical icon; never invoked by the application."""

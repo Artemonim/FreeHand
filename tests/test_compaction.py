@@ -215,10 +215,10 @@ def test_concurrent_transcript_edit_wins(tmp_path):
     assert not list(a.out_dir.glob("compaction-*.json"))
 
 
-def test_runtime_stays_python39_compatible():
+def test_runtime_stays_python312_compatible():
     for name in ("agent.py", "compaction.py"):
         path = Path(__file__).parents[1] / "src" / "freehand" / "runtime" / name
-        ast.parse(path.read_text(), feature_version=(3, 9))
+        ast.parse(path.read_text(), feature_version=(3, 12))
 
 
 @pytest.mark.parametrize("error", ["maximum context length exceeded", "prompt is too long",

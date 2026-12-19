@@ -71,7 +71,7 @@ disable-model-invocation: true
      - `uv run --no-sync pyflakes src tests .github/scripts`
      - `node --check` по затронутым JS-файлам (`src/freehand/web/*.js`,
        `desktop/*.js`)
-     - Python 3.9 runtime import check из `AGENTS.md`
+     - Python 3.12 runtime import check из `AGENTS.md`
      - целевой `uv run --no-sync pytest -q <релевантные тесты>`
    - только при зелёных проверках проиндексируй разрешённые файлы и сделай
      `git -C "$devRoot" commit`.

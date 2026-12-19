@@ -4,8 +4,8 @@
         --ak reasoning_effort=high --ak api_base=http://<proxy>/v1
 
 api_base includes the API version (".../v1"); a tagged proxy path keeps its tag, e.g. http://<host>:<port>/t/<job>/v1.
-The host side only uploads the session dir (src/, prompt.md, config.json, task.md), starts src/run.sh in the container,
-polls .state/meta.json for Harbor's token/cost fields, and downloads the session dir into the trial's agent dir afterwards.
+Setup selects or provisions Python 3.12+ outside the session tree. The host uploads the session dir, starts src/run.sh
+with that interpreter, polls .state/meta.json for token/cost fields, and downloads the session dir after the trial.
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ class FreehandAgent(BaseAgent):
         self.overrides: dict[str, Any] = dict(kwargs)
         self.root = str(self.overrides.pop("session_root", "/freehand"))
         self._user = "root"
+        self._python: str | None = None
         self._context: AgentContext | None = None
         self._t0 = 0.0
 
@@ -74,12 +75,9 @@ class FreehandAgent(BaseAgent):
 
     # ------------------------------------------------------------------ #
     def _config(self) -> dict[str, Any]:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("freehand_runtime_defaults", RUNTIME / "agent.py")
-        mod = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        spec.loader.exec_module(mod)
-        cfg = json.loads(json.dumps(mod.DEFAULT_CONFIG))
+        from freehand.runtime.agent import DEFAULT_CONFIG
+
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         # Benchmark runs keep a fixed transport: one JSON response, no prompt_cache_key, and the key from the
         # environment (or none behind a proxy).
         cfg.update(stream=False, prompt_cache_key=False, auth="api_key")
@@ -94,34 +92,87 @@ class FreehandAgent(BaseAgent):
                 self.logger.warning("freehand: ignoring unknown agent kwarg %s", key)
         return cfg
 
-    # The in-container harness is pure stdlib, so an image without python3 only needs the distro package: the harness
-    # bootstraps its own runtime, never the task's.
-    _PY_BOOTSTRAP = (
-        "command -v python3 >/dev/null 2>&1 || { "
-        "if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; "
-        "apt-get update -qq && apt-get install -y -qq --no-install-recommends python3; "
-        "elif command -v apk >/dev/null 2>&1; then apk add --no-cache python3; "
-        "elif command -v microdnf >/dev/null 2>&1; then microdnf install -y python3; "
-        "elif command -v dnf >/dev/null 2>&1; then dnf install -y python3; "
-        "elif command -v yum >/dev/null 2>&1; then yum install -y python3; "
-        "elif command -v zypper >/dev/null 2>&1; then zypper -n install python3; "
-        "fi; }"
-    )
+    # * Keep uv and Python out of the downloaded session and leave the task's PATH and shell profiles unchanged.
+    _PY_BOOTSTRAP = r"""
+set -eu
+probe() {
+    python=$(command -v "$1") || return 1
+    case "$python" in /*) ;; *) python="$PWD/$python" ;; esac
+    valid=$("$python" -I -S -c 'import sys; print(sys.version_info >= (3, 12), end="")' 2>/dev/null) || return 1
+    [ "$valid" = True ] || return 1
+    printf '\nFREEHAND_PYTHON=%s\n' "$python"
+}
+for candidate in python3 python3.12 python3.13 python3.14 python3.15; do
+    if probe "$candidate"; then exit 0; fi
+done
+
+tools=$1
+mkdir -p "$tools"
+install_uv() {
+    version=0.13.5
+    if { ! command -v curl >/dev/null && ! command -v wget >/dev/null; } || ! command -v tar >/dev/null; then
+        # * Python slim images can run as an unprivileged user without a downloader.
+        if python3 -I -m pip --version >/dev/null 2>&1 &&
+           python3 -I -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: \
+               --no-deps --target "$tools" "uv==$version"; then
+            return
+        fi
+        set -- curl ca-certificates tar gzip
+        if command -v apt-get >/dev/null; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
+        elif command -v apk >/dev/null; then apk add --no-cache "$@"
+        elif command -v microdnf >/dev/null; then microdnf install -y "$@"
+        elif command -v dnf >/dev/null; then dnf install -y "$@"
+        elif command -v yum >/dev/null; then yum install -y "$@"
+        elif command -v zypper >/dev/null; then zypper -n install "$@"
+        else echo "No curl, wget, pip or supported package manager for uv" >&2; exit 1
+        fi
+    fi
+    url="https://astral.sh/uv/$version/install.sh"
+    installer="$tools/install-uv.sh"
+    if command -v curl >/dev/null; then curl -fsSL "$url" -o "$installer"
+    else wget -qO "$installer" "$url"
+    fi
+    sha=1c6e7f025499664633ac2dce43a210800510e9ef0625c52e034a8afdf8bf177a
+    printf '%s  %s\n' "$sha" "$installer" | sha256sum -c -
+    UV_UNMANAGED_INSTALL="$tools/bin" sh "$installer"
+}
+
+export UV_PYTHON_INSTALL_DIR="$tools/python" UV_CACHE_DIR="$tools/cache" UV_NO_CONFIG=1
+find_python() { "$uv" python find --offline --managed-python --no-project 3.12 "$@"; }
+install_python() { "$uv" python install --no-bin 3.12 "$@"; }
+
+# * Parse the exact options offline so an older system uv never starts an incompatible install.
+uv=$(command -v uv || true)
+if [ -z "$uv" ] || ! find_python --help >/dev/null 2>&1 || ! install_python --help >/dev/null 2>&1; then
+    uv="$tools/bin/uv"
+    if [ ! -x "$uv" ]; then install_uv >&2; fi
+fi
+managed_python() {
+    path=$(find_python) || return 1
+    probe "$path"
+}
+if managed_python 2>/dev/null; then exit 0; fi
+install_python >&2
+managed_python
+"""
 
     # The agent user is whatever the task image declares (USER in its Dockerfile); it is not always root,
     # and a non-root user cannot create a directory at / . Probe candidates and keep the first writable one.
     _ROOT_CANDIDATES = ("$HOME/.freehand/session", "/tmp/.freehand/session", "/var/tmp/.freehand/session")
 
     async def _pick_root(self, environment: BaseEnvironment) -> None:
-        cands = [self.root, *(c for c in self._ROOT_CANDIDATES if c != self.root)]
-        probe = "; ".join(
-            f'r="{c}"; mkdir -p "$r/src" "$r/log" "$r/.state" 2>/dev/null && '
-            'touch "$r/.state/.w" 2>/dev/null && { rm -f "$r/.state/.w"; echo "$r"; exit 0; }'
-            for c in cands
+        cands = [shlex.quote(self.root), *(f'"{c}"' for c in self._ROOT_CANDIDATES)]
+        probe = (
+            f'for r in {" ".join(cands)}; do '
+            'mkdir -p "$r/src" "$r/log" "$r/.state" 2>/dev/null && '
+            'touch "$r/.state/.w" 2>/dev/null && { rm -f "$r/.state/.w"; cd "$r" && pwd -P; exit; }; '
+            'done; exit 1'
         )
         r = await environment.exec(f"sh -c {shlex.quote(probe)}")
-        picked = (r.stdout or "").strip().splitlines()[-1].strip() if (r.stdout or "").strip() else ""
-        if not picked:
+        picked = ((r.stdout or "").splitlines() or [""])[-1]
+        if r.return_code != 0 or not picked.startswith("/") or picked == "/":
             raise RuntimeError("freehand setup failed: no writable harness root among "
                                f"{cands} (agent user {self._user or '?'}): {(r.stderr or '')[-400:]}")
         if picked != self.root:
@@ -129,22 +180,24 @@ class FreehandAgent(BaseAgent):
         self.root = picked
 
     async def setup(self, environment: BaseEnvironment) -> None:
+        self._python = None
         u = await environment.exec("id -un 2>/dev/null || id -u")
         self._user = (u.stdout or "").strip() or "an unknown user"
         await self._pick_root(environment)
-        q = shlex.quote(self.root)
-        r = await environment.exec(f"mkdir -p {q}/src {q}/log {q}/.state && python3 --version")
-        if r.return_code != 0:
-            log.info("freehand: no python3 in the image, installing it with the distro package manager")
-            b = await environment.exec(self._PY_BOOTSTRAP)
-            r = await environment.exec("python3 --version")
-            if r.return_code != 0:
-                raise RuntimeError("freehand setup failed (python3 missing and could not be installed): "
-                                   f"{(b.stdout or '')[-800:]} {(b.stderr or '')[-800:]}")
-            log.info("freehand: installed %s (bootstrap exit %s)", (r.stdout or "").strip(), b.return_code)
-        log.info("freehand %s: container %s", freehand.__version__, (r.stdout or "").strip())
+        tools = shlex.quote(f"{self.root}.tools")
+        r = await environment.exec(f"sh -c {shlex.quote(self._PY_BOOTSTRAP)} freehand-python {tools}")
+        # * Harbor's Docker backend can merge installer diagnostics into stdout.
+        paths = [line.removeprefix("FREEHAND_PYTHON=") for line in (r.stdout or "").splitlines()
+                 if line.startswith("FREEHAND_PYTHON=/")]
+        if r.return_code != 0 or len(paths) != 1:
+            raise RuntimeError("freehand setup failed: could not find or provision Python 3.12+ via uv "
+                               f"(agent user {self._user}, exit {r.return_code})")
+        self._python = paths[0]
+        log.info("freehand %s: container Python at %s", freehand.__version__, self._python)
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        if not self._python:
+            raise RuntimeError("freehand: setup must select Python 3.12+ before run")
         self._context = context
         self._t0 = time.time()
         cfg = self._config()
@@ -162,7 +215,9 @@ class FreehandAgent(BaseAgent):
             # Sibling of the harness root: `docker cp` creates it root-owned, so a non-root agent user
             # cannot delete it afterwards and it must not sit inside the tree we download later.
             stage = f"{self.root}.stage"
-            await environment.exec(f"rm -rf {shlex.quote(stage)} && mkdir -p {shlex.quote(stage)}")
+            r = await environment.exec(f"rm -rf {shlex.quote(stage)} && mkdir -p {shlex.quote(stage)}")
+            if r.return_code != 0:
+                raise RuntimeError(f"freehand: could not prepare upload directory {stage} (exit {r.return_code})")
             # Copy the harness into the tempdir first: that drops __pycache__ and gives every uploaded file a
             # predictable mode, instead of inheriting whatever the checkout's umask left behind.
             src = tmp / "harness"
@@ -193,7 +248,10 @@ class FreehandAgent(BaseAgent):
 
         poller = asyncio.create_task(self._poll_meta(environment))
         try:
-            r = await environment.exec(f"bash {self.root}/src/run.sh", cwd=self.root, env={"FREEHAND_SESSION": self.root})
+            env = {"FREEHAND_SESSION": self.root, "FREEHAND_PYTHON": self._python}
+            r = await environment.exec(f"bash {q}/src/run.sh", cwd=self.root, env=env)
+            if r.return_code != 0:
+                raise RuntimeError(f"freehand: run.sh failed (exit {r.return_code})")
             log.info("freehand: run.sh exited %s", r.return_code)
         finally:
             poller.cancel()
@@ -217,7 +275,7 @@ class FreehandAgent(BaseAgent):
                 log.debug("freehand: meta poll failed", exc_info=True)
 
     async def _refresh(self, environment: BaseEnvironment) -> None:
-        r = await environment.exec(f"cat {self.root}/.state/meta.json 2>/dev/null")
+        r = await environment.exec(f"cat {shlex.quote(self.root)}/.state/meta.json 2>/dev/null")
         if r.return_code != 0 or not (r.stdout or "").strip():
             return
         meta = json.loads(r.stdout)

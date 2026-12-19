@@ -1,4 +1,4 @@
-"""Optional subagent tool. Standard library only, Python 3.9.
+"""Optional subagent tool. Standard library only, Python 3.12+.
 
 The model delegates with a structured tool call. Freehand starts AgentRelay through pwsh
 argument lists and files, never a shell string. The tool is off unless configuration enables it.

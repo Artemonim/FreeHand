@@ -42,7 +42,7 @@ Both suites must pass before merging code changes. In addition:
 
 - Add or update a test for any change in behaviour. Tests run offline against the scripted fake model APIs in
   `tests/`.
-- `src/freehand/runtime/` uses only the standard library and must import on Python 3.9.
+- `src/freehand/runtime/` uses only the standard library and must import on Python 3.12.
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
 - Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
 - For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
@@ -66,7 +66,7 @@ src/freehand/integrations/harbor.py   Harbor adapter for benchmark runs
 tests/                   offline tests against scripted fake model APIs
 ```
 
-The runtime needs only Python 3.9+ and no packages, so the code that ships is the code that runs in benchmark
+The runtime needs only Python 3.12+ and no packages, so the code that ships is the code that runs in benchmark
 containers.
 
 ## Reporting bugs

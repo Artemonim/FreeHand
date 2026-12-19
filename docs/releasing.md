@@ -10,10 +10,10 @@ different commit on `main`.
 The shared checks include:
 
 - one quick gate for Python lint, JavaScript/workflow syntax, CI contracts, documentation assets and package builds;
-- non-browser tests on macOS and Linux, each on Python 3.10 and 3.14;
-- real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
+- non-browser tests on macOS and Linux, each on Python 3.12 and 3.14;
+- real-browser tests on both macOS and Linux, on Python 3.12, in three deterministic shards per OS;
   Chrome is required, so a missing browser fails rather than silently skipping the suite;
-- standard-library runtime imports on Python 3.9;
+- isolated runtime imports on Python 3.12 on Linux and Windows, plus the Linux Harbor test on a Python 3.11 image;
 - installation through `install.sh` on Linux;
 - a clean desktop `npm ci`, `npm audit` (`npm_audit.py`) including build dependencies, and
   `npm run test:build-deps` to exercise the patched build libraries, plus `npm run test:updates` for offline

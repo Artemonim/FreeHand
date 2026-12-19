@@ -44,7 +44,7 @@ the OS for a free port if it is occupied.
 
 ## Native Windows
 
-Install [Git for Windows](https://gitforwindows.org/) and use native Windows Python 3.10 or later. From a checkout
+Install [Git for Windows](https://gitforwindows.org/) and use native Windows Python 3.12 or later. From a checkout
 of the fork, install the package in your Windows Python environment and check the detected Bash path.
 
 ```powershell

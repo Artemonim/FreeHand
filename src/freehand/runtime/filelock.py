@@ -1,4 +1,4 @@
-"""Cross-process file locks. The runtime uses only Python 3.9 standard library modules."""
+"""Cross-process file locks. The runtime uses only Python 3.12+ standard library modules."""
 from __future__ import annotations
 
 import contextlib
