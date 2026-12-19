@@ -284,3 +284,98 @@ def test_gateway_model_options_apply_even_when_route_uses_another_protocol(clien
 def test_send_reasoning_setting_reaches_new_sessions(client):
     session.save_setting("send_reasoning", True)
     assert session.new_config(client.hub.cwd, interactive=True)["send_reasoning"] is True
+
+
+# ---- model_options inherited from the unique matching direct connection ------------------------------------- #
+@pytest.mark.parametrize("api_base", [None, "https://api.openai.com/v1/", "https://API.OPENAI.COM:443/v1"])
+def test_provider_override_inherits_allowlisted_model_options_from_the_unique_official_profile(
+        tmp_path, api_base):
+    profile = {
+        "provider": "openai-responses",
+        "model": "gpt-6.3-astra",
+        "model_options": {"gpt-6.3-astra": {
+            "context_window": 420000, "max_output_tokens": 32000,
+            "reasoning_effort": "high", "service_tier": "priority",
+            "request_extra": {"temperature": 0.9},
+            "api_key_env": "BAD_KEY", "auth": "none", "unknown": "value",
+        }},
+    }
+    if api_base is not None:
+        profile["api_base"] = api_base
+    session.write_settings({
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "auth": "api_key",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "connections": {"official": {"name": "OpenAI", "config": profile}},
+    })
+    session._atomic_write_json(auth.home() / "models.json", {"models": {
+        "gpt-6.3-astra": {"context_window": 272000}}})
+    cfg = session.new_config(tmp_path, interactive=True,
+                             overrides={"provider": "openai-responses", "model": "gpt-6.3-astra"})
+    assert cfg["context_window"] == 420000
+    assert cfg["context_window"] != 272000
+    assert cfg["max_output_tokens"] == 32000
+    assert cfg["reasoning_effort"] == "high"
+    assert cfg["service_tier"] == "priority"
+    assert cfg["model_options"] == {"gpt-6.3-astra": {
+        "context_window": 420000, "max_output_tokens": 32000,
+        "reasoning_effort": "high", "service_tier": "priority"}}
+    assert not cfg.get("request_extra")
+    assert cfg["api_key_env"] == "OPENAI_API_KEY" and cfg["auth"] == "auto"
+
+
+@pytest.mark.parametrize("profiles", [
+    {},
+    {"chat": {"name": "OpenRouter", "config": {
+        "provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
+        "model_options": {"gpt-6.3-astra": {"context_window": 111}}}}},
+    {"first": {"name": "A", "config": {
+        "provider": "openai-responses",
+        "model_options": {"gpt-6.3-astra": {"context_window": 111}}}},
+     "second": {"name": "B", "config": {
+        "provider": "openai-responses",
+        "model_options": {"gpt-6.3-astra": {"context_window": 222}}}}},
+    {"gateway": {"name": "Gateway", "config": {
+        "provider": "openai-responses",
+        "gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "GW_KEY"},
+        "model_options": {"gpt-6.3-astra": {"context_window": 333}}}}},
+    {"elsewhere": {"name": "Elsewhere", "config": {
+        "provider": "openai-responses", "api_base": "https://api.openai.com/v1/other",
+        "model_options": {"gpt-6.3-astra": {"context_window": 444}}}}},
+])
+def test_ambiguous_gateway_or_off_target_profiles_do_not_supply_model_options(tmp_path, profiles):
+    session.write_settings({
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "connections": profiles,
+    })
+    session._atomic_write_json(auth.home() / "models.json", {"models": {
+        "gpt-6.3-astra": {"context_window": 272000}}})
+    cfg = session.new_config(tmp_path, interactive=True,
+                             overrides={"provider": "openai-responses", "model": "gpt-6.3-astra"})
+    assert cfg["model_options"] == {}
+    assert cfg["context_window"] == 272000
+
+
+def test_explicit_connection_or_model_options_override_suppresses_profile_inheritance(tmp_path):
+    session.write_settings({
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "connections": {"official": {"name": "OpenAI", "config": {
+            "provider": "openai-responses", "model": "gpt-6.3-astra",
+            "model_options": {"gpt-6.3-astra": {"context_window": 420000}},
+        }}},
+    })
+    by_connection = session.new_config(tmp_path, interactive=True, overrides={
+        "provider": "openai-responses", "model": "gpt-6.3-astra", "connection_id": "manual"})
+    assert by_connection["model_options"] == {}
+    assert by_connection["context_window"] != 420000
+    explicit = session.new_config(tmp_path, interactive=True, overrides={
+        "provider": "openai-responses", "model": "gpt-6.3-astra",
+        "model_options": {"gpt-6.3-astra": {"context_window": 111}}})
+    assert explicit["model_options"] == {"gpt-6.3-astra": {"context_window": 111}}
+    assert explicit["context_window"] == 111

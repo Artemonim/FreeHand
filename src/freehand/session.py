@@ -6,6 +6,7 @@ config.json, transcript.json, log/, .state/) plus session.json (cwd, created, mo
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import platform
@@ -14,7 +15,7 @@ import subprocess
 import time
 import urllib.parse
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -147,6 +148,8 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "devstral-2512": 262144, "gpt-oss-120b": 131072,
                    "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000}
 MODELS_TTL_S = 24 * 3600
+MODEL_DATE_SUFFIX = re.compile(r"-(?:[0-9]{4}|[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
+INHERITED_MODEL_OPTIONS = ("context_window", "max_output_tokens", "reasoning_effort", "service_tier")
 
 
 def sessions_dir() -> Path:
@@ -373,7 +376,7 @@ def model_efforts(config: dict[str, Any], model: str | None = None, *,
     name = str(model if model is not None else config.get("model") or "")
     if tables is None:
         tables = [modelmetadata.clean_efforts(models_cache().get("efforts")), modelmetadata.bundled_efforts()]
-    found = modelmetadata.efforts(tables, config.get("api_base"), name)
+    found = modelmetadata.efforts(tables, _normalized_api_base(config.get("api_base")), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
 
 
@@ -392,16 +395,16 @@ def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] 
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
     options = config.get("model_options") or {}
+    defaults = config.get("model_defaults") or {}
     if not options:
-        window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model, cache=models)}
+        changed: dict[str, Any] = {"context_window": defaults.get("context_window")}
     else:
-        defaults = config.get("model_defaults") or {}
         changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not changed.get("context_window"):
-            changed["context_window"] = context_window(model, cache=models)
+    if not changed.get("context_window"):
+        changed["context_window"] = context_window(model, cache=models, provider=config.get("provider"),
+                                                   api_base=config.get("api_base"))
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model, tables=effort_tables))
     if fitted != effort:
@@ -541,36 +544,97 @@ def models_cache() -> dict[str, Any]:
         return {}
 
 
-def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
+def _normalized_api_base(api_base: str | None) -> str:
+    """Endpoint identity for model lists and connection matching, without URL credentials or parameters."""
+    if not isinstance(api_base, str) or not api_base:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(api_base)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not host or "\\" in parts.netloc or any(c.isspace() for c in host):
+        return ""
+    host = host.lower()
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != (443 if scheme == "https" else 80):
+        authority += f":{port}"
+    return f"{scheme}://{authority}{parts.path.rstrip('/')}"
+
+
+def _model_source_key(provider: str, api_base: str | None) -> str:
+    if not api_base and provider in providers.PROVIDERS:
+        api_base = providers.get(provider).api_base
+    base = _normalized_api_base(api_base)
+    return f"{provider}|{base}" if provider and base else ""
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _valid_context_window(value: Any) -> int | None:
+    return value if type(value) is int and 0 < value <= 100_000_000 else None
+
+
+def refresh_models(token: str | None, api_base: str, provider: str = providers.RESPONSES,
                    timeout: float = 60) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
     if provider == providers.ANTHROPIC:
-        with providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout) as client:
+        # * None lets the SDK pick up credentials from the environment even for a custom address.
+        with providers.anthropic_client(token or "", api_base, max_retries=0, timeout=timeout) as client:
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
-            models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
+            models = [{"slug": m.id, "display_name": m.display_name,
+                       "context_window": _valid_context_window(m.max_input_tokens),
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
     else:
-        data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
-        models = data.get("models") or [
-            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-             "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
-                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length"))}
-            for m in data.get("data") or [] if isinstance(m, dict)
-        ]
+        data = _mapping(auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout))
+        if isinstance(data.get("models"), list):
+            models = [m for m in data["models"] if isinstance(m, dict)]
+            for m in models:
+                if "context_window" in m:
+                    m["context_window"] = _valid_context_window(m["context_window"])
+        elif isinstance(data.get("data"), list):
+            models = [
+                {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
+                 "context_window": (_valid_context_window(m.get("context_window"))
+                                    or _valid_context_window(m.get("context_length"))
+                                    or _valid_context_window(m.get("max_model_len"))
+                                    or _valid_context_window(m.get("input_token_limit"))
+                                    or _valid_context_window(_mapping(m.get("top_provider")).get("context_length")))}
+                for m in data["data"] if isinstance(m, dict)
+            ]
+        else:
+            raise ValueError("Expected a model list.")
+    models = [m for m in models if isinstance(m.get("slug"), str) and m["slug"]]
+    key = _model_source_key(provider, api_base)
     with _settings_lock():
-        previous = models_cache()
-        known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
+        cache = models_cache()
+        known = _mapping(cache.get("models"))
+        sources = _mapping(cache.get("sources"))
+        source = _mapping(sources.get(key))
+        scoped = _mapping(source.get("models"))
+        # * Merge independently so a partial reply never imports another service's limits into this source.
         for m in models:
-            if not m.get("slug"):
+            slug = m.get("slug")
+            if not isinstance(slug, str) or not slug:
                 continue
-            prev = known.get(m["slug"]) if isinstance(known.get(m["slug"]), dict) else {}
-            merged = {**prev, **{k: m.get(k) for k in ("display_name", "context_window", "visibility",
-                                                       "input_modalities") if m.get(k) is not None}}
-            known[m["slug"]] = merged
-        cache = {"fetched": time.time(), "models": known}
-        for key in ("efforts", "prompt_cache_pricing"):
-            if previous.get(key):
-                cache[key] = previous[key]
+            fields = {k: m[k] for k in ("display_name", "context_window", "visibility", "input_modalities")
+                      if m.get(k) is not None}
+            scoped[slug] = {**_mapping(scoped.get(slug)), **fields}
+            prev = _mapping(known.get(slug))
+            # * Preserve a neutral catalog window for services without their own discovery data.
+            if not key or (prev.get("context_window") is not None and prev.get("context_window_source") is None):
+                fields.pop("context_window", None)
+            elif "context_window" in fields:
+                fields["context_window_source"] = key
+            known[slug] = {**prev, **fields}
+        now = time.time()
+        cache.update(fetched=now, models=known)
+        if key:
+            sources[key] = {**source, "fetched": now, "models": scoped}
+            cache["sources"] = sources
         _atomic_write_json(auth.home() / "models.json", cache)
     return models
 
@@ -624,14 +688,15 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
         return 0
     with _settings_lock():
         cache = models_cache()
-        known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
+        known = _mapping(cache.get("models"))
         for slug, entry in updates.items():
-            prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
-            known[slug] = {**prev, **entry}
-        _atomic_write_json(auth.home() / "models.json", {"fetched": time.time(), "catalog_synced": time.time(),
-                                                          "models": known,
-                                                          "efforts": efforts or cache.get("efforts") or {},
-                                                          "prompt_cache_pricing": scoped_prices})
+            known[slug] = {**_mapping(known.get(slug)), **entry}
+            if "context_window" in entry:
+                known[slug].pop("context_window_source", None)
+        now = time.time()
+        cache.update(fetched=now, catalog_synced=now, models=known, efforts=efforts or cache.get("efforts") or {},
+                     prompt_cache_pricing=scoped_prices or cache.get("prompt_cache_pricing") or {})
+        _atomic_write_json(auth.home() / "models.json", cache)
     return len(updates)
 
 
@@ -639,23 +704,104 @@ def models_stale() -> bool:
     return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
 
 
-def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
-    known = (models_cache().get("models") or {}) if cache is None else cache
-    cached = modelmetadata.clean(known.get(model))
-    bm = base_model(model)
-    return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
-            or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
-            or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
+def _model_tables(cache: dict[str, Any] | None, provider: str | None, api_base: str | None,
+                  sources: dict | None = None) -> tuple[dict, dict, str | None]:
+    """The requested source and flat catalog. A caller with no scope sees the entire legacy table."""
+    if cache is None:
+        full = models_cache()
+        cache = _mapping(full.get("models"))
+        sources = full.get("sources")
+    if not provider and not api_base:
+        return {}, cache, None
+    sources = _mapping(sources)
+    if provider:
+        key = _model_source_key(provider, api_base)
+    else:
+        base = _normalized_api_base(api_base)
+        matches = [k for k in sources if base and k.partition("|")[2] == base]
+        key = matches[0] if len(matches) == 1 else ""
+    source = _mapping(sources.get(key)) if key else {}
+    return _mapping(source.get("models")), cache, key
 
 
-def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[str, Any]:
-    known = (models_cache().get("models") or {}) if cache is None else cache
+def _undated_model(model: str) -> str | None:
+    """Only one complete calendar suffix may stand in for a dated model's base name."""
+    if not isinstance(model, str):
+        return None
+    match = MODEL_DATE_SUFFIX.search(model)
+    if not match:
+        return None
+    digits = match.group().replace("-", "")
+    try:
+        date(int(digits[:-4] or "2024"), int(digits[-4:-2]), int(digits[-2:]))
+    except ValueError:
+        return None
+    return model[:match.start()]
+
+
+def _context_window(model: str, scoped: dict, known: dict, source: str | None) -> int | None:
+    if not isinstance(model, str):
+        return None
+
+    def lookup(name: str) -> int | None:
+        bm = base_model(name)
+        for table in (scoped, known):
+            for slug in (name, bm):
+                entry = _mapping(table.get(slug))
+                if source is not None and entry.get("context_window_source") not in (None, source):
+                    continue
+                window = modelmetadata.clean(entry).get("context_window")
+                if window:
+                    return window
+        return (CONTEXT_WINDOWS.get(name) or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
+                or modelmetadata.lookup(name).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
+
+    exact = lookup(model)
+    if exact:
+        return exact
+    undated = _undated_model(model)
+    return lookup(undated) if undated else None
+
+
+def context_window(model: str, *, cache: dict[str, Any] | None = None, provider: str | None = None,
+                   api_base: str | None = None) -> int | None:
+    return _context_window(model, *_model_tables(cache, provider, api_base))
+
+
+def model_metadata(model: str, *, cache: dict[str, Any] | None = None, provider: str | None = None,
+                   api_base: str | None = None, sources: dict | None = None,
+                   include_sourced: bool = True) -> dict[str, Any]:
+    scoped, known, source = _model_tables(cache, provider, api_base, sources)
+    if source is None and not include_sourced:
+        source = ""
     metadata = modelmetadata.lookup(model) or modelmetadata.lookup(base_model(model))
     metadata.update(modelmetadata.clean(known.get(model)))
-    window = context_window(model, cache=known)
-    if window:
-        metadata["context_window"] = window
+    metadata.update(modelmetadata.clean(scoped.get(model)))
+    metadata["context_window"] = _context_window(model, scoped, known, source)
     return modelmetadata.clean(metadata)
+
+
+def _connection_model_options(settings: dict[str, Any], provider: str, target: str) -> dict[str, Any]:
+    """Only unambiguous model preferences can follow a provider selection without a connection ID."""
+    if not target:
+        return {}
+    default_base = providers.get(provider).api_base
+    matches = []
+    for profile in _mapping(settings.get("connections")).values():
+        cfg = _mapping(_mapping(profile).get("config"))
+        if _mapping(cfg.get("gateway")).get("api_base") or (cfg.get("provider") or providers.RESPONSES) != provider:
+            continue
+        if _normalized_api_base(cfg.get("api_base") or default_base) == target:
+            matches.append(cfg)
+    if len(matches) != 1:
+        return {}
+    options = {}
+    for model, entry in _mapping(matches[0].get("model_options")).items():
+        if isinstance(entry, dict):
+            fields = {k: copy.deepcopy(entry[k]) for k in INHERITED_MODEL_OPTIONS if k in entry}
+            if fields:
+                options[model] = fields
+    return options
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
@@ -663,16 +809,24 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     if settings is None:
         settings = load_settings()
+    overrides = overrides or {}
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
-    if (overrides or {}).get("provider"):
+    left_gateway = bool(gw and overrides.get("provider"))
+    if left_gateway:
         gw = None
+    redirected = False
+    if gw and "api_base" in overrides:
+        target = _normalized_api_base(overrides["api_base"])
+        redirected = not target or target != _normalized_api_base(gw.get("api_base"))
+        if redirected:
+            gw = None
     route = None
     if gw:
-        model = str((overrides or {}).get("model") or settings.get("model") or DEFAULT_MODEL)
+        model = str(overrides.get("model") or settings.get("model") or DEFAULT_MODEL)
         route = {"model": model, **gateway_route(model, gw)}
-    name = ((route or {}).get("provider") or (overrides or {}).get("provider")
-            or settings.get("provider") or providers.RESPONSES)
+    active = settings.get("provider") or providers.RESPONSES
+    name = (route or {}).get("provider") or overrides.get("provider") or active
     prov = providers.get(name)
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
@@ -680,24 +834,45 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
-    same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
+    same = bool(route) or (active == name and not left_gateway)
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
     config.update(route or {})
+    # * Model limits and effort recommendations depend on the destination, even within one provider.
+    if "api_base" in overrides:
+        config["api_base"] = overrides["api_base"]
+    target = _normalized_api_base(overrides.get("api_base", config.get("api_base") or prov.api_base))
+    changed_base = "api_base" in overrides and (
+        not target or target != _normalized_api_base(settings.get("api_base") or providers.get(active).api_base))
+    switched = redirected or (route is None and (not same or changed_base))
+    if switched:
+        for key in ("accounts", "request_extra", "context_window", "max_output_tokens", "service_tier"):
+            config.pop(key, None)
+        config["model_options"] = {}
+        if overrides.get("provider") and not overrides.get("connection_id") and "model_options" not in overrides:
+            config["model_options"] = _connection_model_options(settings, name, target)
+    if "model_options" in overrides:
+        config["model_options"] = overrides["model_options"]
     if interactive:
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
-    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
+    config["model_defaults"] = {k: overrides.get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens",
                                  "request_extra", "service_tier")}
-    model = str((overrides or {}).get("model") or config.get("model") or "")
+    model = str(overrides.get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
-    config.update(overrides or {})
-    config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
+    config.update(overrides)
+    if "context_window" not in config and config.get("model"):
+        config["context_window"] = context_window(str(config["model"]), provider=config.get("provider"),
+                                                  api_base=config.get("api_base"))
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
-    # Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    # * A named key or sign-in mode would otherwise be reused unconditionally at the new address.
+    if switched and "api_key_env" not in overrides:
+        config["api_key_env"] = None
+    if switched and "auth" not in overrides:
+        config["auth"] = "auto"
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     apply_vanilla(config)
     return config

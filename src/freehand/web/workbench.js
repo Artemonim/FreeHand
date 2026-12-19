@@ -147,6 +147,7 @@
         })]);
         check.models = got.models;
         check.metadata = got.metadata;
+        check.endpoint = got.endpoint;
       } catch (error) { check.error = error; }
       finally {
         clearTimeout(timer);
@@ -2247,13 +2248,25 @@
           if (scopedLimits.has(name) && row) row.inputs[name].value = fields[name].value;
         });
       }
+      const limitScope = () => {
+        const base = fields.api_base.value.trim();
+        const gateway = fields.gateway.value.trim();
+        if (profile?.id && connectionState() === savedConnection && (gateway || (base && /[@?#]/.test(base)))) {
+          return { connection_id: profile.id };
+        }
+        if (gateway) return {};
+        // * Keep URL credentials and parameters out of the query string.
+        if (base && /[@?#]/.test(base)) return {};
+        return { provider: provider.value, api_base: base };
+      };
       const refreshLimits = async () => {
         clearTimeout(limitsTimer);
         const revision = ++limitsRevision, id = fields.model.value.trim();
         let info = metadata.get(id), failed = false;
         if (id && !info) {
           try {
-            info = (await request("model-metadata", { model: id }, null)).metadata || {};
+            info = (await request("model-metadata", { model: id, ...limitScope() }, null)).metadata || {};
+            if (revision !== limitsRevision) return;
             metadata.set(id, info);
           } catch { failed = true; }
         }
@@ -2363,6 +2376,34 @@
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
         fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
+      function normalizeApiBase(raw) {
+        if (typeof raw !== "string") return null;
+        const text = raw.trim();
+        if (!text) return "";
+        const match = /^(https?):\/\/([^/?#]*)/i.exec(text);
+        if (!match || /[\\\s]/.test(match[2])) return null;
+        try {
+          const url = new URL(text);
+          if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
+          return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+        } catch { return null; }
+      }
+      function matchesConnectionEndpoint(endpoint) {
+        const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+        if (!plain(endpoint) || endpoint.provider !== provider.value) return false;
+        const draftBase = normalizeApiBase(fields.api_base.value);
+        if (draftBase === null || endpoint.api_base === null || draftBase !== endpoint.api_base) return false;
+        const rawGateway = fields.gateway.value.trim();
+        if (!rawGateway) return endpoint.gateway === null;
+        let parsed;
+        try { parsed = JSON.parse(rawGateway); } catch { return false; }
+        if (!plain(parsed) || typeof parsed.api_base !== "string" || !parsed.api_base.trim()
+            || !plain(endpoint.gateway)) return false;
+        const base = normalizeApiBase(parsed.api_base);
+        const anthropic = normalizeApiBase(parsed.anthropic_api_base ?? "");
+        return base !== null && anthropic !== null && base === endpoint.gateway.api_base
+          && anthropic === endpoint.gateway.anthropic_api_base;
+      }
       const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
         if (picked) {
           fields.model.value = picked;
@@ -2377,6 +2418,16 @@
       const checkCard = profile?.id ? connectionCheckCard(profile.id, view.session,
         () => !saving && connectionState() === savedConnection) : null;
       const forgetChoices = () => { available.remove(); checkCard?.updateCheck(); };
+      const invalidateLimits = () => {
+        metadata.clear();
+        ++limitsRevision;
+        clearTimeout(limitsTimer);
+        limitsTimer = setTimeout(refreshLimits, 150);
+      };
+      for (const node of [provider, fields.api_base, fields.gateway]) {
+        node.addEventListener("input", invalidateLimits);
+        node.addEventListener("change", invalidateLimits);
+      }
       for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway, key]) {
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
@@ -2394,7 +2445,10 @@
         const got = profile ? await checkConnection(profile.id, view.session) : await api(withCwd("/api/models"));
         if (!active(body) || saving || connectionState() !== connection) return;
         if (got.error) throw got.error;
-        for (const [id, info] of Object.entries(got.metadata || {})) metadata.set(id, info);
+        invalidateLimits();
+        if (!profile || matchesConnectionEndpoint(got.endpoint)) {
+          for (const [id, info] of Object.entries(got.metadata || {})) metadata.set(id, info);
+        }
         choices.replaceChildren();
         for (const [id, label] of [["", tr("Choose a model…", "选择模型…")],
           ...got.models.map((id) => [id, id])]) {
@@ -2410,8 +2464,10 @@
       browse.className = "link-btn load-models";
       model.querySelector(".what").append(browse);
       const save = button(profile ? tr("Save", "保存") : tr("Save defaults", "保存默认配置"), async () => {
-        const selectedModel = fields.model.value.trim();
+        const selectedModel = fields.model.value.trim(), connection = connectionState();
         await refreshLimits();
+        if (connectionState() !== connection) throw new Error(tr(
+          "The connection changed. Review its limits and save again.", "连接已更改，请确认限额后重新保存。"));
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
           "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
         const next = { provider: provider.value, auth: authentication.value };

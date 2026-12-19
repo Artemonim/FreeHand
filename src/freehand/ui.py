@@ -2036,12 +2036,23 @@ class Interactive:
     def refresh_models_later(self) -> None:
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    with self.agent.configuring():
-                        window = session.context_window(str(self.agent.cfg["model"]))
-                        if window and window != self.agent.cfg.get("context_window"):
-                            self.set_session_config("context_window", window)
+                # * Bind the sign-in to the checked address even if the user switches connections mid-refresh.
+                cfg = self.agent.cfg.copy()
+                official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
+                if not official or not plan_signs(cfg) or not session.models_stale():
+                    return
+                session.refresh_models(auth.Store().access_token(), cfg["api_base"])
+                with self.agent.configuring():
+                    current = self.agent.cfg
+                    model = str(current["model"])
+                    options = (current.get("model_options") or {}).get(model) or {}
+                    if (models_key(current) != models_key(cfg) or options.get("context_window")
+                            or (current.get("model_defaults") or {}).get("context_window")):
+                        return
+                    window = session.context_window(model, provider=current.get("provider"),
+                                                    api_base=current.get("api_base"))
+                    if window and window != current.get("context_window"):
+                        self.set_session_config("context_window", window)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
@@ -3718,7 +3729,12 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
-    return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
+    if not can_list:
+        return []
+    if provider == providers.CHAT:
+        models = session.refresh_models(key, cfg["api_base"], provider, timeout=5)
+        return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
+    return [m["slug"] for m in auth.list_models(key, cfg["api_base"])]
 
 
 def discard(d: Path) -> None:

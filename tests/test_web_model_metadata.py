@@ -237,3 +237,50 @@ def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page
                          ".forEach(a => a.finish())")
         review_screenshots(chrome_page, f"model-metadata-{size}")
     assert not chrome_page.exceptions
+
+
+def test_load_models_replaces_stale_cached_limits_when_the_endpoint_matches(
+        client, chrome_page, catalog):
+    session.save_setting("model", "catalog-one")
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    settings.open_models(chrome_page)
+    limits(chrome_page, 96000, 12000)
+    chrome_page.eval(
+        "window.metadataLookups = 0; window.originalApi = api; api = (path, body) => { "
+        "if (path.includes('/model-metadata?')) metadataLookups++; "
+        "if (path === '/api/workbench/connection-models') return Promise.resolve({ "
+        "models: ['catalog-one'], endpoint: {provider: 'openai-chat', "
+        "api_base: 'https://custom.example/v1', gateway: null}, "
+        "metadata: {'catalog-one': {context_window: 55555, max_output_tokens: 4444}}}); "
+        "return originalApi(path, body); }")
+    settings.click(chrome_page, "Load models")
+    chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 2")
+    limits(chrome_page, 55555, 4444)
+    assert chrome_page.eval("metadataLookups") == 0
+    assert not chrome_page.exceptions
+
+
+def test_load_models_with_another_endpoints_metadata_clears_cache_and_keeps_draft_limits(
+        client, chrome_page, catalog):
+    session.save_setting("model", "catalog-one")
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    settings.open_models(chrome_page)
+    limits(chrome_page, 96000, 12000)
+    chrome_page.eval(
+        "window.metadataLookups = []; window.originalApi = api; api = (path, body) => { "
+        "if (path.includes('/model-metadata?')) metadataLookups.push(path); "
+        "if (path === '/api/workbench/connection-models') return Promise.resolve({ "
+        "models: ['catalog-one'], endpoint: {provider: 'openai-chat', "
+        "api_base: 'https://other.example/v1', gateway: null}, "
+        "metadata: {'catalog-one': {context_window: 1111, max_output_tokens: 222}}}); "
+        "return originalApi(path, body); }")
+    settings.click(chrome_page, "Load models")
+    chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 2")
+    chrome_page.wait_for("metadataLookups.length === 1")
+    limits(chrome_page, 96000, 12000)
+    lookup = chrome_page.eval("metadataLookups[0]")
+    assert "provider=openai-chat" in lookup
+    assert "api_base=https%3A%2F%2Fcustom.example%2Fv1" in lookup
+    assert not chrome_page.exceptions

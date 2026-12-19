@@ -126,14 +126,14 @@ def test_a_rejected_request_that_carried_no_key_says_how_to_name_one(tmp_path, k
 
 def test_listing_models_at_another_address_does_not_send_the_openai_key(keys, monkeypatch, capsys):
     asked = []
-    monkeypatch.setattr(auth, "list_models", lambda token, base, **kw: asked.append((token, base)) or [])
+    monkeypatch.setattr(auth, "get_json", lambda url, token, **kw: asked.append((token, url)) or {"data": []})
     session.save_setting("provider", "openai-chat")
     session.save_setting("api_base", "https://models.example/v1")
     cli.cmd_models(argparse.Namespace(provider=None, sync=False))
-    assert asked and asked[0] == (None, "https://models.example/v1")
+    assert asked and asked[0] == (None, "https://models.example/v1/models")
     session.save_setting("api_key_env", "OTHER_API_KEY")
     cli.cmd_models(argparse.Namespace(provider=None, sync=False))
-    assert asked[-1] == (OTHER, "https://models.example/v1")
+    assert asked[-1] == (OTHER, "https://models.example/v1/models")
     capsys.readouterr()
 
 
@@ -171,3 +171,267 @@ def test_a_key_typed_for_another_address_is_not_saved_over_the_openai_key(keys):
     with pytest.raises(connections.WorkbenchError, match="Name the environment variable"):
         connections.mutate({"operation": "save", "id": "current", "name": "Current", "key": OTHER, "config": custom})
     assert auth.Store().api_keys()["OPENAI_API_KEY"] == OPENAI
+
+
+# ---- switching provider or address never carries another service's credentials or limits ------------------- #
+def openrouter_settings(**extra):
+    return {
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "auth": "api_key",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "request_extra": {"temperature": 0.4},
+        "context_window": 200000,
+        "max_output_tokens": 8000,
+        "service_tier": "priority",
+        "model_options": {"deepseek/deepseek-v4.1-flash": {"context_window": 123456}},
+        **extra,
+    }
+
+
+def test_provider_override_clears_inherited_connection_credentials_and_limits(tmp_path):
+    session.write_settings(openrouter_settings())
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"provider": "openai-responses"})
+    assert cfg["provider"] == "openai-responses"
+    assert cfg["api_key_env"] == "OPENAI_API_KEY" and cfg["api_key_env"] != "OPENROUTER_API_KEY"
+    assert cfg["auth"] == "auto"
+    assert not cfg.get("request_extra")
+    assert not cfg.get("max_output_tokens") and not cfg.get("service_tier")
+    assert cfg["model_options"] == {}
+    assert cfg["context_window"] not in (200000, 123456)
+    assert cfg["model_defaults"]["context_window"] is None
+
+
+def test_api_base_change_within_provider_drops_every_inherited_setting_on_the_request_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter-made-up")
+    session.write_settings(openrouter_settings())
+    srv = FakeChat([{"content": "ok"}])
+    try:
+        d = session.create(tmp_path, interactive=True, overrides={"api_base": srv.url, "model": "some-model"})
+        cfg = json.loads((d / "config.json").read_text())
+        assert cfg["api_base"] == srv.url and cfg["model"] == "some-model"
+        assert cfg["api_key_env"] is None
+        assert cfg["auth"] == "auto"
+        assert not cfg.get("request_extra")
+        assert cfg["model_options"] == {}
+        assert cfg["context_window"] is None
+        assert not cfg.get("max_output_tokens") and not cfg.get("service_tier")
+        agent = Agent(d)
+        agent.start()
+        assert agent.submit("hi") == ("replied", "ok")
+    finally:
+        srv.close()
+    assert "authorization" not in srv.headers[0]
+    assert "sk-openrouter-made-up" not in json.dumps(srv.headers)
+
+
+def test_redirected_gateway_clears_gateway_accounts_credentials_and_limits(tmp_path):
+    session.write_settings({
+        "provider": "openai-responses",
+        "model": "fixture-gw-model",
+        "auth": "api_key",
+        "api_key_env": "GATEWAY_KEY",
+        "gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "GATEWAY_KEY",
+                    "accounts": {"gw-": "team"}},
+        "request_extra": {"temperature": 0.4},
+        "context_window": 300000,
+        "max_output_tokens": 4000,
+        "service_tier": "priority",
+        "model_options": {"fixture-gw-model": {"context_window": 123456}},
+    })
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"api_base": "https://direct.example/v1"})
+    assert cfg["api_base"] == "https://direct.example/v1"
+    assert cfg["gateway"] is None and "accounts" not in cfg
+    assert cfg["api_key_env"] is None and cfg["auth"] == "auto"
+    assert not cfg.get("request_extra")
+    assert cfg["model_options"] == {}
+    assert cfg["context_window"] not in (300000, 123456)
+    assert cfg["model_defaults"]["context_window"] is None
+    assert not cfg.get("max_output_tokens") and not cfg.get("service_tier")
+
+
+def test_leaving_a_gateway_by_provider_override_clears_gateway_and_inherits_direct_profile_limits(tmp_path):
+    session.write_settings({
+        "provider": "openai-responses",
+        "model": "fixture-gw-model",
+        "api_base": "https://gateway.example/v1",
+        "auth": "api_key",
+        "api_key_env": "GATEWAY_KEY",
+        "gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "GATEWAY_KEY",
+                    "accounts": {"gw-": "team"}},
+        "request_extra": {"temperature": 0.4},
+        "context_window": 300000,
+        "max_output_tokens": 4000,
+        "service_tier": "priority",
+        "model_options": {"fixture-gw-model": {"context_window": 123456}},
+        "connections": {"official": {"name": "OpenAI", "config": {
+            "provider": "openai-responses",
+            "model": "gpt-6.3-astra",
+            "model_options": {"gpt-6.3-astra": {
+                "context_window": 420000, "max_output_tokens": 32000,
+                "reasoning_effort": "high", "service_tier": "priority",
+                "request_extra": {"temperature": 0.9},
+                "api_key_env": "BAD_KEY", "auth": "none", "unknown": "value"}}},
+        }},
+    })
+    session._atomic_write_json(auth.home() / "models.json", {"models": {
+        "gpt-6.3-astra": {"context_window": 272000}}})
+    cfg = session.new_config(tmp_path, interactive=True,
+                             overrides={"provider": "openai-responses", "model": "gpt-6.3-astra"})
+    assert cfg["gateway"] is None and "accounts" not in cfg
+    assert cfg["provider"] == "openai-responses" and cfg["model"] == "gpt-6.3-astra"
+    assert cfg["api_base"] == providers.get(providers.RESPONSES).api_base
+    assert cfg["api_base"] != "https://gateway.example/v1"
+    assert cfg["api_key_env"] == "OPENAI_API_KEY" and cfg["api_key_env"] != "GATEWAY_KEY"
+    assert cfg["auth"] == "auto"
+    assert not cfg.get("request_extra")
+    assert cfg["context_window"] == 420000
+    assert cfg["max_output_tokens"] == 32000
+    assert cfg["reasoning_effort"] == "high"
+    assert cfg["service_tier"] == "priority"
+    assert cfg["model_options"] == {"gpt-6.3-astra": {
+        "context_window": 420000, "max_output_tokens": 32000,
+        "reasoning_effort": "high", "service_tier": "priority"}}
+
+
+def test_explicit_overrides_are_kept_verbatim_over_any_connection_switch(tmp_path):
+    session.write_settings(openrouter_settings())
+    cfg = session.new_config(tmp_path, interactive=True, overrides={
+        "provider": "openai-chat",
+        "api_base": "https://foreign.example/v1",
+        "api_key_env": "EXPLICIT_KEY",
+        "auth": "api_key",
+        "context_window": 123456,
+        "model_options": {"custom-model": {"context_window": 222222}},
+        "model": "custom-model",
+    })
+    assert cfg["api_base"] == "https://foreign.example/v1"
+    assert cfg["api_key_env"] == "EXPLICIT_KEY"
+    assert cfg["auth"] == "api_key"
+    assert cfg["context_window"] == 123456
+    assert cfg["model_options"] == {"custom-model": {"context_window": 222222}}
+
+
+@pytest.mark.parametrize("base", [
+    "https://models.example/v1/",
+    "https://MODELS.EXAMPLE/v1",
+    "https://models.example:443/v1",
+])
+def test_equivalent_normalized_api_base_keeps_inherited_key_and_settings(tmp_path, base):
+    session.write_settings({
+        "provider": "openai-chat",
+        "api_base": "https://models.example/v1",
+        "api_key_env": "PRESET_KEY",
+        "auth": "api_key",
+        "model": "some-model",
+        "request_extra": {"temperature": 0.3},
+        "context_window": 64000,
+        "max_output_tokens": 2000,
+        "service_tier": "priority",
+        "model_options": {"some-model": {"max_output_tokens": 500}},
+    })
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"api_base": base})
+    assert cfg["api_key_env"] == "PRESET_KEY"
+    assert cfg["auth"] == "api_key"
+    assert cfg["request_extra"] == {"temperature": 0.3}
+    assert cfg["context_window"] == 64000
+    assert cfg["max_output_tokens"] == 500
+    assert cfg["service_tier"] == "priority"
+    assert cfg["model_options"] == {"some-model": {"max_output_tokens": 500}}
+
+
+# ---- cmd_check sends a preset key only to that preset's own host and valid endpoint ------------------------ #
+OPENROUTER_KEY = "sk-openrouter-fixture"
+AZURE_KEY = "sk-azure-fixture"
+FOUNDRY_KEY = "sk-foundry-fixture"
+BEDROCK_KEY = "sk-bedrock-fixture"
+
+
+@pytest.fixture()
+def service_keys(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", AZURE_KEY)
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", FOUNDRY_KEY)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_KEY)
+    monkeypatch.setenv("OTHER_API_KEY", OTHER)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+
+class _StopCheck(BaseException):
+    pass
+
+
+@pytest.fixture()
+def check_capture(monkeypatch):
+    calls = []
+
+    def capture(token, api_base, provider=providers.RESPONSES, timeout=60):
+        calls.append({"token": token, "api_base": api_base, "provider": provider})
+        raise _StopCheck()
+
+    monkeypatch.setattr(session, "refresh_models", capture)
+    return calls
+
+
+def run_check(calls, **kwargs):
+    args = argparse.Namespace(service=kwargs.pop("service", None), model=None, effort="low", **kwargs)
+    with pytest.raises(_StopCheck):
+        cli.cmd_check(args)
+    return calls[-1]
+
+
+def test_check_preset_key_follows_only_the_openrouter_address(check_capture, service_keys):
+    got = run_check(check_capture, service="openrouter")
+    assert got["provider"] == providers.CHAT
+    assert got["api_base"] == "https://openrouter.ai/api/v1"
+    assert got["token"] == OPENROUTER_KEY
+    got = run_check(check_capture, service="openrouter", api_base="https://OPENROUTER.AI:443/api/v1/")
+    assert got["token"] == OPENROUTER_KEY
+    assert got["api_base"] == "https://OPENROUTER.AI:443/api/v1/"
+    got = run_check(check_capture, service="openrouter", api_base="https://evil.example/v1")
+    assert got["token"] == ""
+    got = run_check(check_capture, service="openrouter", api_base="https://openrouter.ai.evil.com/api/v1")
+    assert got["token"] == ""
+
+
+def test_check_explicit_key_variable_wins_or_suppresses_the_preset_key(check_capture, service_keys):
+    got = run_check(check_capture, service="openrouter", api_key_env="OTHER_API_KEY")
+    assert got["token"] == OTHER
+    got = run_check(check_capture, service="openrouter", api_key_env="")
+    assert got["token"] == ""
+
+
+@pytest.mark.parametrize(("service", "api_base", "provider", "key"), [
+    ("azure", "https://contoso.openai.azure.com/openai/v1", providers.RESPONSES, AZURE_KEY),
+    ("azure", "https://CONTOSO.OpenAI.Azure.com:443/openai/v1/", providers.RESPONSES, AZURE_KEY),
+    ("azure-claude", "https://contoso.services.ai.azure.com/anthropic", providers.ANTHROPIC, FOUNDRY_KEY),
+    ("azure-claude", "https://CONTOSO.services.ai.azure.com:443/anthropic/", providers.ANTHROPIC,
+     FOUNDRY_KEY),
+    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic", providers.ANTHROPIC, BEDROCK_KEY),
+    ("bedrock", "https://BEDROCK-RUNTIME.eu-west-1.amazonaws.com:443/anthropic/", providers.ANTHROPIC,
+     BEDROCK_KEY),
+])
+def test_check_templated_presets_send_their_key_to_their_own_host_and_any_region(
+        service, api_base, provider, key, check_capture, service_keys):
+    got = run_check(check_capture, service=service, api_base=api_base)
+    assert got["provider"] == provider
+    assert got["token"] == key
+
+
+@pytest.mark.parametrize(("service", "api_base"), [
+    ("azure", "https://contoso.openai.azure.com.evil.com/openai/v1"),
+    ("azure", "http://contoso.openai.azure.com/openai/v1"),
+    ("azure", "https://contoso.openai.azure.com/other/v1"),
+    ("azure-claude", "https://contoso.services.ai.azure.com.evil.com/anthropic"),
+    ("azure-claude", "http://contoso.services.ai.azure.com/anthropic"),
+    ("azure-claude", "https://contoso.services.ai.azure.com/other"),
+    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com.evil.com/anthropic"),
+    ("bedrock", "http://bedrock-runtime.eu-west-1.amazonaws.com/anthropic"),
+    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/other"),
+])
+def test_check_templated_presets_never_send_their_key_to_lookalikes_http_or_other_paths(
+        service, api_base, check_capture, service_keys):
+    got = run_check(check_capture, service=service, api_base=api_base)
+    assert got["token"] == ""

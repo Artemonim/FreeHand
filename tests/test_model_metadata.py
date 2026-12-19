@@ -137,3 +137,50 @@ def test_bundle_lookup_returns_independent_values_and_missing_snapshot_is_option
             raise FileNotFoundError("snapshot unavailable")
         patch.setattr(Path, "read_text", missing)
         assert modelmetadata.bundled.__wrapped__() == {}
+
+
+def test_unscoped_model_metadata_excludes_sourced_windows_and_scoped_lookup_selects_the_source(
+        client, monkeypatch):
+    monkeypatch.setattr(modelmetadata, "bundled", lambda: {})
+    session._atomic_write_json(auth.home() / "models.json", {
+        "models": {
+            "fixture-neutral-model": {"context_window": 90000},
+            "fixture-sourced-model": {"context_window": 45000,
+                                      "context_window_source": "openai-chat|https://a.example/v1"},
+        },
+        "sources": {
+            "openai-chat|https://a.example/v1": {"models": {
+                "fixture-sourced-model": {"context_window": 45000}}},
+        },
+    })
+    unscoped = wb.get(client, "model-metadata", model="fixture-sourced-model")
+    assert unscoped[0] == 200 and "context_window" not in unscoped[1]["metadata"]
+    neutral = wb.get(client, "model-metadata", model="fixture-neutral-model")
+    assert neutral[0] == 200 and neutral[1]["metadata"]["context_window"] == 90000
+    scoped = wb.get(client, "model-metadata", model="fixture-sourced-model",
+                    provider="openai-chat", api_base="https://a.example/v1")
+    assert scoped[0] == 200 and scoped[1]["metadata"]["context_window"] == 45000
+    other = wb.get(client, "model-metadata", model="fixture-sourced-model",
+                   provider="openai-chat", api_base="https://b.example/v1")
+    assert other[0] == 200 and "context_window" not in other[1]["metadata"]
+
+
+@pytest.mark.parametrize(("provider", "api_base"), [
+    ("p" * 101, None),
+    (None, "https://example.test/" + "a" * 4097),
+])
+def test_model_metadata_rejects_oversized_scope_parameters(client, provider, api_base):
+    query = {"model": "fixture-model"}
+    if provider is not None:
+        query["provider"] = provider
+    if api_base is not None:
+        query["api_base"] = api_base
+    status, result = wb.get(client, "model-metadata", **query)
+    assert status == 400 and "Invalid" in result["error"]
+
+
+def test_model_metadata_accepts_scope_parameters_at_their_size_limits(client):
+    assert wb.get(client, "model-metadata", model="fixture-model", provider="p" * 100)[0] == 200
+    base = "https://example.test/" + "a" * (4096 - len("https://example.test/"))
+    assert len(base) == 4096
+    assert wb.get(client, "model-metadata", model="fixture-model", api_base=base)[0] == 200

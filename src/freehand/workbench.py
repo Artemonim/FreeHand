@@ -438,7 +438,16 @@ class Workbench:
         if action == "model-metadata":
             model = data.get("model", "")
             require(isinstance(model, str) and len(model) <= 500, "Invalid model ID.")
-            return {"model": model, "metadata": session.model_metadata(model)}
+            provider, base = data.get("provider"), data.get("api_base")
+            require(provider is None or isinstance(provider, str) and len(provider) <= 100, "Invalid provider.")
+            require(base is None or isinstance(base, str) and len(base) <= 4096, "Invalid endpoint.")
+            if data.get("connection_id"):
+                from freehand import connections
+                cfg = connections.picker_config(data["connection_id"], self.hub.cwd)
+                route = session.gateway_route(model, cfg["gateway"]) if cfg.get("gateway") else cfg
+                provider, base = route.get("provider"), route.get("api_base")
+            return {"model": model, "metadata": session.model_metadata(
+                model, provider=provider, api_base=base, include_sourced=False)}
         if action == "advanced":
             settings = session.read_settings()
             # Arbitrary request bodies may contain credentials. Only the routing/knob allowlist is returned.

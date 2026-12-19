@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -411,9 +412,10 @@ def cmd_models(args: argparse.Namespace) -> int:
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
-            if name == providers.ANTHROPIC:
+            if name in (providers.ANTHROPIC, providers.CHAT):
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
-                          for m in session.refresh_models(key, base, name, timeout=5)]
+                          for m in session.refresh_models(key, base, name, timeout=5)
+                          if m.get("visibility", "list") == "list" and m.get("slug")]
             else:
                 models = auth.list_models(key, base)
     except Exception as exc:  # noqa: BLE001  (a sign-in problem, the network, a service without a model list)
@@ -458,10 +460,28 @@ def cmd_check(args: argparse.Namespace) -> int:
     overrides = {k: v for k, v in (
         ("provider", getattr(args, "provider", None) or preset.get("provider")),
         ("api_base", getattr(args, "api_base", None) or preset.get("api_base")),
-        ("api_key_env", getattr(args, "api_key_env", None) or preset.get("api_key_env")),
         ("model", model_arg or preset.get("model")),
     ) if v}
+    if getattr(args, "api_key_env", None) is not None:
+        overrides["api_key_env"] = args.api_key_env
     cfg = sess.new_config(Path.cwd(), interactive=False, overrides=overrides)
+    if preset.get("api_key_env") and "api_key_env" not in overrides:
+        address = sess.SERVICES[service].get("api_base") or ""
+        base = sess._normalized_api_base(cfg.get("api_base"))
+        if "{" in address:
+            raw = str(cfg.get("api_base") or "")
+            try:
+                parts = urllib.parse.urlsplit(raw)
+            except ValueError:
+                matches = False
+            else:
+                matches = ("@" not in parts.netloc and "?" not in raw and "#" not in raw
+                           and sess.service_of(preset["provider"], base) == service)
+        else:
+            own = address or providers.get(preset["provider"]).api_base
+            matches = base == sess._normalized_api_base(own)
+        if base and matches:
+            cfg["api_key_env"] = overrides["api_key_env"] = preset["api_key_env"]
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
     store = auth.Store()
     acct = store.active()

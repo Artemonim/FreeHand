@@ -316,14 +316,14 @@ def mutate(request: dict) -> dict:
     return {"id": cid, "ok": True, "check_required": check_required}
 
 
-def picker_config(cid: str | None, cwd: Path) -> dict:
+def _connection_config(cid: str | None, cwd: Path) -> tuple[dict, dict]:
     """The config a new session would get were *cid* active: the models route answers what a saved connection's
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
     require(isinstance(cid, str) and cid in data["connections"], "Connection not found.", 404)
     config = data["connections"][cid]["config"]
-    cfg = session.new_config(cwd, interactive=True, overrides={"provider": config.get("provider")
-                                                              or providers.RESPONSES})
+    cfg = session.new_config(cwd, interactive=True, settings=data,
+                             overrides={"provider": config.get("provider") or providers.RESPONSES})
     # Do not let the active connection's gateway or model overrides leak into the selected connection.
     for key in (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id"):
         cfg.pop(key, None)
@@ -337,17 +337,54 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     if gw:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
     cfg["connection_id"] = cid
-    return cfg
+    return config, cfg
+
+
+def picker_config(cid: str | None, cwd: Path) -> dict:
+    return _connection_config(cid, cwd)[1]
+
+
+def _endpoint_url(value: object) -> str | None:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        return None
+    if not value.strip():
+        return ""
+    return session._normalized_api_base(value) or None
+
+
+def _connection_endpoint(config: dict) -> dict:
+    gw = config.get("gateway")
+    gateway = None
+    if isinstance(gw, dict) and isinstance(gw.get("api_base"), str) and gw["api_base"].strip():
+        gateway = {
+            "api_base": _endpoint_url(gw.get("api_base")),
+            "anthropic_api_base": _endpoint_url(gw.get("anthropic_api_base")),
+        }
+    return {
+        "provider": config.get("provider") or providers.RESPONSES,
+        "api_base": _endpoint_url(config.get("api_base")),
+        "gateway": gateway,
+    }
 
 
 def models(request: dict, cwd: Path) -> dict:
     from freehand import ui
-    cfg = picker_config(request.get("id"), cwd)
+    raw, cfg = _connection_config(request.get("id"), cwd)
     try:
         names = ui.list_models(cfg)
-        cache = session.models_cache().get("models") or {}
+        cache = session.models_cache()
+
+        def metadata(name: str) -> dict:
+            route = session.gateway_route(name, cfg["gateway"]) if cfg.get("gateway") else cfg
+            return session.model_metadata(name, cache=cache.get("models") or {}, sources=cache.get("sources"),
+                                          provider=route.get("provider"), api_base=route.get("api_base"),
+                                          include_sourced=False)
+
         return {"models": names, "current": cfg.get("model"),
-                "metadata": {name: session.model_metadata(name, cache=cache) for name in names}}
+                "endpoint": _connection_endpoint(raw),
+                "metadata": {name: metadata(name) for name in names}}
     except Exception as exc:
         code, message = discovery_error(exc)
         raise WorkbenchError(message, 502, code="discovery_" + code) from None

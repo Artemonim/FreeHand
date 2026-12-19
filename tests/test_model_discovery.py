@@ -105,7 +105,7 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
     conn.add(client, default=True)
     sid = wb.create(client)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise error
 
     monkeypatch.setattr(ui, "models_now", fail)
@@ -113,7 +113,7 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
         status, result = client.request(route)
         assert status == 502 and result["code"].startswith("discovery_")
         assert PRIVATE not in str(result)
-    monkeypatch.setattr(auth, "list_models", fail)
+    monkeypatch.setattr(auth, "get_json", fail)
     assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 1
     assert capsys.readouterr().err.strip() == result["error"]
     shown = []

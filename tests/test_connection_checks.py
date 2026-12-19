@@ -1,6 +1,7 @@
 """Saving is local; discovery is bounded and returns only safe error categories."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 import urllib.error
 
@@ -144,4 +145,63 @@ def test_anthropic_discovery_does_not_retry_or_follow_pages(client, monkeypatch)
 def test_empty_model_list_is_not_an_authentication_failure(client, monkeypatch):
     monkeypatch.setattr(ui, "list_models", lambda cfg: [])
     cid = conn.add(client)
-    assert wb.post(client, "connection-models", id=cid) == (200, {"models": [], "current": "custom", "metadata": {}})
+    assert wb.post(client, "connection-models", id=cid) == (200, {
+        "models": [], "current": "custom", "metadata": {},
+        "endpoint": {"provider": "openai-chat", "api_base": "https://work.example/v1", "gateway": None},
+    })
+
+
+def test_connection_endpoint_strips_credentials_query_fragment_and_trailing_slash(client, monkeypatch):
+    raw = {"provider": "openai-chat",
+           "api_base": "https://user:s3cr3t@work.example:8443/v1/?token=abc#frag",
+           "auth": "api_key", "api_key_env": "WORK_KEY", "model": "custom"}
+    session.write_settings({
+        "provider": "openai-chat", "api_base": "https://active.example/v1", "auth": "none",
+        "model": "active-model", "active_connection": "active",
+        "connections": {
+            "active": {"name": "Active", "config": {
+                "provider": "openai-chat", "api_base": "https://active.example/v1",
+                "auth": "none", "model": "active-model"}},
+            "crafted": {"name": "Crafted", "config": raw},
+        },
+    })
+    monkeypatch.setattr(ui, "list_models", lambda cfg: ["custom"])
+    status, result = wb.post(client, "connection-models", id="crafted")
+    assert status == 200, result
+    assert result["endpoint"] == {"provider": "openai-chat",
+                                  "api_base": "https://work.example:8443/v1", "gateway": None}
+    serialized = json.dumps(result)
+    for secret in ("s3cr3t", "token=abc", "frag"):
+        assert secret not in serialized
+
+
+def test_gateway_connection_endpoint_normalizes_both_addresses_without_credentials_or_accounts(
+        client, monkeypatch):
+    gateway_config = {
+        "provider": "openai-responses", "model": "gw-model",
+        "gateway": {"api_base": "https://gwuser:gwpass@Gateway.Example:443/v1/?q=1#frag",
+                    "anthropic_api_base": "https://claude-user:pw@CLAUDE.Example:8443/anthropic/?x=1",
+                    "api_key_env": "GW_KEY", "accounts": {"gw-": "team-secret"}},
+        "api_key_env": "GW_KEY",
+    }
+    session.write_settings({
+        "provider": "openai-chat", "api_base": "https://active.example/v1", "auth": "none",
+        "model": "active-model", "active_connection": "active",
+        "connections": {
+            "active": {"name": "Active", "config": {
+                "provider": "openai-chat", "api_base": "https://active.example/v1",
+                "auth": "none", "model": "active-model"}},
+            "gw": {"name": "Gateway", "config": gateway_config},
+        },
+    })
+    monkeypatch.setattr(ui, "list_models", lambda cfg: ["gw-model"])
+    status, result = wb.post(client, "connection-models", id="gw")
+    assert status == 200, result
+    assert result["endpoint"]["provider"] == "openai-responses"
+    assert result["endpoint"]["gateway"] == {
+        "api_base": "https://gateway.example/v1",
+        "anthropic_api_base": "https://claude.example:8443/anthropic",
+    }
+    serialized = json.dumps(result)
+    for secret in ("gwpass", "team-secret", "GW_KEY"):
+        assert secret not in serialized
