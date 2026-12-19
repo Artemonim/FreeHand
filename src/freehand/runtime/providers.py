@@ -806,6 +806,18 @@ def _chat_target(api_base: Any, model: Any) -> tuple[str, str, str]:
     return host, raw, slug
 
 
+def _is_deepseek_model(*models: Any) -> bool:
+    """Match the model family or an exact provider segment, independent of gateway routing."""
+    for model in models:
+        raw = str(model or "").strip().lower().split("@", 1)[0]
+        parts = raw.split("/")
+        slug = parts[-1].split(":", 1)[0]
+        if slug and (slug in ("deepseek", "gw-deepseek") or slug.startswith(("deepseek-", "gw-deepseek-"))
+                     or "deepseek" in parts[:-1]):
+            return True
+    return False
+
+
 def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[str, Any]]) -> tuple[bool, bool]:
     """(send_reasoning, fill_empty_on_tool_calls). DeepSeek, Moonshot/Kimi, Z.ai/GLM, MiniMax and Qwen expect earlier
     `reasoning_content` back during tool-call turns (DeepSeek and Kimi reject a missing field with HTTP 400); OpenRouter
@@ -1022,17 +1034,135 @@ def _raise_chat_top(err: Any, choices: Any) -> None:
 
 
 # * A broken wrapper is hidden, but only an exact opening tag can introduce executable calls.
-_DSML_PREFIXES = ("<｜DSML｜", "</｜DSML｜", "｜DSML｜")
-_DSML_PARTIAL = sorted({p[:i] for p in _DSML_PREFIXES for i in range(1, len(p))}, key=len, reverse=True)
 _DSML_MARKER = re.compile(r"</?｜DSML(?:｜|(?=[\s>]))|｜DSML｜")
 _DSML_START = "<｜DSML｜ calls>"
 _DSML_END = "</｜DSML｜ calls>"
+_DSML_WRAPPERS = (_DSML_START, _DSML_START[1:])
+_DSML_PARTIAL = sorted(
+    {p[:i] for p in (*_DSML_WRAPPERS, _DSML_END) for i in range(1, len(p))}, key=len, reverse=True)
+_DSML_PARAMETER_SHAPE = '<｜DSML｜ parameter name="" string="">'
+_DSML_CALLS_TAGS = ('<｜DSML｜ invoke name="">', _DSML_END)
+_DSML_INVOKE_TAGS = (_DSML_PARAMETER_SHAPE, "</｜DSML｜ invoke>")
 _DSML_INVOKE = re.compile(r'<｜DSML｜ invoke name="([^"<>\s]+)">\s*')
 _DSML_PARAMETER = re.compile(r'<｜DSML｜ parameter name="([^"<>\s]+)" string="(true|false)">')
-_DSML_PARAMETER_END = re.compile(r"</｜DSML｜ parameter>\s*")
+_DSML_PARAMETER_CLOSE = "</｜DSML｜ parameter>"
+_DSML_PARAMETER_END = re.compile(re.escape(_DSML_PARAMETER_CLOSE) + r"\s*")
 _DSML_INVOKE_END = re.compile(r"</｜DSML｜ invoke>\s*")
 # * Any quote marker also covers fenced examples at every blockquote depth.
 _CHAT_EXAMPLE = re.compile(r"(?:^|[\r\n])(?:[^\S\r\n]|\ufeff)*(?:>|`{3}|~{3})|<(?:pre|code)", re.IGNORECASE)
+
+
+def _inline_code_scan(line: str) -> tuple[list[tuple[int, int]], int]:
+    """Return same-line code spans and the first opener that a later chunk could close."""
+    # * Index whole closing runs by width so unmatched openers never rescan the suffix.
+    # * A backslash can escape the first tick of an opener, but is literal inside a span.
+    closers = {}
+    spans = {}
+    for run in reversed(list(re.finditer(r"`+", line))):
+        start, end = run.span()
+        width = end - start
+        for left in (start, start + 1):
+            if end - left in closers:
+                spans[left] = closers[end - left]
+        closers[width] = end
+
+    ranges = []
+    unmatched = -1
+    i = 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line) and line[i + 1] in ("\\", "`"):
+            i += 2
+        elif line[i] != "`":
+            i += 1
+        elif i in spans:
+            ranges.append((i, spans[i]))
+            i = spans[i]
+        else:
+            if unmatched < 0:
+                unmatched = i
+            while i < len(line) and line[i] == "`":
+                i += 1
+    return ranges, unmatched
+
+
+def _is_truncated_dsml_calls(text: str) -> bool:
+    """Recognize call-shaped markup without accepting prose as a broken tool call."""
+    tail = text.rstrip()
+    if not tail.startswith(_DSML_WRAPPERS):
+        return tail.startswith(("<｜", "</｜")) and tail in _DSML_PARTIAL
+    pos = tail.index(">") + 1
+    in_invoke = False
+    # * Attribute values can be incomplete or invalid. Only parameter bodies can contain arbitrary prose.
+    while pos < len(tail):
+        if tail[pos].isspace():
+            pos += 1
+            continue
+        if tail[pos] != "<":
+            return False
+        end = tail.find(">", pos)
+        tag = tail[pos:] if end < 0 else tail[pos:end + 1]
+        shape = re.sub(r'"[^"<>\s]*(?:"|\Z)', '""', tag)
+        allowed = _DSML_INVOKE_TAGS if in_invoke else _DSML_CALLS_TAGS
+        if end < 0:
+            return any(prefix.startswith(shape) for prefix in allowed)
+        if shape not in allowed or shape == _DSML_END:
+            return False
+        pos = end + 1
+        if shape == _DSML_PARAMETER_SHAPE:
+            marker = _DSML_MARKER.search(tail, pos)
+            if not marker:
+                return True
+            close = _DSML_PARAMETER_END.match(tail, marker.start())
+            if not close:
+                return _DSML_PARAMETER_CLOSE.startswith(tail[marker.start():])
+            pos = close.end()
+        else:
+            in_invoke = not in_invoke
+    return True
+
+
+def _dsml_candidates(text: str, pos: int = 0, *, streaming: bool = False) -> Iterator[tuple[int, bool]]:
+    """Yield possible wrapper starts and whether an unfinished code span still surrounds the marker."""
+    line_end = 0
+    while marker := _DSML_MARKER.search(text, pos):
+        start, pos = marker.span()
+        wrapper = text.startswith(_DSML_WRAPPERS, start)
+        if not wrapper and not streaming:
+            continue
+        if start >= line_end:
+            # * Even a previously emitted part of the line can contain the opening backticks.
+            line_start = text.rfind("\n", 0, start) + 1
+            line_end = text.find("\n", start)
+            if line_end < 0:
+                line_end = len(text)
+            line = text[line_start:line_end]
+            ranges, unmatched = _inline_code_scan(line)
+            unfinished = streaming and line_end == len(text)
+            spans = iter(ranges)
+            span = next(spans, None)
+        column = start - line_start
+        while span and span[1] <= column:
+            span = next(spans, None)
+        if span and span[0] <= column:
+            # * A run at the chunk boundary can grow. It might be part of a tool argument, not a closing run.
+            if not (unfinished and wrapper and span[1] == len(line) and _is_truncated_dsml_calls(text[start:])):
+                continue
+            yield start, True
+            return
+        if unfinished and 0 <= unmatched < column:
+            # * Another chunk can close the span or end the line without closing it.
+            yield start, True
+            return
+        if wrapper:
+            yield start, False
+
+
+def _dsml_block_end(text: str, start: int) -> int | None:
+    """Distinguish prose (None) from an unfinished (-1) or closed calls block."""
+    end = text.find(_DSML_END, start)
+    if _is_truncated_dsml_calls(text[start:end if end >= 0 else None]):
+        return end
+    return None
 
 
 def _dsml_calls(block: str) -> list[dict[str, Any]]:
@@ -1078,10 +1208,33 @@ def _visible_tail(text: str, *, final: bool) -> str:
     trimmed = text.rstrip()
     for prefix in _DSML_PARTIAL:
         if trimmed.endswith(prefix):
-            if final and not prefix.startswith(("<｜", "</｜")):
+            if final and not _is_truncated_dsml_calls(prefix):
                 return text
             return trimmed[:-len(prefix)].rstrip()
     return text if final else trimmed
+
+
+def _dsml_pending_end(text: str, start: int) -> bool:
+    """Hold a wrapper while finishing a trailing end-tag prefix could turn text[start:] into a block."""
+    if _DSML_END in text[start:]:
+        return False
+    # * Only the last '<' can start _DSML_END because the closing tag contains no other '<'.
+    i = text.rfind("<", start + 1)
+    return i > start and _DSML_END.startswith(text[i:]) and _is_truncated_dsml_calls(text[start:i])
+
+
+def _dsml_stream_delta(text: str, emitted: int) -> tuple[str, bool]:
+    """Return the safe delta and whether a call needs to wait for the final reply."""
+    for start, pending in _dsml_candidates(text, emitted, streaming=True):
+        if pending:
+            return text[emitted:start].rstrip(), False
+        end = _dsml_block_end(text, start)
+        if end is None and _dsml_pending_end(text, start):
+            return text[emitted:start].rstrip(), bool(_DSML_PARAMETER.search(text, start))
+        if end is not None:
+            # * A parameter can contain arbitrary, potentially large text. Wait for the final reply to parse it.
+            return text[emitted:start].rstrip(), end >= 0 or bool(_DSML_PARAMETER.search(text, start))
+    return _visible_tail(text[emitted:], final=False), False
 
 
 def _chat_content(text: str, structured: bool, allow_dsml: bool = True) -> tuple[str, list[dict[str, Any]]]:
@@ -1089,16 +1242,19 @@ def _chat_content(text: str, structured: bool, allow_dsml: bool = True) -> tuple
     if not allow_dsml or "｜" not in text:
         return text, []
     # * Prose between wrappers makes the earlier markup literal. Defer parsing until the suffix is known.
-    pos = 0
+    last_block_end = 0
     blocks = []
-    while marker := _DSML_MARKER.search(text, pos):
-        start = marker.start()
-        if text[pos:start].strip():
+    for start, _ in _dsml_candidates(text):
+        if start < last_block_end:
+            continue
+        end = _dsml_block_end(text, start)
+        if end is None:
+            continue
+        if text[last_block_end:start].strip():
             blocks.clear()
-        end = text.find(_DSML_END, start)
         blocks.append((start, end))
-        pos = len(text) if end < 0 else end + len(_DSML_END)
-    if not blocks or text[pos:].strip():
+        last_block_end = len(text) if end < 0 else end + len(_DSML_END)
+    if not blocks or text[last_block_end:].strip():
         visible = _visible_tail(text, final=True)
         if visible != text and _CHAT_EXAMPLE.search(visible):
             return text, []
@@ -1337,8 +1493,9 @@ class Chat:
             capture = getattr(agent, "capture_keepalive", None)
             if capture is not None:
                 capture(body, url, headers)
-            # * The final wire body reflects both request_extra and the tool-disable override, including retries.
-            allow_dsml = bool(body.get("tools")) and body.get("tool_choice") != "none"
+            # * self.body() already applies deployment() and request_extra; strip any matching gateway wrapper.
+            model = _unrouted_override(body.get("model"), agent.cfg.get("accounts"))
+            allow_dsml = bool(body.get("tools")) and body.get("tool_choice") != "none" and _is_deepseek_model(model)
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent, allow_dsml))
             return self.read_reply(out, agent, allow_dsml)
 
@@ -1453,14 +1610,11 @@ class Chat:
                         agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
                 if delta.get("content"):
                     content += _text(delta["content"])
-                    # * Hold possible split tags and trailing whitespace until the visible boundary is known.
                     if not buffering:
-                        visible = content[emitted:]
                         if allow_dsml:
-                            if marker := _DSML_MARKER.search(visible):
-                                buffering = True
-                                visible = visible[:marker.start()]
-                            visible = _visible_tail(visible, final=False)
+                            visible, buffering = _dsml_stream_delta(content, emitted)
+                        else:
+                            visible = content[emitted:]
                         if visible:
                             agent._on_stream("response.output_text.delta", {"delta": visible})
                             emitted += len(visible)
@@ -1521,16 +1675,38 @@ def claude_name(model: Any) -> str:
     return name[i:] if i >= 0 else name
 
 
+def _account_route(model: Any, accounts: Any) -> tuple[str, str, str] | None:
+    name = str(model or "")
+    for prefix, account in (accounts or {}).items() if isinstance(accounts, dict) else ():
+        if prefix and account and name.startswith(prefix) and len(name) > len(prefix):
+            return prefix, name[len(prefix):], str(account)
+    return None
+
+
+def _unrouted_override(model: Any, accounts: Any) -> str:
+    """Strip a configured LiteLLM deployment wrapper from the final wire model name."""
+    name = str(model or "")
+    folded = name.lower()
+    for prefix, account in (accounts or {}).items() if isinstance(accounts, dict) else ():
+        if not isinstance(prefix, str) or not prefix.rstrip("-") or not account:
+            continue
+        head = f"{prefix.rstrip('-')}/"
+        tail = f"@{account}"
+        if folded.startswith(head.lower()) and folded.endswith(tail.lower()) and len(name) > len(head) + len(tail):
+            return name[len(head):-len(tail)]
+    return name
+
+
 def deployment(model: Any, accounts: Any) -> str:
     """The name a request carries for *model*. *accounts* (config "accounts") maps a gateway prefix to one account
     behind it; LiteLLM names that deployment <prefix without its dash>/<model>@<account>:
     {"gw-": "team-a"} sends gw-gpt-6-astra as gw/gpt-6-astra@team-a. Everything else (display, price,
     context window) keeps the configured name; a model under no listed prefix goes as it is."""
-    name = str(model or "")
-    for prefix, account in (accounts or {}).items() if isinstance(accounts, dict) else ():
-        if prefix and account and name.startswith(prefix) and len(name) > len(prefix):
-            return f"{prefix.rstrip('-')}/{name[len(prefix):]}@{account}"
-    return name
+    route = _account_route(model, accounts)
+    if route is None:
+        return str(model or "")
+    prefix, target, account = route
+    return f"{prefix.rstrip('-')}/{target}@{account}"
 
 
 def takes_system(model: str) -> bool:

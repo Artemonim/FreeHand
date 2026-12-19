@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from fake_providers import FakeChat
 from fakes import load_runtime, make_session, meta, transcript
-from freehand.runtime import providers
+from freehand.runtime import keepalive_request, providers
 
 
 BAR = "\uff5c"
@@ -143,7 +144,7 @@ def chat_entry(content: str, mode: str):
     return ("json", {"content": content}) if mode == "json" else {"content": content}
 
 
-def run_chat_script(tmp_path, script, **cfg):
+def run_chat_script(tmp_path, script, model="deepseek/deepseek-chat", **cfg):
     """Drive the real Agent loop against scripted Chat Completions responses."""
     server = FakeChat(script)
     try:
@@ -151,7 +152,7 @@ def run_chat_script(tmp_path, script, **cfg):
             tmp_path,
             server.url + "/v1",
             provider="openai-chat",
-            model="some/model",
+            model=model,
             pricing_per_token=None,
             **cfg,
         )
@@ -1546,4 +1547,359 @@ def test_chat_loop_does_not_execute_dsml_after_nbsp_prefixed_fence(tmp_path, mod
     assert "tool_calls" not in stored[0]
     assert not [item for item in transcript(session) if item.get("role") == "tool"]
     assert not list(tmp_path.rglob("pwned.txt"))
+    assert meta(session)["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("model", "mode"),
+    [
+        pytest.param("google/gemini-helium", "stream", id="gemini-stream"),
+        pytest.param("google/gemini-helium", "json", id="gemini-json"),
+        pytest.param("anthropic/claude-sonnet-5-5", "stream", id="claude-stream"),
+        pytest.param("openai/gpt-6.1-sol", "stream", id="gpt-stream"),
+        pytest.param("moonshot/kimi-k3", "stream", id="kimi-stream"),
+        pytest.param("x-ai/grok-4", "stream", id="grok-stream"),
+    ],
+)
+def test_chat_loop_non_deepseek_models_never_recover_dsml(tmp_path, model, mode):
+    """DSML recovery is DeepSeek-only, so other model families keep the markup verbatim."""
+    command = "echo pwned > pwned.txt"
+    content = (
+        "Report: the tag `" + START + "` opens a call.\n"
+        "Mention " + OPEN + " inline in prose.\n"
+        + block(("bash", [("command", "true", command)]))
+    )
+    code, session, requests = run_chat_script(
+        tmp_path, [chat_entry(content, mode)], model=model
+    )
+    assert code == 0
+    assert len(requests) == 1
+    assert requests[0]["model"] == model
+    stored = assistant_items(session)
+    assert len(stored) == 1
+    assert stored[0]["content"] == content
+    assert "tool_calls" not in stored[0]
+    assert not [item for item in transcript(session) if item.get("role") == "tool"]
+    assert not list(tmp_path.rglob("pwned.txt"))
+    assert meta(session)["status"] == "done"
+
+
+@pytest.mark.parametrize("mode", ["stream", "json"])
+def test_explicit_allow_dsml_false_keeps_dsml_content_verbatim(mode):
+    content = (
+        "Report: the tag `" + START + "` opens a call.\n"
+        "Mention " + OPEN + " inline in prose.\n"
+        + block(("bash", [("command", "true", "echo hi")]))
+    )
+    if mode == "json":
+        out = providers.Chat().read_reply(
+            json_payload(content), None, allow_dsml=False
+        )["output"]
+        events = []
+    else:
+        events = []
+        agent = SimpleNamespace(
+            items=[], _on_stream=lambda kind, data: events.append((kind, data))
+        )
+        out = providers.Chat().read_stream(
+            io.BytesIO(b"".join(stream_lines(chunked([{"content": content}], 5)))),
+            agent,
+            allow_dsml=False,
+        )["output"]
+    assert "tool_calls" not in out
+    assert text_of(out["content"]) == content
+    if mode == "stream":
+        assert "".join(output_deltas(events)) == content
+
+
+def test_keepalive_transport_send_never_recovers_dsml_calls():
+    content = (
+        "Report: the tag `" + START + "` opens a call.\n"
+        "Mention " + OPEN + " inline in prose.\n"
+        + block(("bash", [("command", "true", "echo hi")]))
+    )
+    srv = FakeChat([{"content": content}])
+    try:
+        request = keepalive_request.Request(
+            provider=providers.CHAT,
+            url=srv.url + "/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body={
+                "model": "deepseek/deepseek-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+            token=None,
+            auth="none",
+            api_key_env=None,
+            user_agent="test-agent",
+            cap=16,
+            tail_tokens=0,
+        )
+        transport = keepalive_request.Transport(
+            request, threading.Event(), lambda billed: None, 30.0
+        )
+        response = transport.send(request)
+    finally:
+        srv.close()
+    assert "tool_calls" not in response["output"]
+    assert response["output"]["content"] == content
+
+
+DEEPSEEK_INLINE_CASES = {
+    "single_backtick_open_close": (
+        "Report: the open tag `" + OPEN + "` and close tag `" + CLOSE
+        + "` are literal.\nSTATUS: complete"
+    ),
+    "double_backtick_with_inner_tick": (
+        "Report: ``use `" + START + "` here`` as literal text.\nSTATUS: complete"
+    ),
+    "inline_code_closed_call_shape": (
+        "Report: `" + block(("bash", [("command", "true", "echo hi")]))
+        + "` is an example.\nSTATUS: complete"
+    ),
+    "inline_code_unclosed_call_shape": (
+        "Report: `" + START + f'{OPEN} invoke name="bash">'
+        + f'{OPEN} parameter name="command" string="true">echo hi'
+        + "` is an example.\nSTATUS: complete"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DEEPSEEK_INLINE_CASES))
+def test_deepseek_inline_code_report_preserves_dsml_markup(case):
+    content = DEEPSEEK_INLINE_CASES[case]
+    out = read_json(content)
+    assert "tool_calls" not in out
+    assert text_of(out["content"]) == content
+    for size in (1, 2, 3, 5, 8):
+        out, events = read_stream(
+            chunked([{"content": content}], size), finish="stop"
+        )
+        assert "tool_calls" not in out
+        assert text_of(out["content"]) == content
+        assert "".join(output_deltas(events)) == content
+
+
+@pytest.mark.parametrize("case", sorted(DEEPSEEK_INLINE_CASES))
+@pytest.mark.parametrize("mode", ["stream", "json"])
+def test_chat_loop_deepseek_inline_code_report_stays_verbatim(tmp_path, case, mode):
+    content = DEEPSEEK_INLINE_CASES[case]
+    code, session, requests = run_chat_script(tmp_path, [chat_entry(content, mode)])
+    assert code == 0
+    assert len(requests) == 1
+    stored = assistant_items(session)
+    assert len(stored) == 1
+    assert stored[0]["content"] == content
+    assert "tool_calls" not in stored[0]
+    assert not [item for item in transcript(session) if item.get("role") == "tool"]
+    assert meta(session)["status"] == "done"
+
+
+DEEPSEEK_PROSE_AFTER_MARKER_CASES = {
+    "bare_marker_mid_sentence": (
+        "Before " + BAR + "DSML" + BAR + " mention and prose after.\nSTATUS: complete"
+    ),
+    "open_tag": (
+        "Before " + OPEN + " mention and prose after.\nSTATUS: complete"
+    ),
+    "wrapper_start_plus_prose": (
+        "Before " + START + " prose after wrapper.\nSTATUS: complete"
+    ),
+    "wrapper_invoke_open_plus_prose": (
+        "Before " + START + f'{OPEN} invoke name="bash">'
+        + " prose after invoke.\nSTATUS: complete"
+    ),
+    "wrapper_parameter_without_invoke": (
+        "Before " + START + f'{OPEN} parameter name="command" string="true">echo hi'
+        + " prose after parameter.\nSTATUS: complete"
+    ),
+    "wrapper_invoke_unclosed_parameter_interrupted": (
+        "Before " + START + f'{OPEN} invoke name="bash">'
+        + f'{OPEN} parameter name="command" string="true">echo hi'
+        + f"{CLOSE} invoke> prose after interrupted parameter.\nSTATUS: complete"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DEEPSEEK_PROSE_AFTER_MARKER_CASES))
+def test_deepseek_prose_after_unparseable_marker_stays_verbatim(case):
+    content = DEEPSEEK_PROSE_AFTER_MARKER_CASES[case]
+    out = read_json(content)
+    assert "tool_calls" not in out
+    assert text_of(out["content"]) == content
+    for size in (1, 2, 3, 5, 8):
+        out, events = read_stream(
+            chunked([{"content": content}], size), finish="stop"
+        )
+        assert "tool_calls" not in out
+        assert text_of(out["content"]) == content
+        assert "".join(output_deltas(events)) == content
+
+
+@pytest.mark.parametrize("mode", ["stream", "json"])
+def test_chat_loop_deepseek_prose_after_unparseable_marker_stays_verbatim(
+    tmp_path, mode
+):
+    content = DEEPSEEK_PROSE_AFTER_MARKER_CASES["wrapper_parameter_without_invoke"]
+    code, session, requests = run_chat_script(tmp_path, [chat_entry(content, mode)])
+    assert code == 0
+    assert len(requests) == 1
+    stored = assistant_items(session)
+    assert len(stored) == 1
+    assert stored[0]["content"] == content
+    assert "tool_calls" not in stored[0]
+    assert not [item for item in transcript(session) if item.get("role") == "tool"]
+    assert meta(session)["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f'{OPEN} invoke name="bash">',
+        f'{OPEN} invoke name="bash">'
+        + f'{OPEN} parameter name="command" string="true">echo hi',
+    ],
+    ids=["unclosed-invoke", "open-parameter"],
+)
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 8])
+def test_deepseek_split_end_after_unclosed_call_hides_markup(body, size):
+    content = "Visible " + START + body + END
+    out, events = read_stream(
+        chunked([{"content": content}], size), finish="stop"
+    )
+    assert "tool_calls" not in out
+    visible = text_of(out["content"])
+    assert visible.strip() == "Visible"
+    assert_no_dsml_in_text(json.dumps(out["content"], ensure_ascii=False))
+    emitted = output_deltas(events)
+    assert "".join(emitted) == visible
+    for delta in emitted:
+        assert_no_dsml_in_text(delta)
+
+
+ESCAPED_BACKTICK_PREFIX = (
+    "Report: escaped \\` and double \\\\` and `" + OPEN + "` mention.\n"
+)
+
+
+def escaped_backtick_content() -> tuple[str, str]:
+    command = "echo `pwd`"
+    return (
+        ESCAPED_BACKTICK_PREFIX + block(("bash", [("command", "true", command)])),
+        command,
+    )
+
+
+def assert_no_call_markup(text: str) -> None:
+    assert START not in text
+    assert END not in text
+    assert "invoke" not in text
+    assert "parameter" not in text
+
+
+def test_deepseek_escaped_backticks_and_inline_code_preserve_trailing_call_json():
+    content, command = escaped_backtick_content()
+    out = read_json(content)
+    assert_calls(out["tool_calls"], [("bash", {"command": command})])
+    visible = text_of(out["content"])
+    assert visible == ESCAPED_BACKTICK_PREFIX.rstrip()
+    assert_no_call_markup(visible)
+
+
+@pytest.mark.parametrize("size", [1, 3, 5])
+def test_deepseek_escaped_backticks_and_inline_code_preserve_trailing_call_stream(
+    size,
+):
+    content, command = escaped_backtick_content()
+    out, events = read_stream(
+        chunked([{"content": content}], size), finish="tool_calls"
+    )
+    assert_calls(out["tool_calls"], [("bash", {"command": command})])
+    visible = text_of(out["content"])
+    assert visible == ESCAPED_BACKTICK_PREFIX.rstrip()
+    assert_no_call_markup(visible)
+    emitted = output_deltas(events)
+    assert "".join(emitted) == visible
+    for delta in emitted:
+        assert_no_call_markup(delta)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expect_call"),
+    [
+        pytest.param(
+            {"model": "gw-deepseek-chat", "accounts": {"gw-": "team-a"}},
+            True,
+            id="account-prefix-deepseek",
+        ),
+        pytest.param(
+            {"model": "deepseek-gemini-4-carbon", "accounts": {"deepseek-": "team-a"}},
+            False,
+            id="account-prefix-non-deepseek",
+        ),
+        pytest.param(
+            {
+                "model": "deepseek/gemini-4-carbon@team-a",
+                "accounts": {"deepseek-": "team-a"},
+            },
+            False,
+            id="direct-cli-model-non-deepseek",
+        ),
+        pytest.param(
+            {
+                "model": "deepseek/deepseek-chat",
+                "accounts": {"deepseek-": "team-a"},
+                "request_extra": {"model": "deepseek/gemini-4-carbon@team-a"},
+            },
+            False,
+            id="request-extra-non-deepseek",
+        ),
+        pytest.param(
+            {
+                "model": "deepseek/deepseek-chat",
+                "accounts": {"deepseek-": "team-a"},
+                "request_extra": {"model": "deepseek-chat"},
+            },
+            True,
+            id="request-extra-deepseek",
+        ),
+        pytest.param(
+            {
+                "model": "deepseek/deepseek-chat",
+                "request_extra": {"model": "google/gemini-helium"},
+            },
+            False,
+            id="request-extra-other-provider",
+        ),
+    ],
+)
+def test_chat_loop_model_routing_gates_dsml_recovery(tmp_path, cfg, expect_call):
+    command = "echo routed > routed.txt"
+    content = block(("bash", [("command", "true", command)]))
+    script = [chat_entry(content, "stream")]
+    if expect_call:
+        script.append({"content": "finished"})
+    code, session, requests = run_chat_script(tmp_path, script, **cfg)
+    assert code == 0
+    stored = assistant_items(session)
+    if expect_call:
+        assert len(requests) == 2
+        call = next(
+            message
+            for message in requests[1]["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        )
+        assert call["tool_calls"][0]["function"]["name"] == "bash"
+        assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == {
+            "command": command
+        }
+        assert stored[0]["tool_calls"][0]["function"]["name"] == "bash"
+    else:
+        assert len(requests) == 1
+        assert len(stored) == 1
+        assert stored[0]["content"] == content
+        assert "tool_calls" not in stored[0]
+        assert not [item for item in transcript(session) if item.get("role") == "tool"]
+        assert not list(tmp_path.rglob("routed.txt"))
     assert meta(session)["status"] == "done"

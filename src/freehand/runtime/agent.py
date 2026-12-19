@@ -2237,18 +2237,39 @@ class Agent:
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
+    def _prompt_cache_block(self) -> dict[str, Any]:
+        home = read_json(_auth.home() / "config.json", {})
+        shared = home.get("prompt_cache", {}) if isinstance(home, dict) else {}
+        local = self.cfg.get("prompt_cache", {})
+        _prompt_cache.profiles(shared)
+        _prompt_cache.profiles(local)
+        return {key: {**local.get(key, {}), **shared.get(key, {})} for key in ("profiles", "keepalive")}
+
     def keepalive_policy(self) -> _keepalive.Policy | None:
         try:
-            home = read_json(_auth.home() / "config.json", {})
-            shared = home.get("prompt_cache", {}) if isinstance(home, dict) else {}
-            local = self.cfg.get("prompt_cache", {})
-            _prompt_cache.profiles(shared)
-            _prompt_cache.profiles(local)
-            block = {key: {**local.get(key, {}), **shared.get(key, {})} for key in ("profiles", "keepalive")}
-            policy = _keepalive.Policy.resolve(block, self.cfg)
+            policy = _keepalive.Policy.resolve(self._prompt_cache_block(), self.cfg)
             return policy if policy and (policy.options.auto_tools or self.keepalive_idle) else None
         except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
             return None
+
+    def keepalive_profile_notice(self) -> dict[str, Any]:
+        """Expose only the TTL decision, without route identifiers or request settings."""
+        model = self.cfg.get("model")
+        if not isinstance(model, str) or not model.strip():
+            return {}
+        try:
+            resolution = _prompt_cache.profile_resolution(self._prompt_cache_block(), self.cfg)
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return {}
+        if resolution["warning"] is None:
+            # * Expose unconfigured models in state JSON without adding a noisy banner in Web UI.
+            return {"profile_source": "none"} if resolution["source"] == "none" else {}
+        notice = {"profile_warning": resolution["warning"], "profile_source": resolution["source"]}
+        if resolution["ttl_s"] is not None:
+            notice["profile_ttl_s"] = resolution["ttl_s"]
+        if len(resolution["ttl_candidates"]) >= 2:
+            notice["profile_ttl_candidates"] = list(resolution["ttl_candidates"])
+        return notice
 
     def capture_keepalive(self, body: dict[str, Any], url: str, headers: dict[str, str]) -> None:
         if self._keepalive_policy is not None and self.meta.get("auth") != "chatgpt":

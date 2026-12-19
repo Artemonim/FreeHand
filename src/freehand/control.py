@@ -502,7 +502,12 @@ class Controller:
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
                 "cost": ui.cost_text(self.agent, long=False)}
 
-    def keepalive_state(self) -> dict[str, Any]:
+    def publish_keepalive(self) -> None:
+        with self.lock:
+            if not self.closed:
+                self.emit({"type": "keepalive", "keepalive": self.keepalive_state()})
+
+    def keepalive_state(self, *, include_profile: bool = True) -> dict[str, Any]:
         with self.lock:
             state = self.agent.keepalive.state()
             state["repeat"] = self._warm_repeat is not None
@@ -510,11 +515,15 @@ class Controller:
                 state["repeat_id"] = self._warm_repeat
             if self.busy and self._warm_turn and not self.stopping:
                 state.update(arm_turn=self._warm_turn, armed=self._warm_armed)
+            profile_notice = getattr(self.agent, "keepalive_profile_notice", None)
+            notice = profile_notice() if include_profile and profile_notice else None
+            if notice:
+                state.update(notice)
             return state
 
     def warming_status(self) -> str | None:
         """Only manual warming belongs on the conversation row."""
-        state = self.keepalive_state()
+        state = self.keepalive_state(include_profile=False)
         if state.get("armed"):
             return "armed"
         if state.get("mode") == "idle" and state["active"]:
@@ -771,9 +780,7 @@ class Controller:
         elif kind == "usage":
             self.emit({"type": "usage", "usage": self.usage()})
         elif kind == "keepalive":
-            with self.lock:
-                if not self.closed:
-                    self.emit({"type": "keepalive", "keepalive": self.keepalive_state()})
+            self.publish_keepalive()
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})

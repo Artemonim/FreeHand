@@ -1306,6 +1306,8 @@ class Handler(BaseHTTPRequestHandler):
                     controllers = list(hub.controllers.values())
                 for controller in controllers:
                     controller.agent.keepalive.invalidate()
+                    # * Profile notices also change when there is no retained prefix to invalidate.
+                    controller.publish_keepalive()
             return result
         if parts == ["api", "settings", "file_tools"]:
             try:

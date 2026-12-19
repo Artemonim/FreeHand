@@ -12,7 +12,7 @@ from browser_ui import click, key, review_screenshots
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
 from fakes import FakeResponses, TEST_PRICING, call, say
 from freehand import session
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, prompt_cache, providers
 from repl_driver import wait_until
 from test_cache_probe import OPENROUTER, VirtualClock
 from test_keepalive import (ANTHROPIC_USAGE, CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical)
@@ -991,5 +991,52 @@ def test_chrome_desktop_reminder_repeats_until_the_person_returns(client, chrome
         if controller.worker is not None:
             controller.worker.join(timeout=10)
         stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        srv.close()
+
+
+def test_chrome_profile_warnings_update_live_and_stay_quiet_when_unconfigured(client, chrome_page):
+    srv = FakeResponses([[say("first")]], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock)
+    page = chrome_page
+    try:
+        cfg = controller.agent.cfg
+        sibling = prompt_cache.route_key({**cfg, "service_tier": "flex"})
+        second = prompt_cache.route_key({**cfg, "service_tier": "priority"})
+        profile = {"manual_ttl_s": 900, "sliding": True, "keepalive_max_tokens": 1,
+                   "keepalive_effort": "minimal", "keepalive_effort_level": "low", "avg_latency_s": 0}
+        options = {"min_context_tokens": 1000, "idle_max_duration_s": None, "idle_max_pings": 20}
+        session.save_setting("prompt_cache", {
+            "profiles": {sibling: profile, second: {"sliding": True}},
+            "keepalive": options,
+        })
+        start(page, client, sid)
+        page.wait_for("view.state.keepalive.profile_warning === 'inherited_route_ttl' && "
+                      "view.state.keepalive.profile_ttl_s === 900 && "
+                      "view.state.keepalive.profile_source === 'route_fallback'")
+        details = ("[...document.querySelectorAll('#keepalive-status .keepalive-detail')]"
+                   ".map(node => node.textContent).join(' ')")
+        page.wait_for(f"{details}.includes('900')")
+        origin = page.eval("performance.timeOrigin")
+
+        status, data = client.request("/api/prompt-cache/manual",
+                                      {"profile_key": second, "manual_ttl_s": 600})
+        assert status == 200, data
+        page.wait_for("view.state.keepalive.profile_warning === 'ambiguous_route_ttl' && "
+                      "JSON.stringify(view.state.keepalive.profile_ttl_candidates) === '[600,900]' && "
+                      "view.state.keepalive.profile_source === 'none'")
+        page.wait_for(f"{details}.includes('600') && {details}.includes('900')")
+        assert page.eval("performance.timeOrigin") == origin
+
+        session.save_setting("prompt_cache", {"profiles": {}, "keepalive": options})
+        other = wb.create(client)
+        page.eval(f"void openSession({json.dumps(other)})")
+        page.wait_for(f"view.session === {json.dumps(other)} && Boolean(view.state) && "
+                      "view.state.keepalive.profile_source === 'none'")
+        assert page.eval("!('profile_warning' in view.state.keepalive)")
+        page.wait_for("document.querySelectorAll('#keepalive-status .keepalive-detail').length === 0")
+        assert not page.exceptions and not page.console_errors
+    finally:
         close_keepalive(controller, clock)
         srv.close()

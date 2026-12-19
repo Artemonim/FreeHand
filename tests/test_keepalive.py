@@ -14,13 +14,16 @@ import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
 from fakes import FakeResponses, call, make_session, say, transcript
-from freehand.runtime import providers
+from freehand import session
+from freehand.runtime import prompt_cache, providers
 from freehand.runtime.agent import Agent, Cancelled
 import test_subagent
 from test_cache_probe import VirtualClock
+import test_workbench as wb
 
 
 relay = test_subagent.relay
+client = wb.client
 ENV = "FREEHAND_KEEPALIVE_TEST_KEY"
 RESPONSES_USAGE = {
     "input_tokens": 1000,
@@ -404,3 +407,202 @@ def test_tool_warming_eligibility_gates_send_no_ping(tmp_path, monkeypatch, case
     finally:
         cleanup_turn(agent, pool, running, barrier)
         srv.close()
+
+
+def sibling_ttl_profile(ttl):
+    return {"manual_ttl_s": ttl, "sliding": True, "keepalive_max_tokens": 1,
+            "keepalive_effort": "minimal", "keepalive_effort_level": "low", "avg_latency_s": 0}
+
+
+def keepalive_policy_for_profiles(tmp_path, profiles_for):
+    h = make_session(
+        tmp_path,
+        "http://127.0.0.1:9",
+        provider=providers.RESPONSES,
+        model="gpt-6.1-sol",
+        auth="api_key",
+        api_key_env=ENV,
+        reasoning_effort="low",
+    )
+    probe = Agent(h, keepalive_clock=VirtualClock())
+    probe.start()
+    cfg = probe.cfg
+    probe.keepalive.close()
+    block = {
+        "profiles": profiles_for(cfg),
+        "keepalive": {"min_context_tokens": 1000, "idle_max_duration_s": None, "idle_max_pings": 20},
+    }
+    config_path = h / "config.json"
+    config = json.loads(config_path.read_text())
+    config["prompt_cache"] = block
+    config_path.write_text(json.dumps(config))
+    agent = Agent(h, keepalive_clock=VirtualClock())
+    agent.start()
+    try:
+        return agent.keepalive_policy()
+    finally:
+        agent.keepalive.close()
+
+
+@pytest.mark.parametrize(
+    ("profiles_for", "expected_ttl"),
+    [
+        pytest.param(
+            lambda cfg: {
+                prompt_cache.route_key({**cfg, "service_tier": "flex"}): sibling_ttl_profile(900),
+            },
+            900,
+            id="single-sibling-inherited",
+        ),
+        pytest.param(
+            lambda cfg: {
+                prompt_cache.route_key({**cfg, "service_tier": "flex"}): sibling_ttl_profile(900),
+                prompt_cache.route_key({**cfg, "service_tier": "priority"}): sibling_ttl_profile(500),
+            },
+            None,
+            id="ambiguous-siblings",
+        ),
+        pytest.param(
+            lambda cfg: {
+                prompt_cache.route_key({**cfg, "service_tier": "flex"}): {
+                    "measured_ttl_s": 900, "sliding": True,
+                },
+            },
+            None,
+            id="measured-only-sibling",
+        ),
+    ],
+)
+def test_agent_keepalive_policy_inherits_only_an_unambiguous_sibling_ttl(
+    tmp_path, profiles_for, expected_ttl
+):
+    policy = keepalive_policy_for_profiles(tmp_path, profiles_for)
+    if expected_ttl is None:
+        assert policy is None
+    else:
+        assert policy is not None and policy.ttl == expected_ttl
+
+
+def controller_with_profiles(client, profiles_for, *, extra_cfg=None):
+    for key_name, value in [
+        ("provider", providers.RESPONSES),
+        ("model", "gpt-6.1-sol"),
+        ("api_base", "https://api.openai.com/v1"),
+        ("auth", "api_key"),
+        ("api_key_env", ENV),
+        ("reasoning_effort", "low"),
+        ("request_extra", {"service_tier": "flex"}),
+    ]:
+        session.save_setting(key_name, value)
+    session.save_setting("prompt_cache", {"profiles": {}, "keepalive": {}})
+    session.set_trust(client.hub.cwd, True)
+    sid = wb.create(client)
+    controller = client.hub.controller(sid)
+    if extra_cfg:
+        controller.agent.cfg.update(extra_cfg)
+    exact_key = prompt_cache.route_key(controller.agent.cfg)
+    block = {
+        "profiles": profiles_for(controller.agent.cfg, exact_key),
+        "keepalive": {"min_context_tokens": 1000, "idle_max_duration_s": None, "idle_max_pings": 20},
+    }
+    session.save_setting("prompt_cache", block)
+    return controller, exact_key
+
+
+def test_controller_keepalive_state_reports_inherited_route_ttl(client):
+    controller, exact_key = controller_with_profiles(
+        client,
+        lambda cfg, exact: {
+            prompt_cache.route_key({**cfg, "service_tier": "flex"}): sibling_ttl_profile(900),
+        },
+    )
+    state = controller.keepalive_state()
+    assert state["profile_source"] == "route_fallback"
+    assert state["profile_warning"] == "inherited_route_ttl"
+    assert state["profile_ttl_s"] == 900
+    assert "profile_ttl_candidates" not in state
+    assert exact_key not in json.dumps(state)
+    assert controller.warming_status() is None
+    controller.busy = True
+    controller._warm_turn = "turn"
+    controller._warm_armed = True
+    try:
+        assert controller.warming_status() == "armed"
+        bare = controller.keepalive_state(include_profile=False)
+        assert not [key for key in bare if key.startswith("profile_")]
+    finally:
+        controller.busy = False
+        controller._warm_turn = None
+        controller._warm_armed = False
+
+
+def test_controller_keepalive_state_reports_ambiguous_route_ttls(client):
+    controller, _ = controller_with_profiles(
+        client,
+        lambda cfg, exact: {
+            prompt_cache.route_key({**cfg, "service_tier": "flex"}): sibling_ttl_profile(900),
+            prompt_cache.route_key({**cfg, "service_tier": "priority"}): sibling_ttl_profile(500),
+        },
+    )
+    state = controller.keepalive_state()
+    assert state["profile_source"] == "none"
+    assert state["profile_warning"] == "ambiguous_route_ttl"
+    assert state["profile_ttl_candidates"] == [500, 900]
+    assert "profile_ttl_s" not in state
+
+
+def test_controller_keepalive_state_reports_other_route_profile(client):
+    controller, _ = controller_with_profiles(
+        client,
+        lambda cfg, exact: {
+            prompt_cache.route_key({**cfg, "service_tier": "flex"}): {
+                "measured_ttl_s": 900, "sliding": True,
+            },
+        },
+    )
+    state = controller.keepalive_state()
+    assert state["profile_source"] == "none"
+    assert state["profile_warning"] == "other_route_profile"
+    assert "profile_ttl_s" not in state
+    assert "profile_ttl_candidates" not in state
+
+
+def test_controller_keepalive_state_unconfigured_model_has_no_warning(client):
+    controller, _ = controller_with_profiles(client, lambda cfg, exact: {})
+    state = controller.keepalive_state()
+    assert state["profile_source"] == "none"
+    assert "profile_warning" not in state
+    assert "profile_ttl_s" not in state
+    assert "profile_ttl_candidates" not in state
+
+
+def test_controller_keepalive_state_exact_profile_has_no_notice(client):
+    controller, exact_key = controller_with_profiles(
+        client, lambda cfg, exact: {exact: sibling_ttl_profile(900)},
+    )
+    state = controller.keepalive_state()
+    assert "profile_warning" not in state
+    assert "profile_source" not in state
+    assert "profile_ttl_s" not in state
+
+
+def test_controller_keepalive_state_never_exposes_route_identity_or_request_settings(client):
+    controller, exact_key = controller_with_profiles(
+        client,
+        lambda cfg, exact: {
+            prompt_cache.route_key({**cfg, "service_tier": "flex"}): sibling_ttl_profile(900),
+        },
+        extra_cfg={"accounts": {"gw-": "team-a"}},
+    )
+    state = controller.keepalive_state()
+    serialized = json.dumps(state)
+    digest = exact_key.split(":")[1]
+    assert digest not in serialized
+    assert exact_key not in serialized
+    assert "api.openai.com" not in serialized
+    assert "openai" not in serialized
+    assert "gpt-6.1-sol" not in serialized
+    assert "team-a" not in serialized
+    assert "flex" not in serialized
+    assert ENV not in serialized
+    assert state["profile_warning"] == "inherited_route_ttl"

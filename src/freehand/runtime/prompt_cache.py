@@ -18,6 +18,7 @@ TTL_FIELDS = ("manual_ttl_s", "measured_ttl_s", "min_ttl_s", "max_ttl_s", "keepa
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 PROFILE_FIELDS = {*TTL_FIELDS, "sliding", "keepalive_effort", "keepalive_effort_level", "avg_latency_s", "measured_at",
                   "instances_summary"}
+_HEX = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
@@ -170,11 +171,64 @@ def keepalive_effort(profile: dict[str, Any], config: dict[str, Any], catalog_pa
     return next((level for level in levels or () if level in EFFORT_LEVELS), "same")
 
 
-def resolve_profile(block: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """An exact route profile overrides an explicitly configured model-wide default."""
+def _is_sibling_route(key: str, model: str) -> bool:
+    # * Model IDs can contain colons, so match the complete ID after the fixed-length digest.
+    return (key.startswith("route:") and len(key) > 71 and key[70] == ":"
+            and key[71:] == model and all(char in _HEX for char in key[6:70]))
+
+
+def profile_resolution(block: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the profile and describe any reliance on another route of the same model."""
     values = block.get("profiles", {})
-    default = values.get(config["model"], {})
-    exact = values.get(route_key(config))
-    if exact is None:
-        return dict(default)
-    return {"manual_ttl_s": default.get("manual_ttl_s"), **exact}
+    model = config["model"]
+    exact_key = route_key(config)
+    default = values.get(model, {})
+    exact = values.get(exact_key)
+    default_disabled = (default.get("sliding") is False
+                        or ("manual_ttl_s" in default and default["manual_ttl_s"] is None))
+    if exact is not None:
+        exact_disabled = (exact.get("sliding") is False
+                          or ("manual_ttl_s" in exact and exact["manual_ttl_s"] is None))
+        merged = {"manual_ttl_s": default.get("manual_ttl_s"), **exact}
+        ttl = effective_ttl(merged)
+        if ttl is not None or exact_disabled or default_disabled:
+            return {"profile": merged, "source": "route", "source_key": exact_key, "warning": None,
+                    "ttl_s": ttl, "ttl_candidates": ()}
+        default_profile = {**default, **exact}
+        default_ttl = effective_ttl(default_profile)
+        if default_ttl is not None:
+            return {"profile": default_profile, "source": "model", "source_key": model, "warning": None,
+                    "ttl_s": default_ttl, "ttl_candidates": ()}
+        base = merged if "manual_ttl_s" in exact or "manual_ttl_s" in default else dict(exact)
+    else:
+        ttl = effective_ttl(default)
+        if ttl is not None or default_disabled:
+            return {"profile": dict(default), "source": "model", "source_key": model, "warning": None,
+                    "ttl_s": ttl, "ttl_candidates": ()}
+        base = dict(default)
+
+    # * Measurements and request settings belong to their route. Only an unambiguous manual TTL can carry over.
+    siblings = sorted(key for key in values if key != exact_key and _is_sibling_route(key, model))
+    manual_entries = []
+    for key in siblings:
+        profile = values[key]
+        manual = profile.get("manual_ttl_s")
+        if profile.get("sliding") is not False and type(manual) is int and manual > 0:
+            manual_entries.append((key, manual))
+    distinct = sorted({value for _, value in manual_entries})
+    if len(distinct) == 1:
+        ttl = distinct[0]
+        return {"profile": {**base, "manual_ttl_s": ttl}, "source": "route_fallback",
+                "source_key": manual_entries[0][0], "warning": "inherited_route_ttl",
+                "ttl_s": ttl, "ttl_candidates": (ttl,)}
+    warning = None
+    if distinct:
+        warning = "ambiguous_route_ttl"
+    elif siblings:
+        warning = "other_route_profile"
+    return {"profile": base, "source": "none", "source_key": None, "warning": warning,
+            "ttl_s": None, "ttl_candidates": tuple(distinct)}
+
+
+def resolve_profile(block: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    return profile_resolution(block, config)["profile"]

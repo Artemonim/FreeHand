@@ -203,10 +203,10 @@ class Transport:
             return provider.send_wire(self, request.token, request.body)
         if request.provider == providers.CHAT:
             out = providers._post(self, request.url, request.headers, request.body,
-                                  lambda response: provider.read_stream(response, self))
+                                  lambda response: provider.read_stream(response, self, allow_dsml=False))
             if isinstance(out, dict) and "choices" in out and isinstance(out.get("usage"), dict):
                 self.keepalive_usage(provider.usage(out["usage"], reported=True))
-            return provider.read_reply(out)
+            return provider.read_reply(out, allow_dsml=False)
         out = providers._post(self, request.url, request.headers, request.body,
                               lambda response: providers.read_stream(response, self._on_stream))
         if isinstance(out, dict):

@@ -1,6 +1,7 @@
 """Prompt-cache profile identity and worst-case pricing through the real service API."""
 from __future__ import annotations
 
+import copy
 import io
 import json
 import threading
@@ -12,7 +13,7 @@ import pytest
 
 from fake_providers import FakeChat
 from freehand import cache_service, session
-from freehand.runtime import cache_probe, prompt_cache, providers
+from freehand.runtime import cache_probe, keepalive, prompt_cache, providers
 import test_workbench as wb
 from repl_driver import wait_until
 from test_connections import add
@@ -620,3 +621,264 @@ def test_incomplete_or_dynamic_openrouter_quotes_are_unknown_and_cannot_take_a_b
         "route_ids": [route["id"]], "options": {"budget_usd": 1.0}})
     assert status == 400 and data["code"] == "cache_input"
     assert client.hub.cache_probe.job is None and calls
+
+
+@pytest.mark.parametrize(
+    ("name", "provider", "base", "extra", "api_key_env"),
+    [
+        pytest.param("flex", providers.CHAT, OPENROUTER, {"service_tier": "flex"},
+                     "OPENROUTER_API_KEY", id="service-tier-flex"),
+        pytest.param("provider-only", providers.CHAT, OPENROUTER,
+                     {"provider": {"only": ["google-ai-studio"]}},
+                     "OPENROUTER_API_KEY", id="provider-only"),
+        pytest.param("both", providers.CHAT, OPENROUTER,
+                     {"service_tier": "flex", "provider": {"only": ["google-ai-studio"]}},
+                     "OPENROUTER_API_KEY", id="service-tier-and-provider"),
+        pytest.param("responses", providers.RESPONSES, OPENAI, {},
+                     "OPENAI_API_KEY", id="provider-switch"),
+    ],
+)
+def test_route_change_inherits_manual_ttl_without_persisting_a_new_profile(
+    client, name, provider, base, extra, api_key_env
+):
+    model = "openai/gpt-6.1-sol"
+    base_cid = connection(client, "base", providers.CHAT, OPENROUTER, model,
+                          api_key_env="OPENROUTER_API_KEY")
+    base_route = routes(client, base_cid)[0]
+    status, data = client.request("/api/prompt-cache/manual",
+                                  {"route_id": base_route["id"], "manual_ttl_s": 900})
+    assert status == 200, data
+    base_cfg = activate(client, base_cid)
+    base_key = prompt_cache.route_key(base_cfg)
+    assert base_key == base_route["profile_key"]
+    stored = session.read_settings()["prompt_cache"]
+    assert prompt_cache.resolve_profile(stored, base_cfg)["manual_ttl_s"] == 900
+
+    cid = connection(client, name, provider, base, model,
+                     api_key_env=api_key_env, request_extra=extra)
+    route = routes(client, cid)[0]
+    new_cfg = activate(client, cid)
+    new_key = prompt_cache.route_key(new_cfg)
+    assert new_key != base_key
+    assert new_key == route["profile_key"]
+    stored = session.read_settings()["prompt_cache"]
+    assert new_key not in stored["profiles"]
+    resolution = prompt_cache.profile_resolution(stored, new_cfg)
+    assert resolution["source"] == "route_fallback"
+    assert resolution["warning"] == "inherited_route_ttl"
+    assert resolution["ttl_s"] == 900
+    assert prompt_cache.resolve_profile(stored, new_cfg)["manual_ttl_s"] == 900
+    policy = keepalive.Policy.resolve(stored, new_cfg)
+    assert policy is not None and policy.ttl == 900
+
+
+PROFILE_MODEL = "openai/gpt-6.1-sol"
+PROFILE_CONFIG = {
+    "provider": providers.CHAT,
+    "api_base": OPENROUTER,
+    "model": PROFILE_MODEL,
+    "auth": "api_key",
+    "api_key_env": "OPENROUTER_API_KEY",
+}
+PROFILE_EXACT_KEY = prompt_cache.route_key(PROFILE_CONFIG)
+
+
+def profile_sibling_key(tier):
+    return prompt_cache.route_key({**PROFILE_CONFIG, "request_extra": {"service_tier": tier}})
+
+
+def test_profile_resolution_exact_manual_ttl_beats_sibling():
+    block = {"profiles": {
+        PROFILE_EXACT_KEY: {"manual_ttl_s": 300},
+        profile_sibling_key("flex"): {"manual_ttl_s": 900},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "route"
+    assert result["warning"] is None
+    assert result["ttl_s"] == 300
+    assert result["ttl_candidates"] == ()
+    assert prompt_cache.resolve_profile(block, PROFILE_CONFIG) == {"manual_ttl_s": 300}
+
+
+@pytest.mark.parametrize("exact", [{"manual_ttl_s": None}, {"sliding": False}])
+def test_profile_resolution_exact_disable_suppresses_sibling_fallback(exact):
+    block = {"profiles": {
+        PROFILE_EXACT_KEY: exact,
+        profile_sibling_key("flex"): {"manual_ttl_s": 900},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "route"
+    assert result["warning"] is None
+    assert result["ttl_s"] is None
+    profile = prompt_cache.resolve_profile(block, PROFILE_CONFIG)
+    assert profile.get("sliding") == exact.get("sliding")
+    assert profile.get("manual_ttl_s") is None
+    assert keepalive.Policy.resolve(block, PROFILE_CONFIG) is None
+
+
+def test_profile_resolution_sibling_with_sliding_false_is_excluded():
+    block = {"profiles": {
+        profile_sibling_key("flex"): {"manual_ttl_s": 900, "sliding": False},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "none"
+    assert result["warning"] == "other_route_profile"
+    assert result["ttl_s"] is None
+    assert result["ttl_candidates"] == ()
+    assert prompt_cache.resolve_profile(block, PROFILE_CONFIG) == {}
+    assert keepalive.Policy.resolve(block, PROFILE_CONFIG) is None
+
+
+def test_profile_resolution_ambiguous_sibling_ttls():
+    block = {"profiles": {
+        profile_sibling_key("flex"): {"manual_ttl_s": 900},
+        profile_sibling_key("priority"): {"manual_ttl_s": 500},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "none"
+    assert result["warning"] == "ambiguous_route_ttl"
+    assert result["ttl_s"] is None
+    assert result["ttl_candidates"] == (500, 900)
+    assert prompt_cache.resolve_profile(block, PROFILE_CONFIG) == {}
+    assert keepalive.Policy.resolve(block, PROFILE_CONFIG) is None
+
+
+def test_profile_resolution_measured_only_sibling_is_other_route_profile():
+    block = {"profiles": {
+        profile_sibling_key("flex"): {"measured_ttl_s": 900},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "none"
+    assert result["warning"] == "other_route_profile"
+    assert result["ttl_s"] is None
+    assert result["ttl_candidates"] == ()
+    assert keepalive.Policy.resolve(block, PROFILE_CONFIG) is None
+
+
+@pytest.mark.parametrize("profiles", [
+    {},
+    {prompt_cache.route_key({**PROFILE_CONFIG, "model": "other/model"}): {"manual_ttl_s": 900}},
+])
+def test_profile_resolution_unconfigured_model_has_no_warning(profiles):
+    result = prompt_cache.profile_resolution({"profiles": profiles}, PROFILE_CONFIG)
+    assert result["source"] == "none"
+    assert result["warning"] is None
+    assert result["ttl_s"] is None
+    assert result["ttl_candidates"] == ()
+    assert prompt_cache.resolve_profile({"profiles": profiles}, PROFILE_CONFIG) == {}
+
+
+@pytest.mark.parametrize("exact", [{}, {"avg_latency_s": 1.2}])
+def test_profile_resolution_empty_or_metadata_exact_profile_inherits_sibling(exact):
+    block = {"profiles": {
+        PROFILE_EXACT_KEY: exact,
+        profile_sibling_key("flex"): {"manual_ttl_s": 900},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "route_fallback"
+    assert result["warning"] == "inherited_route_ttl"
+    assert result["ttl_s"] == 900
+    assert result["ttl_candidates"] == (900,)
+    profile = prompt_cache.resolve_profile(block, PROFILE_CONFIG)
+    assert profile["manual_ttl_s"] == 900
+    if exact:
+        assert profile["avg_latency_s"] == 1.2
+    policy = keepalive.Policy.resolve(block, PROFILE_CONFIG)
+    assert policy is not None and policy.ttl == 900
+
+
+def test_profile_resolution_exact_metadata_with_model_min_ttl_uses_model_source():
+    block = {"profiles": {
+        PROFILE_MODEL: {"min_ttl_s": 600},
+        PROFILE_EXACT_KEY: {"avg_latency_s": 1.2},
+        profile_sibling_key("flex"): {"manual_ttl_s": 120},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "model"
+    assert result["warning"] is None
+    assert result["ttl_s"] == 600
+    assert result["ttl_candidates"] == ()
+    assert prompt_cache.resolve_profile(block, PROFILE_CONFIG) == {
+        "min_ttl_s": 600, "avg_latency_s": 1.2,
+    }
+
+
+def test_profile_resolution_explicit_null_min_ttl_inherits_sibling_ttl():
+    block = {"profiles": {
+        PROFILE_MODEL: {"min_ttl_s": 600},
+        PROFILE_EXACT_KEY: {"min_ttl_s": None},
+        profile_sibling_key("flex"): {"manual_ttl_s": 120},
+    }}
+    result = prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    assert result["source"] == "route_fallback"
+    assert result["warning"] == "inherited_route_ttl"
+    assert result["ttl_s"] == prompt_cache.effective_ttl(result["profile"])
+    assert result["ttl_s"] == 120
+    assert prompt_cache.resolve_profile(block, PROFILE_CONFIG) == {
+        "min_ttl_s": None, "manual_ttl_s": 120,
+    }
+
+
+def test_profile_resolution_does_not_mutate_input_profiles():
+    block = {"profiles": {
+        PROFILE_MODEL: {"min_ttl_s": 600},
+        PROFILE_EXACT_KEY: {"avg_latency_s": 1.2},
+        profile_sibling_key("flex"): {"manual_ttl_s": 120},
+    }}
+    before = copy.deepcopy(block)
+    prompt_cache.profile_resolution(block, PROFILE_CONFIG)
+    prompt_cache.resolve_profile(block, PROFILE_CONFIG)
+    assert block == before
+
+
+def test_profile_changes_publish_keepalive_events_without_a_retained_prefix(client):
+    model = "cached"
+    cid_a = connection(client, "route-a", providers.CHAT, "https://cache-a.example/v1", model,
+                       default=True)
+    cid_b = connection(client, "route-b", providers.CHAT, "https://cache-b.example/v1", model)
+    route_a = routes(client, cid_a)[0]
+    route_b = routes(client, cid_b)[0]
+    sid = wb.create(client)
+    controller = client.hub.controller(sid)
+    events = []
+    controller.listeners.append(events.append)
+    assert controller.agent.keepalive.prefix is None
+    assert prompt_cache.route_key(controller.agent.cfg) == route_a["profile_key"]
+
+    status, data = client.request("/api/prompt-cache/manual",
+                                  {"route_id": route_b["id"], "manual_ttl_s": 900})
+    assert status == 200, data
+    assert events and events[-1]["type"] == "keepalive"
+    state = events[-1]["keepalive"]
+    assert state["profile_source"] == "route_fallback"
+    assert state["profile_warning"] == "inherited_route_ttl"
+    assert state["profile_ttl_s"] == 900
+    assert controller.agent.keepalive.prefix is None
+
+    events.clear()
+    status, data = client.request("/api/prompt-cache/keepalive", {"min_context_tokens": 2000})
+    assert status == 200, data
+    assert session.read_settings()["prompt_cache"]["keepalive"]["min_context_tokens"] == 2000
+    assert events and events[-1]["type"] == "keepalive"
+    state = events[-1]["keepalive"]
+    assert state["profile_warning"] == "inherited_route_ttl"
+    assert state["profile_ttl_s"] == 900
+    assert controller.agent.keepalive.prefix is None
+
+    clock = VirtualClock()
+    transport = CacheTransport(clock, {route_b["id"]: 180}, sliding=True)
+    install_transport(client, clock, transport)
+    payload = {"route_ids": [route_b["id"]],
+               "options": {"instances": 1, "start_s": 60, "precision_s": 15,
+                           "prefix_tokens": 1024, "max_attempts": 40}}
+    status, data = client.request("/api/prompt-cache/start", payload)
+    assert status == 200, data
+    job = wait_for_job(client, "complete")
+    events.clear()
+    status, applied = client.request("/api/prompt-cache/apply", {"job_id": job["id"]})
+    assert status == 200, applied
+    assert events and events[-1]["type"] == "keepalive"
+    state = events[-1]["keepalive"]
+    assert state["profile_warning"] == "inherited_route_ttl"
+    assert state["profile_ttl_s"] == 900
+    assert controller.agent.keepalive.prefix is None

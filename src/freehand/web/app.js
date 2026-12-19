@@ -3528,6 +3528,17 @@ function drawKeepAlive() {
       : ` · Estimated cache-read discount on pings ${keepAliveMoney.format(discount)}`);
     nodes.push(total);
   }
+  if (state.profile_warning === "inherited_route_ttl") {
+    nodes.push(el("span", "keepalive-detail",
+      `Keep-Alive uses a manual TTL (${state.profile_ttl_s}s) saved for another route of this model.`));
+  } else if (state.profile_warning === "ambiguous_route_ttl") {
+    const candidates = (state.profile_ttl_candidates || []).map((v) => `${v}s`).join(", ");
+    nodes.push(el("span", "keepalive-detail",
+      `Saved routes for this model have different manual TTLs (${candidates}); set a TTL for this route.`));
+  } else if (state.profile_warning === "other_route_profile") {
+    nodes.push(el("span", "keepalive-detail",
+      "This route has no TTL profile; another route profile exists for this model."));
+  }
   box.replaceChildren(...nodes);
   tickKeepAlive();
 }
