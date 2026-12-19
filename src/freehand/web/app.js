@@ -2082,6 +2082,14 @@ function show(ev) {
     updateJob(ev);
     return;
   }
+  if (ev.type === "todos") {
+    if (!view.replaying && view.state) {
+      const { todos, todos_error, todos_preserved } = ev;
+      view.state = { ...view.state, todos, todos_error, todos_preserved };
+      drawTodos();
+    }
+    return;
+  }
   if (ev.type === "keepalive") {
     if (!view.replaying && view.state) {
       view.state = { ...view.state, keepalive: ev.keepalive };
@@ -3136,6 +3144,7 @@ function setState(state) {
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) setChanges(null);
+  drawTodos();
   drawUsage();
   drawKeepAlive();
 }
@@ -3314,6 +3323,35 @@ function hint() {
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
   $("composer-shortcuts").textContent = left;
+}
+
+function drawTodos() {
+  const box = $("todo-progress");
+  const todos = view.state?.todos || [];
+  box.replaceChildren();
+  box.hidden = !todos.length && !view.state?.todos_error;
+  if (box.hidden) return;
+  if (view.state.todos_error) {
+    box.append(el("span", "todo-warning", "Could not read the task plan. Check todos.json."));
+    return;
+  }
+  const done = todos.filter((item) => item.status === "completed").length;
+  const blocked = todos.filter((item) => item.status === "blocked").length;
+  const current = todos.find((item) => item.status === "in_progress");
+  const line = el("div", "todo-line");
+  const meter = el("progress");
+  meter.max = todos.length;
+  meter.value = done;
+  meter.setAttribute("aria-label", "Completed tasks");
+  line.append(meter, el("span", "", `${done}/${todos.length} completed`));
+  if (blocked) line.append(el("span", "todo-warning", `${blocked} blocked`));
+  if (current) {
+    const title = el("bdi", "todo-current raw", current.title);
+    title.title = current.title;
+    line.append(title);
+  }
+  box.append(line);
+  if (view.state.todos_preserved) box.append(el("div", "", "The rewind kept this task plan."));
 }
 
 function drawUsage() {
@@ -6014,6 +6052,7 @@ function confirmRewind(id, n) {
     confirm.append(enter);
     actions.append(cancel, confirm);
     form.append(header, about, label, listing, status, actions);
+    if (view.state?.todos?.length) about.after(el("p", "", "The current task plan will be kept."));
     box.append(form);
     const active = () => box.open && form.isConnected && view.session === id;
     form.addEventListener("submit", (event) => {
@@ -7040,7 +7079,7 @@ async function openSettings(tab = null, adding = null) {
   let poll = 0;
   // a question asked in place (a dialog cannot open over this one): what would be removed or replaced
   let confirming = null, notifyNote = "";
-  let savingFileTools = false;
+  const savingTools = new Set();
   window.freehandWorkbench?.resetModels(adding);
   const progressSession = view.session;
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
@@ -7206,32 +7245,37 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
-        if (data.file_tools) {
-          const label = "File tools";
-          const control = toggle(data.file_tools.enabled, async (enabled) => {
-            control.setAttribute("aria-checked", String(data.file_tools.enabled));
-            savingFileTools = control.disabled = true;
+        const toolSetting = (key, label, detail) => {
+          if (!data[key]) return;
+          const cls = key.replace("_", "-") + "-setting";
+          const control = toggle(data[key].enabled, async (enabled) => {
+            control.setAttribute("aria-checked", String(data[key].enabled));
+            savingTools.add(key);
+            control.disabled = true;
             try {
-              const saved = await api("/api/settings/file_tools", { enabled });
-              if (alive()) data.file_tools = saved.file_tools;
+              const saved = await api(`/api/settings/${key}`, { enabled });
+              if (alive()) data[key] = saved[key];
             } catch (err) { toast(err.message); }
             finally {
-              savingFileTools = false;
+              savingTools.delete(key);
               if (alive()) {
-                const current = pane.querySelector(".file-tools-setting .switch");
+                const current = pane.querySelector(`.${cls} .switch`);
                 if (current) {
-                  current.setAttribute("aria-checked", String(data.file_tools.enabled));
+                  current.setAttribute("aria-checked", String(data[key].enabled));
                   current.disabled = false;
                   if (current === control) current.focus();
                 }
               }
             }
           }, label);
-          control.disabled = savingFileTools;
-          const row = card(label, "Allow write_file and edit_file for UTF-8 text from the next turn.", control);
-          row.classList.add("file-tools-setting");
+          control.disabled = savingTools.has(key);
+          const row = card(label, detail, control);
+          row.classList.add(cls);
           pane.append(row);
-        }
+        };
+        toolSetting("file_tools", "File tools", "Allow write_file and edit_file for UTF-8 text from the next turn.");
+        toolSetting("todo_tool", "Task plan",
+          "Let the model use todo to track this session’s tasks from the next turn.");
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],
           ["zed", "Zed"]]) {

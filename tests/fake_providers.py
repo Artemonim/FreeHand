@@ -98,11 +98,15 @@ class FakeAnthropic(_Server):
                                               "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
                 yield "content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "thinking_delta", "thinking": b["thinking"]}}
                 yield "content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "signature_delta", "signature": b["signature"]}}
-            elif b["type"] == "tool_use":
+            elif b["type"] in ("tool_use", "tool_use_raw"):
                 yield "content_block_start", {"type": "content_block_start", "index": i,
                                               "content_block": {"type": "tool_use", "id": b["id"], "name": b["name"], "input": {}}}
-                raw = json.dumps(b["input"])
-                for piece in (raw[: len(raw) // 2], raw[len(raw) // 2:]):
+                if b["type"] == "tool_use":
+                    raw = json.dumps(b["input"])
+                    pieces = (raw[: len(raw) // 2], raw[len(raw) // 2:])
+                else:
+                    pieces = b["pieces"]
+                for piece in pieces:
                     yield "content_block_delta", {"type": "content_block_delta", "index": i,
                                                   "delta": {"type": "input_json_delta", "partial_json": piece}}
             yield "content_block_stop", {"type": "content_block_stop", "index": i}

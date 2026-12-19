@@ -608,6 +608,11 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 #dock > * { max-width: 760px; margin-left: auto; margin-right: auto; }
 #dock::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 22px; max-width: none;
                 background: linear-gradient(transparent, var(--bg)); pointer-events: none; }
+#todo-progress { padding: 0 6px 7px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#todo-progress .todo-line { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+#todo-progress progress { width: clamp(32px, 9%, 68px); height: 6px; accent-color: var(--accent); }
+#todo-progress .todo-current { color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#todo-progress .todo-warning { color: var(--amber); }
 #notice { margin-bottom: 8px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--amber) 50%, var(--hair));
           color: var(--amber); background: var(--raised); border-radius: 10px; white-space: pre-wrap;
           font-size: 13px; }

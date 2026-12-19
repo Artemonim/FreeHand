@@ -1352,7 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not offer or run the subagent tool in this process")
     parser.add_argument("--no-tools", action="store_true",
                         help="do not offer or run tools in this process, including subagent")
-    vanilla_help = "disable file tools, background commands, checkpoints and automatic subagent handoff for this run"
+    vanilla_help = ("disable file tools, background commands, checkpoints, todo and automatic subagent handoff "
+                    "for this run")
     parser.add_argument("--vanilla", action="store_true", help=vanilla_help)
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "

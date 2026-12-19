@@ -235,7 +235,7 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
                                        and ev.get("tool") not in ("subagent", "subagent_jobs", "bash_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
-                if kind == "tool_result" or ev.get("tool") in (*filetools.NAMES, "view_image", "checkpoint"):
+                if kind == "tool_result" or ev.get("tool") in (*filetools.NAMES, "view_image", "checkpoint", "todo"):
                     call, _ = batch[i]
                     batch[i] = (call, dict(ev, ok=False) if kind == "tool_error" and ev["tool"] == "view_image" else ev)
                 if key is not None:

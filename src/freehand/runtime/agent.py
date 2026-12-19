@@ -6,6 +6,7 @@ A run lives in a session directory, $FREEHAND_SESSION (default /freehand):
   prompt.md         system prompt; loaded once at startup
   config.json       runtime settings; loaded at startup, with optional tools refreshed between user turns
   task.md           the task statement (first user message)
+  todos.json        the optional session plan, kept across compaction and rewinds
   transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
                     transcript before the next call (reverted, with the error shown, if the API rejects it)
   src/              this code when the runtime is copied into a container; edits are not reloaded
@@ -68,6 +69,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import subagent as _subagent
     from . import subagent_jobs as _subagent_jobs
     from . import subagent_usage as _subagent_usage
+    from . import todotool as _todotool
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
@@ -89,6 +91,7 @@ except ImportError:                    # run as a script (container mode): its o
     import subagent as _subagent  # noqa: E402
     import subagent_jobs as _subagent_jobs
     import subagent_usage as _subagent_usage
+    import todotool as _todotool
 
 if os.name == "nt":
     if __package__:
@@ -263,6 +266,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
     "file_tools": dict(_filetools.DEFAULTS),
     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
+    "todo_tool": dict(_todotool.DEFAULTS),
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -315,6 +319,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "subagent": "optional AgentRelay delegation (enabled false, auto_background true). Unknown keys are kept",
         "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
         "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
+        "todo_tool": "enable a persistent plan for this session (default true)",
     },
 }
 
@@ -323,6 +328,7 @@ VANILLA_TOOLS = {
     "file_tools": {"enabled": False},
     "bash_jobs": {"enabled": False, "auto_background": False},
     "checkpoint_tool": {"enabled": False},
+    "todo_tool": {"enabled": False},
 }
 
 
@@ -463,6 +469,7 @@ REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
 REQUIRED_ARGS["checkpoint"] = ("summary",)
+REQUIRED_ARGS["todo"] = ("action",)
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -478,7 +485,7 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     missing = [k for k in REQUIRED_ARGS.get(str(name), ())
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint") or name in _filetools.NAMES:
+        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint", "todo", *_filetools.NAMES):
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return (f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. "
                 f"Received: {json.dumps(args)[:500]}")
@@ -495,6 +502,11 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     if name == "checkpoint":
         try:
             _checkpointtool.validate_arguments(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
+    if name == "todo":
+        try:
+            _todotool.validate_arguments(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
     if name == "subagent":
@@ -539,6 +551,10 @@ class _ToolCall:
             return {}
         if self.name in _filetools.NAMES:
             return _filetools.display_args(self.name, self.args)
+        if self.name == "todo":
+            # * Only committed items belong in the display. A proposal can be invalid or fail to save.
+            action = self.args.get("action") if isinstance(self.args, dict) else None
+            return {"action": action} if action in _todotool.ACTIONS else {}
         if self.name == "checkpoint":
             # * The full summary belongs only in the native call, outside the journal and display events.
             keep = self.args.get("keep_recent_turns") if isinstance(self.args, dict) else None
@@ -1082,11 +1098,13 @@ class Agent:
             d.mkdir(parents=not local_windows, exist_ok=True)
         self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
                                     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
+                                    "todo_tool": dict(_todotool.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
         apply_vanilla(self.cfg)
         self._stored_model: str | None = None
         self._subagent_loaded = False
         self._base_prompt = ""
+        self._prompt_prefix = ""
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self._first_image: dict[str, Any] | None = None
@@ -1187,7 +1205,25 @@ class Agent:
             specs.extend(_filetools.tool_specs())
         if self.cfg["checkpoint_tool"]["enabled"]:
             specs.append(_checkpointtool.tool_spec())
+        if self.todo_enabled:
+            specs.append(_todotool.tool_spec())
         return specs
+
+    @property
+    def todo_enabled(self) -> bool:
+        return self.cfg["todo_tool"]["enabled"] and not _subagent.tools_disabled() and not _shellenv.vanilla_enabled()
+
+    def todo_state(self, *, committed: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """The saved plan can change between leases, independently of the transcript."""
+        if not self.todo_enabled:
+            committed = []
+        elif committed is None:
+            try:
+                committed = _todotool.read(self.h)
+            except ValueError:
+                return {"todos": [], "todos_error": True, "todos_preserved": False}
+        return {"todos": committed, "todos_error": False,
+                "todos_preserved": bool(committed and self.meta.get("todos_preserved"))}
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -1446,6 +1482,7 @@ class Agent:
         self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
                     "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
+                    "todo_tool": self._optional_settings(data, "todo_tool", _todotool.settings),
                     "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
         self._stored_model = self.cfg["model"]
         self._subagent_loaded = True
@@ -1502,22 +1539,30 @@ class Agent:
     def refresh_bash_jobs(self) -> None:
         """Pick up another client's settings without changing tool availability during a local turn."""
         if self._foreground_owner is None:
-            self._refresh_optional_tools(bash_only=True)
+            self._refresh_optional_tools(only="bash_jobs")
 
-    def _refresh_optional_tools(self, *, bash_only: bool = False) -> None:
+    def refresh_todo_tool(self) -> None:
+        if self._foreground_owner is None:
+            self._refresh_optional_tools(only="todo_tool")
+
+    def _refresh_optional_tools(self, *, only: str | None = None) -> None:
         try:
             data = read_json(self.h / "config.json", DEFAULT_CONFIG if _shellenv.vanilla_enabled() else None)
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings),
-                                   ("checkpoint_tool", _checkpointtool.settings)):
-                if bash_only and name != "bash_jobs":
+                                   ("checkpoint_tool", _checkpointtool.settings), ("todo_tool", _todotool.settings)):
+                if only is not None and name != only:
                     continue
                 effective_settings = self._optional_settings(data, name, validate)
                 if effective_settings != self.cfg[name]:
                     self.cfg[name] = effective_settings
-                    self._apply_prompt_notes()
-            if bash_only:
+                    if name == "todo_tool":
+                        # * External history already carries the plan in its snapshot.
+                        self._refresh_todo_prompt(publish=only is None)
+                    else:
+                        self._apply_prompt_notes()
+            if only is not None:
                 return
             local = _subagent.merge_config(data.get("subagent"))
         except (OSError, ValueError, RecursionError):
@@ -1562,6 +1607,19 @@ class Agent:
             self.prompt += _checkpointtool.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
+        self._prompt_prefix = self.prompt
+        self._refresh_todo_prompt()
+
+    def _refresh_todo_prompt(self, *, committed: list[dict[str, str]] | None = None, publish: bool = False) -> None:
+        state = self.todo_state(committed=committed)
+        note = _todotool.prompt_note(state["todos"], preserved=state["todos_preserved"])
+        prompt = self._prompt_prefix + note
+        if prompt != self.prompt:
+            # * Claude's previous cache breakpoints refer to a different system prefix.
+            self.request_ends = []
+            self.prompt = prompt
+        if publish:
+            self.observe("todos", **state)
 
     def _sync_route(self, meta: dict[str, Any]) -> None:
         """Follow a previous lease holder's conversion, including one already seen by a history watcher."""
@@ -1853,6 +1911,9 @@ class Agent:
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         try:
             changed = self._sync_state()
+            # * A history reader may already hold the lease when it adopts another client's turn.
+            if changed and self._foreground_owner in (None, threading.get_ident()):
+                self._refresh_optional_tools(only="todo_tool")
             self.subagent_totals()
             if not self.cfg["bash_jobs"]["enabled"] and self.bash_jobs.pending.path.exists():
                 self.refresh_bash_jobs()
@@ -1875,6 +1936,9 @@ class Agent:
 
     def _sync_state(self) -> bool:
         disk = read_json(self.state_dir / "meta.json", None)
+        if isinstance(disk, dict) and "todos_preserved" in disk:
+            # * A files-only rewind keeps the same transcript hash.
+            self.meta["todos_preserved"] = disk["todos_preserved"] is True
         if (self._foreground_owner != threading.get_ident() and isinstance(disk, dict)
                 and disk.get("transcript_provider", self.provider.name) != self.provider.name):
             # * A history watcher can observe the conversion before its configuration write completes.
@@ -2462,6 +2526,7 @@ class Agent:
             self.save_meta()
             # * An edit during a failed or ineffective summary also belongs in the next main request.
             self.load_transcript_if_edited()
+            self._refresh_todo_prompt()
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
@@ -2884,7 +2949,8 @@ class Agent:
     def _read_tool_call(self, number: int, call: dict[str, Any]) -> _ToolCall:
         name = call.get("name")
         try:
-            args = json.loads(call.get("arguments") or "{}")
+            args = json.loads(call.get("arguments") or "{}",
+                              object_pairs_hook=_todotool.unique_fields if name == "todo" else None)
         except (ValueError, TypeError, RecursionError) as exc:
             args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
         else:
@@ -2907,7 +2973,7 @@ class Agent:
     def _tool_start(self, call: _ToolCall) -> None:
         self.meta["tool_calls"] += 1
         args = call.display_args
-        logged = args if call.name in _filetools.NAMES or call.name in ("view_image", "checkpoint") else call.args
+        logged = args if call.name in (*_filetools.NAMES, "view_image", "checkpoint", "todo") else call.args
         self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
         output = None
         if call.name == self.command_tool and call.error is None:
@@ -3099,8 +3165,37 @@ class Agent:
         self._checkpoint_end(plan.call, details, append_result=False)
         return True
 
+    def _run_todo_tool(self, call: _ToolCall) -> None:
+        error = call.error if self.todo_enabled else "todo is disabled"
+        if not error:
+            try:
+                owned = self._foreground_owner == threading.get_ident()
+                with contextlib.nullcontext() if owned else self._session_lock():
+                    todos = _todotool.run(self.h, call.args)
+            except (OSError, ValueError, SessionBusy) as exc:
+                error = f"todo: {exc}"
+        if error:
+            receipt = {"status": "error", "error": error[:3000]}
+            result = receipt
+        else:
+            receipt = {"status": "ok", "count": len(todos)}
+            if call.args["action"] in ("read", "list"):
+                result = {**receipt, "todos": todos}
+            else:
+                # * A subsequent tool in the same reply must not warm the old plan's prefix.
+                self.keepalive.invalidate()
+                self.meta["todos_preserved"] = False
+                self._refresh_todo_prompt(committed=todos, publish=True)
+                result = receipt
+        details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
+        self.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
+        self._tool_end(call, json.dumps(result, ensure_ascii=False), **details)
+
     def _run_tool(self, call: _ToolCall) -> BaseException | _Checkpoint | None:
         self._tool_start(call)
+        if call.name == "todo":
+            self._run_todo_tool(call)
+            return None
         if call.name == "checkpoint":
             return self._run_checkpoint_tool(call)
         if call.name == "view_image":
@@ -3284,6 +3379,8 @@ class Agent:
                 self.save_transcript()
                 self.save_meta()
             m["turn"] += 1
+            # * Budget the same system prefix that the main request uses, even after a tool or a lease handoff.
+            self._refresh_todo_prompt()
             if not overflow_compacted:
                 self.compact_context()
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):

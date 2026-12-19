@@ -52,11 +52,11 @@ file; a session started with another `--provider` does not take them.
 
 ### Comparing tool configurations
 
-File tools, background commands, automatic command handoff and model-requested checkpoints are on by default.
+File tools, background commands, automatic command handoff, checkpoints and task plans are on by default.
 Delegation stays off by default. When enabled, it supports automatic handoff on every provider.
 
 Run `freehand --vanilla`, `freehand --vanilla -p "TASK"`, or `freehand web --vanilla` to disable file tools,
-background commands, checkpoints and automatic subagent handoff for this process. `freehand --vanilla web`
+background commands, checkpoints, task plans and automatic subagent handoff for this process. `freehand --vanilla web`
 works too. The switch preserves configured subagent routes and explicit background delegation.
 Use `--no-subagent` to disable delegation, or `--no-tools` to disable all tools, including shell and image access.
 
@@ -164,6 +164,42 @@ once, preserving the UTF-8 BOM and line endings. Each match must be unique unles
 
 These tools use your account's permissions and bypass shell hooks. Relative paths start in the working
 directory. Absolute paths and paths outside that directory are allowed. See the [security model](security.md).
+
+### Session task plan
+
+The `todo` tool is on by default (`"todo_tool": {"enabled": true}`). Turn off **Task plan** in
+**Settings → General** or set `"todo_tool": {"enabled": false}` in `~/.freehand/config.json`. Managed sessions
+inherit changes on the next user turn unless their own `config.json` overrides the setting. The standalone runtime
+reads only its local configuration. Disabling the tool, including with `--vanilla`, `--no-tools` or
+`FREEHAND_DISABLE_TOOLS=1`, hides the tool and progress, rejects calls and leaves the saved plan intact.
+
+Freehand stores the ordered task array in `<session>/todos.json`. A typical call to the tool looks like this.
+
+```json
+{"action":"upsert","todos":[{"id":"review","title":"Review the changes","status":"in_progress"}]}
+```
+
+- `read` and `list` return the plan. A missing file means an empty plan.
+- `replace` takes a nonempty `todos` array and replaces the entire plan.
+- `upsert` takes a nonempty `todos` array. It replaces matching items in place, including their optional fields,
+  and appends new items in the order supplied.
+- `clear` saves an empty array. Only `replace` and `upsert` accept `todos`. No action accepts a path.
+
+Each item requires a unique nonblank `id` without surrounding whitespace (up to 64 characters), a nonblank
+`title` (240) and a `status` of `pending`, `in_progress`, `completed` or `blocked`. Optional fields are `note`
+(1,024) and `blocked_reason` (512). All fields are strings. Freehand rejects unknown or duplicate fields and checks
+the complete resulting plan against both limits of 32 tasks and 8,192 bytes of compact UTF-8 JSON before atomic
+replacement. A failed update leaves the file unchanged. If the file is unreadable, repair it or move it aside
+before using the tool, even to clear the plan.
+
+Each ordinary model request includes the current nonempty plan as JSON data at the end of the system prompt.
+It counts toward the context budget. The snapshot stays out of the transcript and the separate summary request.
+Tool calls and their results remain ordinary conversation history. The first request after compaction, a checkpoint
+or a restart uses the saved plan. Clear the plan or disable the tool to remove the snapshot from subsequent requests.
+
+Web and Desktop show the completed count, any blocked tasks and the first task in progress above the message box.
+A branch starts with an independent copy of the current plan, even when branching from an earlier reply. Rewinding
+the conversation or files keeps the current plan. The interface and the model see a reminder until the next update.
 
 ### Model-requested checkpoints
 

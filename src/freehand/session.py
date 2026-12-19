@@ -21,7 +21,7 @@ from typing import Any, Iterator
 
 from freehand import modelmetadata
 from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache, providers,
-                              shellenv, subagent)
+                              shellenv, subagent, todotool)
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, VANILLA_TOOLS, Agent, apply_vanilla, base_model,
                                     user_origins)
 
@@ -53,7 +53,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools",
-                 "bash_jobs", "checkpoint_tool")
+                 "bash_jobs", "checkpoint_tool", "todo_tool")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
@@ -192,6 +192,8 @@ def read_settings() -> dict[str, Any]:
             filetools.settings(data["file_tools"])
         if "checkpoint_tool" in data:
             checkpointtool.settings(data["checkpoint_tool"])
+        if "todo_tool" in data:
+            todotool.settings(data["todo_tool"])
         if "bash_jobs" in data:
             bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:
@@ -286,17 +288,25 @@ def save_keepalive_options(changes: Any) -> dict[str, Any]:
         return options.public()
 
 
-def save_file_tools_settings(changes: Any) -> dict[str, bool]:
+def _save_tool_enabled(name: str, changes: Any) -> dict[str, bool]:
     """Update the shared flag without overwriting other settings or future keys."""
     if not isinstance(changes, dict) or changes.keys() != {"enabled"} or type(changes["enabled"]) is not bool:
-        raise SettingsError("Supply a boolean file_tools.enabled setting.")
+        raise SettingsError(f"Supply a boolean {name}.enabled setting.")
     with _settings_lock():
         settings = read_settings()
-        block = settings.get("file_tools", {})
+        block = settings.get(name, {})
         if block.get("enabled") != changes["enabled"]:
-            settings["file_tools"] = {**block, **changes}
+            settings[name] = {**block, **changes}
             write_settings(settings)
-        return filetools.settings(changes)
+        return {"enabled": changes["enabled"]}
+
+
+def save_file_tools_settings(changes: Any) -> dict[str, bool]:
+    return _save_tool_enabled("file_tools", changes)
+
+
+def save_todo_tool_settings(changes: Any) -> dict[str, bool]:
+    return _save_tool_enabled("todo_tool", changes)
 
 
 def subagent_settings(raw: Any) -> dict[str, Any]:
@@ -1044,6 +1054,21 @@ def history_boundary(meta: dict[str, Any], items: list[dict[str, Any]], provider
     meta.pop("pending_edit_report", None)
 
 
+def save_rewind_meta(agent: Agent, *, conversation: bool) -> dict[str, Any] | None:
+    """Keep the notice through a restart without appending a plan or a reminder to the transcript."""
+    state = agent.todo_state()
+    if state["todos"]:
+        agent.meta["todos_preserved"] = True
+    elif not conversation:
+        return None
+    agent.save_meta()
+    if not conversation:
+        # * Wake other lease holders without marking any conversation history as discarded.
+        agent.journal("todos_preserved")
+        return {**state, "todos_preserved": True}
+    return None
+
+
 def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True) -> None:
     """Remove pending notifications by their launch position, not the time they completed."""
     from freehand import export
@@ -1071,7 +1096,7 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
         agent.context_est = None
         agent.save_transcript()
         agent.journal("rewind", users=users)
-        agent.save_meta()
+        save_rewind_meta(agent, conversation=True)
 
 
 def copy_journal(d: Path, new: Path) -> None:
@@ -1110,7 +1135,7 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
-    for name in ("config.json", "prompt.md", "snapshots.json"):
+    for name in ("config.json", "prompt.md", "snapshots.json", "todos.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
     for name in ("images", "snapshots.git"):

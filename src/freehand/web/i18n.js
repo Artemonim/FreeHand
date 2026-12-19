@@ -307,11 +307,18 @@
   Object.assign(zh, {
     "File tools": "文件工具", "Allow write_file and edit_file for UTF-8 text from the next turn.":
       "从下一轮开始，允许使用 write_file 和 edit_file 写入和编辑 UTF-8 文本。",
+    "Task plan": "任务计划", "Let the model use todo to track this session’s tasks from the next turn.":
+      "从下一轮开始，允许模型使用 todo 跟踪本会话的任务。",
+    "Completed tasks": "已完成的任务", "The current task plan will be kept.": "将保留当前任务计划。",
+    "The rewind kept this task plan.": "回退时已保留此任务计划。",
+    "Could not read the task plan. Check todos.json.": "无法读取任务计划，请检查 todos.json。",
     "created": "已创建", "overwrite": "覆盖", "append": "追加", "ok": "成功", "error": "错误",
     "incomplete": "未完成", "cancelled": "已取消", "stopped": "已停止", "running": "运行中",
   });
   // * Patterns match labels with a variable number or name.
   const patterns = [
+    [/^(\d+\/\d+) completed$/, "已完成 $1"],
+    [/^(\d+) blocked$/, "$1 个受阻"],
     [/^Subagents \((\d+)\)$/, "子代理 ($1)"],
     [/^([\d,]+\+?) tok, cost unknown$/, "$1 Token，费用未知"],
     [/^(\d+) bytes · (\d+) lines$/, "$1 字节 · $2 行"],

@@ -1903,3 +1903,43 @@ def test_chat_loop_model_routing_gates_dsml_recovery(tmp_path, cfg, expect_call)
         assert not [item for item in transcript(session) if item.get("role") == "tool"]
         assert not list(tmp_path.rglob("routed.txt"))
     assert meta(session)["status"] == "done"
+
+
+@pytest.mark.parametrize("mode", ["stream", "json"])
+def test_dsml_todo_duplicate_fields_rejected_before_write(tmp_path, mode):
+    valid = block((
+        "todo",
+        [
+            ("action", "true", "replace"),
+            ("todos", "false", json.dumps([{"id": "a", "title": "Alpha", "status": "pending"}])),
+        ],
+    ))
+    duplicate_action = block((
+        "todo",
+        [("action", "true", "list"), ("action", "true", "clear")],
+    ))
+    duplicate_nested = block((
+        "todo",
+        [
+            ("action", "true", "replace"),
+            ("todos", "false", '[{"id":"b","title":"Beta","status":"pending","status":"completed"}]'),
+        ],
+    ))
+    script = [
+        chat_entry(valid, mode),
+        chat_entry(duplicate_action, mode),
+        chat_entry(duplicate_nested, mode),
+        chat_entry("Finished", mode),
+    ]
+    code, session_dir, requests = run_chat_script(tmp_path, script)
+    assert code == 0 and len(requests) == 4
+    final = json.loads((session_dir / "todos.json").read_text(encoding="utf-8"))
+    assert final == [{"id": "a", "title": "Alpha", "status": "pending"}]
+    journal_text = (session_dir / "log" / "journal.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in journal_text.splitlines()]
+    errors = [row for row in rows if row.get("kind") == "tool_error" and row.get("tool") == "todo"]
+    results = [row for row in rows if row.get("kind") == "tool_result" and row.get("tool") == "todo"]
+    assert len(errors) == 2 and len(results) == 1
+    tool_messages = [message for message in requests[3]["messages"] if message.get("role") == "tool"]
+    receipts = [json.loads(message["content"]) for message in tool_messages]
+    assert [receipt["status"] for receipt in receipts] == ["ok", "error", "error"]

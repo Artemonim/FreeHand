@@ -1004,7 +1004,9 @@ class Renderer:
                 self._active_tools[data["call_id"]] = (data["name"], data["args"], self.phase_t0)
         elif kind == "tool_end":
             self._active_tools.pop(data.get("call_id"), None)
-            if data["name"] in (*filetools.NAMES, "view_image", "checkpoint"):
+            if data["name"] == "todo":
+                result = {**data, "result": data["summary"]}
+            elif data["name"] in (*filetools.NAMES, "view_image", "checkpoint"):
                 result = data
             elif data["name"] == "subagent" and "usage" in data:
                 result = dict(json.loads(data["result"]), usage=data["usage"])
@@ -1291,7 +1293,7 @@ class Renderer:
         if name in filetools.NAMES:
             self._show_file(name, args, result)
             return
-        if name in ("view_image", "checkpoint"):
+        if name in ("view_image", "checkpoint", "todo"):
             self.result(name, args, result.get("ok") is True, clean(result["result"]).splitlines()[:4])
             return
         if name == "subagent":
@@ -1501,7 +1503,7 @@ class Renderer:
         elif k in filetools.NAMES:
             self.tool_start(k, entry["args"])
             self.tool_end(k, entry["args"], STOPPED if entry.get("stopped") else entry.get("result"))
-        elif k == "checkpoint":
+        elif k in ("checkpoint", "todo"):
             r = entry.get("result") or {}
             self.tool_start(k, entry["args"])
             self.tool_end(k, entry["args"], {"ok": r.get("ok"), "result": str(r.get("summary") or "incomplete")})
@@ -2686,6 +2688,8 @@ class Interactive:
                 if "conversation" in what and cut is not None:
                     session.rewind_conversation(self.agent, cut, pick, acquire_lock=False)
                     self.save_messages(records[:max(pick - offset, 0)])
+                elif "code" in what:
+                    session.save_rewind_meta(self.agent, conversation=False)
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
@@ -2707,6 +2711,11 @@ class Interactive:
             "Restore code and conversation": f"the conversation and {files}",
             "Restore conversation": "the conversation; the files stay as they are",
             "Restore code": f"{files}; the conversation stays"}[what] + ".", "ok")
+        plan = self.agent.todo_state()
+        if plan["todos_preserved"]:
+            todos = plan["todos"]
+            done = sum(item["status"] == "completed" for item in todos)
+            self.say(f"The rewind kept the current task plan ({done}/{len(todos)} completed).", "dim")
 
     def redraw_conversation(self, every: bool = False) -> None:
         """After a rewind, the full screen shows the conversation as it now is (*every*: all of its steps)."""

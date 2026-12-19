@@ -193,7 +193,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "tool", "name": k, "args": e["args"], "done": bool(result),
                         "at": (result or {}).get("ts"), **_tool_history_state(e),
                         **export.jobs_view(e["args"], result, stopped=bool(e.get("stopped")))})
-        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image", "checkpoint"):
+        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image", "checkpoint", "todo"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -206,7 +206,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             elif k == "view_image" and r:
                 ok = r.get("ok") is True
                 entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
-            elif k == "checkpoint" and r:
+            elif k in ("checkpoint", "todo") and r:
                 entry.update(ok=r.get("ok") is True, status=r.get("status"), output=clip(str(r.get("summary") or "")))
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
@@ -478,6 +478,7 @@ class Controller:
                 "background_jobs": [_job_event(job) for job in self.agent.subagent_jobs.snapshot()
                                     if job["background"] and job["state"] != "terminal"],
                 "bash_jobs": [_bash_event(job) for job in self.agent.bash_jobs.snapshot(include_external=True)],
+                **self.agent.todo_state(),
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -532,7 +533,10 @@ class Controller:
 
     def _context_stamp(self) -> tuple[tuple[int, int, int], ...] | None:
         try:
-            files = ((self.dir / name).stat() for name in ("transcript.json", "config.json", "prompt.md"))
+            names = ["transcript.json", "config.json", "prompt.md"]
+            if self.agent.todo_enabled and (self.dir / "todos.json").is_file():
+                names.append("todos.json")
+            files = ((self.dir / name).stat() for name in names)
             return tuple((stat.st_ino, stat.st_mtime_ns, stat.st_size) for stat in files)
         except OSError:
             return None
@@ -750,6 +754,8 @@ class Controller:
         except (OSError, ValueError, RecursionError):
             # * Retry the same handoff and byte range if the history or saved metadata is unreadable.
             return
+        if now and any(row.get("kind") == "user" for row in rows):
+            self.agent.refresh_todo_tool()
         self.invalidate_suggestion(persist=False)
         self.agent.keepalive.invalidate()
         self.elsewhere = now
@@ -779,6 +785,8 @@ class Controller:
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "usage":
             self.emit({"type": "usage", "usage": self.usage()})
+        elif kind == "todos":
+            self.emit({"type": "todos", **data})
         elif kind == "keepalive":
             self.publish_keepalive()
         elif kind == "stream":
@@ -839,7 +847,8 @@ class Controller:
                     output, ok, status = ui.bash_parts(output)
                 elif data["name"] == "view_image" and not data.get("ok"):
                     ok, status = False, "failed"
-                elif data["name"] == "checkpoint":
+                elif data["name"] in ("checkpoint", "todo"):
+                    output = data.get("summary", output)
                     ok, status = data.get("ok") is True, data.get("status")
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
                            "status": status, "call_id": data.get("call_id")})
@@ -1483,6 +1492,10 @@ class Controller:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
                                         f"the files kept the changes made after it: {listing}.")
         elif code and changes:
+            with self.lock:
+                if state := session.save_rewind_meta(self.agent, conversation=False):
+                    self._consume_journal(local=True)
+                    self.agent.observe("todos", **state)
             first = (text.strip().splitlines() or [""])[0]
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
                                     f"“{first[:80]}”: {listing}.")
@@ -1537,7 +1550,7 @@ class Controller:
                                    "cannot be cut after this reply.")
             items = items[:cut]
         d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
-        for name in ("config.json", "prompt.md", "snapshots.json"):
+        for name in ("config.json", "prompt.md", "snapshots.json", "todos.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
         for name in ("images", "snapshots.git"):

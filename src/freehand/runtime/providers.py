@@ -332,7 +332,8 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         tools = []
         for spec in agent.tools:
-            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file", "checkpoint")
+            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file",
+                                     "checkpoint", "todo")
                     or spec.get("name") in ("bash", "powershell", "cmd")
                     and "background" in spec.get("parameters", {}).get("properties", {})):
                 # * Strict mode would require every property and drop the optional ones.
@@ -1175,28 +1176,36 @@ def _dsml_calls(block: str) -> list[dict[str, Any]]:
             return []
         pos = invoke.end()
         arguments = {}
+        todo_fields = []
         while parameter := _DSML_PARAMETER.match(block, pos):
             marker = _DSML_MARKER.search(block, parameter.end())
             end = marker and _DSML_PARAMETER_END.match(block, marker.start())
             if not end:
                 return []
             value = block[parameter.end():end.start()]
+            raw_json = None
             if parameter[2] == "false":
                 try:
                     decoded = json.loads(value)
                     # * Python accepts non-finite floats that are not valid JSON tool arguments.
                     json.dumps(decoded, allow_nan=False)
+                    raw_json = value
                     value = decoded
                 except (ValueError, RecursionError):
                     pass  # * A non-JSON argument retains its original text.
-            arguments[parameter[1]] = value
+            if invoke[1] == "todo":
+                # * Preserve repeated parameters and nested keys for the agent's duplicate-field check.
+                field = raw_json if raw_json is not None else json.dumps(value)
+                todo_fields.append(f"{json.dumps(parameter[1])}: {field}")
+            else:
+                arguments[parameter[1]] = value
             pos = end.end()
         close = _DSML_INVOKE_END.match(block, pos)
         if not close:
             return []
         pos = close.end()
         try:
-            encoded = json.dumps(arguments)
+            encoded = "{" + ", ".join(todo_fields) + "}" if invoke[1] == "todo" else json.dumps(arguments)
         except (ValueError, RecursionError):
             return []
         calls.append({"id": None, "type": "function", "function": {"name": invoke[1], "arguments": encoded}})
@@ -1852,8 +1861,12 @@ class Anthropic:
             if b.get("type") == "tool_use":
                 cut = stop in ("max_tokens", "refusal") or (
                     stop == "model_context_window_exceeded"
-                    and b.get("name") in ("write_file", "edit_file", "checkpoint"))
-                calls.append({"call_id": b.get("id"), "name": b.get("name"), "arguments": json.dumps(b.get("input")),
+                    and b.get("name") in ("write_file", "edit_file", "checkpoint", "todo"))
+                raw = None
+                if not cut and b.get("name") == "todo" and isinstance(b.get("id"), str):
+                    raw = resp.get("_todo_arguments", {}).get(b["id"])
+                calls.append({"call_id": b.get("id"), "name": b.get("name"),
+                              "arguments": raw or json.dumps(b.get("input")),
                               "invalid": "the response was cut off before this call was complete; it was not run"
                               if cut else None})
         return ([{"role": "assistant", "content": blocks}] if blocks else []), calls, text
@@ -2080,6 +2093,7 @@ class Anthropic:
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
+                        todo_inputs: dict[int, tuple[str, list[str]]] = {}
                         usage: dict[str, Any] = {}
                         # * The SDK filters pings, so only reply events reset the timer.
                         with _StallWatch(tracker, stall_timeout(agent)) as watch:
@@ -2091,6 +2105,16 @@ class Anthropic:
                                         usage.update({key: value for key, value in snapshot.to_dict().items()
                                                       if value is not None})
                                         agent.keepalive_usage(self.usage(usage, reported=True))
+                                # * The SDK collapses duplicate keys before the agent can validate todo input.
+                                if event.type == "content_block_start":
+                                    block = event.content_block
+                                    if block.type == "tool_use" and block.name == "todo":
+                                        call_id = getattr(block, "id", None)
+                                        if isinstance(call_id, str) and call_id:
+                                            todo_inputs[event.index] = (call_id, [])
+                                elif event.type == "content_block_delta" and event.delta.type == "input_json_delta":
+                                    if event.index in todo_inputs:
+                                        todo_inputs[event.index][1].append(event.delta.partial_json)
                                 self.relay(agent, event, kinds)
                             watch.ended()
                         msg = stream.get_final_message()
@@ -2130,7 +2154,9 @@ class Anthropic:
             agent.request_ends = (agent.request_ends + [message_count])[-3:]
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
+        todo_arguments = {call_id: "".join(parts) for call_id, parts in todo_inputs.values() if parts}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
+                **({"_todo_arguments": todo_arguments} if todo_arguments else {}),
                 "status": "incomplete" if stop in ("max_tokens", "model_context_window_exceeded") else "completed",
                 "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
                 else None,

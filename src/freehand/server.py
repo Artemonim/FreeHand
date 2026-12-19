@@ -596,6 +596,7 @@ class Hub:
                 "connection_credential": connections.credential(s),
                 "values": {k: s.get(k) for k in SETTINGS},
                 "file_tools": session.filetools.settings(s.get("file_tools", {})),
+                "todo_tool": session.todotool.settings(s.get("todo_tool", {})),
                 "subagent": session.subagent_settings(s.get("subagent")),
                 "subagent_options": {"providers": subagent.PROVIDERS, "efforts": ui.EFFORTS, "modes": subagent.MODES},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
@@ -1195,14 +1196,14 @@ class Handler(BaseHTTPRequestHandler):
                  "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values()),
                  "bash_jobs": list(commands.values())},
             ]
-            # * Replayed conversation events must keep the current usage and warming state advertised by hello.
+            # * Replayed conversation events must keep the current plan, usage and warming state advertised by hello.
             keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
-                    "keepalive", "background_jobs", "bash_jobs")
+                    "keepalive", "background_jobs", "bash_jobs", "todos", "todos_error", "todos_preserved")
             usage = {key: state[key] for key in keys}
             usage.update((key, value) for key, value in state.items()
                          if key.startswith(("subagents_", "root_cost_", "team_")))
             for event in missed or ():
-                if event.get("type") in ("usage", "keepalive"):
+                if event.get("type") in ("usage", "keepalive", "todos"):
                     continue
                 if isinstance(event.get("state"), dict):
                     event = {**event, "state": {**event["state"], **usage}}
@@ -1309,8 +1310,10 @@ class Handler(BaseHTTPRequestHandler):
                     # * Profile notices also change when there is no retained prefix to invalidate.
                     controller.publish_keepalive()
             return result
-        if parts == ["api", "settings", "file_tools"]:
+        if parts in (["api", "settings", "file_tools"], ["api", "settings", "todo_tool"]):
             try:
+                if parts[2] == "todo_tool":
+                    return {"todo_tool": session.save_todo_tool_settings(data)}
                 return {"file_tools": session.save_file_tools_settings(data)}
             except session.SettingsError as exc:
                 raise ApiError(400, str(exc)) from None

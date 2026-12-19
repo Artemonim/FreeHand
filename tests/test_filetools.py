@@ -428,7 +428,7 @@ def test_file_tool_guards_block_unadvertised_calls(tmp_path, offline_model, monk
     else:
         session.write_settings({"file_tools": {"enabled": True}})
     agent = _standalone(tmp_path, model, enabled=no_tools, bash_jobs={"enabled": False},
-                        checkpoint_tool={"enabled": False})
+                        checkpoint_tool={"enabled": False}, todo_tool={"enabled": False})
     target = tmp_path / "work" / "existing"
     target.write_bytes(b"keep")
     assert agent.tools == ([] if no_tools else tool_specs(agent.user))
