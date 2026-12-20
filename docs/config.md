@@ -26,8 +26,8 @@ replaced by defaults and never written over.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | API for new sessions |
-| `model` | model name | `gpt-6.1-sol`, or `claude-opus-5-5` for Anthropic | `--model` overrides `/model` |
+| `provider` | `openai-responses`, `openai-chat` | `openai-responses` | API for new sessions |
+| `model` | model ID | `gpt-6.1-sol` for Responses | `--model` overrides `/model` |
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | set by `/effort`, overridden by `--effort` |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
@@ -41,8 +41,11 @@ replaced by defaults and never written over.
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | response timeout, quadrupled for keep-alives alone |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
-| `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | [MCP servers](usage.md#mcp-servers) set by `freehand mcp add` |
+
+See [Providers](usage.md#providers) for login commands and local server examples. Kimi Coding uses
+`openai-chat` at `https://api.kimi.ai/coding/v1` with `KIMI_CODE_API_KEY`. The `k3.1-pro` model requires
+thinking and accepts `low`, `high` or `max`. Other effort values fall back to `high`.
 
 `--provider` overrides the API for one session. In Responses WebSocket mode, steering sends a message typed
 during a response into that response. `auto` enables it for interactive GPT-6 sessions at `api.openai.com`.
@@ -227,11 +230,10 @@ default model, effort and model-specific overrides. **Add connection** starts wi
 ChatGPT sign-in, Ollama, LM Studio or a custom compatible endpoint. Give each connection a recognizable name;
 two connections may use the same model ID without sharing their settings.
 
-1. Choose a preset and name the connection. Expand **Connection & authentication** to edit the protocol,
-   endpoint, key variable, gateway JSON or extra request parameters. New connections show these fields immediately.
+1. Choose a preset and name the connection. Edit the protocol, endpoint, key variable or extra request parameters.
 2. Save a key, refer to an environment variable, sign in with ChatGPT through **Accounts and keys**, or use
    no authentication for a local OpenAI-compatible server. ChatGPT sign-in requires the official Responses
-   endpoint; Anthropic Messages currently requires an API key.
+   endpoint.
 3. Save the connection. **Load models** explicitly refreshes **that saved connection's** model list, even when
    another connection is the default. Save connection or credential changes first. Select a model or type its exact ID.
    Discovery is not an inference request and cannot prove that a returned model will accept an inference call.
@@ -282,7 +284,7 @@ can update it with `uv run python scripts/model-metadata.py`, or generate it off
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
 Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
-including gateway routes and model overrides. Picking a model in an older, different connection does not replace
+including model overrides. Picking a model in an older, different connection does not replace
 the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
 connection retain the existing CLI behavior of also updating new-session defaults.
 
@@ -296,8 +298,11 @@ writes; a configuration-write failure after a credential change is reported expl
 Existing flat configuration is shown as a current connection without changing the file. The first explicit
 connection save or switch preserves it as a profile. `connections` and `active_connection` retain saved profiles;
 the active profile's fields remain at the top level for existing CLI/config workflows. **Advanced** edits that
-active connection alongside retry and shell limits. Gateway JSON still routes by model name and takes precedence
-over the endpoint. No connection discovery or inference is automatically run merely by opening Settings.
+active connection alongside retry and shell limits. Opening Settings does not trigger discovery or inference.
+
+Freehand preserves unsupported profiles, including `gateway` settings, and displays a warning. Select a supported
+connection for new sessions. See [Continuing a legacy conversation](usage.md#continuing-a-legacy-conversation)
+to copy an existing conversation.
 
 ### Responses processing tier
 
@@ -321,7 +326,7 @@ resuming it:
 Unset or `null` omits `service_tier`; an explicit value is sent unchanged, including over WebSocket transport.
 Freehand does not change model, effort or authentication, silently downgrade the tier, or retry a rejected tier
 without it. The service decides availability and actual processing; requesting a tier does not guarantee it is used.
-`request_extra` remains Chat Completions only; this setting does not add a tier to Chat or Anthropic requests.
+`request_extra` remains Chat Completions only; this setting does not add a tier to Chat requests.
 
 Authentication differences (official documentation checked 2026-12-03; no live inference probe):
 
@@ -355,7 +360,7 @@ wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wai
 `unbounded_connection_retries` to `false` for bounded unattended runs. A refused local endpoint stops after
 three attempts so the missing server can be fixed. A configured `retry_budget_s`, including an older session's
 300-second default, remains an additional cap on waits; it is not a wall-clock deadline. Existing sessions keep
-their saved configuration; Settings → Endpoint & gateway sets defaults for new conversations.
+their saved configuration. Change the connection defaults in Settings for new conversations.
 
 WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
 show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
@@ -364,10 +369,10 @@ details. The **Try again** button resends the last user message after rewinding 
 
 ### Reasoning effort
 
-For providers with an effort field, Freehand sends the selected `reasoning_effort` unchanged. It does not
-upgrade or downgrade levels to fit a model. An unsupported level can return a provider error; choose a supported
-level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
-have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
+Except for Kimi Coding's required thinking mode, Freehand passes the selected effort through for models with
+an effort field. Unsupported levels can return a provider error. Models with only a thinking switch do not
+have a named effort control. For Chat Completions, `request_extra` can override request fields, but cannot
+disable thinking for Kimi Coding's `k3.1-pro`.
 
 ### Status line
 
@@ -476,7 +481,7 @@ The current model and provider generate a structured summary of older messages, 
 Recent messages retain their native API representation, including reasoning signatures. Tool calls stay with
 their results. If a long task must be split, its early messages get a separate summary. The summarizer has no
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
-Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
+Responses and Chat Completions. It does not use a provider's
 native compact endpoint or automatically select a different model.
 
 **Fallback.** While `enabled` is `false`, Freehand still summarizes the same way as a last resort, but only when
@@ -514,7 +519,7 @@ For different models, for example:
     "enabled": true,
     "threshold_tokens": 100000,
     "model_overrides": {
-      "anthropic/claude-opus-5-5": {
+      "openai-chat/anthropic/claude-opus-5.5": {
         "threshold_tokens": 150000,
         "keep_recent_tokens": 30000
       }
@@ -531,15 +536,15 @@ tool description, or status-line format is changed by this setting.
 ### Credentials
 
 A key is looked up by the name in `api_key_env`: first in the environment, then among the keys saved with
-`freehand login openai`, `freehand login anthropic` or `freehand login --key-env NAME`. A saved key sits in
+`freehand login openai`, `freehand login openrouter`, `freehand login kimi-coding` or
+`freehand login --key-env NAME`. A saved key sits in
 `auth.json`, which only your account can read; a key in the environment is passed on to every command the model
 runs (unless `shell_environment_policy` leaves it out). `freehand status` lists available credentials without
 displaying their values.
 
-`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are sent only to OpenAI's and Anthropic's own addresses. With an `api_base`
-of your own (a gateway, a proxy, a local server, any `openai-chat` service) no key is sent unless `api_key_env`
-names one, so a key is never handed to a service it was not issued for. To send the OpenAI key through a proxy of
-yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
+The OpenAI key is implicit only at OpenAI's own endpoint. The OpenRouter preset names `OPENROUTER_API_KEY`.
+Kimi Coding defaults to `KIMI_CODE_API_KEY` and rejects `MOONSHOT_API_KEY`. For a custom endpoint, specify
+a dedicated `api_key_env` only if it requires authentication. Check the endpoint before assigning a key.
 
 ### Commands, trust and hooks
 
@@ -609,7 +614,7 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 | Variable | Meaning |
 |---|---|
 | `FREEHAND_HOME` | where all of the above lives, instead of `~/.freehand` |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | API keys; any other name can be set with `api_key_env` |
+| `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `KIMI_CODE_API_KEY` | Keys for the respective services |
 | `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
 | `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |
 

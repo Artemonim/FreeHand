@@ -63,8 +63,8 @@ def model_service():
         assert all(path.startswith("/v1/models") for path in paths), paths
 
 
-def configure(client, service, provider="anthropic"):
-    base = service.base if provider == "anthropic" else service.base + "/v1"
+def configure(client, service, provider="openai-responses"):
+    base = service.base + "/v1"
     return conn.add(client, "Discovery fixture", config={
         "provider": provider, "api_base": base, "auth": "api_key", "model": "fixture-model",
     }, key="fixture-only", default=True)
@@ -76,7 +76,7 @@ def command():
                           capture_output=True, text=True, env=env, timeout=12)
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 @pytest.mark.parametrize("status,code,detail", [(401, "unauthorized", "401"),
                                               (404, "unsupported", "manually"),
                                               (405, "unsupported", "manually")])
@@ -126,15 +126,16 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
     assert len(shown) == 1 and PRIVATE not in str(shown)
 
 
-def test_missing_anthropic_key_keeps_freehands_own_guidance(client, monkeypatch):
+def test_missing_kimi_key_keeps_freehands_own_guidance(client, monkeypatch):
     variable = "FREEHAND_FIXTURE_MISSING_MODEL_KEY"
     monkeypatch.delenv(variable, raising=False)
-    conn.add(client, config={"provider": "anthropic", "auth": "api_key", "api_key_env": variable}, default=True)
+    conn.add(client, config={"provider": "openai-chat", "api_base": "https://api.kimi.ai/coding/v1",
+                             "model": "k3.1-pro", "auth": "api_key", "api_key_env": variable}, default=True)
     sid = wb.create(client)
     for route in ["/api/models", f"/api/sessions/{sid}/models"]:
         status, result = client.request(route)
         assert status == 502 and result["code"] == "discovery_credentials"
-        assert "freehand login anthropic" in result["error"] and variable in result["error"]
+        assert "freehand login kimi-coding" in result["error"] and variable in result["error"]
 
 
 def test_terminal_picker_uses_safe_error(client, model_service):
@@ -172,7 +173,7 @@ def test_chatgpt_cli_bounds_signin_and_model_requests(monkeypatch, capsys):
     assert not capsys.readouterr().err
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_cli_times_out_without_retrying_a_silent_service(client, model_service, provider):
     configure(client, model_service, provider)
     model_service.silent = True

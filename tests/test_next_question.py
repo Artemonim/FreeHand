@@ -7,7 +7,7 @@ import threading
 import pytest
 
 import test_server as api
-from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from repl_driver import wait_until
 from freehand import session, suggestions
@@ -21,19 +21,19 @@ def finished(manager):
     return manager.saved
 
 
-@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 @pytest.mark.parametrize("tools", [False, True])
 def test_one_tool_free_request_uses_public_text_and_never_executes_tools(tmp_path, monkeypatch, provider, tools):
     command = f"touch {tmp_path / 'MUST_NOT_EXIST'}"
     question = "Can you add a regression test?"
-    script = {"openai-responses": [[call("bash", 1, command=command)] if tools else [say(question)]],
-              "openai-chat": [{"tool_calls": [("bash", {"command": command})]} if tools else {"content": question}],
-              "anthropic": [[tool_use("bash", 1, command=command)] if tools else [text(question)]]}[provider]
-    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
-    monkeypatch.setattr(Agent, "credentials", lambda self, force_refresh=False: ("test-key", "api_key"))
+    if provider == "openai-responses":
+        srv = FakeResponses([[call("bash", 1, command=command)] if tools else [say(question)]])
+    else:
+        srv = FakeChat([{"tool_calls": [("bash", {"command": command})]} if tools else {"content": question}])
+    monkeypatch.setenv("FH_SUGGESTION_KEY", "test-key")
     published = []
     manager = suggestions.Suggestions(tmp_path / "suggestion.json", published.append)
-    cfg = {"provider": provider, "api_base": srv.url, "model": "claude-opus-5-5" if provider == "anthropic" else "fake",
+    cfg = {"provider": provider, "api_base": srv.url, "model": "fake", "api_key_env": "FH_SUGGESTION_KEY",
            "progress_updates": True, "request_extra": {"tools": [{"name": "unwanted"}], "model": "wrong"}}
     entries = [{"type": "user", "text": "Fix this failure", "pictures": ["private image"]},
                {"type": "tool", "output": "private tool output"}, {"type": "thought", "text": "private reasoning"},
@@ -179,11 +179,11 @@ def test_api_generates_only_after_completed_turn_and_never_changes_agent_context
 
 def test_failure_is_silent_and_does_not_retry_even_if_model_settings_allow_retries(tmp_path, monkeypatch):
     srv = FakeChat([("error", 503, {"error": {"message": "test unavailable"}})])
-    monkeypatch.setattr(Agent, "credentials", lambda self, force_refresh=False: ("test-key", "api_key"))
+    monkeypatch.setenv("FH_SUGGESTION_KEY", "test-key")
     manager = suggestions.Suggestions(tmp_path / "suggestion.json", lambda _: None)
     try:
         cfg = {"provider": "openai-chat", "model": "fake", "api_base": srv.url, "request_max_retries": 100,
-               "stream_max_retries": 100, "unbounded_connection_retries": True}
+               "api_key_env": "FH_SUGGESTION_KEY", "stream_max_retries": 100, "unbounded_connection_retries": True}
         manager.request("one", cfg, [])
         assert finished(manager)["status"] == "failed"
         assert manager.request("one", cfg, [])["status"] == "failed"

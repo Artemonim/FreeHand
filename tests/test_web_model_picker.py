@@ -19,7 +19,7 @@ CLAUDE = "anthropic/claude-opus-5.5"
 DEEPSEEK = ["deepseek-flash", "deepseek-v4-pro"]
 
 
-def services(client, monkeypatch, provider="anthropic"):
+def services(client, monkeypatch, provider="openai-responses"):
     a = connections.add(client, "A", {"provider": provider, "api_base": "https://a.example/v1",
                                       "model": CLAUDE}, default=True)
     b = connections.add(client, "B", {"provider": "openai-chat", "api_base": "https://b.example/v1",
@@ -47,7 +47,7 @@ def choose(page, model):
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
-@pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_recent_and_favorites_follow_the_conversations_connection(client, chrome_page, monkeypatch, existing, provider):
     page = chrome_page
     a, b = services(client, monkeypatch, provider)
@@ -314,7 +314,7 @@ def test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope(client
 
 
 @pytest.mark.parametrize("change", [
-    {"connection_id": "other"}, {"provider": "anthropic"}, {"api_base": "https://other.example/v1"},
+    {"connection_id": "other"}, {"provider": "openai-responses"}, {"api_base": "https://other.example/v1"},
     {"api_key_env": "OTHER_KEY"}, {"auth": "api_key"}, {"gateway": {"api_base": "https://gateway.example/v1"}},
 ])
 def test_model_scope_changes_with_connection_identity(change):
@@ -324,13 +324,6 @@ def test_model_scope_changes_with_connection_identity(change):
     assert len(scope) == 64 and set(scope) <= set("0123456789abcdef")
     assert ui.models_scope({**cfg, **change}) != scope
     assert ui.models_scope({**cfg, "model": "custom", "reasoning_effort": "high"}) == scope
-
-
-def test_gateway_model_scope_does_not_change_with_the_models_route():
-    gateway = {"api_base": "https://gateway.example/v1", "anthropic_api_base": "https://claude.example"}
-    cfg = {"connection_id": "gateway", "gateway": gateway, "provider": "openai-chat"}
-    assert ui.models_scope(cfg) == ui.models_scope({**cfg, "provider": "anthropic",
-                                                  "api_base": "https://claude.example", "model": CLAUDE})
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])

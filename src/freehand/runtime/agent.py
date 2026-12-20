@@ -60,6 +60,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import keepalive as _keepalive
     from . import keepalive_request as _keepalive_request
     from . import prompt_cache as _prompt_cache
+    from . import legacy as _legacy
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
@@ -82,6 +83,7 @@ except ImportError:                    # run as a script (container mode): its o
     import keepalive as _keepalive  # noqa: E402
     import keepalive_request as _keepalive_request  # noqa: E402
     import prompt_cache as _prompt_cache  # noqa: E402
+    import legacy as _legacy
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
@@ -132,7 +134,7 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
 KEEPALIVE_PRICE_HOSTS = {
-    "api.openai.com": ("openai", "gpt-", "o"), "api.anthropic.com": ("anthropic", "claude-"),
+    "api.openai.com": ("openai", "gpt-", "o"),
     "generativelanguage.googleapis.com": ("google", "gemini-"), "api.deepseek.com": ("deepseek", "deepseek-"),
     "api.moonshot.ai": ("moonshot", "kimi-"), "api.moonshot.cn": ("moonshot", "kimi-"),
     "dashscope-intl.aliyuncs.com": ("alibaba", "qwen"), "dashscope.aliyuncs.com": ("alibaba", "qwen"),
@@ -262,7 +264,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shell_environment_policy": None,
     "send_reasoning": "auto",
     "request_extra": None,
-    "accounts": None,
     "subagent": json.loads(json.dumps(_subagent.DEFAULT_SUBAGENT)),
     "file_tools": dict(_filetools.DEFAULTS),
     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
@@ -275,11 +276,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
-        "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+        "provider": "openai-responses | openai-chat: the API and the native format of transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-        "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
-                "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
-                "access token from the Google Cloud sign-in (Vertex AI)",
+        "auth": "auto | chatgpt | api_key | none: auto uses the ChatGPT sign-in for OpenAI when available, "
+                "otherwise the configured API key",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider "
                             "routes every turn of the session to the same prompt cache",
@@ -314,8 +314,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
-        "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
-                    "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
         "subagent": "optional AgentRelay delegation (enabled false, auto_background true). Unknown keys are kept",
         "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
         "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
@@ -578,7 +576,7 @@ IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the displa
 def text_size(value: Any, provider: str | None = None) -> tuple[int, int]:
     """(JSON characters without image data, number of images) of transcript items. An image is hundreds of KB of
     base64 but only a thousand or two tokens, so a context estimate scaled by bytes must leave images out."""
-    if isinstance(value, list) and provider in (_providers.ANTHROPIC, _providers.RESPONSES):
+    if isinstance(value, list) and provider in (_providers.RESPONSES, _providers.CHAT):
         value = _sendable_items(value, provider)
     images = {id(block) for block in _image_parts(value, provider)}
     count = 0
@@ -655,19 +653,19 @@ def _classify_image(part: dict[str, Any], provider: str | None) -> tuple[str, by
     """Use the adapter's input shape for both preservation checks and delivery reports."""
     if provider == _providers.CHAT:
         part = _providers.Chat.normalize_parts([{"content": [part]}])[0]["content"][0]
-    if provider in (_providers.CHAT, _providers.COPILOT):
+    if provider in (_providers.CHAT, _legacy.COPILOT):
         wrapper = part.get("image_url")
         url = wrapper.get("url") if isinstance(wrapper, dict) else None
         if part.get("type") != "image_url" or not isinstance(url, str):
             return "excluded", b"", "excluded"
-        if provider == _providers.COPILOT and not re.match(r"data:image/[\w.+-]+;base64,", url):
+        if provider == _legacy.COPILOT and not re.match(r"data:image/[\w.+-]+;base64,", url):
             return "url:" + url, b"", "unconfirmed"
         part = {"image_url": url}
-    elif provider == _providers.ANTHROPIC:
+    elif provider == _legacy.ANTHROPIC:
         if part.get("type") != "image":
             return "excluded", b"", "excluded"
         source = part.get("source")
-        if not _providers.Anthropic.valid_image_source(source):
+        if not _providers.valid_image_source(source):
             path = part.get("path")
             if isinstance(path, str) and path:
                 return "path:" + path, b"", "unconfirmed"
@@ -684,10 +682,10 @@ def _classify_image(part: dict[str, Any], provider: str | None) -> tuple[str, by
 def _sendable_items(items: Sequence[Any], provider: str | None) -> list[dict[str, Any]]:
     """Apply the adapter's exclusions while preserving the block identities used by text_size."""
     messages = [item for item in items if isinstance(item, dict)]
-    if provider == _providers.ANTHROPIC:
-        return _providers.Anthropic.sendable(messages)
     if provider == _providers.RESPONSES:
         return _providers.Responses.sendable(messages)
+    if provider == _providers.CHAT:
+        return _providers.Chat.sendable(messages)
     return messages
 
 
@@ -762,7 +760,7 @@ def _image_parts(items: Any, provider: str | None) -> Iterator[dict[str, Any]]:
                     continue
                 if _image_block(block):
                     yield block
-                elif block.get("type") == "tool_result" and provider in (None, _providers.ANTHROPIC):
+                elif block.get("type") == "tool_result" and provider in (None, _legacy.ANTHROPIC):
                     yield from blocks(block.get("content"))
 
     for item in _sendable_items(items if isinstance(items, list) else [items], provider):
@@ -955,8 +953,6 @@ def image_input_error(body: str) -> bool:
 
 def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
-    if isinstance(exc, _providers.InvalidToolJSON):
-        return str(exc)
     if isinstance(exc, StreamInterrupted):
         return "the connection was cut before the reply was finished"
     if isinstance(exc, _providers.StreamStalled):
@@ -1066,7 +1062,7 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
     config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
     the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
+    if _legacy.unsupported(cfg) or str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
         return False
     mode = str(cfg.get("auth") or "auto")
     if mode != "auto":
@@ -1163,7 +1159,7 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
-        self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
+        self.request_ends: list[int] = []
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -1174,6 +1170,7 @@ class Agent:
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
+        self.read_only = False
         self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
                                             lambda: self.observe("keepalive"), clock=keepalive_clock)
         self.keepalive_idle = False
@@ -1372,7 +1369,6 @@ class Agent:
     def _strip_images(self) -> int:
         """Rekey only occurrences that actually lost a rejected attachment."""
         provider = self.provider.name
-        # * Anthropic.sendable can return copies. Only the original messages reflect in-place image removal.
         items = [item for item in self.items if isinstance(item, dict)]
         users = [(item, user_digest(item, provider)) for item in items
                  if item.get("role") == "user" and _sendable_items([item], provider)]
@@ -1615,7 +1611,6 @@ class Agent:
         note = _todotool.prompt_note(state["todos"], preserved=state["todos_preserved"])
         prompt = self._prompt_prefix + note
         if prompt != self.prompt:
-            # * Claude's previous cache breakpoints refer to a different system prefix.
             self.request_ends = []
             self.prompt = prompt
         if publish:
@@ -1627,6 +1622,8 @@ class Agent:
             disk = read_json(self.h / "config.json", None)
         except (OSError, ValueError, RecursionError):
             disk = None
+        if isinstance(disk, dict) and _legacy.unsupported(disk):
+            raise SessionConfigError(_legacy.CONTINUE)
         current = self.provider.name
         provider = (disk.get("provider") or _providers.RESPONSES) if isinstance(disk, dict) else None
         model = disk.get("model", DEFAULT_CONFIG["model"]) if isinstance(disk, dict) else None
@@ -1676,9 +1673,7 @@ class Agent:
             write_json(path, {**read_json(path, {}), "model": model, "provider": provider, **settings})
 
     def _switch_api_locked(self, model: str, provider: str, **settings: Any) -> None:
-        """Interactive, between turns: move the session to another API (a /model pick of a model that another API
-        serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        """Convert the saved conversation between Chat Completions and Responses under the session lease."""
         if self._foreground_owner != threading.get_ident():
             raise SessionBusy("API conversion requires the session lease")
         self.keepalive.invalidate()
@@ -1716,8 +1711,7 @@ class Agent:
             self.save_meta()
 
     def append_note(self, text: str) -> None:
-        """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
-        model takes one (else user text), on Chat Completions user text."""
+        """Add a developer message for Responses or a user message for Chat Completions."""
         self.provider.add_note(self, text)
 
     def _pending_rollback(self) -> dict[str, Any] | None:
@@ -1751,10 +1745,7 @@ class Agent:
             yield
             return
         original = self.items
-        # * Anthropic can merge a note into the final system message in place.
         self.items = original.copy()
-        if self.items:
-            self.items[-1] = dict(self.items[-1])
         try:
             self._deliver_edit_report(self.meta["pending_edit_report"])
             yield
@@ -1909,6 +1900,8 @@ class Agent:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
+        if self.read_only:
+            return False
         try:
             changed = self._sync_state()
             # * A history reader may already hold the lease when it adopts another client's turn.
@@ -2039,12 +2032,10 @@ class Agent:
 
     # * Model
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
-        if self.provider.name == _providers.COPILOT:
-            return None, "copilot"
+        """The secret for the next call and its credential type."""
+        if _legacy.unsupported(self.cfg):
+            raise _auth.NeedLogin(_legacy.CONTINUE)
         mode = str(self.cfg.get("auth") or "auto")
-        if mode == "google":
-            return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
@@ -2176,8 +2167,6 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
-        if status == 401 and self.provider.name == _providers.COPILOT:
-            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
             if not chatgpt and not env:
                 # nothing was sent to refuse: the provider's own key stays with the provider's own address
@@ -2237,7 +2226,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
+                if exc.status == 401 and kind == "chatgpt" and not refreshed:
                     refreshed = force_refresh = True
                     continue
                 if _non_retryable_code(last.code):
@@ -2296,10 +2285,9 @@ class Agent:
             retries += 1
         raise self._gave_up(last)
 
-    def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
-        """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
-        `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
-        self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+    def sending(self, body: dict[str, Any], key: str) -> None:
+        """Capture the exact request, including any cache breakpoints on Chat message parts."""
+        self._req = self.trace.request(body, key, self.meta["turn"])
 
     def _prompt_cache_block(self) -> dict[str, Any]:
         home = read_json(_auth.home() / "config.json", {})
@@ -2310,6 +2298,8 @@ class Agent:
         return {key: {**local.get(key, {}), **shared.get(key, {})} for key in ("profiles", "keepalive")}
 
     def keepalive_policy(self) -> _keepalive.Policy | None:
+        if self.read_only:
+            return None
         try:
             policy = _keepalive.Policy.resolve(self._prompt_cache_block(), self.cfg)
             return policy if policy and (policy.options.auto_tools or self.keepalive_idle) else None
@@ -2318,6 +2308,8 @@ class Agent:
 
     def keepalive_profile_notice(self) -> dict[str, Any]:
         """Expose only the TTL decision, without route identifiers or request settings."""
+        if self.read_only:
+            return {}
         model = self.cfg.get("model")
         if not isinstance(model, str) or not model.strip():
             return {}
@@ -2348,7 +2340,7 @@ class Agent:
             return copy.deepcopy(override)
         host = urllib.parse.urlsplit(endpoint).hostname
         direct = KEEPALIVE_PRICE_HOSTS.get(host)
-        if not direct or self.cfg.get("gateway") or body.get("service_tier") not in (None, "default"):
+        if not direct or body.get("service_tier") not in (None, "default"):
             return {}
         model = str(body.get("model"))
         name = base_model(model)
@@ -2375,7 +2367,7 @@ class Agent:
             return
         generation, ended, token, auth = reply
         request, reason, prices = None, None, {}
-        if auth in ("chatgpt", "copilot") or self.provider.name == _providers.COPILOT:
+        if auth == "chatgpt":
             reason = "output_cap_unsupported"
         elif wire is not None:
             body, endpoint, headers = wire
@@ -2785,6 +2777,8 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self, *, submitting: bool = False) -> Iterator[None]:
         """Only one foreground writer may share the lease retained by this Agent's background jobs."""
+        if self.read_only:
+            raise SessionConfigError(_legacy.CONTINUE)
         if submitting and self._prepared_submit == threading.get_ident():
             # * Only the preparing thread can hand the foreground to submit, and only once per turn.
             self._prepared_submit = None
@@ -2850,9 +2844,20 @@ class Agent:
 
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
+        self.load_config()
+        meta = read_json(self.state_dir / "meta.json", {}) or {}
+        name = meta.get("transcript_provider") or self.cfg.get("provider") or _providers.RESPONSES
+        self.read_only = _legacy.unsupported(self.cfg) or name in (_legacy.ANTHROPIC, _legacy.COPILOT)
+        if self.read_only:
+            # * Viewing a retired route cannot repair history, restore jobs or trigger network activity.
+            self.provider = _legacy.Transcript(name)
+            self.cfg.update(provider=name, next_question=False)
+            self.meta.update(meta)
+            self.items, self.legacy_recovered = _legacy.view_items(self.h)
+            self.state_loaded = True
+            return bool(meta or self.items)
         resumed = self.load_state()
         self.state_loaded = True
-        self.load_config()
         self._restore_bash_jobs()
         previous = getattr(self, "provider", None)
         if hasattr(previous, "close"):
@@ -2866,6 +2871,9 @@ class Agent:
         """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
         with self._session_lock():
             resumed = self.start()
+            if self.read_only:
+                self.log(_legacy.CONTINUE)
+                return 2
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
@@ -3333,6 +3341,8 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        if self.read_only:
+            return "error", _legacy.CONTINUE
         completed = False
         self._keepalive_in_turn = True
         try:
@@ -3511,8 +3521,6 @@ class Agent:
                                   f"{json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
-                self.journal("input_transformations", entries=resp["input_transformations"])
             if calls or resp.get("status") != "incomplete":
                 self._retain_keepalive(resp, "tools" if calls else "idle")
             with progress.tool_work(self.has_background_jobs) if progress is not None else contextlib.nullcontext():

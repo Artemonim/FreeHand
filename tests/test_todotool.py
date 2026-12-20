@@ -7,7 +7,6 @@ import urllib.request
 
 import pytest
 
-from fake_providers import FakeAnthropic, text as anthropic_text, thinking, tool_use
 from fakes import FakeResponses, call, load_runtime, make_session, say
 from freehand import control, session
 from freehand.runtime import compaction, shellenv, todotool
@@ -15,6 +14,7 @@ from freehand.runtime.agent import Agent
 from repl_driver import wait_until
 from test_compaction import agent as compaction_agent
 from test_compaction import user as response_user
+from test_providers import cutoff_server
 from test_rewind_preview import conversation, finish, message
 from test_server import Client
 from test_server import project as project_fixture
@@ -38,7 +38,6 @@ def start_agent(root):
     agent = load_runtime(root).Agent(root)
     agent.log_to_stderr = False
     agent.start()
-    agent.credentials = lambda force_refresh=False: ("test-key", "api_key")
     return agent
 
 
@@ -777,9 +776,7 @@ def test_todo_sync_refreshes_after_external_turn_and_local_turn_guard(tmp_path):
         srv.close()
 
 
-def test_todo_anthropic_raw_duplicate_fields_thinking_blocks_and_history(tmp_path, monkeypatch):
-    key = "FH_TODO_ANTHROPIC_KEY"
-    monkeypatch.setenv(key, "sk-ant-test")
+def test_todo_raw_duplicate_fields_reasoning_and_history(tmp_path):
     plan = [plan_item("start", "Keep this", "in_progress")]
     dup_top = ('{"action":"replace","todos":[{"id":"x","title":"Overwrite","status":"completed"}],'
                '"action":"replace"}')
@@ -787,19 +784,14 @@ def test_todo_anthropic_raw_duplicate_fields_thinking_blocks_and_history(tmp_pat
                   '[{"id":"x","title":"Overwrite","title":"Again","status":"pending"}]}')
     first = [plan_item("a", "Alpha", "in_progress")]
     second = plan_item("b", "Beta")
-    srv = FakeAnthropic([
-        [thinking("First thought.", "sig-1"), thinking("Second thought.", "sig-2"),
-         {"type": "tool_use_raw", "id": "toolu_todo_dup_top", "name": "todo",
-          "pieces": [dup_top[:20], dup_top[20:50], dup_top[50:]]},
-         {"type": "tool_use_raw", "id": "toolu_todo_dup_nested", "name": "todo",
-          "pieces": [dup_nested[:15], dup_nested[15:]]}],
-        [anthropic_text("rejected")],
-        [tool_use("todo", 1, action="replace", todos=first),
-         tool_use("todo", 2, action="upsert", todos=[second])],
-        [anthropic_text("saved")],
+    srv = FakeResponses([
+        [{"type": "reasoning", "id": "earlier", "summary": [], "encrypted_content": "private"},
+         {**call("todo", 1), "arguments": dup_top}, {**call("todo", 2), "arguments": dup_nested}],
+        [say("rejected")],
+        [call("todo", 3, action="replace", todos=first), call("todo", 4, action="upsert", todos=[second])],
+        [say("saved")],
     ])
-    h = make_session(tmp_path, srv.url, provider="anthropic", model="claude-opus-5-5",
-                     api_key_env=key, pricing_per_token=None, status_line=False)
+    h = make_session(tmp_path, srv.url, auth="none", pricing_per_token=None, status_line=False)
     try:
         todotool.run(h, {"action": "replace", "todos": plan})
         before = (h / "todos.json").read_bytes()
@@ -807,37 +799,22 @@ def test_todo_anthropic_raw_duplicate_fields_thinking_blocks_and_history(tmp_pat
         assert a.submit("bad calls") == ("replied", "rejected")
         assert (h / "todos.json").read_bytes() == before
         errors = [row for row in journal(h) if row.get("kind") == "tool_error" and row.get("tool") == "todo"]
-        assert {row["call_id"] for row in errors} == {"toolu_todo_dup_top", "toolu_todo_dup_nested"}
+        assert {row["call_id"] for row in errors} == {"call_todo_1", "call_todo_2"}
         assert not [row for row in journal(h) if row.get("kind") == "tool_result" and row.get("tool") == "todo"]
-        follow_up = srv.requests[1]
-        assistant = next(message for message in follow_up["messages"] if message["role"] == "assistant")
-        content = assistant["content"]
-        assert thinking("First thought.", "sig-1") in content
-        assert thinking("Second thought.", "sig-2") in content
-        tool_uses = [block for block in content if block.get("type") == "tool_use"]
-        assert {block["id"] for block in tool_uses} == {"toolu_todo_dup_top", "toolu_todo_dup_nested"}
-        assert all(set(block) <= {"type", "id", "name", "input"} for block in tool_uses)
-        results = [block for message in follow_up["messages"] if message["role"] == "user"
-                   and isinstance(message.get("content"), list) for block in message["content"]
-                   if isinstance(block, dict) and block.get("type") == "tool_result"]
-        assert {block["tool_use_id"] for block in results} == {"toolu_todo_dup_top", "toolu_todo_dup_nested"}
-        for block in results:
-            receipt = json.loads(block["content"])
+        follow_up = srv.requests[1]["input"]
+        reasoning = [item["encrypted_content"] for item in follow_up if item["type"] == "reasoning"]
+        assert reasoning == ["enc0", "private"]
+        calls = [item for item in follow_up if item["type"] == "function_call"]
+        assert {item["call_id"] for item in calls} == {"call_todo_1", "call_todo_2"}
+        assert all(set(item) <= {"type", "id", "call_id", "name", "arguments"} for item in calls)
+        results = [item for item in follow_up if item["type"] == "function_call_output"]
+        assert {item["call_id"] for item in results} == {"call_todo_1", "call_todo_2"}
+        for item in results:
+            receipt = json.loads(item["output"])
             assert receipt["status"] == "error" and receipt["error"]
-        assert any(isinstance(message.get("content"), list)
-                   and any(isinstance(block, dict) and "cache_control" in block
-                           for block in message["content"])
-                   for message in follow_up["messages"])
         assert a.submit("good calls") == ("replied", "saved")
         assert json.loads((h / "todos.json").read_text(encoding="utf-8")) == [first[0], second]
-        last = srv.requests[3]
-        assert not any(isinstance(message.get("content"), list)
-                       and any(isinstance(block, dict) and "cache_control" in block
-                               for block in message["content"])
-                       for message in last["messages"])
-        history = [message for message in last["messages"] if message["role"] == "assistant"]
-        assert any(isinstance(message.get("content"), list)
-                   and thinking("First thought.", "sig-1") in message["content"] for message in history)
+        assert any(item.get("encrypted_content") == "private" for item in srv.requests[3]["input"])
         for body in srv.requests:
             assert "_todo_arguments" not in json.dumps(body)
         for path in (h / "transcript.json", h / "log" / "journal.jsonl"):
@@ -846,16 +823,12 @@ def test_todo_anthropic_raw_duplicate_fields_thinking_blocks_and_history(tmp_pat
         srv.close()
 
 
-@pytest.mark.parametrize("stop", ["max_tokens", "model_context_window_exceeded"])
-def test_todo_anthropic_cut_off_and_max_tokens_not_run(tmp_path, monkeypatch, stop):
-    key = "FH_TODO_ANTHROPIC_KEY"
-    monkeypatch.setenv(key, "sk-ant-test")
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
+def test_todo_cut_off_by_token_limit_is_not_run(tmp_path, provider):
     plan = [plan_item("keep", "Keep", "pending")]
     replacement = [plan_item("cut", "Cut off", "completed")]
-    srv = FakeAnthropic([([tool_use("todo", 1, action="replace", todos=replacement)], stop),
-                         [anthropic_text("after cut")]])
-    h = make_session(tmp_path, srv.url, provider="anthropic", model="claude-opus-5-5",
-                     api_key_env=key, pricing_per_token=None, status_line=False)
+    srv = cutoff_server([[call("todo", 1, action="replace", todos=replacement)], "after cut"])
+    h = make_session(tmp_path, srv.url, provider=provider, auth="none", pricing_per_token=None, status_line=False)
     try:
         todotool.run(h, {"action": "replace", "todos": plan})
         before = (h / "todos.json").read_bytes()
@@ -863,13 +836,15 @@ def test_todo_anthropic_cut_off_and_max_tokens_not_run(tmp_path, monkeypatch, st
         assert a.submit("cut") == ("replied", "after cut")
         assert (h / "todos.json").read_bytes() == before
         errors = [row for row in journal(h) if row.get("kind") == "tool_error" and row.get("tool") == "todo"]
-        assert len(errors) == 1 and errors[0]["call_id"] == "toolu_todo_1"
+        assert len(errors) == 1 and errors[0]["call_id"] == "call_todo_1"
         assert not [row for row in journal(h) if row.get("kind") == "tool_result" and row.get("tool") == "todo"]
-        results = [block for message in srv.requests[1]["messages"] if message["role"] == "user"
-                   and isinstance(message.get("content"), list) for block in message["content"]
-                   if isinstance(block, dict) and block.get("type") == "tool_result"]
-        assert len(results) == 1 and results[0]["tool_use_id"] == "toolu_todo_1"
-        receipt = json.loads(results[0]["content"])
+        if provider == "openai-chat":
+            results = [(m["tool_call_id"], m["content"]) for m in srv.requests[1]["messages"] if m["role"] == "tool"]
+        else:
+            results = [(i["call_id"], i["output"]) for i in srv.requests[1]["input"]
+                       if i["type"] == "function_call_output"]
+        assert len(results) == 1 and results[0][0] == "call_todo_1"
+        receipt = json.loads(results[0][1])
         assert receipt["status"] == "error" and isinstance(receipt.get("error"), str) and receipt["error"].strip()
     finally:
         srv.close()

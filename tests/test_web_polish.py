@@ -159,7 +159,8 @@ def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     # a run of rows is one card: rounded at its two ends, square where two rows meet
     radii = page.eval("[...document.querySelectorAll('#dialog .pane > .card')].map(c => { "
                       "const s = getComputedStyle(c); return [s.borderTopLeftRadius, s.borderBottomLeftRadius]; })")
-    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "16px"], ["16px", "16px"]]
+    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "0px"], ["0px", "0px"],
+                     ["0px", "16px"], ["16px", "16px"]]
     # on or off is a switch, as the system draws one
     assert page.eval("document.querySelector('#dialog .pane .switch').getAttribute('role')") == "switch"
     # the keys have their own page; a shortcut reads as the system writes it
@@ -526,15 +527,14 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
         page.eval("document.querySelector('#dialog input[aria-label=Name]').value = 'Team proxy'; "
                   "document.querySelector('#dialog input[aria-label=Address]').value = 'https://proxy.example/v1'; "
                   "document.querySelector('#dialog input[type=password]').value = 'sk-fixture-only'; "
-                  "[...document.querySelectorAll('#dialog .seg button')].find(b => b.textContent === 'Anthropic')"
-                  ".click(); "
+                  "document.querySelector('#dialog .seg button[data-value=openai-responses]').click(); "
                   "[...document.querySelectorAll('#dialog button.ink')].find(b => b.textContent === 'Add connection')"
                   ".click()")
         page.wait_for("[...document.querySelectorAll('#dialog .model-conn b')]"
                       ".some(b => b.textContent === 'Team proxy')")
         team = next(p for p in connections.overview()["items"] if p["name"] == "Team proxy")
         assert team["config"]["api_base"] == "https://proxy.example/v1"
-        assert team["config"]["provider"] == "anthropic" and team["config"]["auth"] == "api_key"
+        assert team["config"]["provider"] == "openai-responses" and team["config"]["auth"] == "api_key"
         assert team["config"]["api_key_env"].startswith("FREEHAND_CONNECTION_")
         assert auth.Store().api_keys()[team["config"]["api_key_env"]] == "sk-fixture-only"
     finally:
@@ -554,7 +554,8 @@ def test_a_gateway_is_not_taken_for_the_service_its_endpoint_once_named(page):
     assert page.eval("document.querySelector('#dialog .models-hero b').textContent") == "Claude Opus 5.5"
     hero = "document.querySelector('#dialog .models-hero %s')"
     assert page.eval(hero % "b" + ".title") == "acme-dev-anthropic-claude-opus-5-5"
-    assert page.eval(hero % ".status" + ".textContent").startswith("Gateway · acme")
+    status = page.eval(hero % ".status" + ".textContent")
+    assert "acme" in status and "OpenRouter" not in status
 
 
 def test_a_project_shows_a_closed_folder_when_folded_and_an_open_one_when_open(page):

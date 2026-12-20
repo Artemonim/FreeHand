@@ -403,18 +403,18 @@ def test_esc_leaves_the_key_question_at_once():
 
 # ---- 11. /status -------------------------------------------------------------------------------------------------- #
 def test_status_names_the_key_in_use_the_way_the_credentials_list_does(tmp_path, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("GATEWAY_KEY", raising=False)
     from freehand.runtime import auth
     auth.Store().set_api_key("GATEWAY_KEY", "sk-gw-test")
-    auth.Store().set_api_key("ANTHROPIC_API_KEY", "sk-ant-test")
+    auth.Store().set_api_key("OPENROUTER_API_KEY", "sk-ant-test")
     d = session.create(tmp_path, interactive=True, overrides={
-        "provider": "anthropic", "api_base": "http://127.0.0.1:4000", "api_key_env": "GATEWAY_KEY",
+        "provider": "openai-responses", "api_base": "http://127.0.0.1:4000", "api_key_env": "GATEWAY_KEY",
         "model": "claude-haiku-4-5"})
     app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=120), pt_output=DummyOutput())
-    assert ui.plan_text(app.agent) == "Anthropic API via 127.0.0.1:4000 · GATEWAY_KEY saved"
+    assert ui.plan_text(app.agent) == "Using GATEWAY_KEY saved via 127.0.0.1:4000"
     creds = app.credentials()
-    assert "GATEWAY_KEY saved (in use)" in creds and "ANTHROPIC_API_KEY saved" in creds
+    assert "GATEWAY_KEY saved (in use)" in creds and "OPENROUTER_API_KEY saved" in creds
 
 
 # ---- 12. /diff all ------------------------------------------------------------------------------------------------- #

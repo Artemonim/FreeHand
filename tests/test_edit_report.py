@@ -10,19 +10,13 @@ import pytest
 from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, image_data_url,
                           image_blocks, journal_records, make_png, read_transcript, request_notes, user_item,
                           write_transcript)
-from fake_providers import FakeAnthropic, text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, meta, say
 from freehand.runtime.agent import Agent
 from freehand.runtime import providers
 
 RESPONSES = providers.RESPONSES
-ANTHROPIC = providers.ANTHROPIC
-
-
-def anthropic_session(tmp_path, url, monkeypatch, **config):
-    monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
-    return make_session(tmp_path, url, provider="anthropic", model="claude-opus-5-5",
-                        api_key_env="FH_ANTHROPIC_KEY", **config)
+CHAT = providers.CHAT
 
 
 def report_text(request, provider):
@@ -128,23 +122,19 @@ def read_user_message(value):
 
 
 @pytest.mark.parametrize("cold", [False, True], ids=["mid-turn", "cold-start"])
-def test_anthropic_content_to_parts_edit_is_omitted_and_warns(tmp_path, monkeypatch, cold):
+def test_chat_content_to_parts_edit_is_omitted_and_warns(tmp_path, cold):
     png = make_png(2, 3, b"parts-image")
     parts_item = {"role": "user", "parts": [
         {"type": "text", "text": "original ask"},
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                      "data": base64.b64encode(png).decode()}}]}
+        {"type": "image_url", "image_url": {"url": image_data_url(png)}}]}
 
     def replace_first(items):
         items[0] = copy.deepcopy(parts_item)
 
-    if cold:
-        script = [[text("ok")], [text("after")]]
-    else:
-        script = [[tool_use("bash", 1, command="edit")], [text("after")]]
-    srv = FakeAnthropic(script)
+    first = {"content": "ok"} if cold else {"tool_calls": [("bash", {"command": "edit"})]}
+    srv = FakeChat([first, {"content": "after"}])
     try:
-        h = anthropic_session(tmp_path, srv.url, monkeypatch)
+        h = make_session(tmp_path, srv.url, provider=CHAT, auth="none")
         agent = Agent(h)
         agent.start()
         if cold:
@@ -169,20 +159,20 @@ def test_anthropic_content_to_parts_edit_is_omitted_and_warns(tmp_path, monkeypa
         srv.close()
 
     request = srv.requests[-1]
-    report = report_text(request, ANTHROPIC)
+    report = report_text(request, CHAT)
     assert "WARNING: 1 of 1 tracked original user messages are missing or changed" in report
     assert "Original user messages: preserved" not in report
     assert "included in this request as an image input" not in report
     assert "images 0 -> 0" in report
-    assert image_blocks(request, ANTHROPIC) == []
+    assert image_blocks(request, CHAT) == []
     assert "original ask" not in json.dumps(request["messages"])
 
     events = journal_records(h, "transcript_edit")
     assert len(events) == 1
     event = events[0]
     edited = [parts_item] if baseline is None else edited
-    old = [{"role": "user", "content": [{"type": "text", "text": "original ask"}]}] if baseline is None else baseline
-    estimate, chars_before, _, chars_after, _ = expected_edit_estimate(1000, old, edited, ANTHROPIC)
+    old = [user_item(CHAT, "original ask")] if baseline is None else baseline
+    estimate, chars_before, _, chars_after, _ = expected_edit_estimate(1000, old, edited, CHAT)
     assert (event["chars_before"], event["chars_after"]) == (chars_before, chars_after)
     assert (event["images_before"], event["images_after"]) == (0, 0)
     assert event["tokens_before"] == 1000 and event["tokens_after_est"] == estimate
@@ -328,17 +318,17 @@ def test_f12_excluded_message_image_does_not_inflate_size_estimate_or_notes(tmp_
 
 
 @pytest.mark.parametrize("cold", [False, True], ids=["mid-turn", "cold-start"])
-def test_anthropic_sendable_image_with_empty_text_block_is_confirmed(tmp_path, monkeypatch, cold):
+def test_chat_sendable_image_with_empty_text_block_is_confirmed(tmp_path, cold):
     png_a, png_b = make_png(2, 3, b"A"), make_png(4, 5, b"B")
     empty_image = {"role": "user", "content": [
         {"type": "text", "text": ""},
         {"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                       "data": base64.b64encode(png_b).decode()}}]}
     image_a_part = {"type": "input_image", "image_url": image_data_url(png_a)}
-    srv = FakeAnthropic([[tool_use("bash", 1, command="edit")], [text("done")]] if not cold
-                        else [[text("keep reply")], [text("done")]])
+    first = {"content": "keep reply"} if cold else {"tool_calls": [("bash", {"command": "edit"})]}
+    srv = FakeChat([first, {"content": "done"}])
     try:
-        h = anthropic_session(tmp_path, srv.url, monkeypatch)
+        h = make_session(tmp_path, srv.url, provider=CHAT, auth="none")
         agent = Agent(h)
         agent.start()
         if cold:
@@ -360,14 +350,14 @@ def test_anthropic_sendable_image_with_empty_text_block_is_confirmed(tmp_path, m
         srv.close()
 
     request = srv.requests[-1]
-    report = report_text(request, ANTHROPIC)
+    report = report_text(request, CHAT)
     assert "Original user messages: preserved (1/1)" in report
     assert "WARNING:" not in report and "missing or changed" not in report
     assert report.count("Added image:") == 1
     assert f"PNG 4x5, {len(png_b)} bytes" in report
     assert "included in this request as an image input" in report
     assert "unresolved" not in report and "not included" not in report
-    sent_images = decoded_image_bytes(image_blocks(request, ANTHROPIC))
+    sent_images = decoded_image_bytes(image_blocks(request, CHAT))
     assert png_a in sent_images and png_b in sent_images
 
     event = journal_records(h, "transcript_edit")[0]
@@ -451,25 +441,25 @@ def test_unresolved_and_excluded_added_images_get_no_inclusion_confirmation(tmp_
         ("unconfirmed", "unknown", None), ("excluded", "unknown", None)]
 
 
-def test_anthropic_path_added_image_is_unconfirmed_without_inclusion_claim(tmp_path, monkeypatch):
-    srv = FakeAnthropic([[text("one")], [text("two")]])
+def test_chat_path_added_image_is_unconfirmed_without_inclusion_claim(tmp_path):
+    srv = FakeChat([{"content": "one"}, {"content": "two"}])
     try:
-        h = anthropic_session(tmp_path, srv.url, monkeypatch)
+        h = make_session(tmp_path, srv.url, provider=CHAT, auth="none")
         agent = Agent(h)
         agent.start()
         assert agent.submit("first") == ("replied", "one")
         path_item = {"role": "user", "content": [{"type": "text", "text": "path image"},
-                                                 {"type": "image", "path": "missing-local.png"}]}
+                                                 {"type": "image_url", "image_url": {"url": "missing-local.png"}}]}
         edit_transcript(h, lambda items: [*items, copy.deepcopy(path_item)])
         assert agent.submit("second") == ("replied", "two")
     finally:
         srv.close()
 
     request = srv.requests[1]
-    report = report_text(request, ANTHROPIC)
+    report = report_text(request, CHAT)
     assert "included in this request as an image input" not in report
     assert report.count("Added image:") == 1 and "unknown" in report and "unconfirmed" in report
-    assert image_blocks(request, ANTHROPIC) == []
+    assert image_blocks(request, CHAT) == [{"type": "image_url", "image_url": {"url": "missing-local.png"}}]
     event = journal_records(h, "transcript_edit")[0]
     assert [(item["status"], item["format"], item["bytes"]) for item in event["added_images"]] == [
         ("unconfirmed", "unknown", None)]

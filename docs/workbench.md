@@ -45,7 +45,7 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 | Startup and recovery | Automatically reconnects to the local service while keeping sessions intact; offers retry, CLI selection, data-folder access and backup-before-reset for invalid config files. |
 | Drafts and preferences | Persisted in server-side SQLite rather than port-bound `localStorage` alone, saving draft text, completed attachments and UI preferences together. |
 | Service health | Shows process status, version, disk, Git, draft storage status, copyable diagnostics, draft export and desktop service restart. |
-| Connections | Named profiles with protocol, endpoint, key variable, private credential storage, gateways, retry/timeout limits, extra request parameters and environment policy. |
+| Connections | Named profiles with endpoint, credentials, retry limits, request options and environment policy. |
 | Skills | Import, paste, edit, confirm replacement and remove user `SKILL.md` files. Manages user skills only and never runs install scripts. |
 | Usage | Aggregates local session tokens and costs by model and period, with unknown-price indicators and custom budgets. Not a provider billing or subscription-balance API. |
 | Activity | Lists running, failed/stopped and unread conversations with open, stop and mark-read actions. Never retries tasks automatically. |

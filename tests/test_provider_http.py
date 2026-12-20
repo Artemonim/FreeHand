@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -91,23 +92,29 @@ def test_post_user_agent_preserves_explicit_headers_and_uses_running_version(tmp
     assert srv.requests == [body]
 
 
+def route_https_to_loopback(srv, monkeypatch, host="openrouter.ai"):
+    """Let the configured host select the real wire format while replacing only the network and TLS."""
+    connect = socket.create_connection
+
+    def loopback(address, *args, **kwargs):
+        if address == (host, 443):
+            address = srv.httpd.server_address
+        assert address[0] == "127.0.0.1", f"unexpected external destination {address[0]}"
+        return connect(address, *args, **kwargs)
+
+    def unwrap(_context, sock, *, server_hostname, **_kwargs):
+        assert server_hostname == host
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", loopback)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", unwrap)
+    monkeypatch.setenv("no_proxy", f"127.0.0.1,{host}")
+
+
 def test_openrouter_app_attribution_headers_follow_the_request_host(tmp_path, monkeypatch):
-    """Catches OpenRouter chat calls that omit app attribution, and other hosts that receive it.
-
-    The fake server stays on localhost. Requests whose configured host is not that server are retargeted
-    after Chat.send has chosen headers, so this never contacts OpenRouter.
-    """
+    """Catches OpenRouter chat calls that omit app attribution, and other hosts that receive it."""
     srv = FakeChat([("json", {"content": "ok"}), ("json", {"content": "ok"})])
-    real_post = providers._post
-    local = urllib.parse.urlsplit(srv.url)
-
-    def stay_local(agent, url, headers, body, read_stream):
-        parts = urllib.parse.urlsplit(url)
-        if parts.hostname != local.hostname:
-            url = urllib.parse.urlunsplit((local.scheme, local.netloc, parts.path, parts.query, ""))
-        return real_post(agent, url, headers, body, read_stream)
-
-    monkeypatch.setattr(providers, "_post", stay_local)
+    route_https_to_loopback(srv, monkeypatch)
     try:
         routed_root = tmp_path / "routed"
         other_root = tmp_path / "other"
@@ -157,13 +164,7 @@ def test_mistral_hosted_deepseek_passes_strict_schema_and_tool_round_trip(tmp_pa
         return {"tool_calls": [("bash", {"command": "echo freehand-check"})]}
 
     srv = FakeChat([strict_reply, {"content": "ok"}])
-    post = providers._post
-
-    def local_post(agent, url, *args, **kwargs):
-        assert url == "https://api.mistral.ai/v1/chat/completions"
-        return post(agent, srv.url + "/v1/chat/completions", *args, **kwargs)
-
-    monkeypatch.setattr(providers, "_post", local_post)
+    route_https_to_loopback(srv, monkeypatch, "api.mistral.ai")
     try:
         h = make_session(tmp_path, "https://api.mistral.ai/v1", provider="openai-chat",
                          model="deepseek-v4-1-flash-1017", reasoning_effort=effort)
@@ -171,7 +172,7 @@ def test_mistral_hosted_deepseek_passes_strict_schema_and_tool_round_trip(tmp_pa
     finally:
         srv.close()
     assert meta(h)["finish_summary"] == "ok"
-    assert len(srv.requests) == 2
+    assert srv.paths == ["/v1/chat/completions"] * 2
     assert all("thinking" not in request and request["reasoning_effort"] == effort for request in srv.requests)
     messages = srv.requests[1]["messages"]
     tool = next(m for m in messages if m["role"] == "tool")

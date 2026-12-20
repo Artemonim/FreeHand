@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime import filetools, providers, subagent_usage
+from freehand.runtime import filetools, legacy, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     estimate_from_sizes, image_part, message_origin, plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
@@ -461,7 +461,8 @@ class Controller:
                    for e in self.waiting]
         queued = [e["text"] for e in waiting]
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
-                **session.copy_path_fields(self.dir),
+                "legacy": self.account() if self.agent.read_only else None,
+                "continued_from": info.get("continued_from"), **session.copy_path_fields(self.dir),
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "elsewhere": bool(self.elsewhere and not self.busy),
@@ -546,6 +547,7 @@ class Controller:
             return False
 
     def keep_warm(self, turn: str, *, action: str = "start") -> dict[str, Any]:
+        self._require_writable()
         with self.lock:
             # * A repeat selection outlives its prefix. A delayed opt-out cannot clear a newer selection.
             if action == "once":
@@ -632,7 +634,8 @@ class Controller:
             if cancel:
                 self.suggestions.cancel(turn)
                 return {"turn": turn, "status": "cancelled", "text": ""}
-            if self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True:
+            if (self.agent.read_only or self.closed or self.busy or self.elsewhere
+                    or self.agent.cfg.get("next_question") is not True):
                 return {"turn": turn, "status": "disabled", "text": ""}
             return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
 
@@ -645,12 +648,16 @@ class Controller:
     def account(self) -> str:
         """How this session signs its requests, in the page's words: the terminal's commands are not where a person
         in the browser signs in, and a service of its own address that needs no key is not "not signed in"."""
+        if self.agent.read_only:
+            if self.agent.legacy_recovered:
+                return ("Read-only. Showing the last valid transcript because transcript.json is invalid. "
+                        "Fix the edit before continuing in a new session with a supported connection.")
+            return legacy.CONTINUE
         text = ui.plan_text(self.agent)
         if session.credentials_problem(self.agent.cfg) is None and (text.startswith("Not signed in")
                                                                      or text.endswith(("no API key", ui.NAME_A_KEY))):
             return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
-        return (text.replace("/login, or set", "sign in under Settings, or set")
-                .replace("no key: freehand login anthropic", "no key: add one under Settings"))
+        return text.replace("/login, or set", "sign in under Settings, or set")
 
     # ---- another process at work on this session ------------------------------------------------------------------ #
     def _journal_size(self) -> int:
@@ -901,10 +908,15 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def _require_writable(self) -> None:
+        if self.agent.read_only:
+            raise ControlError(legacy.CONTINUE)
+
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
              display: str | None = None, source: str | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
+        self._require_writable()
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
         text = text.strip()
@@ -946,8 +958,7 @@ class Controller:
             self.invalidate_suggestion(persist=False)
             self.agent.reset_cancel()
             self.stopping = False
-            can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
-                       and not plan_signs(self.agent.cfg))
+            can_arm = self.agent.keepalive_policy() and not plan_signs(self.agent.cfg)
             self.busy = True
             self.agent.meta["run_cost_usd"] = 0.0
             self._warm_turn = uuid.uuid4().hex if can_arm else None
@@ -1291,6 +1302,7 @@ class Controller:
     def shell(self, command: str, share: bool = True) -> dict[str, Any]:
         """`!command`: run in the person's shell, in the working directory; the model gets the output with the next
         message unless *share* is off. The words the model reads are the terminal interface's."""
+        self._require_writable()
         command = command.strip()
         if not command:
             raise ControlError("There is no command.")
@@ -1419,6 +1431,7 @@ class Controller:
 
     @contextlib.contextmanager
     def _history_lock(self) -> Iterator[None]:
+        self._require_writable()
         # * A local idle check cannot rule out a terminal or another server owning the session.
         self._wait_snapshot()
         try:
@@ -1612,6 +1625,7 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
+        self._require_writable()
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
@@ -1646,14 +1660,6 @@ class Controller:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(value, gw) if gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
-                    self.agent._switch_api_locked(value, **route)
-                except ValueError as exc:
-                    raise ControlError(str(exc)) from None
-                changes.update(route)
             changes.update(session.model_changes(self.agent.cfg, value))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)

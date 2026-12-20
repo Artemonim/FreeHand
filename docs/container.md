@@ -48,7 +48,8 @@ docker build -t freehand .
 docker run --rm -it -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand
 ```
 
-Use `-e ANTHROPIC_API_KEY` and `--provider anthropic` for Claude, or the variable your gateway uses.
+For Kimi Coding, build with `FREEHAND_SPEC` pointing to this fork. Pass `-e KIMI_CODE_API_KEY` instead and
+append the [Kimi CLI flags](usage.md#providers) after the image name.
 
 **With ChatGPT:** the sign-in returns to a port on 127.0.0.1, which the browser on your machine cannot reach inside a
 container. Sign in on your machine into a Freehand home kept only for the container, and mount that:

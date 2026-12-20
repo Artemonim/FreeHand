@@ -1,4 +1,4 @@
-"""A provider's own API key (OPENAI_API_KEY, ANTHROPIC_API_KEY) is only sent to that provider's own address.
+"""A provider's own API key is only sent to that provider's own address.
 
 An address set for another service gets a key only when the config names the variable that holds it.
 """
@@ -15,13 +15,13 @@ from freehand import cli, connections, session, ui
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent
 
-OPENAI, ANTHROPIC, OTHER = "sk-openai-made-up", "sk-ant-made-up", "sk-other-made-up"
+OPENAI, KIMI, OTHER = "sk-openai-made-up", "sk-kimi-made-up", "sk-other-made-up"
 
 
 @pytest.fixture()
 def keys(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", OPENAI)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC)
+    monkeypatch.setenv("KIMI_CODE_API_KEY", KIMI)
     monkeypatch.setenv("OTHER_API_KEY", OTHER)
 
 
@@ -94,9 +94,8 @@ def test_a_session_saved_by_an_older_version_without_a_key_name_does_not_fall_ba
     assert "authorization" not in srv.headers[0]
 
 
-@pytest.mark.parametrize("name, key_env", [("openai-responses", "OPENAI_API_KEY"),
-                                           ("anthropic", "ANTHROPIC_API_KEY")])
-def test_the_providers_own_address_keeps_its_own_key(tmp_path, name, key_env):
+def test_the_providers_own_address_keeps_its_own_key(tmp_path):
+    name, key_env = "openai-responses", "OPENAI_API_KEY"
     prov = providers.get(name)
     for cfg in ({}, {"api_base": prov.api_base}, {"api_base": prov.api_base + "/"}):
         assert providers.key_env(cfg, prov) == key_env
@@ -148,8 +147,8 @@ def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tm
 
 @pytest.mark.parametrize("overrides, shown", [
     ({"api_base": "http://127.0.0.1:4000/v1"}, "No API key via 127.0.0.1:4000: --api-key-env names one"),
-    ({"provider": "anthropic", "api_base": "http://127.0.0.1:4000"},
-     "Anthropic API · no API key via 127.0.0.1:4000: --api-key-env names one"),
+    ({"provider": "openai-chat", "api_base": "http://127.0.0.1:4000"},
+     "http://127.0.0.1:4000 · no API key"),
     ({"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "OPENAI_API_KEY"},
      "Using OPENAI_API_KEY in the environment via 127.0.0.1:4000"),
     ({}, "Using OPENAI_API_KEY in the environment"),
@@ -242,7 +241,7 @@ def test_redirected_gateway_clears_gateway_accounts_credentials_and_limits(tmp_p
     })
     cfg = session.new_config(tmp_path, interactive=True, overrides={"api_base": "https://direct.example/v1"})
     assert cfg["api_base"] == "https://direct.example/v1"
-    assert cfg["gateway"] is None and "accounts" not in cfg
+    assert cfg.get("gateway") is None and "accounts" not in cfg
     assert cfg["api_key_env"] is None and cfg["auth"] == "auto"
     assert not cfg.get("request_extra")
     assert cfg["model_options"] == {}
@@ -279,7 +278,7 @@ def test_leaving_a_gateway_by_provider_override_clears_gateway_and_inherits_dire
         "gpt-6.3-astra": {"context_window": 272000}}})
     cfg = session.new_config(tmp_path, interactive=True,
                              overrides={"provider": "openai-responses", "model": "gpt-6.3-astra"})
-    assert cfg["gateway"] is None and "accounts" not in cfg
+    assert cfg.get("gateway") is None and "accounts" not in cfg
     assert cfg["provider"] == "openai-responses" and cfg["model"] == "gpt-6.3-astra"
     assert cfg["api_base"] == providers.get(providers.RESPONSES).api_base
     assert cfg["api_base"] != "https://gateway.example/v1"
@@ -425,20 +424,14 @@ def test_chat_child_does_not_inherit_request_extra_from_an_unmatched_or_ambiguou
 
 # ---- cmd_check sends a preset key only to that preset's own host and valid endpoint ------------------------ #
 OPENROUTER_KEY = "sk-openrouter-fixture"
-AZURE_KEY = "sk-azure-fixture"
-FOUNDRY_KEY = "sk-foundry-fixture"
-BEDROCK_KEY = "sk-bedrock-fixture"
+KIMI_KEY = "sk-kimi-code-fixture"
 
 
 @pytest.fixture()
 def service_keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
-    monkeypatch.setenv("AZURE_OPENAI_API_KEY", AZURE_KEY)
-    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", FOUNDRY_KEY)
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_KEY)
+    monkeypatch.setenv("KIMI_CODE_API_KEY", KIMI_KEY)
     monkeypatch.setenv("OTHER_API_KEY", OTHER)
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
 
 class _StopCheck(BaseException):
@@ -486,16 +479,10 @@ def test_check_explicit_key_variable_wins_or_suppresses_the_preset_key(check_cap
 
 
 @pytest.mark.parametrize(("service", "api_base", "provider", "key"), [
-    ("azure", "https://contoso.openai.azure.com/openai/v1", providers.RESPONSES, AZURE_KEY),
-    ("azure", "https://CONTOSO.OpenAI.Azure.com:443/openai/v1/", providers.RESPONSES, AZURE_KEY),
-    ("azure-claude", "https://contoso.services.ai.azure.com/anthropic", providers.ANTHROPIC, FOUNDRY_KEY),
-    ("azure-claude", "https://CONTOSO.services.ai.azure.com:443/anthropic/", providers.ANTHROPIC,
-     FOUNDRY_KEY),
-    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic", providers.ANTHROPIC, BEDROCK_KEY),
-    ("bedrock", "https://BEDROCK-RUNTIME.eu-west-1.amazonaws.com:443/anthropic/", providers.ANTHROPIC,
-     BEDROCK_KEY),
+    ("kimi-coding", "https://api.kimi.ai/coding/v1", providers.CHAT, KIMI_KEY),
+    ("kimi-coding", "https://API.KIMI.AI:443/coding/v1/", providers.CHAT, KIMI_KEY),
 ])
-def test_check_templated_presets_send_their_key_to_their_own_host_and_any_region(
+def test_check_presets_send_their_key_to_their_own_host(
         service, api_base, provider, key, check_capture, service_keys):
     got = run_check(check_capture, service=service, api_base=api_base)
     assert got["provider"] == provider
@@ -503,17 +490,14 @@ def test_check_templated_presets_send_their_key_to_their_own_host_and_any_region
 
 
 @pytest.mark.parametrize(("service", "api_base"), [
-    ("azure", "https://contoso.openai.azure.com.evil.com/openai/v1"),
-    ("azure", "http://contoso.openai.azure.com/openai/v1"),
-    ("azure", "https://contoso.openai.azure.com/other/v1"),
-    ("azure-claude", "https://contoso.services.ai.azure.com.evil.com/anthropic"),
-    ("azure-claude", "http://contoso.services.ai.azure.com/anthropic"),
-    ("azure-claude", "https://contoso.services.ai.azure.com/other"),
-    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com.evil.com/anthropic"),
-    ("bedrock", "http://bedrock-runtime.eu-west-1.amazonaws.com/anthropic"),
-    ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/other"),
+    ("kimi-coding", "https://api.kimi.ai.evil.com/coding/v1"),
+    ("kimi-coding", "http://api.kimi.ai/coding/v1"),
+    ("kimi-coding", "https://api.kimi.ai/other"),
+    ("openrouter", "https://openrouter.ai.evil.com/api/v1"),
+    ("openrouter", "http://openrouter.ai/api/v1"),
+    ("openrouter", "https://openrouter.ai/other"),
 ])
-def test_check_templated_presets_never_send_their_key_to_lookalikes_http_or_other_paths(
+def test_check_presets_never_send_their_key_to_lookalikes_http_or_other_paths(
         service, api_base, check_capture, service_keys):
     got = run_check(check_capture, service=service, api_base=api_base)
     assert got["token"] == ""

@@ -73,7 +73,7 @@ COMMAND_GROUPS = [
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
-        "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
+        "/login": "sign in with ChatGPT or save an OpenAI, OpenRouter or Kimi Coding key",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
@@ -88,7 +88,6 @@ NEEDS_ARG = {"/rename"}
 SCROLLBACK_LINES = 5000                   # of the conversation, written to the terminal on leaving the full screen
 # the words other coding agents use for these, so that habit does not end in "no command"; not in the menu
 ALIASES = {"/exit": "/quit", "/clear": "/new", "/branch": "/fork"}
-GATEWAY_DOC = "https://github.com/microsoft/FreeHand/blob/main/docs/gateway.md"
 # the thread: a turn hangs off one vertical line; each step is a branch, the turn's receipt closes it
 DOT, PIPE, BRANCH, CLOSE = "●", " │", " ├─ ", " ╰─ "
 ELBOW = INDENT = " │    "                              # tool output and diffs, under the thread
@@ -239,7 +238,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "Kimi Coding")
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -251,14 +250,14 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     except Exception:  # noqa: BLE001  a provider this version does not know
         own = ""
-    if provider == providers.COPILOT:
-        return "GitHub Copilot"
+    if session.legacy.unsupported(cfg):
+        return "Legacy connection (read-only)"
+    if providers.kimi_coding(cfg):
+        return "Kimi Coding"
     if base and own and base != own:
         # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
         # and Claude is not three
         return urlparse_host(base)
-    if provider == "anthropic":
-        return "Anthropic API"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -275,6 +274,8 @@ NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
+    if session.legacy.unsupported(agent.cfg):
+        return session.legacy.CONTINUE
     provider = str(agent.cfg.get("provider") or "openai-responses")
     env = str(agent.cfg.get("api_key_env") or "")
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
@@ -282,12 +283,6 @@ def plan_text(agent: Agent) -> str:
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
     # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
     unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
-    if provider == "anthropic":
-        key = key_text(env)
-        return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
-                else "Anthropic API · no key: freehand login anthropic")
-    if provider == providers.COPILOT:
-        return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
         return f"{agent.cfg.get('api_base') or 'set api_base'} · {key_text(env) or 'no API key'}"
     kind = agent.meta.get("auth") or ""
@@ -1553,8 +1548,6 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
     if provider == providers.CHAT:
         return {"role": "assistant", "content": text}
-    if provider == providers.ANTHROPIC:
-        return {"role": "assistant", "content": [{"type": "text", "text": text}]}
     return None
 
 
@@ -2879,9 +2872,6 @@ class Interactive:
         if acct and acct.get("refresh_token"):
             found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
                          + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
-        from freehand.runtime import copilot
-        if copilot.ready():
-            found.append("GitHub Copilot (official runtime)")
         saved = store.api_keys()
         for name in sorted({v[2] for v in cli.KEY_SERVICES.values()} | set(saved)):
             used = " (in use)" if name == env and not chatgpt else ""
@@ -2928,16 +2918,6 @@ class Interactive:
         self.renderer.info(grid)
 
     def _choose_model(self, arg: str) -> None:
-        gw = self.agent.cfg.get("gateway")
-        route = session.gateway_route(arg, gw) if arg and gw else None
-        if route and route["provider"] != self.agent.provider.name:
-            had_items = bool(self.agent.items)
-            self.agent._switch_api_locked(arg, **route)
-            for k, v in route.items():
-                self.set_session_config(k, v)
-            if had_items:
-                self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                         "was converted and earlier reasoning left out.", "dim")
         effort = self.agent.cfg.get("reasoning_effort")
         self.set_config("model", arg)
         for key, value in session.model_changes(self.agent.cfg, arg).items():
@@ -3146,48 +3126,22 @@ class Interactive:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
         missing = session.credentials_problem(self.agent.cfg) is not None
+        services = list(cli.KEY_SERVICES)
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
-                ("Paste an OpenAI API key", "kept in auth.json, never shown"),
-                ("Paste an Anthropic API key", "for Claude models; kept the same way"),
-                ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                *((f"Paste a key for {cli.KEY_SERVICES[k][0]}", session.SERVICES[k].get("model") or "OpenAI Responses")
+                  for k in services),
+                ("A compatible server", "Ollama, LM Studio or another service")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
-        if pick == 3:
-            other = [k for k in (*cli.KEY_SERVICES, *cli.GOOGLE_SERVICES) if k not in ("openai", "anthropic")]
-            rows = [((cli.KEY_SERVICES.get(k) or cli.GOOGLE_SERVICES[k])[0],
-                     str(session.SERVICES.get(k, {}).get("model") or "")) for k in other]
-            rows.append(("A gateway or a local server", "LiteLLM, Ollama, vLLM: how to set one up"))
-            got = self.select("Which service?", rows, subtitle="Its API key (for Vertex AI, the project) is asked for "
-                                                               "next; a key is kept in auth.json.")
-            if got is None:
-                return not missing
-            if got < len(other):
-                if other[got] in cli.GOOGLE_SERVICES:
-                    self.login_google(other[got])
-                else:
-                    self.login_key(other[got], default=True)
-                return self.adopt_credentials()
-            self.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in "
-                     f"{short_path(session.settings_path())}: \"api_base\" and \"provider\", or \"gateway\" for one "
-                     "that serves several model families. `freehand login --key-env NAME` saves its key.\n"
-                     f"How to: docs/gateway.md · {GATEWAY_DOC}")
-            return not missing
-        if pick == 4:
-            import argparse
-            from freehand.runtime import copilot
-            # The question `freehand login copilot` asks, put before any device code is shown.
-            if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
-                                                                 ("Cancel", "nothing is saved")],
-                           filterable=False, subtitle=copilot.storage_notice()) == 0:
-                cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
-            else:
-                self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
-        elif pick == 0:
+        if pick == 0:
             self.login_chatgpt()
-        elif pick in (1, 2):
-            self.login_key(("openai", "anthropic")[pick - 1])
+        elif pick == len(services) + 1:
+            self.say(f'Set "provider" to "openai-chat", then set "api_base" and "model" in '
+                     f'{short_path(session.settings_path())}. Use "auth": "none" for a local server without a key.')
+            return not missing
+        elif pick is not None:
+            self.login_key(services[pick - 1])
         ready = self.adopt_credentials() if pick is not None else not missing
         if missing and not ready:
             self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
@@ -3228,65 +3182,18 @@ class Interactive:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
 
-    def ask_places(self, service: str, label: str) -> dict[str, str] | None:
-        """What the service's address leaves open (a region, a resource, a project); None when the person stops or
-        gives one that cannot be, and then nothing is saved."""
-        hints = {"region": "Where its models are called, like us-east-1 or eu-west-1.",
-                 "resource": "Your resource's name, as it appears in its endpoint address.",
-                 "project": "Your Google Cloud project's ID, as `gcloud config get project` shows it."}
-        places: dict[str, str] = {}
-        for place, offered in session.service_places(service).items():
-            answer = self.ask(f"{label} {place}", hints.get(place, ""), default=offered)
-            if answer is None:                                       # Esc: nothing asked for is saved
-                return None
-            places[place] = answer.strip()
-            problem = session.place_problem(place, places[place])
-            if problem:
-                self.say(f"{problem} Nothing was saved.", "dim")
-                return None
-        return places
-
-    def login_google(self, service: str) -> None:
-        """Point new sessions at a Vertex AI service: only its project is asked for, as requests are signed with the
-        person's Google Cloud sign-in."""
-        label, provider = cli.GOOGLE_SERVICES[service]
-        problem = auth.google_problem()
-        if problem == auth.GOOGLE_INSTALL:
-            self.say(problem, "dim")
-            return
-        places = self.ask_places(service, label)
-        if places is None:
-            return
-        dropped = session.set_default_provider(provider, session.service_settings(service, places))
-        gone = f" (removed the previous provider's {', '.join(dropped)})" if dropped else ""
-        self.say(f"New sessions use {label} in the project {places['project']}{gone}.", "ok")
-        if problem:
-            self.say(problem, "dim")
-
     def login_key(self, service: str, default: bool = False) -> None:
         """Ask for an API key without showing it and save it in auth.json: it goes from the masked field to the
         store and is never printed, logged or put in the input's history. *default*: the service was picked by
         name, so new sessions use it without a second question."""
         label, provider, name = cli.KEY_SERVICES[service]
-        places = self.ask_places(service, label)
-        if places is None:
-            return
-        preset = session.SERVICES.get(service) or {}
-        model = None
-        if preset.get("deployment"):
-            model = self.ask(f"{label} deployment name", "The name the model was given when it was deployed.",
-                             default=str(preset.get("model") or ""))
-            if not (model or "").strip():
-                return
-            model = model.strip()
         where = short_path(auth.Store().path)
         key = self.secret(f"{label} API key", f"Paste or type it; it is not shown. It is saved in {where}, which "
                                               "only your account can read.")
         if not key:
             self.say("No key given; nothing was saved.", "dim")
             return
-        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service,
-                                           places=places, model=model)
+        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service)
         del key
         self.say(f"{label} API key saved in {where}.", "ok")
         for line in said[1:]:
@@ -3297,7 +3204,7 @@ class Interactive:
                 ("Yes", f"new sessions use {label} and its models"),
                 ("No", f"keep the provider you have; `freehand --provider {provider}` uses this key")],
                 filterable=False) == 0:
-            dropped = session.set_default_provider(str(provider), session.service_settings(service, places, model))
+            dropped = session.set_default_provider(str(provider), session.service_settings(service))
             where = short_path(session.settings_path())
             gone = f" (removed the previous provider's {', '.join(dropped)} from {where})" if dropped else ""
             self.say(f"New sessions use {label}{gone}.", "dim")
@@ -3568,7 +3475,23 @@ class Interactive:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
-            self.open(chosen["path"])
+            directory = chosen["path"]
+            if session.legacy.source(directory):
+                options = [p for p in connections.overview()["items"] if not p["warning"]]
+                if not options:
+                    self.say(session.legacy.WARNING, "warn")
+                    return
+                rows = [(p["name"], p["config"].get("model") or p["default_model"] or "no default model")
+                        for p in options]
+                selected = self.select("Continue in a new session", rows, subtitle=session.legacy.CONTINUE)
+                if selected is None:
+                    return
+                try:
+                    directory = session.continue_legacy(directory, options[selected]["id"])
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self.say(str(exc), "err")
+                    return
+            self.open(directory)
             self.forget_inputs()
             where = Path(str(chosen.get("cwd") or self.cwd))
             moved = where != self.cwd and where.is_dir()
@@ -3632,10 +3555,8 @@ _models_lock = threading.Lock()
 
 
 def models_key(cfg: dict[str, Any]) -> tuple[str, ...]:
-    gw = cfg.get("gateway")
-    if gw:
-        return ("gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
-                json.dumps(gw, sort_keys=True))
+    if session.legacy.unsupported(cfg):
+        return ("legacy",)
     return (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
             str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
 
@@ -3712,18 +3633,10 @@ def warm_models(cfg: dict[str, Any]) -> None:
 
 def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     provider = str(cfg.get("provider") or "openai-responses")
-    if provider == providers.COPILOT:
-        from freehand.runtime import copilot
-        result = copilot.invoke("models")
-        copilot.remember(result["status"])
-        return [m["slug"] for m in result["models"]]
-    gw = cfg.get("gateway")
-    if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
-                                                    str(gw["api_base"]))]
-    if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
-        raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
-                                            "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
+    if session.legacy.unsupported(cfg):
+        raise connections.DiscoveryGuidance(session.legacy.WARNING)
+    if providers.kimi_coding(cfg) and (problem := session.credentials_problem(cfg)):
+        raise connections.DiscoveryGuidance(problem)
     official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
     if provider == "openai-responses" and official and plan_signs(cfg):
         # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
@@ -3731,12 +3644,8 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         token = auth.Store().access_token()
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
-    key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
-    if provider == "anthropic":
-        if not key:
-            raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
-                                                f"(or set ${cfg.get('api_key_env')}).")
-        return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
+    env = providers.key_env(cfg, providers.get(provider))
+    key = None if cfg.get("auth") == "none" else providers.api_key(env)
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
     if not can_list:
         return []

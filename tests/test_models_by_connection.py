@@ -11,7 +11,7 @@ B_BASE = "https://b.example/v1"
 
 
 def two_connections(client):
-    a = connections.add(client, "A", {"provider": "anthropic", "api_base": A_BASE, "model": "claude"},
+    a = connections.add(client, "A", {"provider": "openai-responses", "api_base": A_BASE, "model": "claude"},
                         default=True)
     b = connections.add(client, "B", {"provider": "openai-chat", "api_base": B_BASE, "model": "deepseek",
                                       "auth": "none"})
@@ -28,7 +28,7 @@ def test_models_for_a_saved_connection_equal_a_new_session_after_activation(clie
     assert got["models"] == ["deepseek", "shared"] and got["current"] == "deepseek"
     # the config answered with is exactly what a new session on that connection gets
     cfg = seen[-1]
-    assert cfg["connection_id"] == b and cfg["gateway"] is None
+    assert cfg["connection_id"] == b and cfg.get("gateway") is None
     assert got["models_scope"] == ui.models_scope(cfg)
     assert connections.post(client, operation="activate", id=b)[0] == 200
     sid = wb.create(client)
@@ -59,7 +59,7 @@ def test_the_active_connections_gateway_and_defaults_do_not_leak(client, monkeyp
     status, got = client.request(f"/api/models?connection={cid}")
     assert status == 200 and got["models"] == ["local", "other"]
     cfg = seen[-1]
-    assert cfg["gateway"] is None and cfg["connection_id"] == cid
+    assert cfg.get("gateway") is None and cfg["connection_id"] == cid
     assert cfg["api_base"] == "http://localhost:9000/v1" and cfg["auth"] == "none"
     assert "accounts" not in cfg and "model_defaults" not in cfg and "model_options" not in cfg
     assert cfg["api_key_env"] != "GW_KEY"
@@ -117,9 +117,8 @@ def test_current_is_the_providers_default_model_when_the_profile_has_none(client
     # a session on such a connection uses the provider's default model; the route's current must say the same
     a, b = two_connections(client)
     monkeypatch.setattr(ui, "models_now", lambda cfg: [])
-    for config in ({"provider": "copilot"},
-                   {"provider": "openai-responses", "auth": "chatgpt"},
-                   {"provider": "anthropic", "api_base": "https://api.anthropic.com"}):
+    for config in ({"provider": "openai-responses", "auth": "chatgpt"},
+                   {"provider": "openai-responses", "api_base": "https://api.openai.com/v1"}):
         cid = connections.add(client, "P", config)
         status, got = client.request(f"/api/models?connection={cid}")
         assert status == 200, got

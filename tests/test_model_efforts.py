@@ -12,6 +12,16 @@ client = wb.client
 KIMI = "https://api.moonshot.ai/v1"
 
 
+@pytest.fixture(autouse=True)
+def custom_endpoint_metadata(isolated_home):
+    """Custom Chat endpoints get their published levels from the local catalog cache."""
+    session._atomic_write_json(isolated_home / "models.json", {"efforts": {
+        "api.moonshot.ai": {"kimi-k3.1-pro": "low high max", "kimi-k2.7-code": "", "kimi-k2.6": "none high"},
+        "api.mistral.ai": {"mistral-medium-3.5": "none high"},
+        "api.cortecs.ai": {"mistral-medium-3.5": ""},
+    }})
+
+
 def use_kimi(model="kimi-k3.1-pro", effort=None):
     for key, value in {"provider": "openai-chat", "api_base": KIMI, "api_key_env": "MOONSHOT_API_KEY",
                        "model": model, "reasoning_effort": effort}.items():
@@ -37,23 +47,23 @@ def test_levels_are_kept_per_service_and_looked_up_by_the_api_host():
     effort = lambda *values: {"type": "effort", "values": list(values)}         # noqa: E731
     catalog = {"moonshotai": {"api": KIMI, "models": {"kimi-k3": entry(effort("low", "high", "max"))}},
                "resale": {"api": "https://resale.example/v1", "models": {"kimi-k3": entry({"type": "toggle"})}},
-               "anthropic": {"models": {"claude-x": entry(effort("low", "max"))}},
-               "google-vertex": {"models": {"claude-x@default": entry()}},
+               "openrouter": {"models": {"maker/x": entry(effort("low", "max"))}},
+               "openai": {"models": {"x@default": entry()}},
                "twins-a": {"api": "https://twins.example/a", "models": {"m": entry(effort("low", "high"))}},
                "twins-b": {"api": "https://twins.example/b", "models": {"m": entry(effort("high", "max"))}},
                "budget": {"api": "https://budget.example", "models": {"m": entry({"type": "budget_tokens"})}},
                "broken": None}
     table = modelmetadata.build_efforts(catalog)
     assert table == {"api.moonshot.ai": {"kimi-k3": "low high max"}, "resale.example": {"kimi-k3": "none high"},
-                     "anthropic": {"claude-x": "low max"}, "google-vertex": {"claude-x@default": ""},
+                     "openrouter": {"maker/x": "low max"}, "openai": {"x@default": ""},
                      "twins.example": {"m": "high"}}                # one host, two providers: what both accept
 
     def look(base, model):
         return modelmetadata.efforts([table], base, model)
     assert look(KIMI, "kimi-k3") == ["low", "high", "max"]
     assert look("https://resale.example/v1", "moonshotai/kimi-k3") == ["none", "high"]
-    assert look("https://api.anthropic.com", "claude-x") == ["low", "max"]          # a provider without an address
-    assert look("https://aiplatform.googleapis.com/v1/projects/p/locations/global", "claude-x") == []
+    assert look("https://openrouter.ai/api/v1", "maker/x") == ["low", "max"]
+    assert look("https://api.openai.com/v1", "x") == []
     assert look("http://127.0.0.1:4000/v1", "kimi-k3") is None                       # a gateway: not known
     assert look("", "kimi-k3") is None and look(KIMI, "") is None
     assert modelmetadata.clean_efforts({"h": {"m": "low max", "bad": "loud", "n": 3}, "x": []}) == {"h": {"m": "low max"}}
@@ -62,10 +72,11 @@ def test_levels_are_kept_per_service_and_looked_up_by_the_api_host():
 def test_the_bundled_snapshot_has_the_levels_the_services_document():
     def look(base, model):
         return modelmetadata.efforts([modelmetadata.bundled_efforts()], base, model)
-    assert look(KIMI, "kimi-k3.1-pro") == ["low", "high", "max"]
-    assert look("https://open.bigmodel.cn/api/paas/v4", "glm-5.2") == ["none", "high", "max"]
-    assert look("https://api.minimax.io/v1", "MiniMax-M3") == ["none", "high"]
-    assert look("https://api.minimax.cn/v1", "MiniMax-M4") == ["low", "medium", "high", "xhigh", "max"]
+    assert look("https://api.kimi.ai/coding/v1", "k3.1-pro") == ["low", "high", "max"]
+    assert look("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash") == ["none", "low", "high", "max"]
+    assert look("https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5") == [
+        "low", "medium", "high", "xhigh", "max"]
+    assert look("https://chatgpt.com/backend-api/codex", "gpt-6.1-sol") == ["low", "medium", "high", "xhigh", "max"]
 
 
 @pytest.mark.parametrize("effort, offered, fitted", [
@@ -133,10 +144,10 @@ def test_names_said_for_the_levels():
     assert ui.efforts_text(["low", "high", "max"]) == "low, high or max"
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-haiku-5-5"])
-def test_claude_turns_thinking_off_for_none_instead_of_sending_an_effort_it_rejects(model):
-    params = providers.Anthropic().params(_dummy_agent(model, "https://api.anthropic.com", effort="none"))
-    assert params["thinking"] == {"type": "disabled"} and "output_config" not in params
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5.5", "anthropic/claude-haiku-5.5"])
+def test_openrouter_claude_forwards_the_disabled_reasoning_choice(model):
+    body = providers.Chat().body(_dummy_agent(model, "https://openrouter.ai/api/v1", effort="none"))
+    assert body["reasoning"] == {"effort": "none"}
 
 
 @pytest.mark.parametrize("effort", ["none", "high"])

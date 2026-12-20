@@ -5,28 +5,22 @@ import json
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, _Server, _sse, text, thinking, tool_use
+from fake_providers import FakeChat, _Server, _sse
 from fakes import FakeResponses, call, load_runtime, make_session, meta, say, send_json, transcript
 
 
 @pytest.fixture(params=["chat-null", "chat-space", "chat-thinking", "chat-json", "responses-empty",
-                        "responses-space", "anthropic-empty", "anthropic-thinking"])
-def upstream(request, monkeypatch):
+                        "responses-space"])
+def upstream(request):
     case = request.param
     if case.startswith("chat"):
         empty = {"chat-null": {}, "chat-space": {"content": " \n\t"},
                  "chat-thinking": {"reasoning": "Still thinking."}, "chat-json": ("json", {})}[case]
         return (FakeChat, empty, {"content": "Finished."}, {"tool_calls": [("bash", {"command": "echo checked"})]},
                 {"provider": "openai-chat", "model": "gw-gemini-4-carbon"}, "messages")
-    if case.startswith("responses"):
-        empty = [] if case == "responses-empty" else [say(" \n\t")]
-        return (FakeResponses, empty, [say("Finished.")], [call("bash", 1, command="echo checked")],
-                {"provider": "openai-responses"}, "input")
-    empty = [] if case == "anthropic-empty" else [thinking("Still thinking.", "sig")]
-    monkeypatch.setenv("FH_EMPTY_TEST_KEY", "test-key")
-    return (FakeAnthropic, empty, [text("Finished.")], [tool_use("bash", 1, command="echo checked")],
-            {"provider": "anthropic", "model": "claude-opus-5-5", "auth": "api_key",
-             "api_key_env": "FH_EMPTY_TEST_KEY"}, "messages")
+    empty = [] if case == "responses-empty" else [say(" \n\t")]
+    return (FakeResponses, empty, [say("Finished.")], [call("bash", 1, command="echo checked")],
+            {"provider": "openai-responses"}, "input")
 
 
 def agent_for(tmp_path, srv, config):
@@ -34,16 +28,6 @@ def agent_for(tmp_path, srv, config):
     mod = load_runtime(h)
     mod.RETRY_DELAY_S = 0.01
     return h, mod.Agent(h)
-
-
-def context(request, key):
-    # Claude's cache breakpoints move after an accepted request, even when its conversation has not changed.
-    items = json.loads(json.dumps(request[key]))
-    for item in items:
-        if isinstance(item.get("content"), list):
-            for part in item["content"]:
-                part.pop("cache_control", None)
-    return items
 
 
 def test_empty_reply_after_a_tool_retries_the_same_context_and_keeps_usage(tmp_path, upstream):
@@ -55,7 +39,7 @@ def test_empty_reply_after_a_tool_retries_the_same_context_and_keeps_usage(tmp_p
     finally:
         srv.close()
     assert len(srv.requests) == 3
-    assert context(srv.requests[1], key) == context(srv.requests[2], key)
+    assert srv.requests[1][key] == srv.requests[2][key]
     saved = meta(h)
     assert saved["status"] == "done" and saved["finish_summary"] == "Finished."
     assert saved["bash_calls"] == 1 and saved["model_calls"] == 3
@@ -80,7 +64,7 @@ def test_three_empty_replies_fail_instead_of_reporting_success(tmp_path, upstrea
     finally:
         srv.close()
     assert len(srv.requests) == 4
-    assert context(srv.requests[1], key) == context(srv.requests[2], key) == context(srv.requests[3], key)
+    assert srv.requests[1][key] == srv.requests[2][key] == srv.requests[3][key]
     saved = meta(h)
     assert saved["status"] == "error" and "3 consecutive responses" in saved["finish_summary"]
     assert saved["bash_calls"] == 1 and saved["model_calls"] == 4

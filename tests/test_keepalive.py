@@ -12,13 +12,14 @@ import threading
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, say, transcript
 from freehand import session
 from freehand.runtime import prompt_cache, providers
 from freehand.runtime.agent import Agent, Cancelled
 import test_subagent
-from test_cache_probe import VirtualClock
+from test_cache_probe import OPENROUTER, VirtualClock
+from test_provider_http import route_https_to_loopback
 import test_workbench as wb
 
 
@@ -37,20 +38,13 @@ CHAT_USAGE = {
     "prompt_tokens_details": {"cached_tokens": 900},
     "completion_tokens_details": {"reasoning_tokens": 0},
 }
-ANTHROPIC_USAGE = {
-    "input_tokens": 100,
-    "cache_creation_input_tokens": 50,
-    "cache_read_input_tokens": 850,
-    "output_tokens": 1,
-}
-
 
 def canonical(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def assert_wire_prefix(original: dict, ping: dict, provider: str) -> list[dict]:
-    """Compare the actual prefix bytes, allowing only the cap and Anthropic's moved automatic breakpoint."""
+    """Compare the actual prefix bytes, allowing only the output cap to change."""
     key = "input" if provider == providers.RESPONSES else "messages"
     assert len(ping[key]) > len(original[key])
     suffix = copy.deepcopy(ping[key][len(original[key]):])
@@ -59,30 +53,6 @@ def assert_wire_prefix(original: dict, ping: dict, provider: str) -> list[dict]:
     for field in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
         expected.pop(field, None)
         actual.pop(field, None)
-    if provider == providers.ANTHROPIC and "cache_control" in expected:
-        marker = expected["cache_control"]
-        actual["cache_control"] = copy.deepcopy(marker)
-        if canonical(actual) == canonical(expected):
-            return suffix
-        for index, (before, after) in enumerate(zip(expected[key], actual[key])):
-            old, new = before.get("content"), after.get("content")
-            candidate = copy.deepcopy(actual)
-            if isinstance(old, str) and isinstance(new, list) and len(new) == 1:
-                if new[0] == {"type": "text", "text": old, "cache_control": marker}:
-                    candidate[key][index]["content"] = old
-                    if canonical(candidate) == canonical(expected):
-                        return suffix
-            if not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
-                continue
-            for block_index, (old_block, new_block) in enumerate(zip(old, new)):
-                if not isinstance(old_block, dict) or not isinstance(new_block, dict):
-                    continue
-                if "cache_control" in old_block or new_block.get("cache_control") != marker:
-                    continue
-                candidate = copy.deepcopy(actual)
-                del candidate[key][index]["content"][block_index]["cache_control"]
-                if canonical(candidate) == canonical(expected):
-                    return suffix
     assert canonical(actual) == canonical(expected), "keep-alive changed the logical request prefix"
     return suffix
 
@@ -141,12 +111,11 @@ class SocketBarrier:
 
 
 def model_for(provider: str) -> str:
-    return {providers.RESPONSES: "gpt-6.1-sol", providers.CHAT: "gpt-6",
-            providers.ANTHROPIC: "claude-sonnet-5-5"}[provider]
+    return {providers.RESPONSES: "gpt-6.1-sol", providers.CHAT: "gpt-6"}[provider]
 
 
 def cache_block(provider: str, **changes) -> dict:
-    model = model_for(provider)
+    model = changes.get("model", model_for(provider))
     profile = {"manual_ttl_s": 100, "sliding": True, "keepalive_max_tokens": 1,
                "keepalive_effort": "minimal", "keepalive_effort_level": "low", "avg_latency_s": 0}
     profile.update(changes.pop("profile", {}))
@@ -159,7 +128,8 @@ def make_agent(tmp_path: Path, monkeypatch, srv, provider: str, effort: str, clo
                **changes) -> Agent:
     prompt_cache, changes = cache_block(provider, **changes)
     monkeypatch.setenv(ENV, "fixture-only-key")
-    h = make_session(tmp_path, srv.url, provider=provider, model=model_for(provider), auth="api_key",
+    changes.setdefault("model", model_for(provider))
+    h = make_session(tmp_path, changes.pop("api_base", srv.url), provider=provider, auth="api_key",
                      api_key_env=ENV, reasoning_effort=effort, prompt_cache=prompt_cache, **changes)
     agent = Agent(h, keepalive_clock=clock)
     agent.log_to_stderr = False
@@ -170,27 +140,21 @@ def make_agent(tmp_path: Path, monkeypatch, srv, provider: str, effort: str, clo
 def fake_server(provider: str, script):
     if provider == providers.RESPONSES:
         return FakeResponses(script, usage=RESPONSES_USAGE)
-    if provider == providers.CHAT:
-        return FakeChat(script, usage=CHAT_USAGE)
-    return FakeAnthropic(script, usage=ANTHROPIC_USAGE)
+    return FakeChat(script, usage=CHAT_USAGE)
 
 
 def reply_script(provider: str, text: str):
     if provider == providers.RESPONSES:
         return [say(text)]
-    if provider == providers.CHAT:
-        return {"content": text}
-    return [anthropic_text(text)]
+    return {"content": text}
 
 
 def tool_script(provider: str, command: str, *, earlier=True):
     first = reply_script(provider, "earlier")
     if provider == providers.RESPONSES:
         pending = [call("bash", 1, command=command)]
-    elif provider == providers.CHAT:
-        pending = {"tool_calls": [("bash", {"command": command})]}
     else:
-        pending = [tool_use("bash", 1, command=command)]
+        pending = {"tool_calls": [("bash", {"command": command})]}
     return ([first] if earlier else []) + [pending, reply_script(provider, "discard this ping"),
                                              reply_script(provider, "real turn finished")]
 
@@ -215,16 +179,22 @@ def assert_clean_transcript(agent: Agent, before: bytes):
     assert "[in progress]" not in json.dumps(agent.items)
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider,model", [
+    (providers.RESPONSES, "gpt-6.1-sol"), (providers.CHAT, "gpt-6"), (providers.CHAT, "anthropic/claude-haiku-5.5"),
+])
 @pytest.mark.parametrize("effort", ["low", "none"])
-def test_pending_bash_preserves_exact_prefix_native_markers_and_primary_effort(
-        tmp_path, monkeypatch, provider, effort):
+def test_pending_bash_preserves_exact_prefix_and_primary_effort(
+        tmp_path, monkeypatch, provider, model, effort):
     """Measured minimal effort must not raise none/off, move native markers, or alter the cached logical prefix."""
     barrier = SocketBarrier()
     srv = fake_server(provider, tool_script(provider, barrier.command))
     clock = VirtualClock(paused=True)
     pool = ThreadPoolExecutor(max_workers=1)
-    agent = make_agent(tmp_path, monkeypatch, srv, provider, effort, clock)
+    openrouter = model.startswith("anthropic/")
+    if openrouter:
+        route_https_to_loopback(srv, monkeypatch)
+    agent = make_agent(tmp_path, monkeypatch, srv, provider, effort, clock, model=model,
+                       api_base=OPENROUTER if openrouter else srv.url)
     events = KeepAliveEvents(agent)
     try:
         assert agent.submit("first") == ("replied", "earlier")
@@ -242,13 +212,10 @@ def test_pending_bash_preserves_exact_prefix_native_markers_and_primary_effort(
             assert ping.get(field) == original.get(field), f"keep-alive upgraded the primary {effort} effort"
         suffix = assert_wire_prefix(original, ping, provider)
         assert json.dumps(suffix).count("[in progress]") == 1
-        expected_id = {providers.RESPONSES: "call_bash_1", providers.CHAT: "call_1_0",
-                       providers.ANTHROPIC: "toolu_bash_1"}[provider]
+        expected_id = {providers.RESPONSES: "call_bash_1", providers.CHAT: "call_1_0"}[provider]
         assert expected_id in json.dumps(suffix)
-        if provider == providers.ANTHROPIC:
-            native = [block for message in original["messages"] if isinstance(message.get("content"), list)
-                      for block in message["content"] if isinstance(block, dict) and "cache_control" in block]
-            assert native, "the second real Anthropic request must contain an earlier native breakpoint"
+        if openrouter:
+            assert original["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
         assert_clean_transcript(agent, before)
         assert (agent.h / ".state" / "meta.json").read_bytes() == meta_before
 

@@ -112,7 +112,6 @@ def route_key(config: dict[str, Any]) -> str:
     """The same resolved route has the same key before and after a connection is activated."""
     provider = providers.get(config.get("provider"))
     model = config["model"]
-    gateway = config.get("gateway") or {}
     extra = config.get("request_extra")
     extra = extra if isinstance(extra, dict) else {}
     base = str(config.get("api_base") or provider.api_base).rstrip("/")
@@ -130,7 +129,7 @@ def route_key(config: dict[str, Any]) -> str:
             # * Keep persisted OpenRouter tier keys and leave the request's spelling intact.
             route = (route, "priority" if tier == "fast" else tier)
     identity = (provider.name, base, mode, config.get("api_key_env") or provider.api_key_env,
-                str(gateway.get("api_base") or "").rstrip("/"), providers.deployment(model, config.get("accounts")),
+                "", str(model or ""),
                 extra.get("provider"), route)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=True).encode("ascii")).hexdigest()
     return f"route:{digest}:{model}"
@@ -166,8 +165,6 @@ def keepalive_effort(profile: dict[str, Any], config: dict[str, Any], catalog_pa
     else:
         levels = modelmetadata.efforts([modelmetadata.clean_efforts(tables), modelmetadata.bundled_efforts()],
                                         base, model)
-    if levels is None and providers.get(config.get("provider")).name == providers.ANTHROPIC:
-        return "low"
     return next((level for level in levels or () if level in EFFORT_LEVELS), "same")
 
 

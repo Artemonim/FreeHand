@@ -154,21 +154,6 @@ def test_gateway_model_names_get_the_builtin_price(tmp_path):
     assert meta(h)["cost_known"] is True and meta(h)["cost_usd"] > 0
 
 
-def test_accounts_pin_the_gateway_deployment_but_keep_the_configured_name(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("ok")]])
-    try:
-        h = make_session(tmp_path, srv.url, model="gw-gpt-6-astra", pricing_per_token=None,
-                         accounts={"gw-": "team-a"})
-        assert load_runtime(h).Agent(h).run() == 0
-    finally:
-        srv.close()
-    assert [r["model"] for r in srv.requests] == ["gw/gpt-6-astra@team-a"] * 2
-    assert meta(h)["cost_known"] is True and meta(h)["cost_usd"] > 0      # priced as gpt-6-astra
-    from freehand.runtime import providers
-    assert providers.deployment("gpt-6.1-sol", {"gw-": "team-a"}) == "gpt-6.1-sol"
-    assert providers.deployment("gw-gpt-6-astra", None) == "gw-gpt-6-astra"
-
-
 def test_api_key_is_sent_only_from_the_configured_variable(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_TEST_KEY", "test-key-123")
     srv = FakeResponses([[say("ok")]])

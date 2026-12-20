@@ -570,7 +570,7 @@ def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_pat
         # a connection: added with its key, then deleted only once that is confirmed
         anywhere = "[...document.querySelectorAll('dialog[open] button')].find(b => b.textContent === %s).click()"
         key = "document.querySelector('#dialog input[aria-label=\"API key\"]')"
-        page.eval("void openSettings('account', 'deepseek')")
+        page.eval("void openSettings('account', 'openrouter')")
         page.wait_for(f"Boolean({key})")
         page.eval(f"{key}.value = 'sk-test'; "      # kept off the default, which cannot be deleted
                   "document.querySelector('#dialog [aria-label=\"Use for new conversations\"]').click()")
@@ -581,11 +581,11 @@ def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_pat
         page.wait_for("document.body.textContent.includes('Delete connection?')")
         page.eval(anywhere % "'Cancel'")
         page.wait_for("!document.body.textContent.includes('Delete connection?')")
-        assert page.eval(f"{pane}.textContent.includes('DeepSeek')")
+        assert page.eval(f"{pane}.textContent.includes('OpenRouter')")
         page.eval(click % "'Delete connection'")
         page.wait_for("document.body.textContent.includes('Delete connection?')")
         page.eval("[...document.querySelectorAll('dialog[open] button.danger')].pop().click()")
-        page.wait_for(f"!{pane}.textContent.includes('DeepSeek')")
+        page.wait_for(f"!{pane}.textContent.includes('OpenRouter')")
 
         page.eval("[...document.querySelectorAll('#dialog nav button')].find(b => b.dataset.tab === 'mcp').click()")
         fill = ("(() => { const f = [...document.querySelectorAll('#dialog .pane form input')];"

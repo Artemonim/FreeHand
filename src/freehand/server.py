@@ -253,7 +253,6 @@ class Hub:
         # * Settings shows the last selected service, but switching services must not orphan a pending sign-in.
         self.signin: dict[str, Any] = {}
         self._chatgpt_signin: tuple[dict[str, Any], threading.Event] | None = None
-        self._copilot_signin: dict[str, Any] = {}
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
@@ -555,8 +554,9 @@ class Hub:
     def ready(self, settings: dict[str, Any]) -> bool:
         """Whether a new session would have something to sign its requests with."""
         cfg = {k: settings.get(k) for k in ("provider", "api_base", "api_key_env", "auth")}
-        if settings.get("gateway"):
-            return True
+        settings = session.legacy.active_profile(settings)
+        if session.legacy.unsupported(settings):
+            return False
         if settings.get("active_connection"):
             from freehand import connections
             return connections.credential(settings)["ready"]
@@ -570,30 +570,18 @@ class Hub:
         rows = [{"id": "chatgpt", "label": "ChatGPT", "present": signed_in, "source": "sign-in" if signed_in else "",
                  "detail": str(acct.get("email") or acct.get("plan") or "") if signed_in else "", "primary": True}]
         rows[0]["name"] = "ChatGPT"
-        from freehand.runtime import copilot
-        ready = copilot.ready()
-        rows.append({"id": "copilot", "name": "GitHub Copilot", "label": "GitHub Copilot",
-                     "present": ready, "source": "sign-in" if ready else "",
-                     "detail": copilot.cached_status().get("login", ""), "provider": providers.COPILOT,
-                     "primary": True})
         saved = store.api_keys()
         for name, (label, prov, env) in KEYS.items():
             source = "environment" if os.environ.get(env) else "saved" if saved.get(env) else ""
             rows.append({"id": name, "label": label, "name": session.SERVICES[name]["label"], "present": bool(source),
                          "source": source, "detail": env, "provider": prov,
-                         "primary": name in ("openai", "anthropic")})
-        google = auth.google_problem() is None                  # Vertex AI: the Google Cloud sign-in, no key
-        for name, spec in session.SERVICES.items():
-            if spec.get("auth") == "google":
-                rows.append({"id": name, "label": spec["label"], "name": spec["label"], "present": google,
-                             "source": "sign-in" if google else "", "detail": "Google Cloud sign-in",
-                             "provider": spec["provider"], "primary": False})
+                         "primary": True})
         return rows
 
     @staticmethod
     def current_service(s: dict[str, Any]) -> str | None:
-        """Which row of credentials() new sessions use: None for a gateway or an endpoint of the person's own."""
-        if s.get("gateway"):
+        """Return the selected built-in service, if any."""
+        if session.legacy.unsupported(s):
             return None
         name = str(s.get("provider") or providers.RESPONSES)
         try:
@@ -601,16 +589,14 @@ class Hub:
         except Exception:                       # a provider this version does not know: not one of the rows
             return None
         base = str(s.get("api_base") or own).rstrip("/")
-        if name == providers.COPILOT:
-            return "copilot"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
 
     def settings(self, cwd: Path | None, *, signin_service: str | None = None) -> dict[str, Any]:
         """What the settings panel shows: credentials, the defaults of new sessions, MCP servers, skills."""
-        from freehand import connections
         s = session.load_settings()
+        profile = session.legacy.active_profile(s)
         user = session.user_file()
         skills = session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True)
         shared, managed = session.skill_dirs(cwd or auth.home(), project=False)
@@ -622,18 +608,17 @@ class Hub:
                 signin = self.signin.copy()
             elif signin_service == "chatgpt" and self._chatgpt_signin:
                 signin = self._chatgpt_signin[0].copy()
-            elif signin_service == "copilot":
-                signin = self._copilot_signin.copy()
             else:
                 signin = {}
         return {"credentials": self.credentials(),
                 "signin": {k: signin.get(k) for k in ("url", "error", "done", "code", "service")},
-                "provider": s.get("provider") or providers.RESPONSES,
+                "provider": profile.get("provider") or providers.RESPONSES,
                 "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
-                "current": self.current_service(s),
-                "gateway": bool(s.get("gateway")), "api_base": s.get("api_base"),
+                "current": self.current_service(profile),
+                "warning": session.legacy.WARNING if session.legacy.unsupported(profile) else None,
+                "api_base": profile.get("api_base"),
                 "connection_name": (s.get("connections", {}).get(s.get("active_connection")) or {}).get("name"),
-                "connection_credential": connections.credential(s),
+                "connection_credential": connections.credential(profile),
                 "values": {k: s.get(k) for k in SETTINGS},
                 "file_tools": session.filetools.settings(s.get("file_tools", {})),
                 "todo_tool": session.todotool.settings(s.get("todo_tool", {})),
@@ -652,8 +637,7 @@ class Hub:
             raise ApiError(400, "No key was given.")
         _, provider, env = KEYS[service]
         store = auth.Store()
-        from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = store.has_login() or any(providers.api_key(v[2]) for v in KEYS.values())
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -661,9 +645,6 @@ class Hub:
 
     def use_service(self, service: str) -> None:
         """Make an already-configured built-in service (or chatgpt) the default for new sessions."""
-        if service == "copilot":
-            session.set_default_provider(providers.COPILOT)
-            return
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))
             return
@@ -679,64 +660,16 @@ class Hub:
             return {"auth": "auto"}
         if service == "openai":
             return {"auth": "api_key"}
-        try:
-            return session.service_settings(service)
-        except ValueError as exc:            # an Azure resource's name: asked for where a connection is added
-            raise ApiError(400, f"{exc} Add it in Settings → Models.") from None
+        return session.service_settings(service)
 
     def sign_out(self, service: str) -> None:
         store = auth.Store()
         if service in KEYS:
             store.set_api_key(KEYS[service][2], None)
-        elif service == "copilot":
-            from freehand.runtime import copilot
-            try:
-                copilot.invoke("logout")
-            except copilot.CopilotError as exc:
-                raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
         else:
             raise ApiError(400, "There is no such credential.")
-
-    def sign_in_copilot(self, allow_plaintext: bool = False) -> dict[str, Any]:
-        from freehand.runtime import copilot
-        if not copilot.available():
-            raise ApiError(400, copilot.INSTALL)
-        if not allow_plaintext:
-            # Nothing is started: the page asks first, so that no device code is issued for a sign-in that the
-            # runtime, its keychain turned off, could then only keep in a file the person never agreed to.
-            return {"service": "copilot", "consent": str(copilot.storage()), "url": None, "code": None,
-                    "error": None, "done": False}
-        state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "copilot"}
-        ready = threading.Event()
-
-        def notify(message: dict) -> None:
-            if message.get("login"):
-                state.update(message["login"])
-                ready.set()
-
-        def run() -> None:
-            try:
-                result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
-                if not result.get("authenticated"):
-                    raise copilot.CopilotError("GitHub Copilot sign-in was not completed.")
-                state["done"] = True
-            except copilot.CopilotError as exc:
-                state["error"] = str(exc)
-            except Exception:
-                state["error"] = "Could not sign in with GitHub Copilot. Check the SDK installation and network."
-            finally:
-                ready.set()
-        with self._signin_lock:
-            pending = self._copilot_signin
-            if pending and not (pending["done"] or pending["error"]):
-                self.signin = pending
-                return dict(pending)
-            threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
-            self._copilot_signin = self.signin = state
-        ready.wait(1)
-        return dict(state)
 
     def sign_in(self) -> dict[str, Any]:
         """Start the ChatGPT sign-in: the browser part happens at the address returned, and settings() says when
@@ -858,6 +791,8 @@ class Hub:
                 raise ApiError(503, "The server is shutting down.")
         if self.workbench.config_problem():
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
+        if session.legacy.unsupported(session.legacy.active_profile(session.read_settings())):
+            raise ApiError(409, session.legacy.WARNING)
         if cwd is not None and session.trust(cwd) is None:
             raise ApiError(409, "Do you trust the files in this folder?", "needs_trust",
                            project=session.project_key(cwd))
@@ -1374,8 +1309,6 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
-            if data.get("service") == "copilot":
-                return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
                          make_default=bool(data.get("default")))
             return hub.settings(hub.location(data))
@@ -1411,6 +1344,8 @@ class Handler(BaseHTTPRequestHandler):
             if set(data) != {"job_id"} or not isinstance(job_id, str) or not bash_jobs.JOB_ID.fullmatch(job_id):
                 raise ApiError(400, "Choose one background command job.")
             c = hub.command_session(parts[2])
+            if c.agent.read_only:
+                raise ApiError(409, session.legacy.CONTINUE)
             try:
                 if not any(job["job_id"] == job_id for job in c.agent.bash_jobs.snapshot(include_external=True)):
                     raise ApiError(404, "No such command job in this session.")
@@ -1424,6 +1359,15 @@ class Handler(BaseHTTPRequestHandler):
             if parts[3] == "interrupt" and "target" in data and data["target"] not in ("shell", "turn"):
                 raise ApiError(400, "Choose the command or the turn to stop.")
             c, action = hub.controller(parts[2]), parts[3]
+            if action == "continue":
+                if set(data) != {"connection_id"} or not isinstance(data["connection_id"], str):
+                    raise ApiError(400, "Choose a saved connection.")
+                try:
+                    return {"id": session.continue_legacy(c.dir, data["connection_id"], web=True).name}
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ApiError(409, str(exc)) from None
+            if c.agent.read_only and action not in ("file-action", "delete", "flag", "suggestion"):
+                raise ApiError(409, session.legacy.CONTINUE)
             if action == "file-action":
                 path = linked_file(c, data.get("path", ""))
                 action = str(data.get("action", ""))

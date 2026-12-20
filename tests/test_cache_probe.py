@@ -22,13 +22,12 @@ client = wb.client
 
 OPENAI = "https://api.openai.com/v1"
 KIMI = "https://api.moonshot.ai/v1"
-ANTHROPIC = "https://api.anthropic.com"
 OPENROUTER = "https://openrouter.ai/api/v1"
 
 
 def connection(client, name, provider, base, model, *, default=False, **changes):
     config = {"provider": provider, "api_base": base, "model": model,
-              "auth": "api_key" if provider in (providers.RESPONSES, providers.ANTHROPIC) else "none", **changes}
+              "auth": "api_key" if provider == providers.RESPONSES else "none", **changes}
     cid = add(client, name, config, default=default)
     status, data = wb.post(client, "connection", id=cid, operation="models", models=[model])
     assert status == 200, data
@@ -146,10 +145,16 @@ def test_incomplete_catalog_rates_do_not_hide_a_higher_builtin_cache_write(
     assert row["worst_case_usd"] == pytest.approx(expected * row["max_requests"])
 
 
-def test_builtin_long_context_rates_apply_above_their_own_threshold(client):
-    model = "claude-haiku-5-5"
-    cid = connection(client, "anthropic", providers.ANTHROPIC, ANTHROPIC, model, default=True)
-    catalog = {"anthropic": {"api": ANTHROPIC, "models": {model: {"cost": {
+def test_builtin_long_context_rates_apply_above_their_own_threshold(client, monkeypatch):
+    # * The maximum probe prefix is below the default OpenAI threshold. Use a tariff with its own lower boundary.
+    model = "gpt-test-long"
+    monkeypatch.setitem(cache_service.PRICING, model, {
+        "input": 0.10e-6, "cached_input": 0.01e-6, "cache_write": 0.125e-6, "output": 0.50e-6,
+        "long": {"input": 0.50e-6, "cached_input": 0.05e-6, "cache_write": 0.625e-6, "output": 2.50e-6},
+        "long_above": 100_000,
+    })
+    cid = connection(client, "openai", providers.RESPONSES, OPENAI, model, default=True)
+    catalog = {"openai": {"api": OPENAI, "models": {model: {"cost": {
         "input": 0.10, "cache_read": 0.01, "output": 0.50,
     }}}}}
     with catalog_http(catalog) as (url, _):

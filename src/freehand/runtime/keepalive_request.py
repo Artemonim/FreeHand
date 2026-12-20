@@ -27,25 +27,6 @@ class Unsupported(ValueError):
     pass
 
 
-def _pin_anthropic_breakpoint(body: dict[str, Any]) -> None:
-    marker = body.pop("cache_control", None)
-    if marker is None:
-        return
-    # * Automatic caching would move the breakpoint to the synthetic suffix. Pin its existing location.
-    for msg in reversed(body["messages"]):
-        blocks = msg.get("content")
-        if isinstance(blocks, str) and blocks:
-            msg["content"] = [{"type": "text", "text": blocks, "cache_control": marker}]
-            return
-        if isinstance(blocks, list):
-            for block in reversed(blocks):
-                if (isinstance(block, dict) and block.get("type") not in ("thinking", "redacted_thinking")
-                        and (block.get("type") != "text" or block.get("text"))):
-                    block.setdefault("cache_control", marker)
-                    return
-    raise Unsupported("cache_breakpoint_unavailable")
-
-
 def _chat_tail(cfg: dict[str, Any], body: dict[str, Any], tail: list[dict[str, Any]]) -> None:
     if not tail:
         return
@@ -114,18 +95,6 @@ class Request:
                 body["reasoning"]["effort"] = effort
             tail = [{k: v for k, v in item.items() if k != "id"} if item.get("type") in provider.UNSENT_ID else item
                     for item in provider.sendable(tail)]
-        elif provider.name == providers.ANTHROPIC:
-            key = "messages"
-            _pin_anthropic_breakpoint(body)
-            body["max_tokens"] = cap
-            if effort != "same" and not providers.claude_name(cfg["model"]).startswith(providers.NO_ADAPTIVE_THINKING):
-                if effort == "none":
-                    body["thinking"] = {"type": "disabled"}
-                    body.pop("output_config", None)
-                else:
-                    body["thinking"] = {**body.get("thinking", {}), "type": "adaptive"}
-                    body["output_config"] = {**body.get("output_config", {}), "effort": effort}
-            tail = provider.sendable(tail)
         else:
             key = "messages"
             if body.keys() - CHAT_FIELDS:
@@ -146,8 +115,6 @@ class Request:
         calls = provider.open_calls(tail)
         if mode == "tools" and calls and all(calls):
             tail += [provider.tool_result(call_id, "[in progress]") for call_id in calls]
-            if provider.name == providers.ANTHROPIC:
-                tail = provider.joined_results(tail)
         elif mode == "idle" and not calls and tail:
             tail.append(provider.user([{"type": "input_text", "text": "."}]))
         else:
@@ -199,8 +166,6 @@ class Transport:
     def send(self, request: Request) -> dict[str, Any]:
         self._check_cancel()
         provider = providers.get(request.provider)
-        if request.provider == providers.ANTHROPIC:
-            return provider.send_wire(self, request.token, request.body)
         if request.provider == providers.CHAT:
             out = providers._post(self, request.url, request.headers, request.body,
                                   lambda response: provider.read_stream(response, self, allow_dsml=False))

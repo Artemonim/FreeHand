@@ -20,15 +20,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache, providers,
-                              shellenv, subagent, todotool)
-from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, VANILLA_TOOLS, Agent, apply_vanilla, base_model,
-                                    user_origins)
+from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, legacy, prompt_cache,
+                              providers, shellenv, subagent, todotool)
+from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
+                                    base_model, user_origins)
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.CHAT: None}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
                      "max_output_chars", "max_parallel", "audit", "auto_background")
@@ -58,71 +57,14 @@ RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
-# Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
-# Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
+# * The CLI and Settings share one set of built-in routes and credential names.
 SERVICES: dict[str, dict[str, Any]] = {
     "openai": {"label": "OpenAI", "provider": providers.RESPONSES, "api_key_env": "OPENAI_API_KEY"},
-    "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
-    "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
-               "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
-               "model": "gemini-4-neon"},
-    "deepseek": {"label": "DeepSeek", "provider": providers.CHAT, "api_key_env": "DEEPSEEK_API_KEY",
-                 "api_base": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro"},
-    "kimi": {"label": "Moonshot Kimi", "provider": providers.CHAT, "api_key_env": "MOONSHOT_API_KEY",
-             "api_base": "https://api.moonshot.ai/v1", "model": "kimi-k3.1-pro"},
-    "kimi-cn": {"label": "Moonshot Kimi (CN)", "provider": providers.CHAT, "api_key_env": "MOONSHOT_API_KEY",
-                "api_base": "https://api.moonshot.cn/v1", "model": "kimi-k3.1-pro"},
-    "qwen": {"label": "Alibaba Qwen", "provider": providers.CHAT, "api_key_env": "DASHSCOPE_API_KEY",
-             "api_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"},
-    "qwen-cn": {"label": "Alibaba Qwen (CN)", "provider": providers.CHAT, "api_key_env": "DASHSCOPE_API_KEY",
-                "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"},
-    "zai": {"label": "Z.ai GLM", "provider": providers.CHAT, "api_key_env": "ZAI_API_KEY",
-            "api_base": "https://api.z.ai/api/paas/v4", "model": "glm-5.3"},
-    "zhipu": {"label": "Zhipu GLM (CN)", "provider": providers.CHAT, "api_key_env": "ZHIPU_API_KEY",
-              "api_base": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-5.3"},
-    "minimax": {"label": "MiniMax", "provider": providers.CHAT, "api_key_env": "MINIMAX_API_KEY",
-                "api_base": "https://api.minimax.io/v1", "model": "MiniMax-M3"},
-    "minimax-cn": {"label": "MiniMax (CN)", "provider": providers.CHAT, "api_key_env": "MINIMAX_API_KEY",
-                   "api_base": "https://api.minimax.cn/v1", "model": "MiniMax-M3"},
-    "xai": {"label": "xAI", "provider": providers.CHAT, "api_key_env": "XAI_API_KEY",
-            "api_base": "https://api.x.ai/v1", "model": "grok-4.7"},
-    "groq": {"label": "Groq", "provider": providers.CHAT, "api_key_env": "GROQ_API_KEY",
-             "api_base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
-    "mistral": {"label": "Mistral", "provider": providers.CHAT, "api_key_env": "MISTRAL_API_KEY",
-                "api_base": "https://api.mistral.ai/v1", "model": "mistral-large-4"},
-    # A Bedrock API key is sent as the Anthropic SDK's key or a bearer token; both routes have no GET /models, and
-    # which models an account may call depends on the account and its region, so the model is only a starting point.
-    "bedrock": {"label": "Amazon Bedrock", "provider": providers.ANTHROPIC, "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
-                "api_base": "https://bedrock-runtime.{region}.amazonaws.com/anthropic", "region": "us-east-1",
-                "model": "global.anthropic.claude-opus-5-5"},
-    "bedrock-openai": {"label": "Bedrock (OpenAI API)", "provider": providers.CHAT,
-                       "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
-                       "api_base": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", "region": "us-east-1",
-                       "model": "openai.gpt-oss-120b-1:0"},
-    # Azure names a model by the deployment the person made of it, so the model is asked for ("deployment") and the
-    # preset's is only the name offered first. Each key variable is the one its vendor's own SDK reads.
-    "azure": {"label": "Azure OpenAI", "provider": providers.RESPONSES, "api_key_env": "AZURE_OPENAI_API_KEY",
-              "api_base": "https://{resource}.openai.azure.com/openai/v1", "model": DEFAULT_MODEL, "deployment": True},
-    "azure-claude": {"label": "Azure Foundry Claude", "provider": providers.ANTHROPIC,
-                     "api_key_env": "ANTHROPIC_FOUNDRY_API_KEY",
-                     "api_base": "https://{resource}.services.ai.azure.com/anthropic", "model": "claude-opus-5-5",
-                     "deployment": True},
-    # Vertex AI signs requests with the person's Google Cloud sign-in instead of a key (auth "google"), in their
-    # project; the global location, which Google recommends for its newest models, so the project is all that is asked
-    "vertex": {"label": "Google Vertex AI", "provider": providers.CHAT, "auth": "google",
-               "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
-               "model": "google/gemini-4-neon"},
-    "vertex-claude": {"label": "Vertex AI Claude", "provider": providers.ANTHROPIC, "auth": "google",
-                      "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global",
-                      "model": "claude-opus-5-5"},
+    "kimi-coding": {"label": "Kimi Coding", "provider": providers.CHAT, "api_key_env": providers.KIMI_ENV,
+                    "api_base": providers.KIMI_BASE, "model": "k3.1-pro"},
 }
-# What a preset's address leaves open ("{region}"), filled in at sign-in: the pattern a value must match, so that no
-# value can move the address to another host, and how one is described.
-PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name like us-east-1"),
-          "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource"),
-          "project": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"), "a Google Cloud project ID like my-project")}
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
                    "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
@@ -210,29 +152,6 @@ def load_settings() -> dict[str, Any]:
         return read_settings()
     except SettingsError:
         return {}
-
-
-def gateway() -> dict[str, Any] | None:
-    """The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages
-    API with one key (such as LiteLLM), e.g. {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "..."}.
-    With it, the model's name picks the API, for new sessions and for /model."""
-    gw = load_settings().get("gateway")
-    return gw if isinstance(gw, dict) and gw.get("api_base") else None
-
-
-def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
-    """Provider settings for *model* through the gateway: Claude models (a name containing "claude-") take the
-    Messages API at the base without /v1 (the SDK adds it), or at gw["anthropic_api_base"]; Gemini models (a name
-    containing "gemini-") Chat Completions at the base, since some gateways serve them only there; the rest the
-    Responses API. gw["accounts"] (prefix -> account) goes along: the runtime pins those models to that account."""
-    base = str(gw["api_base"]).rstrip("/")
-    route = {"api_key_env": gw.get("api_key_env"), "auth": "api_key", "accounts": gw.get("accounts")}
-    if "claude-" in model:
-        return {"provider": providers.ANTHROPIC, **route,
-                "api_base": gw.get("anthropic_api_base") or (base[:-3] if base.endswith("/v1") else base)}
-    if "gemini-" in model:
-        return {"provider": providers.CHAT, "api_base": base, **route}
-    return {"provider": providers.RESPONSES, "api_base": base, **route}
 
 
 @contextlib.contextmanager
@@ -368,7 +287,7 @@ def _edit_subagent_routes(config: dict[str, Any], action: str, request: dict[str
     config["models"] = models
 
 
-CONNECTION_SETTINGS = ("provider", "gateway", "reasoning_effort", *PROVIDER_SETTINGS)
+CONNECTION_SETTINGS = ("provider", "reasoning_effort", *PROVIDER_SETTINGS)
 
 
 def sync_connection(data: dict[str, Any]) -> None:
@@ -376,7 +295,8 @@ def sync_connection(data: dict[str, Any]) -> None:
     cid = data.get("active_connection")
     profiles = data.get("connections", {})
     if cid and isinstance(profiles, dict) and isinstance(profiles.get(cid), dict):
-        profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
+        if not legacy.unsupported(data) and not legacy.unsupported(profiles[cid].get("config") or {}):
+            profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -437,67 +357,25 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
         data = read_settings()
         if data.get("active_connection") and config.get("connection_id") != data["active_connection"]:
             return
-        if config.get("gateway") != data.get("gateway"):
+        from freehand.connections import identity
+        if legacy.unsupported(data) or identity(config) != identity(data):
             return
-        if not config.get("gateway"):
-            from freehand.connections import identity
-            if identity(config) != identity(data):
-                return
         data[key] = value
         sync_connection(data)
         write_settings(data)
 
 
-def service_places(service: str) -> dict[str, str]:
-    """What *service*'s address leaves open, each with the value offered first: a region or a project from the
-    setting the vendor's own tools read, else the preset's; nothing for a resource, whose name only the person
-    knows."""
+def service_settings(service: str) -> dict[str, Any]:
+    """Only non-default endpoints need additional settings alongside the provider name."""
     preset = SERVICES.get(service) or {}
-    places = {}
-    for place in re.findall(r"\{(\w+)\}", str(preset.get("api_base") or "")):
-        names = {"region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
-                 "project": ("GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT")}.get(place, ())
-        value = next((os.environ[name].strip() for name in names
-                      if PLACES[place][0].fullmatch(os.environ.get(name, "").strip())), "")
-        places[place] = value or str(preset.get(place) or "")
-    return places
-
-
-def place_problem(place: str, value: str) -> str | None:
-    """What is wrong with *value* for an address's *place*, in words for the person; None when nothing is."""
-    pattern, what = PLACES[place]
-    if not value:
-        return f"Enter {what}."
-    return None if pattern.fullmatch(value) else f"{value!r} is not {what}."
-
-
-def service_settings(service: str, places: dict[str, str] | None = None, model: str | None = None) -> dict[str, Any]:
-    """What a key service sets besides its provider: its address (with *places* filled in), the variable its key is
-    saved under and its model (*model*, an Azure deployment's name, else the preset's). Nothing for the two whose
-    provider is the service. ValueError when a place is missing or malformed."""
-    preset = SERVICES.get(service) or {}
-    if not preset.get("api_base"):
-        return {}
-    base = str(preset["api_base"])
-    for place, offered in service_places(service).items():
-        value = str((places or {}).get(place) or offered).strip()
-        problem = place_problem(place, value)
-        if problem:
-            raise ValueError(problem)
-        base = base.replace("{" + place + "}", value)
-    return {"api_base": base, **{k: preset[k] for k in ("api_key_env", "model", "auth") if k in preset},
-            **({"model": model} if model else {})}
+    return {k: preset[k] for k in ("api_base", "api_key_env", "model")} if preset.get("api_base") else {}
 
 
 def service_of(provider: str, api_base: str) -> str | None:
-    """The preset an address belongs to, in whichever region it names; None for an address of the person's own."""
     base = str(api_base or "").rstrip("/")
     for name, spec in SERVICES.items():
         own = str(spec.get("api_base") or providers.get(spec["provider"]).api_base).rstrip("/")
-        pattern = re.escape(own)
-        for place, (allowed, _) in PLACES.items():
-            pattern = pattern.replace(re.escape("{" + place + "}"), allowed.pattern)
-        if spec["provider"] == provider and re.fullmatch(pattern, base):
+        if spec["provider"] == provider and base == own:
             return name
     return None
 
@@ -514,19 +392,15 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list
 
 
 def credentials_problem(cfg: dict[str, Any]) -> str | None:
-    """Why a session with this config has nothing to sign its requests with, in words for the person. None when it
-    has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
+    """A local compatible server can run without a key. Hosted subscriptions require their own credentials."""
+    if legacy.unsupported(cfg):
+        return legacy.WARNING
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
-    if name == providers.COPILOT:
-        from freehand.runtime import copilot
-        if not copilot.available():
-            return copilot.INSTALL
-        return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
-    if mode == "google":
-        return auth.google_problem()
+    if providers.kimi_coding(cfg):
+        return providers.kimi_problem(cfg, providers.api_key(env) if mode in ("auto", "api_key") else None)
     if mode == "none" or name == providers.CHAT:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
@@ -535,15 +409,13 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
-    if name == providers.ANTHROPIC:
-        return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
-                "(Claude subscriptions cannot be used; Claude models need an API key.)")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     return ("Not signed in. One of these sets Freehand up:\n"
             "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
             f"  freehand login openai      save an OpenAI API key (or set {env})\n"
-            "  freehand login anthropic   save an Anthropic API key and use Claude models")
+            "  freehand login openrouter  save an OpenRouter API key\n"
+            "  freehand login kimi-coding save a Kimi Coding key")
 
 
 def models_cache() -> dict[str, Any]:
@@ -591,32 +463,24 @@ def _valid_context_window(value: Any) -> int | None:
 def refresh_models(token: str | None, api_base: str, provider: str = providers.RESPONSES,
                    timeout: float = 60) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
-    if provider == providers.ANTHROPIC:
-        # * None lets the SDK pick up credentials from the environment even for a custom address.
-        with providers.anthropic_client(token or "", api_base, max_retries=0, timeout=timeout) as client:
-            # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
-            models = [{"slug": m.id, "display_name": m.display_name,
-                       "context_window": _valid_context_window(m.max_input_tokens),
-                       "visibility": "list"} for m in client.models.list(limit=1000).data]
+    data = _mapping(auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout))
+    if isinstance(data.get("models"), list):
+        models = [m for m in data["models"] if isinstance(m, dict)]
+        for m in models:
+            if "context_window" in m:
+                m["context_window"] = _valid_context_window(m["context_window"])
+    elif isinstance(data.get("data"), list):
+        models = [
+            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
+             "context_window": (_valid_context_window(m.get("context_window"))
+                                or _valid_context_window(m.get("context_length"))
+                                or _valid_context_window(m.get("max_model_len"))
+                                or _valid_context_window(m.get("input_token_limit"))
+                                or _valid_context_window(_mapping(m.get("top_provider")).get("context_length")))}
+            for m in data["data"] if isinstance(m, dict)
+        ]
     else:
-        data = _mapping(auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout))
-        if isinstance(data.get("models"), list):
-            models = [m for m in data["models"] if isinstance(m, dict)]
-            for m in models:
-                if "context_window" in m:
-                    m["context_window"] = _valid_context_window(m["context_window"])
-        elif isinstance(data.get("data"), list):
-            models = [
-                {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-                 "context_window": (_valid_context_window(m.get("context_window"))
-                                    or _valid_context_window(m.get("context_length"))
-                                    or _valid_context_window(m.get("max_model_len"))
-                                    or _valid_context_window(m.get("input_token_limit"))
-                                    or _valid_context_window(_mapping(m.get("top_provider")).get("context_length")))}
-                for m in data["data"] if isinstance(m, dict)
-            ]
-        else:
-            raise ValueError("Expected a model list.")
+        raise ValueError("Expected a model list.")
     models = [m for m in models if isinstance(m.get("slug"), str) and m["slug"]]
     key = _model_source_key(provider, api_base)
     with _settings_lock():
@@ -799,7 +663,7 @@ def _connection_model_options(settings: dict[str, Any], provider: str, target: s
     matches = []
     for profile in _mapping(settings.get("connections")).values():
         cfg = _mapping(_mapping(profile).get("config"))
-        if _mapping(cfg.get("gateway")).get("api_base") or (cfg.get("provider") or providers.RESPONSES) != provider:
+        if legacy.unsupported(cfg) or (cfg.get("provider") or providers.RESPONSES) != provider:
             continue
         if _normalized_api_base(cfg.get("api_base") or default_base) == target:
             matches.append(cfg)
@@ -824,27 +688,19 @@ def _connection_model_options(settings: dict[str, Any], provider: str, target: s
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
+    """Resolve a new session without reusing credentials or model settings from another route."""
     if settings is None:
         settings = load_settings()
     overrides = overrides or {}
-    gw = settings.get("gateway")
-    gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
-    left_gateway = bool(gw and overrides.get("provider"))
-    if left_gateway:
-        gw = None
-    redirected = False
-    if gw and "api_base" in overrides:
-        target = _normalized_api_base(overrides["api_base"])
-        redirected = not target or target != _normalized_api_base(gw.get("api_base"))
-        if redirected:
-            gw = None
-    route = None
-    if gw:
-        model = str(overrides.get("model") or settings.get("model") or DEFAULT_MODEL)
-        route = {"model": model, **gateway_route(model, gw)}
-    active = settings.get("provider") or providers.RESPONSES
-    name = (route or {}).get("provider") or overrides.get("provider") or active
+    profile = legacy.active_profile(settings)
+    active = profile.get("provider") or providers.RESPONSES
+    name = overrides.get("provider") or active
+    retired = legacy.unsupported(profile)
+    explicit_base = overrides.get("api_base") and name in providers.PROVIDERS
+    if retired and not (overrides.get("provider") or explicit_base):
+        # * Settings and discovery can describe an unavailable default without selecting any replacement.
+        return {**{k: profile[k] for k in (*CONNECTION_SETTINGS, *legacy.PROFILE_FIELDS) if k in profile},
+                "provider": name, "workdir": str(cwd), "connection_id": settings.get("active_connection") or "current"}
     prov = providers.get(name)
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
@@ -852,18 +708,17 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
-    same = bool(route) or (active == name and not left_gateway)
+    same = active == name and not retired
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
-    config.update(route or {})
     # * Model limits and effort recommendations depend on the destination, even within one provider.
     if "api_base" in overrides:
         config["api_base"] = overrides["api_base"]
     target = _normalized_api_base(overrides.get("api_base", config.get("api_base") or prov.api_base))
     changed_base = "api_base" in overrides and (
-        not target or target != _normalized_api_base(settings.get("api_base") or providers.get(active).api_base))
-    switched = redirected or (route is None and (not same or changed_base))
+        not target or target != _normalized_api_base(settings.get("api_base") or prov.api_base))
+    switched = not same or changed_base
     if switched:
-        for key in ("accounts", "request_extra", "context_window", "max_output_tokens", "service_tier"):
+        for key in ("request_extra", "context_window", "max_output_tokens", "service_tier"):
             config.pop(key, None)
         config["model_options"] = {}
         if overrides.get("provider") and not overrides.get("connection_id") and "model_options" not in overrides:
@@ -874,7 +729,6 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
-    config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: overrides.get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens",
@@ -891,18 +745,24 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config["api_key_env"] = None
     if switched and "auth" not in overrides:
         config["auth"] = "auto"
-    config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
+    if not config.get("api_key_env"):
+        config["api_key_env"] = providers.key_env(config, prov)
     apply_vanilla(config)
     return config
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+    return _create(sessions_dir(), cwd, interactive, overrides, project, worktree, web)
+
+
+def _create(root: Path, cwd: Path | None, interactive: bool, overrides: dict[str, Any] | None, project: bool,
+            worktree: dict[str, Any] | None, web: bool, settings: dict[str, Any] | None = None) -> Path:
     # * A delegated headless child uses one UUID for both the relay session and the runtime's provider identity.
     sid = uuid.uuid4().hex
     if interactive or not os.environ.get(shellenv.ENV_SUBAGENT_DEPTH):
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + sid[:6]
-    d = sessions_dir() / sid
+    d = root / sid
     d.mkdir(parents=True)
     if cwd is None:
         project = False
@@ -912,7 +772,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    config = new_config(cwd, interactive=interactive, overrides=overrides, settings=settings)
     # * Process-only controls never replace explicit session settings on disk.
     for name in VANILLA_TOOLS:
         if overrides and name in overrides:
@@ -975,6 +835,11 @@ def info(d: Path) -> dict[str, Any]:
         data["has_messages"] = bool(records)
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
         data["asked"], data["has_messages"] = 0.0, False
+    if not data["has_messages"] and not data["turns"] and (d / "transcript.json").is_file():
+        try:
+            data["has_messages"] = bool(data.get("continued_from") or legacy.source(d)) and bool(_transcript_items(d))
+        except (ValueError, OSError):
+            pass
     data["asked"] = data["asked"] or data["updated"]
     data["title"] = data.get("title") or first_user_text(d)
     data["path"] = d
@@ -986,7 +851,12 @@ def _transcript_items(d: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
     try:
         data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError, OSError):
+    except ValueError:
+        try:
+            return legacy.view_items(d)[0] if legacy.source(d) else []
+        except (ValueError, OSError):
+            return []
+    except OSError:
         return []
     items = data.get("items") if isinstance(data, dict) else data
     if not isinstance(items, list):
@@ -1107,20 +977,93 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
         save_rewind_meta(agent, conversation=True)
 
 
-def copy_journal(d: Path, new: Path) -> None:
+def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | None = None) -> None:
     """Mark a branch boundary so unfinished children remain owned only by the source."""
     import shutil
+    from freehand import export
 
     (new / "log").mkdir(exist_ok=True)
     source, target = d / "log" / "journal.jsonl", new / "log" / "journal.jsonl"
-    if source.exists():
+    if legacy_items is not None and next(export.recorded_journal(d), None) is None:
+        with target.open("w", encoding="utf-8") as stream:
+            for event in legacy.journal(legacy_items):
+                stream.write(json.dumps(event) + "\n")
+    elif source.exists():
         shutil.copy2(source, target)
-        with target.open("ab+") as stream:
-            if stream.tell():
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b"\n":
-                    stream.write(b"\n")
-            stream.write(b'{"kind":"fork"}\n')
+    else:
+        return
+    with target.open("ab+") as stream:
+        if stream.tell():
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.write(b"\n")
+        if legacy_items is not None:
+            # * Inline legacy images can have no file, even when their journal counts are nonzero.
+            last = max((int(p.stem) for p in export.stored_images(new) if p.stem.isdecimal()), default=0)
+            stream.write(json.dumps({"kind": "legacy_images", "last": last}).encode() + b"\n")
+        stream.write(b'{"kind":"fork"}\n')
+
+
+def continue_legacy(d: Path, cid: str, *, web: bool = False) -> Path:
+    """Publish a fully written copy using a saved connection, leaving both source and global defaults intact."""
+    import shutil
+    import tempfile
+
+    from freehand import connections
+    with exclusive_lock(d):
+        src = info(d)
+        dialect = legacy.source(d)
+        if not src or not dialect:
+            raise ValueError("Choose a read-only conversation.")
+        selected = connections.materialize(read_settings())
+        connections.activate(selected, cid)
+        config = connections.validate(selected["connections"][cid]["config"])
+        provider = providers.get(config["provider"])
+        if not (config.get("model") or DEFAULT_MODELS.get(provider.name)):
+            raise ValueError("Set a default model for the selected connection in Settings.")
+        if not (config.get("api_base") or provider.api_base):
+            raise ValueError("Set an endpoint for the selected connection in Settings.")
+        if problem := credentials_problem(config):
+            raise ValueError(problem)
+        if config.get("auth") == "api_key" and not connections.credential(config)["ready"]:
+            raise ValueError("Add a key for the selected connection in Settings.")
+        items = legacy.read_items(d)
+        if not items and (src.get("turns") or src.get("has_messages")):
+            raise ValueError("Cannot continue a conversation with a missing or empty transcript.")
+        if not isinstance(src.get("cwd"), str) or "\x00" in src["cwd"] or not Path(src["cwd"]).is_absolute():
+            raise ValueError("The original conversation has no valid absolute working directory.")
+        cwd = Path(src["cwd"])
+        try:
+            converted = legacy.convert(items, dialect, provider.name, cwd)
+            provider.pair_calls(converted, NO_RESULT)
+            checkpointtool.validate_pairs(converted)
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ValueError("Could not convert the saved transcript. The original is unchanged.") from exc
+        project = project_path(src)
+        worktree = {**src["worktree"], "project": project} if src.get("worktree") else None
+        # * Staging outside sessions keeps partial copies invisible to all clients, including prefix lookup.
+        with tempfile.TemporaryDirectory(dir=auth.home(), prefix="continue-") as staging:
+            new = _create(Path(staging), cwd, True, None, project is not None, worktree, web, selected)
+            for name in ("messages.json", "snapshots.json", "todos.json"):
+                if (d / name).is_file():
+                    shutil.copy2(d / name, new / name)
+            for name in ("images", "snapshots.git"):
+                if (d / name).is_dir():
+                    shutil.copytree(d / name, new / name)
+            copy_journal(d, new, legacy_items=items)
+            agent = Agent(new)
+            agent.log_to_stderr = False
+            agent.start()
+            agent.items = converted
+            old = src["meta"]
+            agent.meta.update(turn=old.get("turn", 0), status="idle", transcript_provider=provider.name,
+                              user_origins=user_origins(old), todos_preserved=old.get("todos_preserved") is True)
+            agent.save_transcript()
+            agent.save_meta()
+            header = json.loads((new / "session.json").read_text(encoding="utf-8"))
+            header.update(continued_from=d.name, title=(src.get("title") or "Untitled") + " (continued)")
+            _atomic_write_json(new / "session.json", header)
+            return new.rename(sessions_dir() / new.name)
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
@@ -1242,6 +1185,17 @@ def auto_title(d: Path) -> str | None:
 
     from freehand import export
     from freehand.runtime.agent import Agent
+
+    class TitleAgent(Agent):
+        title_only = True
+
+        def load_prompt(self) -> None:
+            self.prompt = TITLE_PROMPT
+
+        @property
+        def tools(self) -> list[dict[str, Any]]:
+            return []
+
     if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
         return None
     entries = list(export.timeline(d))
@@ -1255,9 +1209,18 @@ def auto_title(d: Path) -> str | None:
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
                     "progress_updates": False})
+        # * Inherit routing and generation options without letting extensions redefine the task or its output.
+        extra = cfg.get("request_extra")
+        if extra is not None:
+            if not isinstance(extra, dict):
+                return None
+            allowed = {"model", "provider", "service_tier", "reasoning", "reasoning_effort", "thinking",
+                       "enable_thinking",
+                       "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty", "presence_penalty",
+                       "repetition_penalty", "max_tokens", "max_completion_tokens", "stream", "stream_options"}
+            cfg["request_extra"] = {key: value for key, value in extra.items() if key in allowed}
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
-        agent = Agent(h)
+        agent = TitleAgent(h)
         agent.log_to_stderr = False
         try:
             agent.start()

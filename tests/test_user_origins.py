@@ -8,19 +8,12 @@ import pytest
 
 from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, image_data_url,
                           image_blocks, journal_records, make_png, read_transcript, request_notes, user_item)
-from fake_providers import FakeAnthropic, FakeChat, text
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, meta, say
-from freehand.runtime import compaction, copilot as runtime_copilot, providers
+from freehand.runtime import compaction, providers
 from freehand.runtime.agent import Agent
 
-RESPONSES, ANTHROPIC, CHAT, COPILOT = (
-    providers.RESPONSES, providers.ANTHROPIC, providers.CHAT, providers.COPILOT)
-
-
-def anthropic_session(tmp_path, url, monkeypatch, **config):
-    monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
-    return make_session(tmp_path, url, provider="anthropic", model="claude-opus-5-5",
-                        api_key_env="FH_ANTHROPIC_KEY", **config)
+RESPONSES, CHAT = providers.RESPONSES, providers.CHAT
 
 
 def report_text(request, provider):
@@ -196,13 +189,10 @@ def test_view_image_message_is_never_registered_as_an_original_user_message(tmp_
     assert event["original_users_tracked"] == 1 and event["original_users_missing"] == 0
 
 
-def _session_for_provider(root, monkeypatch, provider, script):
+def _session_for_provider(root, provider, script):
     if provider == RESPONSES:
         server = FakeResponses(script)
         return server, make_session(root, server.url)
-    if provider == ANTHROPIC:
-        server = FakeAnthropic(script)
-        return server, anthropic_session(root, server.url, monkeypatch)
     server = FakeChat(script)
     return server, make_session(root, server.url, provider="openai-chat", model="deepseek-v4-pro", auth="none")
 
@@ -210,25 +200,22 @@ def _session_for_provider(root, monkeypatch, provider, script):
 def _provider_script(provider, first, second):
     if provider == RESPONSES:
         return [[say(first)], [say(second)]]
-    if provider == ANTHROPIC:
-        return [[text(first)], [text(second)]]
     return [{"content": first}, {"content": second}]
 
 
 @pytest.mark.parametrize("case", [
-    "responses-inline", "anthropic-base64", "chat-native", "chat-nested", "chat-bare", "chat-output-text",
+    "responses-inline", "chat-native", "chat-nested", "chat-bare", "chat-output-text",
 ])
-def test_equivalent_provider_and_wrapper_shapes_keep_originals_preserved(tmp_path, monkeypatch, case):
+def test_equivalent_provider_and_wrapper_shapes_keep_originals_preserved(tmp_path, case):
     png = make_png(4, 6, b"wrapper")
     provider = {
         "responses-inline": RESPONSES,
-        "anthropic-base64": ANTHROPIC,
         "chat-native": CHAT,
         "chat-nested": CHAT,
         "chat-bare": CHAT,
         "chat-output-text": CHAT,
     }[case]
-    srv, h = _session_for_provider(tmp_path, monkeypatch, provider, _provider_script(provider, "one", "two"))
+    srv, h = _session_for_provider(tmp_path, provider, _provider_script(provider, "one", "two"))
     try:
         agent = Agent(h)
         agent.start()
@@ -286,16 +273,15 @@ def test_equivalent_provider_and_wrapper_shapes_keep_originals_preserved(tmp_pat
 
 
 @pytest.mark.parametrize("source,dest", [
-    (RESPONSES, ANTHROPIC), (ANTHROPIC, RESPONSES), (RESPONSES, CHAT), (CHAT, RESPONSES),
-], ids=["responses-to-anthropic", "anthropic-to-responses", "responses-to-chat", "chat-to-responses"])
+    (RESPONSES, CHAT), (CHAT, RESPONSES),
+], ids=["responses-to-chat", "chat-to-responses"])
 def test_switch_api_reuses_registry_and_inline_image_bytes_stay_preserved(
-        tmp_path, monkeypatch, source, dest):
-    monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
+        tmp_path, source, dest):
     png = make_png(2, 4, b"switch")
     source_srv, h = _session_for_provider(
-        tmp_path / "source", monkeypatch, source, _provider_script(source, "one", "two")[:1])
+        tmp_path / "source", source, _provider_script(source, "one", "two")[:1])
     dest_srv, _ = _session_for_provider(
-        tmp_path / "dest", monkeypatch, dest, _provider_script(dest, "two", "two")[:1])
+        tmp_path / "dest", dest, _provider_script(dest, "two", "two")[:1])
     try:
         agent = Agent(h)
         agent.start()
@@ -304,8 +290,6 @@ def test_switch_api_reuses_registry_and_inline_image_bytes_stay_preserved(
         before = copy.deepcopy(agent.meta["user_origins"])
         assert len(before["digests"]) == 1 and before["complete"] is True
         settings = {"api_base": dest_srv.url, "api_key_env": None, "auth": "none"}
-        if dest == ANTHROPIC:
-            settings = {"api_base": dest_srv.url, "api_key_env": "FH_ANTHROPIC_KEY", "auth": "api_key"}
         agent.switch_api("test-model", dest, **settings)
         assert agent.provider.name == dest
         assert agent.meta["user_origins"] == before
@@ -324,10 +308,10 @@ def test_switch_api_reuses_registry_and_inline_image_bytes_stay_preserved(
 
 @pytest.mark.parametrize("remote", ["https://example.invalid/pic.png", "/tmp/local-pic.png"],
                          ids=["remote-url", "local-path"])
-def test_switch_api_warns_when_a_non_inline_image_cannot_be_carried(tmp_path, monkeypatch, remote):
+def test_switch_api_warns_when_a_non_inline_image_cannot_be_carried(tmp_path, remote):
     chat_script = [{"content": "one"}]
     source_srv = FakeChat(chat_script)
-    dest_srv = FakeAnthropic([[text("two")]])
+    dest_srv = FakeResponses([[say("two")]])
     try:
         h = make_session(tmp_path, source_srv.url, provider="openai-chat", model="deepseek-v4-pro",
                          auth="none")
@@ -335,9 +319,13 @@ def test_switch_api_warns_when_a_non_inline_image_cannot_be_carried(tmp_path, mo
         agent.start()
         assert agent.submit("look", images=[{"type": "input_image", "image_url": remote}]) == ("replied", "one")
         before = copy.deepcopy(agent.meta["user_origins"])
-        monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
-        agent.switch_api("claude-opus-5-5", ANTHROPIC, api_base=dest_srv.url,
-                         api_key_env="FH_ANTHROPIC_KEY", auth="api_key")
+        # * Chat accepts a nested image_url wrapper which cannot be carried as a Responses input_image.
+        def wrap_image(items):
+            image = items[0]["content"][-1]
+            image["image_url"] = {"type": "image_url", "image_url": image["image_url"]}
+
+        edit_transcript(h, wrap_image)
+        agent.switch_api("fake", RESPONSES, api_base=dest_srv.url, api_key_env=None, auth="none")
         assert agent.meta["user_origins"] == before
         edit_transcript(h, bump_assistant)
         assert agent.submit("after switch") == ("replied", "two")
@@ -346,32 +334,28 @@ def test_switch_api_warns_when_a_non_inline_image_cannot_be_carried(tmp_path, mo
         dest_srv.close()
 
     request = dest_srv.requests[0]
-    report = report_text(request, ANTHROPIC)
+    report = report_text(request, RESPONSES)
     assert "WARNING: 1 of 2 tracked original user messages are missing or changed" in report
     assert "Original user messages: preserved" not in report
-    assert image_blocks(request, ANTHROPIC) == []
-    assert remote not in json.dumps(request["messages"])
-    event = journal_records(h, "transcript_edit")[0]
+    assert image_blocks(request, RESPONSES) == []
+    assert remote not in json.dumps(request["input"])
+    event = journal_records(h, "transcript_edit")[-1]
     assert (event["original_users_tracked"], event["original_users_present"],
             event["original_users_missing"], event["original_users_complete"]) == (1, 0, 1, True)
     assert event["added_images"] == []
 
 
 @pytest.mark.parametrize("source,dest,text,has_image", [
-    (RESPONSES, ANTHROPIC, "text only", False),
-    (ANTHROPIC, RESPONSES, "", True),
     (CHAT, RESPONSES, "", True),
     (RESPONSES, CHAT, "text only", False),
-], ids=["responses-text-to-anthropic", "anthropic-image-to-responses", "chat-image-to-responses",
-        "responses-text-to-chat"])
+], ids=["chat-image-to-responses", "responses-text-to-chat"])
 def test_switch_api_text_only_and_image_only_payloads_stay_preserved(
-        tmp_path, monkeypatch, source, dest, text, has_image):
-    monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
+        tmp_path, source, dest, text, has_image):
     png = make_png(2, 4, b"payload")
     source_srv, h = _session_for_provider(
-        tmp_path / "source", monkeypatch, source, _provider_script(source, "one", "one")[:1])
+        tmp_path / "source", source, _provider_script(source, "one", "one")[:1])
     dest_srv, _ = _session_for_provider(
-        tmp_path / "dest", monkeypatch, dest, _provider_script(dest, "two", "two")[:1])
+        tmp_path / "dest", dest, _provider_script(dest, "two", "two")[:1])
     try:
         agent = Agent(h)
         agent.start()
@@ -379,8 +363,6 @@ def test_switch_api_text_only_and_image_only_payloads_stay_preserved(
         assert agent.submit(text, images=images) == ("replied", "one")
         before = copy.deepcopy(agent.meta["user_origins"])
         settings = {"api_base": dest_srv.url, "api_key_env": None, "auth": "none"}
-        if dest == ANTHROPIC:
-            settings = {"api_base": dest_srv.url, "api_key_env": "FH_ANTHROPIC_KEY", "auth": "api_key"}
         agent.switch_api("test-model", dest, **settings)
         assert agent.meta["user_origins"] == before
         edit_transcript(h, bump_assistant)
@@ -399,73 +381,25 @@ def test_switch_api_text_only_and_image_only_payloads_stay_preserved(
         assert "text only" in json.dumps(request)
 
 
-def test_switch_api_copilot_inline_image_keeps_origin_preserved(tmp_path, monkeypatch):
-    png = make_png(3, 4, b"copilot-switch")
-    sent = []
-
-    class Bridge:
-        def request(self, operation, data, **kwargs):
-            sent.append(copy.deepcopy(data))
-            return {"output": {"role": "assistant", "content": "ok"},
-                    "usage": {"input_tokens": 100, "output_tokens": 5}, "status": "completed"}
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(runtime_copilot, "Bridge", Bridge)
-    dest_srv = FakeResponses([[say("two")]])
-    try:
-        h = make_session(tmp_path / "source", providers.Copilot.api_base, provider="copilot", model="test")
-        agent = Agent(h)
-        agent.start()
-        image_part = {"type": "input_image", "image_url": image_data_url(png)}
-        assert agent.submit("look", images=[image_part]) == ("replied", "ok")
-        before = copy.deepcopy(agent.meta["user_origins"])
-        agent.switch_api("fake", RESPONSES, api_base=dest_srv.url, api_key_env=None, auth="none")
-        assert agent.provider.name == RESPONSES
-        assert agent.meta["user_origins"] == before
-        edit_transcript(h, bump_assistant)
-        assert agent.submit("after switch") == ("replied", "two")
-    finally:
-        dest_srv.close()
-
-    request = dest_srv.requests[0]
-    report = report_text(request, RESPONSES)
-    assert "Original user messages: preserved (2/2)" in report
-    assert "WARNING:" not in report and "missing or changed" not in report
-    assert png in decoded_image_bytes(image_blocks(request, RESPONSES))
-
-
-def test_copilot_inline_images_are_preserved_and_remote_path_edits_are_unconfirmed(tmp_path, monkeypatch):
+def test_chat_inline_images_are_preserved_and_remote_path_edits_are_unconfirmed(tmp_path):
     png_a, png_b = make_png(2, 3, b"cpa"), make_png(3, 5, b"cpb")
-    sent = []
-
-    class Bridge:
-        def request(self, operation, data, **kwargs):
-            sent.append(copy.deepcopy(data))
-            return {"output": {"role": "assistant", "content": "ok"},
-                    "usage": {"input_tokens": 100, "output_tokens": 5}, "status": "completed"}
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(runtime_copilot, "Bridge", Bridge)
-    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test")
+    srv = FakeChat([{"content": "ok"}] * 3)
+    h = make_session(tmp_path, srv.url, provider=CHAT, auth="none")
     try:
         agent = Agent(h)
         agent.start()
         image_part = {"type": "input_image", "image_url": image_data_url(png_a)}
         assert agent.submit("look", images=[image_part]) == ("replied", "ok")
         assert len(meta(h)["user_origins"]["digests"]) == 1
-        edit_transcript(h, lambda items: [*items, user_item(COPILOT, "more", [png_b])])
+        edit_transcript(h, lambda items: [*items, user_item(CHAT, "more", [png_b])])
         assert agent.submit("after one") == ("replied", "ok")
-        first_report = "\n".join(request_notes({"items": sent[1]["items"]}, COPILOT))
+        first_report = "\n".join(request_notes(srv.requests[1], CHAT))
         assert "Original user messages: preserved (2/2)" in first_report
         assert "WARNING:" not in first_report
         assert f"PNG 3x5, {len(png_b)} bytes" in first_report
         assert first_report.count("included in this request as an image input") == 1
-        assert png_a in decoded_image_bytes(image_blocks({"items": sent[1]["items"]}, COPILOT))
-        assert png_b in decoded_image_bytes(image_blocks({"items": sent[1]["items"]}, COPILOT))
+        assert png_a in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
+        assert png_b in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
 
         remote_items = [
             {"role": "user", "content": [
@@ -478,9 +412,9 @@ def test_copilot_inline_images_are_preserved_and_remote_path_edits_are_unconfirm
         edit_transcript(h, lambda items: [*items, *copy.deepcopy(remote_items)])
         assert agent.submit("after two") == ("replied", "ok")
     finally:
-        pass
+        srv.close()
 
-    notes = request_notes({"items": sent[2]["items"]}, COPILOT)
+    notes = request_notes(srv.requests[2], CHAT)
     latest = notes[-1]
     assert "Original user messages: preserved (3/3)" in latest
     assert "included in this request as an image input" not in latest
@@ -583,18 +517,18 @@ def test_cold_legacy_edited_deletion_stays_unverified_without_preserved_zero(tmp
     assert "old untracked message" not in json.dumps(read_transcript(h))
 
 
-def test_cold_load_uses_configured_provider_for_anthropic_image_sendability(tmp_path, monkeypatch):
+def test_cold_load_uses_configured_provider_for_chat_image_sendability(tmp_path):
     png_a, png_b = make_png(2, 3, b"cold-a"), make_png(5, 4, b"cold-b")
-    srv = FakeAnthropic([[text("ok")], [text("after")]])
+    srv = FakeChat([{"content": "ok"}, {"content": "after"}])
     try:
-        h = anthropic_session(tmp_path, srv.url, monkeypatch)
+        h = make_session(tmp_path, srv.url, provider=CHAT, auth="none")
         agent = Agent(h)
         agent.start()
         assert agent.submit("look", images=[{"type": "input_image", "image_url": image_data_url(png_a)}]) == (
             "replied", "ok")
         baseline = read_transcript(h)
         assert "transcript_provider" not in meta(h)
-        edited = edit_transcript(h, lambda items: [*items, user_item(ANTHROPIC, "more", [png_b])])
+        edited = edit_transcript(h, lambda items: [*items, user_item(CHAT, "more", [png_b])])
         agent = Agent(h)
         assert agent.start() is True
         assert agent.edited_pending is True
@@ -603,14 +537,14 @@ def test_cold_load_uses_configured_provider_for_anthropic_image_sendability(tmp_
         srv.close()
 
     request = srv.requests[1]
-    report = report_text(request, ANTHROPIC)
+    report = report_text(request, CHAT)
     assert "Original user messages: preserved (1/1)" in report
     assert "WARNING:" not in report and "missing or changed" not in report
     assert f"PNG 5x4, {len(png_b)} bytes" in report
     assert "included in this request as an image input" in report
-    sent = decoded_image_bytes(image_blocks(request, ANTHROPIC))
+    sent = decoded_image_bytes(image_blocks(request, CHAT))
     assert png_a in sent and png_b in sent
-    estimate, chars_before, _, chars_after, _ = expected_edit_estimate(1000, baseline, edited, ANTHROPIC)
+    estimate, chars_before, _, chars_after, _ = expected_edit_estimate(1000, baseline, edited, CHAT)
     event = journal_records(h, "transcript_edit")[0]
     assert (event["when"], event["tail"], event["items_before"], event["items_after"]) == (
         "between turns", 0, len(baseline), len(edited))

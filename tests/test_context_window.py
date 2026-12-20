@@ -405,8 +405,8 @@ def test_openrouter_refresh_merges_into_its_source_and_preserves_other_providers
                                   api_base="https://api.openai.com/v1") == 500000
     assert session.context_window("vendor/other", provider="openai-chat",
                                   api_base="https://other.example/v1") is None
-    assert session.context_window("vendor/other", provider="anthropic",
-                                  api_base="https://api.anthropic.com") is None
+    assert session.context_window("vendor/other", provider="openai-responses",
+                                  api_base="https://api.openai.com/v1") is None
 
 
 def test_openrouter_discovery_filters_hidden_models_in_models_shape_and_keeps_data_shape_order(
@@ -558,28 +558,20 @@ def test_malformed_window_never_overwrites_a_previously_cached_valid_window(tmp_
                                   api_base="https://a.example/v1") == 65536
 
 
-def test_anthropic_discovery_drops_invalid_max_input_tokens(tmp_path, monkeypatch):
-    class SDK:
-        def __enter__(self):
-            self.models = self
-            return self
+def test_chat_discovery_drops_invalid_input_token_limits(tmp_path, monkeypatch):
+    def models_reply(*args, **kwargs):
+        return {"data": [
+            {"id": "fixture-claude-ok", "input_token_limit": 100_000_000},
+            {"id": "fixture-claude-bad", "input_token_limit": 100_000_001},
+            {"id": "fixture-claude-bool", "input_token_limit": True},
+        ]}
 
-        def __exit__(self, *args):
-            return None
-
-        def list(self, **kwargs):
-            return SimpleNamespace(data=[
-                SimpleNamespace(id="fixture-claude-ok", display_name="Ok", max_input_tokens=100_000_000),
-                SimpleNamespace(id="fixture-claude-bad", display_name="Bad", max_input_tokens=100_000_001),
-                SimpleNamespace(id="fixture-claude-bool", display_name="Bool", max_input_tokens=True),
-            ])
-
-    monkeypatch.setattr(providers, "anthropic_client", lambda *a, **kw: SDK())
-    models = session.refresh_models("key", "https://api.anthropic.com", providers.ANTHROPIC)
+    monkeypatch.setattr(auth, "get_json", models_reply)
+    models = session.refresh_models("key", "https://openrouter.ai/api/v1", providers.CHAT)
     assert {m["slug"]: m["context_window"] for m in models} == {
         "fixture-claude-ok": 100_000_000, "fixture-claude-bad": None, "fixture-claude-bool": None}
     cache = json.loads((auth.home() / "models.json").read_text())
-    scoped = cache["sources"]["anthropic|https://api.anthropic.com"]["models"]
+    scoped = cache["sources"]["openai-chat|https://openrouter.ai/api/v1"]["models"]
     assert scoped["fixture-claude-ok"]["context_window"] == 100_000_000
     assert "context_window" not in scoped["fixture-claude-bad"]
     assert "context_window" not in scoped["fixture-claude-bool"]

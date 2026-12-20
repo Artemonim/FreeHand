@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fake_providers import FakeChat
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, load_runtime, make_session, say)
 from test_progress_updates import agent
 from freehand.control import doing
@@ -27,14 +27,13 @@ def test_tool_protocol_always_requires_description_and_returns_fresh_specs():
     assert tool_specs("someone")[0]["parameters"]["required"] == ["command", "description"]
 
 
-@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests(tmp_path, provider, enabled):
     args = {"command": "printf actual-output", "description": "检查回归测试"}
     script = {"openai-responses": [[call("bash", 1, **args)], [say("Done")]],
-              "openai-chat": [{"tool_calls": [("bash", args)]}, {"content": "Done"}],
-              "anthropic": [[tool_use("bash", 1, **args)], [text("Done")]]}[provider]
-    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script * 2)
+              "openai-chat": [{"tool_calls": [("bash", args)]}, {"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script * 2)
     try:
         a = agent(tmp_path, srv, provider, progress_updates=enabled, **BASE_TOOL_SETTINGS)
         seen = []
@@ -49,7 +48,7 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
         for request in srv.requests:
             tool = request["tools"][0]
             tool = tool.get("function", tool)
-            schema = tool.get("parameters", tool.get("input_schema"))
+            schema = tool["parameters"]
             assert schema["required"] == ["command", "description"]
             assert schema["properties"]["description"]["type"] == "string"
         assert next(d for k, d in seen if k == "tool_start")["args"] == args
@@ -58,12 +57,11 @@ def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_re
         srv.close()
 
 
-@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_providers(tmp_path, provider):
     script = {"openai-responses": [[say("Done")]],
-              "openai-chat": [{"content": "Done"}],
-              "anthropic": [[text("Done")]]}[provider]
-    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
+              "openai-chat": [{"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
     try:
         a = agent(tmp_path, srv, provider)
         assert a.submit("hi")[0] == "replied"
@@ -73,14 +71,14 @@ def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_prov
             inner = spec.get("function", spec)
             tools[inner["name"]] = (spec, inner)
         command_spec, command = tools["bash"]
-        schema = command.get("parameters", command.get("input_schema"))
+        schema = command["parameters"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
         assert schema["required"] == ["command", "description"]
         assert schema["properties"]["background"]["type"] == "boolean"
         assert "background" not in schema["required"]
         assert "timeout_s" in schema["properties"]
         jobs_spec, jobs = tools["bash_jobs"]
-        jobs_schema = jobs.get("parameters", jobs.get("input_schema"))
+        jobs_schema = jobs["parameters"]
         assert jobs_schema["required"] == ["action"] and jobs_schema["additionalProperties"] is False
         assert set(jobs_schema["properties"]["action"]["enum"]) == {"status", "wait", "tail", "cancel"}
         assert jobs_schema["properties"]["job_ids"]["type"] == "array"
@@ -95,12 +93,11 @@ def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_prov
         srv.close()
 
 
-@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_path, provider):
     script = {"openai-responses": [[say("Done")]],
-              "openai-chat": [{"content": "Done"}],
-              "anthropic": [[text("Done")]]}[provider]
-    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
+              "openai-chat": [{"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
     try:
         a = agent(tmp_path, srv, provider, **BASE_TOOL_SETTINGS)
         assert a.tools == tool_specs(a.user, a.command_shell)
@@ -109,7 +106,7 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
         assert [tool.get("function", tool)["name"] for tool in specs] == ["bash", "view_image"]
         spec, image_spec = specs
         inner = spec.get("function", spec)
-        schema = inner.get("parameters", inner.get("input_schema"))
+        schema = inner["parameters"]
         canonical = tool_specs(a.user, a.command_shell)[0]
         assert inner["name"] == "bash" and inner["description"] == canonical["description"]
         assert schema == canonical["parameters"]
@@ -119,7 +116,7 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
         if provider == "openai-responses":
             assert "strict" not in spec
         image_inner = image_spec.get("function", image_spec)
-        image_schema = image_inner.get("parameters", image_inner.get("input_schema"))
+        image_schema = image_inner["parameters"]
         assert image_inner["name"] == "view_image"
         assert image_schema == tool_specs(a.user, a.command_shell)[1]["parameters"]
         assert image_schema["type"] == "object" and image_schema["additionalProperties"] is False
@@ -159,12 +156,11 @@ def transcript_strings(root):
     return list(decoded_strings(data))
 
 
-@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_todo_default_tool_schema_on_all_providers(tmp_path, provider):
     script = {"openai-responses": [[say("Done")]],
-              "openai-chat": [{"content": "Done"}],
-              "anthropic": [[text("Done")]]}[provider]
-    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat, "anthropic": FakeAnthropic}[provider](script)
+              "openai-chat": [{"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
     try:
         a = agent(tmp_path, srv, provider)
         assert a.cfg["todo_tool"] == {"enabled": True}
@@ -173,7 +169,7 @@ def test_todo_default_tool_schema_on_all_providers(tmp_path, provider):
         assert [spec.get("function", spec)["name"] for spec in specs] == default_tool_names()
         spec = next(spec for spec in specs if spec.get("function", spec)["name"] == "todo")
         inner = spec.get("function", spec)
-        schema = inner.get("parameters", inner.get("input_schema"))
+        schema = inner["parameters"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
         assert schema["required"] == ["action"]
         assert set(schema["properties"]) == {"action", "todos"}
@@ -210,7 +206,6 @@ def test_todo_prompt_note_is_single_bounded_snapshot_at_end_of_system_prompt(tmp
         a = mod.Agent(h)
         a.log_to_stderr = False
         a.start()
-        a.credentials = lambda force_refresh=False: ("test-key", "api_key")
         assert a.prompt.count(todotool.PROMPT_NOTE) == 1
         assert a.submit("first")[0] == "replied"
         first = srv.requests[0]["instructions"]

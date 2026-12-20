@@ -11,12 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__
+from freehand import __version__, session
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, providers, shellenv, winshell
 
@@ -24,32 +23,8 @@ PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
 SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
-# `freehand login <service>` saves an API key under the variable the provider reads it from.
-KEY_SERVICES = {
-    "openai": ("OpenAI", providers.RESPONSES, "OPENAI_API_KEY"),
-    "anthropic": ("Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY"),
-    "openrouter": ("OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"),
-    "gemini": ("Google Gemini", providers.CHAT, "GEMINI_API_KEY"),
-    "deepseek": ("DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"),
-    "kimi": ("Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"),
-    "kimi-cn": ("Moonshot Kimi (CN)", providers.CHAT, "MOONSHOT_API_KEY"),
-    "qwen": ("Alibaba Qwen", providers.CHAT, "DASHSCOPE_API_KEY"),
-    "qwen-cn": ("Alibaba Qwen (CN)", providers.CHAT, "DASHSCOPE_API_KEY"),
-    "zai": ("Z.ai GLM", providers.CHAT, "ZAI_API_KEY"),
-    "zhipu": ("Zhipu GLM (CN)", providers.CHAT, "ZHIPU_API_KEY"),
-    "minimax": ("MiniMax", providers.CHAT, "MINIMAX_API_KEY"),
-    "minimax-cn": ("MiniMax (CN)", providers.CHAT, "MINIMAX_API_KEY"),
-    "xai": ("xAI", providers.CHAT, "XAI_API_KEY"),
-    "groq": ("Groq", providers.CHAT, "GROQ_API_KEY"),
-    "mistral": ("Mistral", providers.CHAT, "MISTRAL_API_KEY"),
-    "bedrock": ("Amazon Bedrock", providers.ANTHROPIC, "AWS_BEARER_TOKEN_BEDROCK"),
-    "bedrock-openai": ("Bedrock (OpenAI API)", providers.CHAT, "AWS_BEARER_TOKEN_BEDROCK"),
-    "azure": ("Azure OpenAI", providers.RESPONSES, "AZURE_OPENAI_API_KEY"),
-    "azure-claude": ("Azure Foundry Claude", providers.ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY"),
-}
-# services that take the person's Google Cloud sign-in instead of a key: `login` only names the project
-GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
-                   "vertex-claude": ("Vertex AI Claude", providers.ANTHROPIC)}
+KEY_SERVICES = {name: (spec["label"], spec["provider"], spec["api_key_env"])
+                for name, spec in session.SERVICES.items()}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand` here once and trust the folder.")
 CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the bash tool with command "
@@ -105,24 +80,23 @@ def key_target(args: argparse.Namespace) -> tuple[str, str | None, str] | None:
 
 
 def save_key(label: str, provider: str | None, name: str, key: str, default: bool = False,
-             service: str | None = None, places: dict[str, str] | None = None,
-             model: str | None = None) -> tuple[list[str], bool]:
+             service: str | None = None) -> tuple[list[str], bool]:
     """Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential there is or
     *default* is set, make its provider (and service preset) the one new sessions use. Returns what to tell the
     person, and whether another provider/service is still the default."""
     from freehand import session
     store = auth.Store()
-    from freehand.runtime import copilot
-    others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = store.has_login() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
     if provider is None:
         return said + [f'Name it in the settings that use it: "api_key_env": "{name}".'], False
-    extra = session.service_settings(service or "", places, model)
+    extra = session.service_settings(service or "")
     settings = session.load_settings()
     current = settings.get("provider") or providers.RESPONSES
-    same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")
+    same_service = (not session.legacy.unsupported(settings) and current == provider
+                    and all(settings.get(k) == v for k, v in extra.items() if k != "model"))
     if default or (not same_service and not others):                # the only credential there is: use it
         dropped = session.set_default_provider(provider, extra)
         said.append(f"New sessions use {label}" + (f" (removed the previous provider's {', '.join(dropped)} from "
@@ -139,57 +113,8 @@ def read_line(prompt: str, offered: str = "") -> str:
     return sys.stdin.readline().strip() or offered
 
 
-def ask_places(args: argparse.Namespace, label: str) -> dict[str, str] | None:
-    """The places the service's address leaves open, from the flags or typed at a terminal; None (said why) when one
-    is missing or malformed."""
-    from freehand import session
-    places: dict[str, str] = {}
-    for place, offered in ({} if args.key_env else session.service_places(args.service)).items():
-        places[place] = (getattr(args, place, None) or read_line(f"{label} {place}", offered)).strip()
-        problem = session.place_problem(place, places[place])
-        if problem:
-            print(problem + (f" Pass --{place}." if not places[place] else ""), file=sys.stderr)
-            return None
-    return places
-
-
-def login_google(args: argparse.Namespace) -> int:
-    """Point new sessions at a Vertex AI service in the person's project. Nothing is saved but that: requests are
-    signed with their Google Cloud sign-in, which Google's own tools keep."""
-    from freehand import session
-    label, provider = GOOGLE_SERVICES[args.service]
-    problem = auth.google_problem()
-    if problem == auth.GOOGLE_INSTALL:
-        print(problem, file=sys.stderr)
-        return 1
-    try:
-        places = ask_places(args, label)
-    except KeyboardInterrupt:
-        print()
-        return 1
-    if places is None:
-        return 1
-    dropped = session.set_default_provider(provider, session.service_settings(args.service, places))
-    print(f"New sessions use {label} in the project {places['project']}" + (
-        f" (removed the previous provider's {', '.join(dropped)} from {session.settings_path()})." if dropped else "."))
-    if problem:
-        print(problem, file=sys.stderr)
-    return 0
-
-
 def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
     from freehand import session
-    preset = {} if args.key_env else session.SERVICES.get(args.service) or {}
-    model = None
-    try:
-        places = ask_places(args, label)
-        if places is None:
-            return 1
-        if preset.get("deployment"):
-            model = (args.deployment or read_line(f"{label} deployment name", str(preset.get("model") or ""))).strip()
-    except KeyboardInterrupt:
-        print()
-        return 1
     try:
         key = read_secret(f"{label} API key (not shown): ")
     except (EOFError, KeyboardInterrupt):
@@ -198,14 +123,12 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     if not key:
         print("No key given; nothing was saved.", file=sys.stderr)
         return 1
-    said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service,
-                                   places=places, model=model)
+    said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service)
     print("\n".join(said))
     if other_default:
-        extra = session.service_settings(args.service or "", places, model)
+        extra = session.service_settings(args.service or "")
         flags = f"--provider {provider}" + (
-            f" --api-base {extra['api_base']} --api-key-env {name}" if extra.get("api_base") else "") + (
-            f" --model {extra['model']}" if preset.get("deployment") else "")
+            f" --api-base {extra['api_base']} --api-key-env {name} --model {extra['model']}" if extra else "")
         print(f"Use it with `freehand {flags}`, or make it the default: `freehand login {args.service} --default`.")
     return 0
 
@@ -222,54 +145,7 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
     return None
 
 
-def login_copilot(args: argparse.Namespace) -> int:
-    from freehand.runtime import copilot
-    if not getattr(args, "allow_plaintext", False):
-        # Asked before the device code, so that an authorization on GitHub is never thrown away by a later "no".
-        print(copilot.storage_notice())
-        if not sys.stdin.isatty():
-            print("Copilot sign-in needs your agreement to that: pass --allow-plaintext, or use a supported "
-                  "environment token; see docs/copilot.md.", file=sys.stderr)
-            return 1
-        try:
-            agreed = input("Keep the sign-in in that file? [y/N] ").strip().lower() in ("y", "yes")
-        except EOFError:
-            agreed = False
-        if not agreed:
-            print("Nothing was saved.")
-            return 1
-
-    def notify(message: dict) -> None:
-        data = message.get("login")
-        if data:
-            print(f"Open {data['url']} and enter code {data['code']}.", flush=True)
-            if not args.no_browser:
-                import webbrowser
-                webbrowser.open(data["url"])
-    try:
-        print("Starting the official Copilot runtime (first use may download it).", flush=True)
-        result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
-        if not result.get("authenticated"):
-            print("GitHub Copilot sign-in was not completed.", file=sys.stderr)
-            return 1
-    except copilot.CopilotError as exc:
-        print(f"Copilot sign-in failed: {exc}", file=sys.stderr)
-        return 1
-    print(f"Signed in with GitHub Copilot as {result.get('login') or 'your GitHub account'}.")
-    print("Requests use your Copilot subscription and are subject to its usage limits and billing.")
-    if args.default:
-        from freehand import session
-        session.set_default_provider(providers.COPILOT)
-    else:
-        print("Use `freehand --provider copilot`, or sign in with --default for new sessions.")
-    return 0
-
-
 def cmd_login(args: argparse.Namespace) -> int:
-    if args.service == "copilot" and not args.key_env:
-        return login_copilot(args)
-    if args.service in GOOGLE_SERVICES and not args.key_env:
-        return login_google(args)
     target = key_target(args)
     if target:
         return login_key(args, *target)
@@ -300,18 +176,6 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
-    if args.service == "copilot" and not args.key_env:
-        from freehand.runtime import copilot
-        try:
-            result = copilot.invoke("logout")
-        except copilot.CopilotError as exc:
-            print(f"Copilot sign-out failed: {exc}", file=sys.stderr)
-            return 1
-        print("Removed the active Copilot-managed sign-in. Credentials are managed by the official SDK runtime.")
-        if result.get("authenticated"):
-            print("Another credential source remains active; check COPILOT_GITHUB_TOKEN, GH_TOKEN and gh auth.")
-        print("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.")
-        return 0
     store = auth.Store()
     target = key_target(args)
     if target:
@@ -353,16 +217,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     for name, where in found:
         print(f"API key {name}: {where}")
     if not found:
-        print("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).")
-    from freehand.runtime import copilot
-    copilot_ready = copilot.ready()
-    if copilot_ready:
-        print("GitHub Copilot: configured (official runtime verifies credentials when used).")
+        print("No API keys. Use freehand login with openai, openrouter or kimi-coding.")
     settings = session.load_settings()
-    print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
-          + (" (through the gateway in config.json)" if session.gateway() else ""))
+    print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}")
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or found else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -379,40 +238,31 @@ def cmd_models(args: argparse.Namespace) -> int:
         else:
             print("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
         return 0
-    settings, gw = session.load_settings(), None if args.provider else session.gateway()
-    name = args.provider or settings.get("provider") or providers.RESPONSES
-    if name == providers.COPILOT:
-        from freehand.runtime import copilot
-        try:
-            result = copilot.invoke("models")
-            copilot.remember(result["status"])
-        except copilot.CopilotError as exc:
-            print(f"Could not list Copilot models: {exc}", file=sys.stderr)
-            return 1
-        for model in result["models"]:
-            print(model["slug"])
-        return 0
+    cfg = session.new_config(Path.cwd(), interactive=False,
+                             overrides={"provider": args.provider} if args.provider else {})
+    if session.legacy.unsupported(cfg):
+        print(session.legacy.WARNING, file=sys.stderr)
+        return 1
+    name = cfg["provider"]
     prov = providers.get(name)
-    mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
-    base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
-    env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
-                                 or (mine and settings.get("api_key_env"))}, prov) or "")
+    base = str(cfg.get("api_base") or prov.api_base)
+    env = providers.key_env(cfg, prov)
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
     try:
-        if name == providers.RESPONSES and not gw and auth.Store().has_login():
+        if base.rstrip("/") == prov.api_base.rstrip("/") and runtime.plan_signs(cfg):
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
             # leaves a retired token behind and the next refresh signs the person out.
             token = auth.Store().access_token()
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
         else:
-            key = providers.api_key(env)
-            if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
-                print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
+            key = providers.api_key(env) if cfg.get("auth") != "none" else None
+            if problem := session.credentials_problem(cfg):
+                print(problem, file=sys.stderr)
                 return 1
-            if name in (providers.ANTHROPIC, providers.CHAT):
+            if name == providers.CHAT:
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)
                           if m.get("visibility", "list") == "list" and m.get("slug")]
@@ -430,10 +280,6 @@ def cmd_models(args: argparse.Namespace) -> int:
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
     if prov_name == providers.RESPONSES:
         return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
-    if prov_name == providers.ANTHROPIC:
-        return [str(b.get("content") or "") for i in items
-                if i.get("role") == "user" and isinstance(i.get("content"), list)
-                for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
     return [str(i.get("content") or "") for i in items if i.get("role") == "tool"]
 
 
@@ -449,13 +295,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"  {'✓' if passed else '✗'} {text}")
 
     service = getattr(args, "service", None) or ""
-    try:
-        preset = {**(sess.SERVICES.get(service) or {}), **sess.service_settings(service)}
-    except ValueError as exc:                               # an Azure resource: only the person can name it
-        if not getattr(args, "api_base", None):
-            print(f"{exc} Pass --api-base with the service's address.", file=sys.stderr)
-            return 2
-        preset = {k: v for k, v in (sess.SERVICES.get(service) or {}).items() if k != "api_base"}
+    preset = sess.SERVICES.get(service) or {}
     model_arg = getattr(args, "model", None) or getattr(args, "session_model", None)
     overrides = {k: v for k, v in (
         ("provider", getattr(args, "provider", None) or preset.get("provider")),
@@ -468,20 +308,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     if preset.get("api_key_env") and "api_key_env" not in overrides:
         address = sess.SERVICES[service].get("api_base") or ""
         base = sess._normalized_api_base(cfg.get("api_base"))
-        if "{" in address:
-            raw = str(cfg.get("api_base") or "")
-            try:
-                parts = urllib.parse.urlsplit(raw)
-            except ValueError:
-                matches = False
-            else:
-                matches = ("@" not in parts.netloc and "?" not in raw and "#" not in raw
-                           and sess.service_of(preset["provider"], base) == service)
-        else:
-            own = address or providers.get(preset["provider"]).api_base
-            matches = base == sess._normalized_api_base(own)
+        own = address or providers.get(preset["provider"]).api_base
+        matches = base == sess._normalized_api_base(own)
         if base and matches:
             cfg["api_key_env"] = overrides["api_key_env"] = preset["api_key_env"]
+    if sess.legacy.unsupported(cfg):
+        print(sess.legacy.WARNING, file=sys.stderr)
+        return 1
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
     store = auth.Store()
     acct = store.active()
@@ -516,13 +349,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
-            if prov_name == providers.COPILOT:
-                from freehand.runtime import copilot
-                result = copilot.invoke("models")
-                copilot.remember(result["status"])
-                listed = result["models"]
-            else:
-                listed = sess.refresh_models(key or "", base, prov_name)
+            listed = sess.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
             report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
         except Exception as exc:  # noqa: BLE001
@@ -601,14 +428,8 @@ def _headless_error(message: str, *, as_json: bool) -> int:
 def _windows_auth_hint(cfg: dict[str, Any], problem: str) -> str:
     provider = str(cfg.get("provider") or providers.RESPONSES)
     alternative = " For a compatible endpoint, use --provider openai-chat with --api-base and --model."
-    if provider == providers.COPILOT:
-        from freehand.runtime import copilot
-
-        if problem == copilot.INSTALL:
-            return ('Install Copilot support with Python 3.11+ from this checkout using '
-                    'python -m pip install ".[copilot]".' + alternative)
-    if cfg.get("auth") == "google":
-        return problem + alternative
+    if session.legacy.unsupported(cfg) or providers.kimi_coding(cfg):
+        return problem
     key = cfg.get("api_key_env") or providers.get(provider).api_key_env
     return f"Set {key} in the environment for this provider." + alternative
 
@@ -672,6 +493,13 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             d = found[0]["path"]
         else:
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
+    if d is not None:
+        try:
+            if session.legacy.source(d):
+                return _headless_error(f"{session.legacy.CONTINUE} Run freehand --resume {d.name} in a terminal.",
+                                       as_json=as_json)
+        except (OSError, ValueError) as exc:
+            return _headless_error(f"Cannot read the saved session. {exc}", as_json=as_json)
     kind = (_saved_command_shell(d) if d is not None else
             overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
     # * Tools are off for --no-tools and for an inherited no-tools child, so shell discovery is not required.
@@ -774,6 +602,26 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
     return found[pick]["path"] if pick is not None else None
 
 
+def choose_continuation(d: Path) -> Path | None:
+    """Select an explicit destination. Neither a default nor a first list entry is implicit consent."""
+    from freehand import connections
+    print(session.legacy.CONTINUE)
+    profiles = [p for p in connections.overview()["items"] if not p["warning"]]
+    for i, profile in enumerate(profiles, 1):
+        cfg = profile["config"]
+        model = cfg.get("model") or profile["default_model"] or "no default model"
+        print(f"{i}. {profile['name']} ({model})")
+    if not profiles:
+        print("Add a connection in Settings or use freehand login.", file=sys.stderr)
+        return None
+    choice = read_line("Connection number (Enter to cancel)")
+    if not choice:
+        return None
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(profiles):
+        raise ValueError("Choose one of the listed connections.")
+    return session.continue_legacy(d, profiles[int(choice) - 1]["id"])
+
+
 def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
     if not sys.stdin.isatty():
         print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
@@ -782,6 +630,16 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
     resumed = d is not None
     source = d if getattr(args, "fork", False) else None
+    try:
+        if d is not None and session.legacy.source(d):
+            d = choose_continuation(d)
+            if d is None:
+                return 0
+            print(f"Continued in session {d.name}.", file=sys.stderr)
+            cwd = Path(session.info(d).get("cwd") or cwd)
+            source = None
+    except (ValueError, RuntimeError, OSError) as exc:
+        return _headless_error(str(exc), as_json=False)
     try:
         # * Loading the saved shell can initialize runtime directories. Refuse an occupied source first.
         with session.exclusive_lock(source) if source is not None else contextlib.nullcontext():
@@ -797,6 +655,9 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
             raise
         return _headless_error(f"Cannot fork session {source.name}. {exc}", as_json=False)
     if d is None:
+        if not overrides.get("provider") and session.legacy.unsupported(session.legacy.active_profile(
+                session.read_settings())):
+            return _headless_error(session.legacy.WARNING, as_json=False)
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
         d = session.create(cwd, interactive=True, overrides=overrides)
@@ -1343,9 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
-                        help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
-                             "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base)")
+                        help="OpenAI Responses (default, ChatGPT or API key) or compatible Chat Completions")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     parser.add_argument("--no-subagent", action="store_true",
@@ -1356,27 +1215,16 @@ def main(argv: list[str] | None = None) -> int:
                     "for this run")
     parser.add_argument("--vanilla", action="store_true", help=vanilla_help)
     sub = parser.add_subparsers(dest="command")
-    p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
-                                                                     *GOOGLE_SERVICES],
-                   help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
-    p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
-                   'or another service that config.json names with "api_key_env"')
+    p = sub.add_parser("login", help="Sign in with ChatGPT or save an API key for OpenAI, OpenRouter or Kimi Coding")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES])
+    p.add_argument("--key-env", metavar="NAME", help="save a key for a custom service under this variable name")
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
-    p.add_argument("--region", help="the region of a regional service (bedrock: default AWS_REGION or us-east-1)")
-    p.add_argument("--resource", help="the resource name in an Azure service's address (azure, azure-claude)")
-    p.add_argument("--deployment", help="the deployment name an Azure service calls the model by")
-    p.add_argument("--project", help="the Google Cloud project of a Vertex AI service (default GOOGLE_CLOUD_PROJECT)")
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
-    p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
-                   "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
@@ -1457,12 +1305,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
         func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
-    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
+    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. openrouter, kimi-coding)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
     p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
-    p.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="reasoning effort (default low)")
+    p.add_argument("--effort", default="low", choices=["low", "medium", "high", "max"],
+                   help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
     rest, first = first_message(raw, commands)
@@ -1504,7 +1353,12 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
     try:
         # The browser's recovery panel must open even with a broken config.
         if args.command != "web":
-            session.read_settings()
+            settings = session.read_settings()
+            if session.legacy.unsupported(settings) or any(
+                    session.legacy.unsupported(p["config"]) for p in
+                    session._mapping(settings.get("connections")).values()
+                    if isinstance(p, dict) and isinstance(p.get("config"), dict)):
+                print(session.legacy.WARNING, file=sys.stderr)
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         return _headless_error(str(exc), as_json=windows and args.task is not None and args.json)
     if windows and args.command == "web":

@@ -3220,7 +3220,10 @@ function setStopping(on) {
 function setState(state) {
   view.state = state;
   for (const job of state?.background_jobs || []) updateJob(job);
-  if (syncModels() && state) prefetchModels();
+  if (syncModels() && state && !state.legacy) prefetchModels();
+  $("legacy-session").hidden = !state?.legacy;
+  $("composer").hidden = Boolean(state?.legacy);
+  if (state?.legacy) $("legacy-session").querySelector("span").textContent = state.legacy;
   syncWaiting(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
@@ -4259,23 +4262,23 @@ function welcome(still = false) {
     for (const [name, detail, tab] of [
       ["ChatGPT", "Use your ChatGPT plan", "chatgpt"],
       ["OpenAI", "API key", "openai"],
-      ["Anthropic", "Claude models", "anthropic"],
-      ["More services", "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…", "more"]]) {
+      ["OpenRouter", "API key", "openrouter"],
+      ["Kimi Coding", "Subscription key", "kimi-coding"]]) {
       const tile = el("button", "setup-tile");
       tile.type = "button";
       tile.dataset.service = tab;
-      let mark;
-      if (tab === "more") {
-        mark = el("span", "svc-mark");
-        mark.append(icon("plus"));
-      } else mark = serviceTile(tab, name.slice(0, 1));
+      const mark = serviceTile(tab, name.slice(0, 1));
       const words = el("span", "words");
       words.append(el("b", "", name), el("span", "", detail));
       tile.append(mark, words, icon("chev"));
       tile.addEventListener("click", () => connect(tab));
       tiles.append(tile);
     }
-    setup.append(tiles, el("p", "setup-note", "Freehand talks to the service directly, with your own account or key."));
+    const compatible = el("button", "btn", "More services");
+    compatible.title = "Local or compatible server";
+    compatible.addEventListener("click", () => connect("more"));
+    setup.append(tiles, compatible, el("p", "setup-note",
+      "Freehand talks to the service directly, with your own account or key."));
     box.append(setup);
     return box;
   }
@@ -5394,7 +5397,7 @@ function saveOriginalDraft(owner, text, images = [], files = []) {
 }
 
 async function send(mode = "steer") {
-  if (view.loadingSession) return;
+  if (view.loadingSession || view.state?.legacy) return;
   if (view.opening === false) {
     notice("Select the folder again before sending.");
     return;
@@ -5775,6 +5778,7 @@ function syncModels() {
 }
 
 function prefetchModels() {
+  if (view.state?.legacy) return Promise.resolve();
   syncModels();
   if (view.modelsLoading) return view.modelsLoading;
   const context = view.modelsContext, scope = modelsScope();
@@ -5881,6 +5885,7 @@ function effortChange(before, model) {
 }
 
 function pickModelAndEffort() {
+  if (view.state?.legacy) return;
   syncModels();
   const anchor = $("model");
   if (toggleMenuClosed(anchor)) return;
@@ -6161,7 +6166,7 @@ function pickModelAndEffort() {
       if (!current()) return;
       // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
       // "current" profile included); only the active one is already the default list above.
-      const others = (overview.items || []).filter((item) => item.id !== overview.active);
+      const others = (overview.items || []).filter((item) => item.id !== overview.active && !item.warning);
       if (!others.length) return;                     // one connection: the panel is exactly as before
       mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
       groupOrder = others;
@@ -6706,6 +6711,25 @@ const tryAgain = guard(async (n, text) => {
   input.focus();
 });
 
+const continueSession = guard(async () => {
+  const id = view.session, load = sessionLoad;
+  const current = () => load === sessionLoad && id === view.session && view.state?.legacy;
+  if (!current() || view.loadingSession) return;
+  const profiles = await api("/api/workbench/connections");
+  if (!current()) return;
+  const choices = profiles.items.filter((p) => !p.warning && (p.config.model || p.default_model))
+    .map((p) => ({ value: p.id, label: p.name, detail: p.config.model || p.default_model }));
+  const manage = { label: "Manage connections" };
+  choices.push({ value: manage, label: manage.label });
+  const cid = await choose("Continue in a new session", view.state.legacy, choices);
+  if (!current()) return;
+  if (cid === manage) { openSettings("account"); return; }
+  if (!cid) return;
+  const done = await api(at("continue"), { connection_id: cid });
+  if (current()) await openSession(done.id);
+  await loadOverview();
+});
+
 const branch = guard(async (n) => {
   if (view.replaying || view.partialLog || view.loadingSession || !view.session) return;
   if (view.state && view.state.busy) { toast("this waits until the model is done"); return; }
@@ -6832,12 +6856,7 @@ function brandTile(names, initial) {
   fill();
   return tile;
 }
-// the brand of a service as the icon catalog names it: ChatGPT is OpenAI's, Anthropic shows Claude's spark (what
-// people know it by), a mainland endpoint its maker's
-// Kimi's coloured mark has a black K lost on a dark page: Moonshot's one-colour mark takes the text's colour
-const serviceBrand = (id) => ({ chatgpt: "openai", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
-  vertex: "vertexai" })[id]
-  || String(id || "").replace(/-cn$/, "");
+const serviceBrand = (id) => ({ chatgpt: "openai", "kimi-coding": "moonshot" })[id] || String(id || "");
 // a service's tile: its brand, with the service named on it for styles that want it
 function serviceTile(id, initial) {
   const tile = brandTile([serviceBrand(id)], initial);
@@ -7991,6 +8010,7 @@ function connect(which) {
 }
 
 // ---- wiring -------------------------------------------------------------------------------------------------------
+$("continue-session").addEventListener("click", continueSession);
 $("menu").append(icon("menu"));
 $("more").append(icon("moreVertical"));
 $("attach").append(icon("plus"));

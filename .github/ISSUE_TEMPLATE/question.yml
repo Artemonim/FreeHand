@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please check the documentation (`docs/usage.md`, `docs/config.md`, `docs/gateway.md`) and existing issues first.
+        Please check the documentation (`docs/usage.md`, `docs/config.md`) and existing issues first.
         Security problems are not reported here. See SECURITY.md.
         Remove API keys, tokens and private file contents from anything you paste.
   - type: textarea

@@ -12,7 +12,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Microsoft Corporation" }]
-keywords = ["agent", "coding-agent", "llm", "cli", "chatgpt", "openai", "anthropic", "claude"]
+keywords = ["agent", "coding-agent", "llm", "cli", "chatgpt", "openai", "openrouter", "kimi"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -23,9 +23,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 requires-python = ">=3.12"
-# * Harbor copies the stdlib-only runtime without project dependencies. Only the Anthropic provider imports its SDK.
-# SDK 2.x changes API-key authentication; compatible endpoints still require x-api-key.
-dependencies = ["prompt_toolkit>=3.0.43", "rich>=13.7", "anthropic>=1.13,<2"]
+dependencies = ["prompt_toolkit>=3.0.43", "rich>=13.7"]
 
 [project.urls]
 Homepage = "https://github.com/microsoft/FreeHand"
@@ -36,8 +34,6 @@ freehand = "freehand.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
-copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
-vertex = ["google-auth[requests]>=2,<3"]
 
 [dependency-groups]
 ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "ruff>=0.14,<1"]

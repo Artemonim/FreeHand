@@ -6,14 +6,13 @@ import threading
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, text
+from fake_providers import FakeChat
 from fakes import FakeAuth, FakeResponses, SERVER_POLL_INTERVAL, say
 
 
 @pytest.mark.parametrize('factory', [
     pytest.param(lambda: FakeResponses([[say('fixture reply')]]), id='responses'),
     pytest.param(FakeAuth, id='auth'),
-    pytest.param(lambda: FakeAnthropic([[text('fixture reply')]]), id='anthropic'),
     pytest.param(lambda: FakeChat([{'content': 'fixture reply'}]), id='chat'),
 ])
 def test_fake_server_responds_then_releases_its_socket_and_thread(monkeypatch, factory):

@@ -11,18 +11,19 @@ import html
 import json
 import re
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import __version__, session, usercommands
-from freehand.runtime import filetools, subagent_usage
+from freehand.runtime import filetools, legacy, subagent_usage
 from freehand.runtime.agent import COMMAND_TOOLS, image_mime
 
 MAX_OUTPUT_LINES = 400
 _JOB_GROUPS = ("running", "completed", "cancelled")
 
 
-def journal(d: Path) -> Iterator[dict[str, Any]]:
+def recorded_journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
         # * Unicode line separators inside JSON strings (including diffs) are part of the record.
         with (d / "log" / "journal.jsonl").open("rb") as stream:
@@ -34,7 +35,18 @@ def journal(d: Path) -> Iterator[dict[str, Any]]:
                 if isinstance(event, dict):
                     yield event
     except FileNotFoundError:
-        return
+        pass
+
+
+def journal(d: Path) -> Iterator[dict[str, Any]]:
+    events = recorded_journal(d)
+    first = next(events, None)
+    if first is not None:
+        yield first
+        yield from events
+    elif (d / "transcript.json").is_file() and legacy.source(d):
+        items, _ = legacy.view_items(d)
+        yield from legacy.journal(items)
 
 
 def _args(raw: str, known: dict[str, Any] | Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -91,17 +103,13 @@ OLD_TEXT_CUT = 4000                                    # before 0.1 the journal 
 
 def _known_calls(d: Path) -> dict[str, Any]:
     """Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them."""
-    try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
     out: dict[str, Any] = {}
-    for it in (data.get("items") if isinstance(data, dict) else data) or []:
-        if isinstance(it, dict) and it.get("role") == "assistant" and isinstance(it.get("content"), list):
+    for it in session._transcript_items(d):
+        if it.get("role") == "assistant" and isinstance(it.get("content"), list):
             text = "".join(str(c.get("text") or "") for c in it["content"] if isinstance(c, dict))
             if len(text) > OLD_TEXT_CUT:
                 out["text:" + text[:OLD_TEXT_CUT]] = text
-        if isinstance(it, dict) and isinstance(it.get("arguments"), str):
+        if isinstance(it.get("arguments"), str):
             try:
                 args = json.loads(it["arguments"])
             except ValueError:
@@ -133,14 +141,40 @@ def _bind_command(ev: dict[str, Any], result: dict[str, Any] | None,
                 parent["bash_job"] = ev
 
 
-def paired_journal(d: Path, *, pictures: dict[Any, list[str]] | None = None
+def _bind_pictures(users: list[dict[str, Any]], files: list[Path]) -> None:
+    stored = iter(files)
+    for user in users:
+        user["pictures"] = [p.name for p in islice(stored, int(user["images"]))]
+
+
+def paired_journal(d: Path, *, pictures: bool = False
                    ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Keep child updates on their launching call, even across replies, other turns and reused call IDs."""
     pairs = []
     parents = {}
     commands = {}
     inherited = 0
-    for ev, result in _paired_tools(d, pictures=pictures):
+    image_users = []
+    files = None
+    for ev, result in _paired_tools(d):
+        if ev.get("kind") == "legacy_images":
+            last = ev.get("last")
+            if pictures and type(last) is int and last >= 0:
+                inherited_files, uploads = [], []
+                for path in stored_images(d) if files is None else files:
+                    if path.stem.isdecimal() and int(path.stem) > last:
+                        uploads.append(path)
+                    else:
+                        inherited_files.append(path)
+                _bind_pictures(image_users, inherited_files)
+                image_users.clear()
+                files = uploads
+            continue
+        # * Keep slots even for messages removed by rewind. The file boundary follows the legacy messages.
+        if pictures and ev.get("kind") == "user":
+            ev["pictures"] = []
+            if int(ev.get("images") or 0) > 0:
+                image_users.append(ev)
         if ev.get("kind") == "fork":
             # * The source owns any unfinished workers. A copy cannot receive their future updates.
             for parent in parents.values():
@@ -188,6 +222,8 @@ def paired_journal(d: Path, *, pictures: dict[Any, list[str]] | None = None
             ev.pop("jobs", None)
             parents[ev.get("turn"), ev["call_id"]] = ev
         pairs.append((ev, result))
+    if image_users:
+        _bind_pictures(image_users, stored_images(d) if files is None else files)
     for i, (ev, result) in enumerate(pairs):
         if ev.get("kind") == "tool_call" and ev.get("tool") == "subagent":
             interrupted = ev.pop("interrupted_result", None)
@@ -201,8 +237,7 @@ def paired_journal(d: Path, *, pictures: dict[Any, list[str]] | None = None
         yield ev, result
 
 
-def _paired_tools(d: Path, *, pictures: dict[Any, list[str]] | None = None
-                  ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Attach results at the call's journal position, including when a later call finishes first."""
     batch: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     pending: dict[tuple[Any, Any], int] = {}
@@ -217,14 +252,8 @@ def _paired_tools(d: Path, *, pictures: dict[Any, list[str]] | None = None
         batch.clear()
         pending.clear()
 
-    stored = None
     for ev in journal(d):
         kind = ev.get("kind")
-        # * Rewound messages keep their files, so consume image slots before pairing discards any messages.
-        if pictures is not None and kind == "user" and (count := int(ev.get("images") or 0)) > 0:
-            if stored is None:
-                stored = iter(stored_images(d))
-            pictures[ev.get("ts")] = [p.name for _ in range(count) if (p := next(stored, None))]
         call_id = ev.get("call_id")
         key = (ev.get("turn"), call_id) if isinstance(call_id, str) and call_id else None
         boundary = kind in ("user", "interrupt", "assistant", "rewind", "fork", "model_call", "transcript_edit",
@@ -270,15 +299,10 @@ def timeline(d: Path, *, for_rewind: bool = False) -> Iterator[dict[str, Any]]:
 
 def timeline_with_pictures(d: Path) -> Iterator[dict[str, Any]]:
     """Include stored image names on visible user entries in the web history."""
-    pictures: dict[Any, list[str]] = {}
-    for entry in _timeline(d, pictures=pictures):
-        if entry["kind"] == "user":
-            entry["pictures"] = pictures.get(entry.get("ts"), [])
-        yield entry
+    yield from _timeline(d, pictures=True)
 
 
-def _timeline(d: Path, *, for_rewind: bool = False,
-              pictures: dict[Any, list[str]] | None = None) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, *, for_rewind: bool = False, pictures: bool = False) -> Iterator[dict[str, Any]]:
     calls = None
 
     def known() -> dict[str, Any]:
@@ -297,6 +321,8 @@ def _timeline(d: Path, *, for_rewind: bool = False,
                 display = ev.get("display")
                 entry = {"kind": "user", "text": display if isinstance(display, str) else user_text(text),
                          "queued": bool(ev.get("queued")), "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                if pictures:
+                    entry["pictures"] = ev["pictures"]
                 if isinstance(ev.get("source"), str):
                     entry["source"] = ev["source"]
                 # * The transcript contains the command's expansion, which can omit its typed name entirely.
@@ -1030,7 +1056,6 @@ def export_html(d: Path) -> str:
     except (OSError, ValueError):
         cfg = {}
     title = s.get("title") or d.name
-    images = iter(stored_images(d))
     cwd = Path(str(s.get("cwd") or "/"))
 
     def rel(path: str) -> str:
@@ -1038,10 +1063,10 @@ def export_html(d: Path) -> str:
         return str(p.relative_to(cwd)) if p.is_absolute() and p.is_relative_to(cwd) else path
 
     out: list[str] = []
-    for e in timeline(d):
+    for e in timeline_with_pictures(d):
         k = e["kind"]
         if k == "user":
-            pics = "".join(_img(p) for p in [next(images, None) for _ in range(e["images"])] if p)
+            pics = "".join(_img(d / "images" / name) for name in e["pictures"])
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
             out.append(f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}'
                        f'</div>{pics}</div>')

@@ -40,7 +40,7 @@ modèle sait bien les prendre : avec des modèles moins performants, les harnai
 ([Résultats](#résultats)).
 
 [Démarrage rapide](#démarrage-rapide) · [Article](https://arxiv.org/abs/2612.02442) · [Utilisation](docs/usage.md) ·
-[Passerelles](docs/gateway.md) · [Benchmarks](docs/benchmarks.md) · [Sécurité](docs/security.md) · [Journal des
+[Fournisseurs](docs/usage.md#providers) · [Benchmarks](docs/benchmarks.md) · [Sécurité](docs/security.md) · [Journal des
 modifications](CHANGELOG.md)
 
 > Version alpha. **Freehand n'a pas de bac à sable :** les commandes du modèle s'exécutent avec vos autorisations, sans
@@ -90,7 +90,10 @@ avez déjà uv, l'équivalent est `uv tool install --python 3.12 git+https://git
 ### Terminal
 
 ```bash
-freehand login            # Continue with ChatGPT (Plus or Pro); or an API key: freehand login openai | anthropic
+freehand login            # ChatGPT (OAuth)
+# freehand login openai   # OpenAI Responses API
+# freehand login openrouter
+# freehand login kimi-coding
 cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
@@ -205,11 +208,11 @@ Les autres systèmes de référence, les études d'ablation et les analyses figu
 | Fournisseur | Comment se connecter |
 |---|---|
 | OpenAI (par défaut) | `freehand login`, avec un abonnement ChatGPT Plus ou Pro, ou `freehand login openai` avec une clé API |
-| Anthropic | `freehand login anthropic`, puis `freehand --provider anthropic` |
-| Toute API Chat Completions compatible avec OpenAI | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| Une passerelle comme LiteLLM, pour GPT, Claude et Gemini derrière une seule clé | [docs/gateway.md](docs/gateway.md) |
+| OpenRouter | `freehand login openrouter` |
+| Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
+| Chat Completions local | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
 
-Dans une session en cours, `/model` change de modèle, et de fournisseur avec lui.
+Utilisez `/model` pour choisir le modèle de la session en cours.
 
 ## Sécurité
 

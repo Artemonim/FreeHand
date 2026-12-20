@@ -227,12 +227,6 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
         except ImportError:
             from providers import chat_to_responses
         items = chat_to_responses(items)
-    elif provider.name == "anthropic":
-        try:
-            from .providers import to_responses
-        except ImportError:
-            from providers import to_responses
-        items = to_responses(items)
     lines = []
     for item in items:
         kind = item.get("type")

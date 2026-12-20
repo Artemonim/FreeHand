@@ -63,8 +63,7 @@
     "Override context_window": "覆盖上下文窗口", "Override max_output_tokens": "覆盖输出 Token 上限",
     "Override request_extra": "覆盖请求参数", "Custom compatible service": "自定义兼容服务",
     "ChatGPT sign-in": "ChatGPT 登录", "Ollama (local)": "Ollama（本地）", "LM Studio (local)": "LM Studio（本地）",
-    "Current connection": "当前连接", "Gateway": "网关",
-    "Through your gateway": "通过你的网关", "Authentication": "认证方式",
+    "Current connection": "当前连接", "Authentication": "认证方式",
     "Endpoint key": "接口密钥", "Available models": "可用模型",
     "Collapse queued message": "收起排队消息",
     "Waiting messages": "待发送消息", "Queued for after this turn": "排队中，当前轮结束后发送",
@@ -142,12 +141,11 @@
     "Retrying empty reply": "正在重试空回复", "Reconnecting": "正在重新连接", "Retrying now": "正在重试",
     "Falling back from WebSockets to HTTPS transport.": "正在从 WebSocket 切换到 HTTPS 连接。",
     "Connection interrupted — reconnecting…": "连接中断，正在重新连接…",
-    "Gateway JSON (api_base, api_key_env)": "网关配置 JSON（api_base、api_key_env）",
     "Extra request parameters (JSON)": "额外请求参数（JSON）", "Shell environment policy (JSON)": "Shell 环境策略（JSON）",
     "Custom endpoint API key (optional; kept in credential storage)": "自定义服务 API 密钥（可选，保存到凭据库）",
     "Skill name": "技能名称", "New skill": "新建技能", "Save skill": "保存技能", "Edit": "编辑",
     "Import SKILL.md": "导入 SKILL.md", "Install & edit skills": "安装与编辑技能", "Your instructions": "你的指令",
-    "Endpoint & gateway": "服务地址与网关", "Language & shortcuts": "语言与快捷键",
+    "Language & shortcuts": "语言与快捷键",
     "Service health & recovery": "服务健康与恢复", "System": "跟随系统", "Monospace": "等宽字体", "Serif": "衬线字体",
     "Comfortable": "舒适", "Compact": "紧凑", "Font size": "字号", "Default editor": "默认编辑器",
     "Sidebar": "侧栏", "Reset shortcuts": "重置快捷键", "Press keys…": "按下快捷键…",
@@ -430,12 +428,24 @@
       "Freehand 直接连接你选择的模型服务，使用你自己的账户或密钥。",
     "Connect a model to send this. Your message stays here until you do.": "连接一个模型后才能发送，消息会一直留在这里。",
     "Use your ChatGPT plan": "使用你的 ChatGPT 订阅", "Paste an OpenAI API key": "粘贴 OpenAI API 密钥",
-    "Billed to your API account": "按你的 API 账户计费", "Paste an Anthropic API key": "粘贴 Anthropic API 密钥",
-    "Claude models": "Claude 系列模型", "Other providers": "其他服务商", "More services": "更多服务", "API key": "API 密钥",
+    "Billed to your API account": "按你的 API 账户计费", "API key": "API 密钥",
+    "Choose a connection": "选择连接", "Continue in a new session": "在新会话中继续",
+    "Manage connections": "管理连接", "Subscription key": "订阅密钥",
     "Pick the service you have an account with to start.": "选择一个你有账户的服务开始。",
     "Freehand talks to the service directly, with your own account or key.":
       "Freehand 直接连接服务，使用你自己的账户或密钥。",
-    "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…": "DeepSeek、OpenRouter、Gemini、Kimi、通义千问…",
+    "More services": "更多服务", "Local or compatible server": "本地或兼容服务器",
+    ["This connection is no longer supported. Its settings are preserved. "
+      + "Choose a supported connection in Settings."]: "此连接已不受支持，原有设置仍然保留。请在设置中选择可用的连接。",
+    ["This conversation is read-only. Choose a supported connection to continue in a new session. "
+      + "The original and journal events are preserved. The new model context excludes provider-specific "
+      + "reasoning and replaces unavailable images with explanatory notes."]:
+      "此会话为只读。请选择受支持的连接，在新会话中继续。原会话和事件日志均会保留。"
+      + "新模型的上下文不包含原服务专用的推理内容，无法使用的图片将替换为文字说明。",
+    ["Read-only. Showing the last valid transcript because transcript.json is invalid. "
+      + "Fix the edit before continuing in a new session with a supported connection."]:
+      "只读。由于 transcript.json 无效，当前显示的是上次有效的会话记录。"
+      + "请先修正编辑错误，再选择受支持的连接，在新会话中继续。",
     "Do you trust the files in this folder?": "你信任这个文件夹里的文件吗？",
     "Yes, I trust this folder": "是，我信任这个文件夹", "No": "否",
     "Its AGENTS.md and project skills are loaded": "会加载其中的 AGENTS.md 和项目技能",
@@ -483,8 +493,7 @@
     [/^Hide the sidebar \((.+)\)$/, "隐藏侧栏（$1）"], [/^Show the sidebar \((.+)\)$/, "显示侧栏（$1）"],
     [/^Sessions, projects and actions \((.+)\)$/, "会话、项目与操作（$1）"],
     // by name: a session called "Rotate the API key" keeps its title
-    [new RegExp("^((?:OpenAI|Anthropic|OpenRouter|Google Gemini|DeepSeek|Moonshot Kimi|Alibaba Qwen|Z\\.ai GLM"
-      + "|Zhipu GLM|MiniMax|xAI|Groq|Mistral)(?: \\(CN\\))?) API key$"), "$1 API 密钥"],
+    [/^(OpenAI|OpenRouter|Kimi Coding) API key$/, "$1 API 密钥"],
     [/^More providers \((\d+)\)…$/, "更多服务商（$1）…"],
     [/^New sessions use the (.+) API at (.+)\.$/, "新会话使用 $1 接口，地址为 $2。"],
     [/^New sessions use the (.+) API\.$/, "新会话使用 $1 接口。"],
@@ -549,7 +558,7 @@
     "Saved": "已保存", "Signed in": "已登录",
     "New conversations use": "新会话使用", "Default": "默认", "Make default": "设为默认",
     "Save and make default": "保存并设为默认", "Advanced…": "高级…", "Custom endpoint": "自定义地址",
-    "Your gateway": "你的网关", "Protocol, endpoint and limits": "协议、地址与限制",
+    "Protocol, endpoint and limits": "协议、地址与限制",
     "New conversations use this service": "新会话使用这个服务",
     "New conversations will use this service": "新会话将使用这个服务",
     "Remove the saved key?": "移除已保存的密钥？", "key removed": "密钥已移除",
@@ -619,10 +628,9 @@
   patterns.push(
     [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
     [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
-    [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
-    [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
+    [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
     // a picker group pick, with the connection's name and the model both captured
     [/^New conversations will use (.+) with (.+)$/, "新会话将使用 $1 的 $2"],

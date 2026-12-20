@@ -126,7 +126,7 @@ def test_failed_check_is_inline_translated_and_does_not_undo_save(client, editor
 
 
 def test_simple_add_and_key_replacement_share_checks_without_duplicate_discovery(editor):
-    editor.eval("void openSettings('account', 'deepseek')")
+    editor.eval("void openSettings('account', 'openrouter')")
     editor.wait_for("Boolean(document.querySelector('#dialog input[type=password]'))")
     editor.eval("document.querySelector('#dialog input[type=password]').value = 'fixture-only-key'")
     settings.click(editor, "Add connection")

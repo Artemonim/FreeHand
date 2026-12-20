@@ -39,7 +39,7 @@ DeepSeek Harness와 비교한 결과, 실행한 모든 설정에서 가장 높�
 발휘합니다. 성능이 낮은 모델에서는 여전히 기존 하네스가 더 나은 결과를 냅니다([결과](#결과)).
 
 [빠른 시작](#빠른-시작) · [논문](https://arxiv.org/abs/2612.02442) · [사용법](docs/usage.md) ·
-[게이트웨이](docs/gateway.md) · [벤치마크](docs/benchmarks.md) · [보안](docs/security.md) · [변경 내역](CHANGELOG.md)
+[공급자](docs/usage.md#providers) · [벤치마크](docs/benchmarks.md) · [보안](docs/security.md) · [변경 내역](CHANGELOG.md)
 
 > 알파 버전입니다. **Freehand에는 샌드박스가 없습니다.** 모델의 명령은 사용자의 권한으로 실행되며, 실행 전에 확인을
 > 요청하지도 않습니다. 신뢰할 수 없는 코드에는 컨테이너나 VM을 사용하고([방법](docs/container.md)), [보안
@@ -88,7 +88,10 @@ pip install freehand-ai
 ### 터미널
 
 ```bash
-freehand login            # Continue with ChatGPT (Plus or Pro); or an API key: freehand login openai | anthropic
+freehand login            # ChatGPT (OAuth)
+# freehand login openai   # OpenAI Responses API
+# freehand login openrouter
+# freehand login kimi-coding
 cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
@@ -196,11 +199,11 @@ Claude Sonnet 5.5(Claude Code 41.6% 대 34.9%), DeepSeek V4.1 Flash(DeepSeek Har
 | 공급자 | 로그인 방법 |
 |---|---|
 | OpenAI(기본값) | ChatGPT Plus 또는 Pro 요금제는 `freehand login`, API 키는 `freehand login openai` |
-| Anthropic | `freehand login anthropic` 실행 후 `freehand --provider anthropic` |
-| 모든 OpenAI 호환 Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| LiteLLM 같은 게이트웨이(키 하나로 GPT, Claude, Gemini 사용) | [docs/gateway.md](docs/gateway.md) |
+| OpenRouter | `freehand login openrouter` |
+| Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
+| 로컬 Chat Completions | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
 
-실행 중인 세션에서 `/model`로 모델을 전환하면 공급자도 함께 전환됩니다.
+현재 세션의 모델은 `/model`로 선택합니다.
 
 ## 보안
 

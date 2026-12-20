@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 import urllib.error
 
 import pytest
@@ -28,8 +27,7 @@ def test_save_requests_a_check_only_when_connection_details_change(client, monke
         status, saved = conn.post(client, id=cid, name="Renamed", config=config)
         assert status == 200 and saved["check_required"] is False
     for change in ({"api_base": "https://other.example/v1"}, {"auth": "none"},
-                   {"api_key_env": "FIXTURE_OTHER_KEY"}, {"provider": "openai-responses"},
-                   {"gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "FIXTURE_GATEWAY_KEY"}}):
+                   {"api_key_env": "FIXTURE_OTHER_KEY"}, {"provider": "openai-responses"}):
         config.update(change)
         assert conn.post(client, id=cid, name="Work", config=config)[1]["check_required"] is True
     for extra in ({"key": "fixture-only"}, {"remove_key": True}):
@@ -67,26 +65,7 @@ def test_check_failure_keeps_saved_config_and_never_echoes_third_party_text(clie
     assert session.settings_path().read_bytes() == before
 
 
-def test_sdk_errors_use_only_status_or_exception_category(client, monkeypatch):
-    import anthropic
-    request = SimpleNamespace(method="GET", url="https://fixture.invalid")
-    response = SimpleNamespace(status_code=401, request=request, headers={})
-    cid = conn.add(client)
-    for error, code in [
-        (anthropic.AuthenticationError("fixture-private", response=response,
-                                       body={"private": "fixture-private"}), "unauthorized"),
-        (anthropic.APITimeoutError(request=request), "timeout"),
-        (anthropic.APIConnectionError(request=request, message="fixture-private"), "network"),
-    ]:
-        def fail(cfg):
-            raise error
-        monkeypatch.setattr(ui, "list_models", fail)
-        status, result = wb.post(client, "connection-models", id=cid)
-        assert status == 502 and result["code"] == "discovery_" + code
-        assert "fixture-private" not in str(result)
-
-
-@pytest.mark.parametrize("mode", ["compatible", "gateway", "chatgpt"])
+@pytest.mark.parametrize("mode", ["compatible", "chatgpt"])
 def test_discovery_fetches_once_with_a_short_timeout(client, monkeypatch, mode):
     calls = []
 
@@ -96,9 +75,7 @@ def test_discovery_fetches_once_with_a_short_timeout(client, monkeypatch, mode):
 
     monkeypatch.setattr(auth, "get_json", get_json)
     config = {"provider": providers.CHAT, "api_base": "https://fixture.example/v1", "auth": "none"}
-    if mode == "gateway":
-        config["gateway"] = {"api_base": "https://gateway.example/v1", "api_key_env": "FIXTURE_GATEWAY_KEY"}
-    elif mode == "chatgpt":
+    if mode == "chatgpt":
         config = {"provider": providers.RESPONSES, "auth": "chatgpt"}
         monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
 
@@ -111,35 +88,6 @@ def test_discovery_fetches_once_with_a_short_timeout(client, monkeypatch, mode):
     status, result = wb.post(client, "connection-models", id=cid)
     assert status == 200 and result["models"] == ["fixture-model"]
     assert len(calls) == 1 and calls[0][1] == 5 and calls[0][0].endswith("/models")
-    if mode == "gateway":
-        assert calls[0][0] == "https://gateway.example/v1/models"
-
-
-def test_anthropic_discovery_does_not_retry_or_follow_pages(client, monkeypatch):
-    calls = []
-
-    class SDK:
-        def __enter__(self):
-            self.models = self
-            return self
-
-        def __exit__(self, *args):
-            calls.append("closed")
-
-        def list(self, **kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(data=[SimpleNamespace(id="fixture-claude", display_name="Fixture",
-                                                         max_input_tokens=1000)])
-
-    def make_client(token, base, **kwargs):
-        calls.append(kwargs)
-        return SDK()
-
-    monkeypatch.setattr(providers, "anthropic_client", make_client)
-    cid = conn.add(client, config={"provider": providers.ANTHROPIC, "auth": "api_key"}, key="fixture-only")
-    status, result = wb.post(client, "connection-models", id=cid)
-    assert status == 200 and result["models"] == ["fixture-claude"]
-    assert calls == [{"max_retries": 0, "timeout": 5}, {"limit": 1000}, "closed"]
 
 
 def test_empty_model_list_is_not_an_authentication_failure(client, monkeypatch):
@@ -147,7 +95,7 @@ def test_empty_model_list_is_not_an_authentication_failure(client, monkeypatch):
     cid = conn.add(client)
     assert wb.post(client, "connection-models", id=cid) == (200, {
         "models": [], "current": "custom", "metadata": {},
-        "endpoint": {"provider": "openai-chat", "api_base": "https://work.example/v1", "gateway": None},
+        "endpoint": {"provider": "openai-chat", "api_base": "https://work.example/v1"},
     })
 
 
@@ -169,39 +117,7 @@ def test_connection_endpoint_strips_credentials_query_fragment_and_trailing_slas
     status, result = wb.post(client, "connection-models", id="crafted")
     assert status == 200, result
     assert result["endpoint"] == {"provider": "openai-chat",
-                                  "api_base": "https://work.example:8443/v1", "gateway": None}
+                                  "api_base": "https://work.example:8443/v1"}
     serialized = json.dumps(result)
     for secret in ("s3cr3t", "token=abc", "frag"):
-        assert secret not in serialized
-
-
-def test_gateway_connection_endpoint_normalizes_both_addresses_without_credentials_or_accounts(
-        client, monkeypatch):
-    gateway_config = {
-        "provider": "openai-responses", "model": "gw-model",
-        "gateway": {"api_base": "https://gwuser:gwpass@Gateway.Example:443/v1/?q=1#frag",
-                    "anthropic_api_base": "https://claude-user:pw@CLAUDE.Example:8443/anthropic/?x=1",
-                    "api_key_env": "GW_KEY", "accounts": {"gw-": "team-secret"}},
-        "api_key_env": "GW_KEY",
-    }
-    session.write_settings({
-        "provider": "openai-chat", "api_base": "https://active.example/v1", "auth": "none",
-        "model": "active-model", "active_connection": "active",
-        "connections": {
-            "active": {"name": "Active", "config": {
-                "provider": "openai-chat", "api_base": "https://active.example/v1",
-                "auth": "none", "model": "active-model"}},
-            "gw": {"name": "Gateway", "config": gateway_config},
-        },
-    })
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["gw-model"])
-    status, result = wb.post(client, "connection-models", id="gw")
-    assert status == 200, result
-    assert result["endpoint"]["provider"] == "openai-responses"
-    assert result["endpoint"]["gateway"] == {
-        "api_base": "https://gateway.example/v1",
-        "anthropic_api_base": "https://claude.example:8443/anthropic",
-    }
-    serialized = json.dumps(result)
-    for secret in ("gwpass", "team-secret", "GW_KEY"):
         assert secret not in serialized

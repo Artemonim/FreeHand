@@ -236,7 +236,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
     return clean
 
 
-ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
+ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort",
             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
             "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
             "context_window", "max_output_tokens", "model_options", "service_tier"}
@@ -251,25 +251,11 @@ def validate_advanced(values: dict) -> None:
             validate(value)
         elif key == "api_base":
             endpoint(value)
-        elif key == "gateway":
-            require(isinstance(value, dict)
-                    and set(value) <= {"api_base", "api_key_env", "accounts", "anthropic_api_base"},
-                    "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.")
-            endpoint(value.get("api_base"))
-            if "anthropic_api_base" in value:
-                endpoint(value["anthropic_api_base"])
-            accounts = value.get("accounts", {})
-            require(isinstance(accounts, dict) and len(accounts) <= 100
-                    and all(isinstance(k, str) and isinstance(v, str) for k, v in accounts.items()),
-                    "Gateway accounts must map model prefixes to account names.")
-            key_env = value.get("api_key_env", "OPENAI_API_KEY")
-            require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env),
-                    "Choose the environment variable containing the gateway key.")
         elif key == "provider":
             from freehand.runtime import providers
             require(value in providers.PROVIDERS, "Unknown provider.")
         elif key == "auth":
-            require(value in ("auto", "chatgpt", "api_key", "google", "none"), "Unknown authentication method.")
+            require(value in ("auto", "chatgpt", "api_key", "none"), "Unknown authentication method.")
         elif key == "api_key_env":
             require(isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value),
                     "Choose the environment variable containing the API key.")
@@ -444,8 +430,7 @@ class Workbench:
             if data.get("connection_id"):
                 from freehand import connections
                 cfg = connections.picker_config(data["connection_id"], self.hub.cwd)
-                route = session.gateway_route(model, cfg["gateway"]) if cfg.get("gateway") else cfg
-                provider, base = route.get("provider"), route.get("api_base")
+                provider, base = cfg.get("provider"), cfg.get("api_base")
             return {"model": model, "metadata": session.model_metadata(
                 model, provider=provider, api_base=base, include_sourced=False)}
         if action == "advanced":
@@ -454,7 +439,7 @@ class Workbench:
             return {"values": {k: v for k, v in settings.items() if k in ADVANCED},
                     "defaults": {"models": session.DEFAULT_MODELS,
                                  "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"]},
-                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot"]}
+                    "providers": list(session.providers.PROVIDERS)}
         if action == "skills":
             root = auth.home() / "skills"
             rows = []
@@ -598,6 +583,8 @@ class Workbench:
             validate_advanced(values)
             with session._settings_lock():
                 settings = session.read_settings()
+                if session.legacy.unsupported(settings):
+                    require(not set(values).intersection(session.CONNECTION_SETTINGS), session.legacy.WARNING)
                 for key, value in values.items():
                     if value is None:
                         settings.pop(key, None)

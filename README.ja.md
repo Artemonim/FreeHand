@@ -37,7 +37,7 @@ Codex、Claude Code、Gemini CLI、OpenCode、Pi、DeepSeek Harness と比較し
 **フロンティアモデルと組み合わせて使用してください**。Freehand は判断をモデルに委ねるため、モデルがその判断を適切に下せる場合に効果を発揮します。性能の低いモデルでは、従来のハーネスのほうが依然として優れています（[結果](#結果)）。
 
 [クイックスタート](#クイックスタート) · [論文](https://arxiv.org/abs/2612.02442) · [使い方](docs/usage.md) ·
-[ゲートウェイ](docs/gateway.md) · [ベンチマーク](docs/benchmarks.md) · [セキュリティ](docs/security.md) ·
+[プロバイダー](docs/usage.md#providers) · [ベンチマーク](docs/benchmarks.md) · [セキュリティ](docs/security.md) ·
 [変更履歴](CHANGELOG.md)
 
 > アルファ版です。**Freehand にはサンドボックスがありません**。モデルのコマンドはユーザーの権限で実行され、事前に確認を求めることもありません。信頼できないコードにはコンテナーまたは
@@ -86,7 +86,10 @@ Freehand をインストールします。uv がすでにある場合は、`uv t
 ### ターミナル
 
 ```bash
-freehand login            # Continue with ChatGPT (Plus or Pro); or an API key: freehand login openai | anthropic
+freehand login            # ChatGPT (OAuth)
+# freehand login openai   # OpenAI Responses API
+# freehand login openrouter
+# freehand login kimi-coding
 cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
@@ -187,11 +190,11 @@ API エンドポイントを使い、条件をそろえて並べて再実行し�
 | プロバイダー | サインイン方法 |
 |---|---|
 | OpenAI（既定） | ChatGPT Plus または Pro プランなら `freehand login`、API キーなら `freehand login openai` |
-| Anthropic | `freehand login anthropic` の後、`freehand --provider anthropic` |
-| OpenAI 互換の任意の Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| LiteLLM などのゲートウェイ（GPT、Claude、Gemini を一つのキーで利用） | [docs/gateway.md](docs/gateway.md) |
+| OpenRouter | `freehand login openrouter` |
+| Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
+| ローカルの Chat Completions | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
 
-実行中のセッションでは `/model` でモデルを切り替えられ、プロバイダーもそれに合わせて切り替わります。
+現在のセッションのモデルは `/model` で選択できます。
 
 ## セキュリティ
 

@@ -76,8 +76,18 @@ def test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel(tmp_p
     try:
         term.wait_for("Set up Freehand")
         term.wait_for("esc cancel")
-        term.send("\x1b[B" * 3)
-        term.wait_for("❯ Another service")
+        brands = ("ChatGPT", "OpenAI", "OpenRouter", "Kimi Coding")
+        for brand in brands:
+            term.wait_for(brand)
+        term.wait_for("1 of 5")
+        assert re.search(r"❯[^\n]*ChatGPT", term.text)
+        term.send("\x1b[B" * 3 + "\x0c")
+        term.wait_for("4 of 5")
+        assert re.search(r"❯[^\n]*Kimi Coding", term.text)
+        term.send("\x1b[B\x0c")
+        term.wait_for("5 of 5")
+        selected = re.findall(r"❯([^\n]*)", term.text)[-1]
+        assert selected.strip() and not any(brand in selected for brand in brands)
         term.send("\x1b")
         term.wait_for("Ask anything")
         term.send("\x04")

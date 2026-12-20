@@ -151,14 +151,14 @@ def test_an_old_session_after_an_endpoint_edit_keeps_discovering(client, monkeyp
     assert client.request("/api/models")[1]["models"] == ["old", "kept"]
 
 
-def test_a_gateway_session_gets_the_gateway_profiles_list(client, monkeypatch):
+def test_a_chat_session_gets_the_selected_profiles_list(client, monkeypatch):
     def fail(cfg):
         raise AssertionError("discovery must not run with a saved list")
     monkeypatch.setattr(ui, "list_models", fail)
     monkeypatch.setattr(ui, "_fetch_models", fail)
     monkeypatch.setattr(ui, "models_now", fail)
-    cid = conn.add(client, config={"provider": "openai-responses", "model": "claude-opus-5-5",
-                                   "gateway": {"api_base": "https://gw.example/v1", "api_key_env": "GW_KEY"}},
+    cid = conn.add(client, config={"provider": "openai-chat", "model": "claude-opus-5-5",
+                                   "api_base": "https://gw.example/v1", "api_key_env": "GW_KEY"},
                    default=True)
     models(client, cid, ["claude-opus-5-5", "gpt-gw"])
     sid = wb.create(client)

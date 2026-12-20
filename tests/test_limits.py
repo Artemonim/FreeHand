@@ -70,13 +70,13 @@ def test_without_codex_the_row_says_how_to_get_it(monkeypatch):
     found = limits.read("chatgpt", fresh=True)
     assert found["state"] == "missing" and found["install"] == "npm install -g @openai/codex"
     assert found["manage"] == "https://chatgpt.com/settings/usage"
-    assert limits.read("anthropic") is None             # nothing reports it, so nothing is shown
+    assert limits.read("openrouter") is None             # nothing reports it, so nothing is shown
 
 
 def test_limits_lists_only_services_in_use_that_can_report(client, monkeypatch):
     limits._cache.clear()
     monkeypatch.setattr(limits, "find_codex", lambda: None)
-    rows = [{"id": "chatgpt", "name": "ChatGPT", "present": False}, {"id": "anthropic", "name": "Anthropic",
+    rows = [{"id": "chatgpt", "name": "ChatGPT", "present": False}, {"id": "openrouter", "name": "OpenRouter",
                                                                    "present": True}]
     monkeypatch.setattr(client.hub, "credentials", lambda: rows)
     assert get(client, "limits")[1] == {"items": []}
@@ -110,12 +110,11 @@ def test_install_runs_the_fixed_npm_command_only_when_confirmed(client, tmp_path
 def test_the_sidebar_names_the_service_in_use(monkeypatch, tmp_path):
     from freehand import ui
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
-    assert ui.service_text({"provider": "anthropic"}) == "Anthropic API"
-    for cfg in ({"provider": "anthropic", "api_base": "http://127.0.0.1:4000"},     # one gateway, three APIs
-                {"provider": "openai-responses", "api_base": "http://127.0.0.1:4000/v1"},
+    assert ui.service_text({"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1"}) == "OpenRouter API"
+    for cfg in ({"provider": "openai-responses", "api_base": "http://127.0.0.1:4000/v1"},
                 {"provider": "openai-chat", "api_base": "http://127.0.0.1:4000/v1"}):
         assert ui.service_text(cfg) == "127.0.0.1:4000"
-    assert ui.service_text({"provider": "copilot"}) == "GitHub Copilot"
+    assert ui.service_text({"provider": "openai-chat", "api_base": "https://api.kimi.ai/coding/v1"}) == "Kimi Coding"
     assert ui.service_text({"provider": "openai-responses", "auth": "api_key"}) == "OpenAI API"
     assert ui.service_text({"provider": "openai-responses", "auth": "auto"}, "chatgpt") == "ChatGPT plan"
     assert ui.service_text({"provider": "openai-chat", "api_base": "https://llm.example/v1"}) == "llm.example"

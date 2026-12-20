@@ -207,10 +207,11 @@ def test_lookup_failure_keeps_custom_model_usable(client, chrome_page, catalog):
 def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page, monkeypatch):
     chrome_page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
     # Only model discovery is scripted; the limits shown in the screenshot are from the shipped snapshot.
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["Qwen/Qwen3-32B"])
+    monkeypatch.setattr(ui, "list_models", lambda cfg: ["anthropic/claude-opus-5.5"])
     monkeypatch.setattr(ui, "models_now", ui.list_models)
     status, _ = wb.post(client, "connection", name="自定义模型连接", default=True, config={
-        "provider": "openai-chat", "api_base": "https://gateway.example/v1", "auth": "none", "model": "Qwen/Qwen3-32B"})
+        "provider": "openai-chat", "api_base": "https://gateway.example/v1", "auth": "none",
+        "model": "anthropic/claude-opus-5.5"})
     assert status == 200
     start(chrome_page, client, wb.create(client))
     chrome_page.eval("keep('freehand.appearance', {...recall('freehand.appearance',{}),language:'zh'})")
@@ -220,7 +221,7 @@ def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page
     chrome_page.wait_for("document.documentElement?.lang === 'zh-CN' && Boolean(window.freehandWorkbench)")
     chrome_page.eval("void openSettings('account', 'advanced')")
     chrome_page.wait_for("Boolean(document.querySelector('[data-section=models] [aria-label=上下文窗口]'))")
-    expected = session.model_metadata("Qwen/Qwen3-32B")
+    expected = session.model_metadata("anthropic/claude-opus-5.5")
     chrome_page.wait_for("document.querySelector('.model-limit-note')?.textContent.includes('已自动填入')")
     assert value(chrome_page, "上下文窗口") == str(expected["context_window"])
     assert value(chrome_page, "输出 Token 上限") == str(expected["max_output_tokens"])
@@ -251,7 +252,7 @@ def test_load_models_replaces_stale_cached_limits_when_the_endpoint_matches(
         "if (path.includes('/model-metadata?')) metadataLookups++; "
         "if (path === '/api/workbench/connection-models') return Promise.resolve({ "
         "models: ['catalog-one'], endpoint: {provider: 'openai-chat', "
-        "api_base: 'https://custom.example/v1', gateway: null}, "
+        "api_base: 'https://custom.example/v1'}, "
         "metadata: {'catalog-one': {context_window: 55555, max_output_tokens: 4444}}}); "
         "return originalApi(path, body); }")
     settings.click(chrome_page, "Load models")
@@ -273,7 +274,7 @@ def test_load_models_with_another_endpoints_metadata_clears_cache_and_keeps_draf
         "if (path.includes('/model-metadata?')) metadataLookups.push(path); "
         "if (path === '/api/workbench/connection-models') return Promise.resolve({ "
         "models: ['catalog-one'], endpoint: {provider: 'openai-chat', "
-        "api_base: 'https://other.example/v1', gateway: null}, "
+        "api_base: 'https://other.example/v1'}, "
         "metadata: {'catalog-one': {context_window: 1111, max_output_tokens: 222}}}); "
         "return originalApi(path, body); }")
     settings.click(chrome_page, "Load models")

@@ -37,7 +37,7 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 **请搭配前沿模型使用。** Freehand 把决定权交给模型，只有模型能做好这些决定时才划算：在弱模型上，传统的 Harness 依然
 更好（见[结果](#结果)）。
 
-[快速开始](#快速开始) · [论文](https://arxiv.org/abs/2612.02442) · [使用说明](docs/usage.md) · [网关](docs/gateway.md) ·
+[快速开始](#快速开始) · [论文](https://arxiv.org/abs/2612.02442) · [使用说明](docs/usage.md) · [服务商](docs/usage.md#providers) ·
 [基准测试](docs/benchmarks.md) · [安全](docs/security.md) · [更新日志](CHANGELOG.md)
 
 > Alpha 阶段。**Freehand 没有沙箱：** 模型执行的命令拥有你的全部权限，执行前不会询问。运行不可信代码时请使用容器或虚拟机
@@ -82,7 +82,10 @@ pip install freehand-ai
 ### 终端
 
 ```bash
-freehand login            # 用 ChatGPT（Plus 或 Pro）登录；或使用 API key：freehand login openai | anthropic
+freehand login            # ChatGPT (OAuth)
+# freehand login openai   # OpenAI Responses API
+# freehand login openrouter
+# freehand login kimi-coding
 cd your/project
 freehand                  # 在当前目录开启交互会话
 freehand -c               # 继续这里的上一次会话
@@ -192,11 +195,11 @@ Harness 以及同样只用 bash 的 mini-swe-agent。在同一批机器、同一
 | 服务商 | 登录方式 |
 |---|---|
 | OpenAI（默认） | `freehand login` 使用 ChatGPT Plus 或 Pro 订阅，或 `freehand login openai` 使用 API key |
-| Anthropic | `freehand login anthropic`，然后 `freehand --provider anthropic` |
-| 任意兼容 OpenAI Chat Completions 的接口 | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| LiteLLM 等网关，用一个 key 访问 GPT、Claude 和 Gemini | [docs/gateway.md](docs/gateway.md) |
+| OpenRouter | `freehand login openrouter` |
+| Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
+| 本地 Chat Completions | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
 
-在运行中的会话里用 `/model` 切换模型，服务商会随之切换。
+用 `/model` 选择当前会话的模型。
 
 ## 安全
 

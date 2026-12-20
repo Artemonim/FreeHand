@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 
-from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, default_tool_names, load_runtime, make_session, meta, say, transcript
 from freehand import control, export, session, ui
 from freehand.runtime import compaction, imagetool, providers, shellenv
@@ -95,10 +95,8 @@ def _provider_script(provider, turns):
         if "text" in turn:
             if provider == providers.RESPONSES:
                 script.append([say(turn["text"])])
-            elif provider == providers.CHAT:
-                script.append({"content": turn["text"]})
             else:
-                script.append([text(turn["text"])])
+                script.append({"content": turn["text"]})
             continue
         if "error" in turn:
             status, payload = turn["error"]
@@ -115,33 +113,23 @@ def _provider_script(provider, turns):
                 else:
                     blocks.append({"type": "function_call", "id": f"fc_{name}_{counter}",
                                    "call_id": call_id, "name": name, "arguments": json.dumps(args)})
-            elif provider == providers.CHAT:
+            else:
                 extra = {"id": call_id} if call_id else {}
                 blocks.append((name, args, extra) if extra else (name, args))
-            else:
-                blocks.append({"type": "tool_use", "id": call_id or f"toolu_{name}_{counter}",
-                               "name": name, "input": args})
         if provider == providers.RESPONSES:
             script.append(blocks)
-        elif provider == providers.CHAT:
-            script.append({"content": None, "tool_calls": blocks})
         else:
-            script.append(blocks)
+            script.append({"content": None, "tool_calls": blocks})
     return script
 
 
-def _provider_setup(provider, monkeypatch, turns):
+def _provider_setup(provider, turns):
     script = _provider_script(provider, turns)
     if provider == providers.RESPONSES:
         srv = FakeResponses(script)
         return srv, srv.url, {}
-    if provider == providers.CHAT:
-        srv = FakeChat(script)
-        return srv, srv.url + "/v1", {"provider": providers.CHAT, "model": "some/model"}
-    monkeypatch.setenv("FH_VIEW_KEY", "sk-ant-test")
-    srv = FakeAnthropic(script)
-    return srv, srv.url, {"provider": provider, "api_key_env": "FH_VIEW_KEY",
-                          "model": "claude-opus-5-5", "pricing_per_token": None}
+    srv = FakeChat(script)
+    return srv, srv.url + "/v1", {"provider": providers.CHAT, "model": "some/model"}
 
 
 def _wire_for(provider, request):
@@ -154,18 +142,11 @@ def _layout(provider, items):
                  if item.get("type") == "function_call"]
         outputs = [(i, item.get("call_id"), item.get("output")) for i, item in enumerate(items)
                    if item.get("type") == "function_call_output"]
-    elif provider == providers.CHAT:
+    else:
         calls = [(i, c.get("id")) for i, item in enumerate(items) if item.get("role") == "assistant"
                  for c in item.get("tool_calls") or []]
         outputs = [(i, item.get("tool_call_id"), item.get("content")) for i, item in enumerate(items)
                    if item.get("role") == "tool"]
-    else:
-        calls = [(i, b.get("id")) for i, item in enumerate(items) if item.get("role") == "assistant"
-                 for b in (item.get("content") if isinstance(item.get("content"), list) else [])
-                 if isinstance(b, dict) and b.get("type") == "tool_use"]
-        outputs = [(i, b.get("tool_use_id"), b.get("content")) for i, item in enumerate(items)
-                   for b in (item.get("content") if isinstance(item.get("content"), list) else [])
-                   if isinstance(b, dict) and b.get("type") == "tool_result"]
     images = [i for i, item in enumerate(items) if item.get("role") == "user" and image_parts(item)]
     return calls, outputs, images
 
@@ -173,12 +154,8 @@ def _layout(provider, items):
 def _call_names(provider, items):
     if provider == providers.RESPONSES:
         return [item.get("name") for item in items if item.get("type") == "function_call"]
-    if provider == providers.CHAT:
-        return [c["function"]["name"] for item in items if item.get("role") == "assistant"
-                for c in item.get("tool_calls") or []]
-    return [b.get("name") for item in items if item.get("role") == "assistant"
-            for b in (item.get("content") if isinstance(item.get("content"), list) else [])
-            if isinstance(b, dict) and b.get("type") == "tool_use"]
+    return [c["function"]["name"] for item in items if item.get("role") == "assistant"
+            for c in item.get("tool_calls") or []]
 
 
 def _is_note(item):
@@ -534,107 +511,44 @@ def test_view_image_wire_order_across_provider_formats(tmp_path, scenario, call_
     assert max(back_outputs) < min(back_images)
     assert back_images == list(range(min(back_images), min(back_images) + image_count))
 
-    # Anthropic conversion: tool_result blocks stay contiguous before the multimodal user message.
-    anthropic = providers.convert(items, providers.RESPONSES, providers.ANTHROPIC)
-    uses = [b for m in anthropic if m.get("role") == "assistant" for b in m.get("content", [])
-            if isinstance(b, dict) and b.get("type") == "tool_use"]
-    assert [u["name"] for u in uses] == call_names
-    results = [(mi, b) for mi, m in enumerate(anthropic)
-               for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-               if isinstance(b, dict) and b.get("type") == "tool_result"]
-    assert len(results) == call_count
-    last_result = max(mi for mi, _ in results)
-    image_blocks = [(mi, b) for mi, m in enumerate(anthropic)
-                    for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-                    if isinstance(b, dict) and b.get("type") == "image"]
-    assert len(image_blocks) == image_count and all(mi > last_result for mi, _ in image_blocks)
-    for (_, block), (_, data) in zip(image_blocks, expected_images):
-        assert block["source"] == {"type": "base64", "media_type": "image/png",
-                                   "data": base64.b64encode(data).decode()}
 
-    # Copilot's Chat-shaped bridge imports every tool completion before any image-bearing user message.
-    from freehand import copilot_bridge
-    copilot_items = providers.convert(items, providers.RESPONSES, providers.COPILOT)
-    events = copilot_bridge.history(copilot_items)
-    completes = [i for i, ev in enumerate(events) if ev["type"] == "tool.execution_complete"]
-    user_images = [(i, ev) for i, ev in enumerate(events)
-                   if ev["type"] == "user.message" and ev["data"].get("attachments")]
-    assert len(completes) == call_count and len(user_images) == image_count
-    assert all(i > max(completes) for i, _ in user_images)
-    for (_, ev), (caption, data) in zip(user_images, expected_images):
-        assert ev["data"]["content"] == caption
-        assert [a["data"] for a in ev["data"]["attachments"]] == [base64.b64encode(data).decode()]
-
-
-@pytest.mark.parametrize("provider", ["openai-chat", "anthropic"])
-def test_view_image_wire_order_for_chat_and_anthropic_servers(tmp_path, monkeypatch, provider):
+def test_view_image_wire_order_for_chat_server(tmp_path):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     data = png_bytes(7, 5)
     (work / "one.png").write_bytes(data)
     encoded = base64.b64encode(data).decode()
-    if provider == "anthropic":
-        monkeypatch.setenv("FH_VIEW_KEY", "sk-ant-test")
-        srv = FakeAnthropic([[tool_use("view_image", 1, path="one.png"),
-                              tool_use("view_image", 2, path="missing.png")], [text("done")]])
-        config = {"provider": "anthropic", "api_key_env": "FH_VIEW_KEY", "model": "claude-opus-5-5",
-                  "pricing_per_token": None}
-        url = srv.url
-    else:
-        srv = FakeChat([{"tool_calls": [("view_image", {"path": "one.png"}),
-                                        ("view_image", {"path": "missing.png"})]}, {"content": "done"}])
-        config = {"provider": "openai-chat", "model": "some/model"}
-        url = srv.url + "/v1"
+    srv = FakeChat([{"tool_calls": [("view_image", {"path": "one.png"}),
+                                    ("view_image", {"path": "missing.png"})]}, {"content": "done"}])
+    config = {"provider": "openai-chat", "model": "some/model"}
+    url = srv.url + "/v1"
     try:
         h = make_session(tmp_path, url, **config)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     request = srv.requests[1]
-    if provider == "openai-chat":
-        messages = request["messages"]
-        assert messages[0]["role"] == "system" and "view_image" in messages[0]["content"]
-        assert [t["function"]["name"] for t in request["tools"]] == default_tool_names()
-        assistant_i = next(i for i, m in enumerate(messages)
-                           if m.get("role") == "assistant" and m.get("tool_calls"))
-        assert [c["function"]["name"] for c in messages[assistant_i]["tool_calls"]] == [
-            "view_image", "view_image"]
-        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-        image_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"
-                         and any(p.get("type") == "image_url" for p in m.get("content", [])
-                                 if isinstance(p, dict))]
-        assert len(tool_indices) == 2 and len(image_indices) == 1
-        assert all(i > assistant_i for i in tool_indices)
-        assert image_indices[0] == max(tool_indices) + 1
-        tools = [messages[i] for i in tool_indices]
-        assert INCLUDED in tools[0]["content"] and tools[1]["content"].startswith("view_image:")
-        assert INCLUDED not in tools[1]["content"]
-        image = messages[image_indices[0]]
-        assert image["content"][0] == {"type": "text", "text": "[harness] view_image one.png"}
-        assert image["content"][1] == {"type": "image_url",
-                                       "image_url": {"url": "data:image/png;base64," + encoded}}
-    else:
-        assert "view_image" in request["system"]
-        assert [t["name"] for t in request["tools"]] == default_tool_names()
-        messages = request["messages"]
-        assistant_i = next(i for i, m in enumerate(messages) if m.get("role") == "assistant")
-        uses = [b for b in messages[assistant_i]["content"] if b.get("type") == "tool_use"]
-        assert [u["name"] for u in uses] == ["view_image", "view_image"]
-        results = [(i, b) for i, m in enumerate(messages)
-                   for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-                   if isinstance(b, dict) and b.get("type") == "tool_result"]
-        assert len(results) == 2
-        last_result = max(i for i, _ in results)
-        images = [(i, m) for i, m in enumerate(messages) if i > last_result
-                  and any(b.get("type") == "image" for b in m.get("content", [])
-                          if isinstance(b, dict))]
-        assert len(images) == 1 and images[0][0] == last_result + 1
-        blocks = images[0][1]["content"]
-        assert {"type": "text", "text": "[harness] view_image one.png"} in blocks
-        image_block = next(b for b in blocks if b.get("type") == "image")
-        assert image_block["source"] == {"type": "base64", "media_type": "image/png", "data": encoded}
-        assert INCLUDED in results[0][1]["content"] and results[1][1]["content"].startswith("view_image:")
-        assert INCLUDED not in results[1][1]["content"]
+    messages = request["messages"]
+    assert messages[0]["role"] == "system" and "view_image" in messages[0]["content"]
+    assert [t["function"]["name"] for t in request["tools"]] == default_tool_names()
+    assistant_i = next(i for i, m in enumerate(messages)
+                       if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert [c["function"]["name"] for c in messages[assistant_i]["tool_calls"]] == [
+        "view_image", "view_image"]
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    image_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"
+                     and any(p.get("type") == "image_url" for p in m.get("content", [])
+                             if isinstance(p, dict))]
+    assert len(tool_indices) == 2 and len(image_indices) == 1
+    assert all(i > assistant_i for i in tool_indices)
+    assert image_indices[0] == max(tool_indices) + 1
+    tools = [messages[i] for i in tool_indices]
+    assert INCLUDED in tools[0]["content"] and tools[1]["content"].startswith("view_image:")
+    assert INCLUDED not in tools[1]["content"]
+    image = messages[image_indices[0]]
+    assert image["content"][0] == {"type": "text", "text": "[harness] view_image one.png"}
+    assert image["content"][1] == {"type": "image_url",
+                                   "image_url": {"url": "data:image/png;base64," + encoded}}
 
 
 # ---- P0: UI, control and export --------------------------------------------------------------------- #
@@ -776,7 +690,7 @@ def _view_image_message(path, data):
         {"type": "input_image", "image_url": "data:image/png;base64," + encoded}]}
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_compaction_protects_pending_view_image_until_the_next_assistant_output(provider):
     data = png_bytes(7, 5)
     responses_items = [
@@ -999,7 +913,7 @@ def test_environment_reports_known_model_input_modalities_offline(tmp_path, isol
     assert "Input modalities (model catalog, session start): text, image" in session.context_block(
         tmp_path, model="vision-extra")
     assert "Input modalities (model catalog, session start): text, image" in session.environment(
-        tmp_path, model="gemini-4-neon")
+        tmp_path, model="anthropic/claude-opus-5.5")
 
 
 def test_environment_sanitizes_input_modalities(tmp_path, isolated_home):
@@ -1272,8 +1186,8 @@ def test_view_image_then_parallel_subagent_wave_inserts_results_before_image(tmp
     assert sent[images[0]]["content"][0]["text"] == "[harness] view_image pic.png"
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
-def test_file_tool_cancel_closes_third_call_before_image_for_all_providers(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
+def test_file_tool_cancel_closes_third_call_before_image_for_all_providers(tmp_path, provider):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     (work / "pic.png").write_bytes(png_bytes(7, 5))
@@ -1284,7 +1198,7 @@ def test_file_tool_cancel_closes_third_call_before_image_for_all_providers(tmp_p
                    ("view_image", {"path": "two.png"})]},
         {"text": "continued"},
     ]
-    srv, url, config = _provider_setup(provider, monkeypatch, turns)
+    srv, url, config = _provider_setup(provider, turns)
     try:
         h = make_session(tmp_path, url, file_tools={"enabled": True}, **config)
         mod = load_runtime(h)
@@ -1322,7 +1236,7 @@ def test_file_tool_cancel_closes_third_call_before_image_for_all_providers(tmp_p
     assert not (work / "note.txt").exists()
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_crash_after_view_image_repairs_missing_result_before_image(tmp_path, monkeypatch, provider):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
@@ -1336,7 +1250,7 @@ def test_crash_after_view_image_repairs_missing_result_before_image(tmp_path, mo
         first_call = ("view_image", {"path": "pic.png"})
         next_calls = [("view_image", {"path": "two.png"}), ("view_image", {"path": "three.png"})]
     turns = [{"calls": [first_call]}, {"calls": next_calls}, {"text": "recovered"}]
-    srv, url, config = _provider_setup(provider, monkeypatch, turns)
+    srv, url, config = _provider_setup(provider, turns)
     try:
         h = make_session(tmp_path, url, **config)
         mod = load_runtime(h)
@@ -1380,7 +1294,7 @@ def test_crash_after_view_image_repairs_missing_result_before_image(tmp_path, mo
     assert not providers.get(provider).open_calls(final_items)
 
 
-def test_chat_cancel_after_view_image_closes_repeated_open_call_before_image(tmp_path, monkeypatch):
+def test_chat_cancel_after_view_image_closes_repeated_open_call_before_image(tmp_path):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     (work / "pic.png").write_bytes(png_bytes(7, 5))
@@ -1391,7 +1305,7 @@ def test_chat_cancel_after_view_image_closes_repeated_open_call_before_image(tmp
                    ("bash", {"command": "true"}, "call_0")]},
         {"text": "continued"},
     ]
-    srv, url, config = _provider_setup(providers.CHAT, monkeypatch, turns)
+    srv, url, config = _provider_setup(providers.CHAT, turns)
     try:
         h = make_session(tmp_path, url, **config)
         mod = load_runtime(h)
@@ -1423,7 +1337,7 @@ def test_chat_cancel_after_view_image_closes_repeated_open_call_before_image(tmp
     assert not providers.Chat().open_calls(wire)
 
 
-def test_anthropic_cancel_after_view_image_joins_results_before_image(tmp_path, monkeypatch):
+def test_chat_cancel_after_view_image_keeps_results_together_before_image(tmp_path):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     (work / "pic.png").write_bytes(png_bytes(7, 5))
@@ -1431,7 +1345,7 @@ def test_anthropic_cancel_after_view_image_joins_results_before_image(tmp_path, 
         {"calls": [("view_image", {"path": "pic.png"}), ("bash", {"command": "true"})]},
         {"text": "continued"},
     ]
-    srv, url, config = _provider_setup(providers.ANTHROPIC, monkeypatch, turns)
+    srv, url, config = _provider_setup(providers.CHAT, turns)
     try:
         h = make_session(tmp_path, url, **config)
         mod = load_runtime(h)
@@ -1449,25 +1363,21 @@ def test_anthropic_cancel_after_view_image_joins_results_before_image(tmp_path, 
     finally:
         srv.close()
     wire = srv.requests[1]["messages"]
-    calls_in, outputs, images = _layout(providers.ANTHROPIC, wire)
-    assert _call_names(providers.ANTHROPIC, wire) == ["view_image", "bash"]
+    calls_in, outputs, images = _layout(providers.CHAT, wire)
+    assert _call_names(providers.CHAT, wire) == ["view_image", "bash"]
     assert len(images) == 1 and len(outputs) == 2 and len(calls_in) == 2
     assert {cid for _, cid, _ in outputs} == {cid for _, cid in calls_in}
-    result_indices = {i for i, _, _ in outputs}
-    assert len(result_indices) == 1
-    joined = result_indices.pop()
-    assert joined == images[0] - 1
-    assert [block.get("type") for block in wire[joined]["content"]] == ["tool_result", "tool_result"]
+    assert [i for i, _, _ in outputs] == [images[0] - 2, images[0] - 1]
     by_id = {cid: output for _, cid, output in outputs}
     first_id, second_id = [cid for _, cid in calls_in]
     assert INCLUDED in by_id[first_id]
     assert "[interrupted by the user before this finished]" in by_id[second_id]
-    assert not providers.Anthropic().open_calls(transcript(h))
-    assert not providers.Anthropic().open_calls(wire)
+    assert not providers.Chat().open_calls(transcript(h))
+    assert not providers.Chat().open_calls(wire)
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
-def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
+def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tmp_path, provider):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     (work / "pic.png").write_bytes(png_bytes(7, 5))
@@ -1477,7 +1387,7 @@ def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tm
         {"text": "recovered"},
         {"text": "second"},
     ]
-    srv, url, config = _provider_setup(provider, monkeypatch, turns)
+    srv, url, config = _provider_setup(provider, turns)
     try:
         h = make_session(tmp_path, url, **config)
         mod = load_runtime(h)
@@ -1508,6 +1418,47 @@ def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tm
     assert ui.rewind_cut_point(items, {"items": removed_index},
                                "[harness] view_image pic.png", 0) is None
     assert meta(h)["status"] == "idle"
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_image_rejection_is_stripped_and_retried(tmp_path, status):
+    error = ("error", status, {"error": {"message": "invalid image data"}})
+    srv = FakeResponses([error, [say("recovered")]])
+    try:
+        h = make_session(tmp_path, srv.url, auth="none", max_turns=5)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        image = {"type": "input_image", "image_url": "data:image/png;base64,invalid-payload"}
+        assert agent.submit("inspect", images=[image]) == ("replied", "recovered")
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2
+    assert any(image_parts(item) for item in srv.requests[0]["input"])
+    assert not any(image_parts(item) for item in srv.requests[1]["input"])
+    assert not any(image_parts(item) for item in transcript(h))
+    assert f"HTTP {status}" in json.dumps(srv.requests[1]["input"])
+    journal = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
+    assert len([item for item in journal if item["kind"] == "image_strip"]) == 1
+
+
+@pytest.mark.parametrize("message", ["invalid image data", "tools[0]: missing field `name`",
+                                     "messages[1].content: missing field `source`"])
+@pytest.mark.parametrize("has_image", [False, True])
+def test_recovery_does_not_loop_or_strip_images_for_unrelated_422(tmp_path, message, has_image):
+    error = ("error", 422, {"error": {"message": message}})
+    srv = FakeChat([error, error, error])
+    try:
+        h = make_session(tmp_path, srv.url, provider=providers.CHAT, auth="none", max_turns=5)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        images = [{"type": "input_image", "image_url": "https://example.invalid/image.png"}] if has_image else []
+        assert agent.submit("inspect", images=images)[0] == "error"
+    finally:
+        srv.close()
+    stripped = has_image and message == "invalid image data"
+    assert len(srv.requests) == (2 if stripped else 1)
+    assert meta(h)["status"] == "error"
+    assert any(image_parts(item) for item in transcript(h)) == (has_image and not stripped)
 
 
 @pytest.mark.parametrize("args", [

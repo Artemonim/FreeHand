@@ -11,14 +11,9 @@ LIMITS = ("context_window", "max_output_tokens")
 # Freehand's reasoning effort levels, in order; "none" turns thinking off where a model allows that.
 LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORTS = ("low", "medium", "high", "xhigh", "max")      # what a model without published levels is offered
-# A service decides which levels a model takes, so they are kept per service: by the host of its API address, or by
-# the catalog's provider name where the catalog gives no address. Several names may serve one host, tried in order.
-HOST_PROVIDERS = (("api.openai.com", "openai"), ("chatgpt.com", "openai"), ("api.anthropic.com", "anthropic"),
-                  ("generativelanguage.googleapis.com", "google"), ("api.x.ai", "xai"), ("api.groq.com", "groq"),
-                  ("api.mistral.ai", "mistral"), ("amazonaws.com", "amazon-bedrock"), ("openai.azure.com", "azure"),
-                  ("services.ai.azure.com", "azure-cognitive-services"), ("services.ai.azure.com", "azure"),
-                  ("aiplatform.googleapis.com", "google-vertex"),
-                  ("aiplatform.googleapis.com", "google-vertex-anthropic"))
+# * The bundled service names also cover catalog entries without an API address. Custom endpoints use their host.
+HOST_PROVIDERS = (("api.openai.com", "openai"), ("chatgpt.com", "openai"),
+                  ("openrouter.ai", "openrouter"), ("api.kimi.ai", "kimi-coding"))
 
 
 def clean(value: Any) -> dict[str, Any]:

@@ -74,12 +74,12 @@ def test_profile_save_and_advanced_and_cli_default_writes_stay_in_sync(client):
 
 
 def test_builtin_default_switch_restores_previously_saved_connection(client):
-    client.hub.use_service("deepseek")
+    client.hub.use_service("openrouter")
     session.save_setting("model", "my-deepseek")
     session.save_setting("request_extra", {"temperature": 0.4})
-    client.hub.use_service("anthropic")
+    client.hub.use_service("openai")
     assert not session.read_settings().get("request_extra")
-    client.hub.use_service("deepseek")
+    client.hub.use_service("openrouter")
     assert session.read_settings()["model"] == "my-deepseek"
     assert session.read_settings()["request_extra"] == {"temperature": 0.4}
 
@@ -120,7 +120,7 @@ def test_explicit_discovery_uses_selected_saved_connection_not_active_gateway(cl
     monkeypatch.setattr(ui, "list_models", ui.models_now)
     assert wb.post(client, "connection-models", id=cid)[1]["models"] == ["local", "other"]
     assert len(calls) == 1 and calls[0]["api_base"] == cfg["api_base"]
-    assert calls[0]["gateway"] is None and calls[0]["auth"] == "none"
+    assert calls[0].get("gateway") is None and calls[0]["auth"] == "none"
     assert session.read_settings()["gateway"]["api_key_env"] == "GW_KEY"
 
 
@@ -161,7 +161,7 @@ def test_existing_session_gateway_and_discovery_cache_are_not_global(client):
     cid = add(client, config={"provider": "openai-chat", "auth": "none", "model": "local",
                              "api_base": "http://localhost:9000/v1"}, default=True)
     cfg = session.new_config(Path.cwd(), interactive=True)
-    assert cfg["gateway"] is None and cfg["connection_id"] == cid
+    assert cfg.get("gateway") is None and cfg["connection_id"] == cid
     assert ui.models_key(cfg) != key
 
 
@@ -175,7 +175,7 @@ def test_discovery_does_not_send_chatgpt_token_to_custom_or_api_key_connection(c
                                  ("api_key", "https://api.openai.com/v1", "fake-work"),
                                  ("none", "https://work.example/v1", None)]:
         assert ui._fetch_models({"provider": "openai-responses", "api_base": base,
-                                 "api_key_env": "WORK_KEY", "auth": mode, "gateway": None}) == ["x"]
+                                 "api_key_env": "WORK_KEY", "auth": mode}) == ["x"]
         assert calls[-1] == (expected, base)
 
 
@@ -215,17 +215,17 @@ def test_current_snapshot_does_not_update_default_after_same_profile_endpoint_ch
 
 def test_legacy_profile_activation_sets_explicit_provider(client):
     session.write_settings({"model": "custom-gpt"})
-    client.hub.use_service("anthropic")
+    client.hub.use_service("openrouter")
     client.hub.use_service("chatgpt")
     assert session.read_settings()["provider"] == "openai-responses"
     assert session.read_settings()["model"] == "custom-gpt"
 
 
 def test_builtin_account_action_reuses_ui_saved_api_key_profile(client):
-    spec = {**session.SERVICES["deepseek"], "auth": "api_key", "model": "custom-deepseek"}
+    spec = {**session.SERVICES["openrouter"], "auth": "api_key", "model": "custom-deepseek"}
     spec.pop("label")
-    cid = add(client, "Saved DeepSeek", spec)
-    client.hub.use_service("deepseek")
+    cid = add(client, "Saved OpenRouter", spec)
+    client.hub.use_service("openrouter")
     assert session.read_settings()["active_connection"] == cid
     assert session.read_settings()["model"] == "custom-deepseek"
 
@@ -271,13 +271,13 @@ def test_saved_profile_readiness_distinguishes_missing_key_from_explicit_no_auth
     assert client.request("/api/state")[1]["ready"] is True
 
 
-def test_gateway_model_options_apply_even_when_route_uses_another_protocol(client):
-    add(client, config={"provider": "openai-responses", "model": "claude-private",
-                        "gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "GW_KEY"},
+def test_model_options_apply_on_a_custom_chat_connection(client):
+    add(client, config={"provider": "openai-chat", "model": "claude-private",
+                        "api_base": "https://chat.example/v1", "api_key_env": "GW_KEY",
                         "model_options": {"claude-private": {"context_window": 48000, "max_output_tokens": 500}}},
         default=True)
     cfg = session.new_config(client.hub.cwd, interactive=True)
-    assert cfg["provider"] == "anthropic" and cfg["context_window"] == 48000
+    assert cfg["provider"] == "openai-chat" and cfg["context_window"] == 48000
     assert cfg["max_output_tokens"] == 500
 
 

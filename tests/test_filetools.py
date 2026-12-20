@@ -17,11 +17,12 @@ from markdown_it import MarkdownIt
 import pytest
 from rich.console import Console
 
-from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, expected_prompt, make_session, say, transcript
 from freehand import export, session, ui
 from freehand.runtime import providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, tool_specs
+from test_providers import cutoff_server
 
 
 @pytest.fixture
@@ -478,18 +479,15 @@ def test_managed_session_refreshes_file_tools_between_turns_with_local_override(
     assert 2 <= len(note.splitlines()) <= 4 and all(name in note for name in names)
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_provider_file_tools_keep_optional_fields_and_return_results(tmp_path, offline_model, monkeypatch, provider):
     write = {"description": "Create a draft", "path": "draft", "content": "before\n"}
     edit = {"description": "Finish the draft", "path": "draft", "edits": [{"old_text": "before", "new_text": "after"}]}
     calls = [("write_file", write), ("edit_file", edit)]
     if provider == providers.RESPONSES:
         model = offline_model([[call(name, n, **args) for n, (name, args) in enumerate(calls)], [say("Done")]])
-    elif provider == providers.CHAT:
-        model = offline_model([{"tool_calls": calls}, {"content": "Done"}], FakeChat)
     else:
-        model = offline_model([[tool_use(name, n, **args) for n, (name, args) in enumerate(calls)], [text("Done")]],
-                              FakeAnthropic)
+        model = offline_model([{"tool_calls": calls}, {"content": "Done"}], FakeChat)
     monkeypatch.setenv("FREEHAND_TEST_FILETOOLS_KEY", "test-key")
     agent = _standalone(tmp_path, model, provider=provider, auth="api_key", api_key_env="FREEHAND_TEST_FILETOOLS_KEY")
 
@@ -502,8 +500,7 @@ def test_provider_file_tools_keep_optional_fields_and_return_results(tmp_path, o
     assert files.keys() == {"write_file", "edit_file"}
     if provider == providers.RESPONSES:
         assert all(tool["strict"] is False for tool in files.values())
-    schema_key = "input_schema" if provider == providers.ANTHROPIC else "parameters"
-    write_schema, edit_schema = files["write_file"][schema_key], files["edit_file"][schema_key]
+    write_schema, edit_schema = files["write_file"]["parameters"], files["edit_file"]["parameters"]
     for schema, required in [(write_schema, {"description", "path", "content"}),
                              (edit_schema, {"description", "path", "edits"})]:
         assert set(schema["required"]) == required and schema["additionalProperties"] is False
@@ -519,23 +516,20 @@ def test_provider_file_tools_keep_optional_fields_and_return_results(tmp_path, o
 
     if provider == providers.RESPONSES:
         outputs = _response_outputs(second["input"])
-    elif provider == providers.CHAT:
-        outputs = {m["tool_call_id"]: m["content"] for m in second["messages"] if m["role"] == "tool"}
     else:
-        outputs = {b["tool_use_id"]: b["content"] for m in second["messages"] for b in m["content"]
-                   if isinstance(b, dict) and b.get("type") == "tool_result"}
+        outputs = {m["tool_call_id"]: m["content"] for m in second["messages"] if m["role"] == "tool"}
     reports = _journal(agent, "tool_result")
     assert len(reports) == 2 and outputs.keys() == {report["call_id"] for report in reports}
     assert all("draft" in out for out in outputs.values())
     assert any("+after" in out and "-before" in out for out in outputs.values())
 
 
-def test_anthropic_rejects_unreadable_streamed_file_input_without_crashing(tmp_path, offline_model, monkeypatch):
+def test_chat_rejects_unreadable_streamed_file_input_without_crashing(tmp_path, offline_model, monkeypatch):
     private_text = "malformed-file-body-sentinel"
-    request = tool_use("write_file", 1, description="Update the draft", path="draft", content=private_text + "\ud800")
-    model = offline_model([[request], [text("Done")]], FakeAnthropic)
+    args = {"description": "Update the draft", "path": "draft", "content": private_text + "\ud800"}
+    model = offline_model([{"tool_calls": [("write_file", args)]}, {"content": "Done"}], FakeChat)
     monkeypatch.setenv("FREEHAND_TEST_FILETOOLS_KEY", "test-key")
-    agent = _standalone(tmp_path, model, provider=providers.ANTHROPIC, stream_max_retries=0,
+    agent = _standalone(tmp_path, model, provider=providers.CHAT, stream_max_retries=0,
                         auth="api_key", api_key_env="FREEHAND_TEST_FILETOOLS_KEY")
     target = tmp_path / "work" / "draft"
     target.write_bytes(b"keep")
@@ -554,16 +548,15 @@ def test_anthropic_rejects_unreadable_streamed_file_input_without_crashing(tmp_p
     assert private_text not in agent.trace.requests.read_text(encoding="utf-8")
 
 
-def test_anthropic_does_not_run_file_tools_after_the_context_window_cuts_off_a_reply(
-        tmp_path, offline_model, monkeypatch):
+def test_chat_does_not_run_file_tools_after_a_reply_is_cut_off(tmp_path, offline_model, monkeypatch):
     calls = [
-        tool_use("write_file", 1, description="Create a new draft", path="new.txt", content="incomplete draft"),
-        tool_use("edit_file", 2, description="Change the notes", path="notes.txt",
-                 edits=[{"old_text": "before", "new_text": "incomplete revision"}]),
+        call("write_file", 1, description="Create a new draft", path="new.txt", content="incomplete draft"),
+        call("edit_file", 2, description="Change the notes", path="notes.txt",
+             edits=[{"old_text": "before", "new_text": "incomplete revision"}]),
     ]
-    model = offline_model([(calls, "model_context_window_exceeded"), [text("Done")]], FakeAnthropic)
+    model = offline_model([calls, "Done"], cutoff_server)
     monkeypatch.setenv("FREEHAND_TEST_FILETOOLS_KEY", "test-key")
-    agent = _standalone(tmp_path, model, provider=providers.ANTHROPIC,
+    agent = _standalone(tmp_path, model, provider=providers.CHAT,
                         auth="api_key", api_key_env="FREEHAND_TEST_FILETOOLS_KEY")
     work = tmp_path / "work"
     (work / "notes.txt").write_bytes(b"before")
@@ -572,9 +565,8 @@ def test_anthropic_does_not_run_file_tools_after_the_context_window_cuts_off_a_r
 
     assert not (work / "new.txt").exists() and (work / "notes.txt").read_bytes() == b"before"
     first, second = model.requests
-    assert {call["name"] for call in calls} <= {tool["name"] for tool in first["tools"]}
+    assert {item["name"] for item in calls} <= {tool["function"]["name"] for tool in first["tools"]}
     errors = {entry["call_id"]: entry["status"] for entry in _journal(agent, "tool_error")}
-    results = {block["tool_use_id"] for message in second["messages"] for block in message["content"]
-               if isinstance(block, dict) and block.get("type") == "tool_result"}
-    assert errors == {call["id"]: "error" for call in calls}
+    results = {message["tool_call_id"] for message in second["messages"] if message["role"] == "tool"}
+    assert errors == {item["call_id"]: "error" for item in calls}
     assert results == errors.keys() and not _journal(agent, "tool_result")

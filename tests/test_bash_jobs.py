@@ -24,7 +24,7 @@ import pytest
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from fake_providers import FakeAnthropic, text as anthropic_text
+from fake_providers import FakeChat
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, expected_prompt, make_session, say,
                    transcript)
 from repl_driver import Driver, wait_until
@@ -1102,7 +1102,7 @@ def test_saved_receipt_retired_before_api_conversion(tmp_path, make_agent, monke
     work = tmp_path / "s" / "work"
     write_worker(work)
     hold = py_cmd(shell, "worker.py", "hold", "ready.txt", "release.txt", "switch-marker")
-    anthropic = FakeAnthropic([[anthropic_text("after switch")], [anthropic_text("later")]])
+    chat = FakeChat([{"content": "after switch"}, {"content": "later"}])
     try:
         agent, _ = make_agent([[call(tool, 1, command=hold, background=True, description="Crash job")],
                                [say("launched")]],
@@ -1137,9 +1137,9 @@ def test_saved_receipt_retired_before_api_conversion(tmp_path, make_agent, monke
         reopened.log_to_stderr = False
         assert reopened.start() is True
         try:
-            reopened.switch_api("claude-opus-5-5", providers.ANTHROPIC, api_base=anthropic.url,
+            reopened.switch_api("local-chat", providers.CHAT, api_base=chat.url,
                                 api_key_env=key_env, auth="api_key")
-            assert reopened.provider.name == providers.ANTHROPIC
+            assert reopened.provider.name == providers.CHAT
             index = pending_index(reopened)
             assert index["pending"] == {} and not index.get("receipts", {})
             converted = transcript(reopened.h)
@@ -1147,8 +1147,8 @@ def test_saved_receipt_retired_before_api_conversion(tmp_path, make_agent, monke
             assert "switch-marker" in json.dumps(converted, ensure_ascii=False)
             assert reopened.submit("after switch") == ("replied", "after switch")
             assert reopened.submit("later") == ("replied", "later")
-            assert len(anthropic.requests) == 2
-            for body in anthropic.requests:
+            assert len(chat.requests) == 2
+            for body in chat.requests:
                 rows = [row for row in request_notes(body) if row["job_id"] == job_id]
                 assert len(rows) == 1 and rows[0]["status"] == "ok"
                 assert "switch-marker" in rows[0]["tail"]
@@ -1156,7 +1156,7 @@ def test_saved_receipt_retired_before_api_conversion(tmp_path, make_agent, monke
         finally:
             reopened.cancel()
     finally:
-        anthropic.close()
+        chat.close()
 
 
 def test_compaction_retires_saved_receipt_without_duplicate_or_loss(tmp_path, make_agent, monkeypatch):
@@ -1267,7 +1267,7 @@ def test_config_switch_with_live_job_delivers_once(tmp_path, make_agent, monkeyp
     work = tmp_path / "s" / "work"
     write_worker(work)
     hold = py_cmd(shell, "worker.py", "hold", "ready.txt", "release.txt", "live-switch-marker")
-    anthropic = FakeAnthropic([[anthropic_text("switched")], [anthropic_text("later")]])
+    chat = FakeChat([{"content": "switched"}, {"content": "later"}])
     try:
         agent, _ = make_agent([[call(tool, 1, command=hold, background=True, description="Live job")],
                                [say("started")]],
@@ -1278,24 +1278,24 @@ def test_config_switch_with_live_job_delivers_once(tmp_path, make_agent, monkeyp
         pids = wait_ready(work, "ready.txt")
         with process_handles(pids) as handles:
             assert_processes_alive(pids, handles)
-            agent.switch_api("claude-opus-5-5", providers.ANTHROPIC, api_base=anthropic.url,
+            agent.switch_api("local-chat", providers.CHAT, api_base=chat.url,
                              api_key_env=key_env, auth="api_key")
-            assert agent.provider.name == providers.ANTHROPIC
+            assert agent.provider.name == providers.CHAT
             assert job_id in pending_index(agent)["active"]
             assert_processes_alive(pids, handles)
             release_job(work)
             wait_terminal(agent, job_id)
             assert_processes_stopped(pids, handles)
         assert agent.submit("after switch") == ("replied", "switched")
-        rows = [row for row in request_notes(anthropic.requests[0]) if row["job_id"] == job_id]
+        rows = [row for row in request_notes(chat.requests[0]) if row["job_id"] == job_id]
         assert len(rows) == 1 and rows[0]["status"] == "ok"
         assert "live-switch-marker" in rows[0]["tail"] and "finished" in rows[0]["tail"]
         assert pending_index(agent)["pending"] == {}
         assert agent.submit("later") == ("replied", "later")
-        assert len([row for row in request_notes(anthropic.requests[1]) if row["job_id"] == job_id]) == 1
+        assert len([row for row in request_notes(chat.requests[1]) if row["job_id"] == job_id]) == 1
         assert len([row for row in request_notes(transcript(agent.h)) if row["job_id"] == job_id]) == 1
     finally:
-        anthropic.close()
+        chat.close()
 
 
 # * ---- Web REST, SSE, leases --------------------------------------------------------------------------------- #

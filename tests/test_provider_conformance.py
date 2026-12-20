@@ -102,10 +102,6 @@ def test_future_model_generations_preserve_capabilities_without_hardcoded_bumps(
     # OpenAI GPT-7+ stays steerable
     assert providers.Responses().steerable(_dummy_agent("gpt-7-astra", "https://api.openai.com/v1")) is True
     assert providers.Responses().steerable(_dummy_agent("gpt-4o", "https://api.openai.com/v1")) is False
-    # Claude 6+ takes mid-conversation system messages
-    assert providers.takes_system("claude-opus-6") is True
-    assert providers.takes_system("my-gw-claude-sonnet-6-5") is True
-    assert providers.takes_system("claude-3-5-sonnet") is False
     # DeepSeek V5, Kimi K4, GLM-6, Qwen5, MiniMax M4 automatically get interleaved reasoning
     for slug in ("deepseek-v5-pro", "kimi-k4", "glm-6", "qwen5-max", "minimax-m4"):
         send_r, _ = providers._chat_sends_reasoning("auto", "proxy.local", slug, [])
@@ -131,35 +127,11 @@ def test_mistral_normalizes_tool_ids_and_bridges_tool_to_user_turn():
     assert msgs[4] == {"role": "assistant", "content": "Done."} and msgs[5]["role"] == "user"
 
 
-def test_anthropic_sendable_drops_unsigned_thinking_and_fixes_system_placement():
-    items = [
-        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
-        {"role": "assistant", "content": [
-            {"type": "thinking", "thinking": "cut off mid-thought"},   # missing signature!
-            {"type": "text", "text": ""},                              # empty text!
-        ]},
-        {"role": "system", "content": "[harness] status"},             # followed by user -> must become user on wire
-        {"role": "user", "content": [{"type": "text", "text": "next"}]},
-    ]
-    agent = _dummy_agent("claude-opus-5-5", "https://api.anthropic.com", items=items)
-    params = providers.Anthropic().params(agent)
-    roles = [m["role"] for m in params["messages"]]
-    assert roles == ["user", "user", "user"]
-
-
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
 @pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-6-astra", "gw-gpt-6-astra"])
 def test_responses_preserves_the_selected_effort(effort, model):
     body = providers.Responses().body(_dummy_agent(model, effort=effort), False)
     assert body["reasoning"]["effort"] == effort
-
-
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2",
-                                   "gw-claude-opus-5-5"])
-def test_anthropic_preserves_the_selected_effort(effort, model):
-    params = providers.Anthropic().params(_dummy_agent(model, effort=effort))
-    assert params["output_config"]["effort"] == effort
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])

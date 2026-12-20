@@ -262,7 +262,7 @@ def test_a_chatgpt_sign_in_is_never_sent_to_another_address_or_over_a_named_key(
     assert not agent_mod.plan_signs({**resp, "api_key_env": "FAKEKEY"})                # a key of its own, named
     assert not agent_mod.plan_signs({**resp, "auth": "api_key"})
     assert agent_mod.plan_signs({**resp, "auth": "chatgpt", "api_base": "http://127.0.0.1:1/v1"})   # asked for
-    assert not agent_mod.plan_signs({"provider": "anthropic", "auth": "auto"})
+    assert not agent_mod.plan_signs({"provider": "openai-chat", "auth": "auto"})
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps the profile private with ACLs, not mode bits")

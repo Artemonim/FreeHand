@@ -40,7 +40,7 @@ modelo sabe tomarlas bien: con modelos menos potentes, los arneses tradicionales
 ([Resultados](#resultados)).
 
 [Inicio rápido](#inicio-rápido) · [Artículo](https://arxiv.org/abs/2612.02442) · [Uso](docs/usage.md) ·
-[Puertas de enlace](docs/gateway.md) · [Benchmarks](docs/benchmarks.md) · [Seguridad](docs/security.md) ·
+[Proveedores](docs/usage.md#providers) · [Benchmarks](docs/benchmarks.md) · [Seguridad](docs/security.md) ·
 [Registro de cambios](CHANGELOG.md)
 
 > Versión alfa. **Freehand no tiene espacio aislado (sandbox):** los comandos del modelo se ejecutan con tus permisos,
@@ -90,7 +90,10 @@ tienes uv, el equivalente es `uv tool install --python 3.12 git+https://github.c
 ### Terminal
 
 ```bash
-freehand login            # Continue with ChatGPT (Plus or Pro); or an API key: freehand login openai | anthropic
+freehand login            # ChatGPT (OAuth)
+# freehand login openai   # OpenAI Responses API
+# freehand login openrouter
+# freehand login kimi-coding
 cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
@@ -205,11 +208,11 @@ Los demás sistemas de referencia, los estudios de ablación y el análisis est�
 | Proveedor | Cómo iniciar sesión |
 |---|---|
 | OpenAI (predeterminado) | `freehand login`, con un plan ChatGPT Plus o Pro, o `freehand login openai` con una clave de API |
-| Anthropic | `freehand login anthropic` y después `freehand --provider anthropic` |
-| Cualquier API de Chat Completions compatible con OpenAI | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
-| Una puerta de enlace como LiteLLM, para usar GPT, Claude y Gemini con una sola clave | [docs/gateway.md](docs/gateway.md) |
+| OpenRouter | `freehand login openrouter` |
+| Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
+| Chat Completions local | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
 
-En una sesión en curso, `/model` cambia el modelo y, con él, el proveedor.
+Usa `/model` para elegir el modelo de la sesión actual.
 
 ## Seguridad
 

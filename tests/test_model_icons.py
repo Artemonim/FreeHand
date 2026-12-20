@@ -76,9 +76,9 @@ def test_the_bundled_icons_are_served_to_the_page_without_the_network(tmp_path, 
         c.close()
 
 
-# what the pages ask for besides model names: a service's brand (serviceBrand in web/app.js)
-@pytest.mark.parametrize("word", ["openai", "claude", "moonshot", "ollama", "lmstudio", "vertexai",
-                                  *sorted({k.removesuffix("-cn") for k in session.SERVICES} - {"kimi", "vertex"})])
+# * The Kimi Coding tile uses the Moonshot brand in serviceBrand.
+@pytest.mark.parametrize("word", ["openai", "moonshot", "ollama", "lmstudio",
+                                  *sorted(set(session.SERVICES) - {"kimi-coding", "openai"})])
 def test_every_service_offered_has_a_bundled_brand(word):
     slug = modelicons.icon_for(word)
     assert slug and modelicons.svg(slug).startswith(b"<svg")

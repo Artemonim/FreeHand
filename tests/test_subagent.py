@@ -29,7 +29,7 @@ import pytest
 from markdown_it import MarkdownIt
 from rich.console import Console
 
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, developer_texts, make_session, say, transcript
 from repl_driver import wait_until
 from test_server import Client
@@ -641,17 +641,13 @@ def test_no_tools_cli_does_not_require_an_unused_git_bash(tmp_path, isolated_hom
     assert srv.requests[0]["tools"] == []
 
 
-def provider_schema_case(kind: str, tmp_path: Path, monkeypatch, config: dict):
+def provider_schema_case(kind: str, tmp_path: Path, config: dict):
     if kind == "responses":
         srv = FakeResponses([[say("ok")]])
         extra = {}
-    elif kind == "chat":
+    else:
         srv = FakeChat([{"content": "ok"}])
         extra = {"provider": providers.CHAT}
-    else:
-        srv = FakeAnthropic([[anthropic_text("ok")]])
-        monkeypatch.setenv("FH_SUBAGENT_TEST_KEY", "test-key")
-        extra = {"provider": providers.ANTHROPIC, "api_key_env": "FH_SUBAGENT_TEST_KEY"}
     url = srv.url + "/v1" if kind == "chat" else srv.url
     return srv, make_agent(tmp_path, config, url=url, **extra)
 
@@ -673,7 +669,7 @@ def assert_background_tool_schemas(delegation, jobs):
         assert not any(contains_key(schema, keyword) for keyword in ("default", "oneOf", "anyOf"))
 
 
-@pytest.mark.parametrize("kind", ["responses", "chat", "anthropic"])
+@pytest.mark.parametrize("kind", ["responses", "chat"])
 def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkeypatch, kind):
     """Provider conversion must retain route help without exposing relay arguments or changing field requirements."""
     _parent_environment(monkeypatch)
@@ -688,18 +684,13 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
             "alpha": {"provider": "Cursor", "model": "cursor/model", "description": "Review a change"},
         },
     }
-    srv, agent = provider_schema_case(kind, tmp_path, monkeypatch, config)
+    srv, agent = provider_schema_case(kind, tmp_path, config)
     try:
         assert agent.run() == 0
     finally:
         srv.close()
     body = srv.requests[0]
-    if kind == "anthropic":
-        spec = next(tool for tool in body["tools"] if tool["name"] == "subagent")
-        schema = spec["input_schema"]
-        jobs = next(tool["input_schema"] for tool in body["tools"] if tool["name"] == "subagent_jobs")
-        assert spec["eager_input_streaming"] is True
-    elif kind == "chat":
+    if kind == "chat":
         wrapper = next(tool for tool in body["tools"] if tool["function"]["name"] == "subagent")
         assert wrapper["type"] == "function"
         spec = wrapper["function"]
@@ -740,41 +731,13 @@ def test_provider_http_schemas_carry_the_same_subagent_contract(tmp_path, monkey
         assert "default" in route_help_line(optional_help, "alpha").casefold()
 
 
-def test_copilot_provider_forwards_subagent_to_the_external_sdk_boundary(tmp_path, monkeypatch):
-    """Copilot must pass the same real Agent tool list to its SDK bridge instead of silently dropping delegation."""
-    _parent_environment(monkeypatch)
-    config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
-    agent = make_agent(tmp_path, config, url=providers.Copilot.api_base, provider=providers.COPILOT)
-    requests = []
-
-    class ExternalBridge:
-        def request(self, operation, data, **kwargs):
-            requests.append(copy.deepcopy(data))
-            return {"output": {"role": "assistant", "content": "done"}, "usage": {}, "status": "completed"}
-
-    agent.provider.bridge = ExternalBridge()
-    assert agent.submit("hello") == ("replied", "done")
-    assert len(requests) == 1
-    spec = next(tool for tool in requests[0]["tools"] if tool["name"] == "subagent")
-    assert spec["parameters"]["required"] == ["description", "prompt"]
-    jobs = next(tool["parameters"] for tool in requests[0]["tools"] if tool["name"] == "subagent_jobs")
-    assert_background_tool_schemas(spec["parameters"], jobs)
-
-
-@pytest.mark.parametrize("kind", ["chat", "anthropic"])
-def test_no_tools_http_payloads_cannot_reintroduce_invalid_tool_fields(tmp_path, monkeypatch, kind):
+def test_no_tools_http_payloads_cannot_reintroduce_invalid_tool_fields(tmp_path, monkeypatch):
     """Strict providers reject tools=[] or tool_choice without tools, including fields reintroduced by request_extra."""
     config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
-    if kind == "chat":
-        srv = FakeChat([{"content": "ok"}])
-        agent = make_agent(tmp_path, config, url=srv.url + "/v1", provider=providers.CHAT,
-                           request_extra={"tools": [{"type": "function"}], "tool_choice": "auto",
-                                          "functions": [{"name": "legacy"}], "function_call": "auto"})
-    else:
-        srv = FakeAnthropic([[anthropic_text("ok")]])
-        monkeypatch.setenv("FH_SUBAGENT_TEST_KEY", "test-key")
-        agent = make_agent(tmp_path, config, url=srv.url, provider=providers.ANTHROPIC,
-                           api_key_env="FH_SUBAGENT_TEST_KEY", parallel_tool_calls=False)
+    srv = FakeChat([{"content": "ok"}])
+    agent = make_agent(tmp_path, config, url=srv.url + "/v1", provider=providers.CHAT,
+                       request_extra={"tools": [{"type": "function"}], "tool_choice": "auto",
+                                      "functions": [{"name": "legacy"}], "function_call": "auto"})
     monkeypatch.setenv(shellenv.ENV_DISABLE_TOOLS, "1")
     try:
         assert agent.run() == 0
@@ -782,20 +745,20 @@ def test_no_tools_http_payloads_cannot_reintroduce_invalid_tool_fields(tmp_path,
         srv.close()
     body = srv.requests[0]
     assert "tools" not in body and "tool_choice" not in body
-    if kind == "chat":
-        assert "functions" not in body and "function_call" not in body
+    assert "functions" not in body and "function_call" not in body
 
 
-def test_no_tools_anthropic_history_still_disables_new_tool_directives(tmp_path, monkeypatch):
-    """A resumed no-tools turn with earlier tool_use/tool_result blocks must not advertise or select another tool."""
-    srv = FakeAnthropic([[anthropic_text("continued")]])
+def test_no_tools_chat_history_still_disables_new_tool_directives(tmp_path, monkeypatch):
+    """A resumed no-tools turn must keep earlier calls without advertising or selecting another tool."""
+    srv = FakeChat([{"content": "continued"}])
     monkeypatch.setenv("FH_SUBAGENT_TEST_KEY", "test-key")
     config = {"enabled": True, "models": {"route": {"provider": "Pi", "model": "pi/model"}}}
-    agent = make_agent(tmp_path, config, url=srv.url, provider=providers.ANTHROPIC,
+    agent = make_agent(tmp_path, config, url=srv.url, provider=providers.CHAT,
                        api_key_env="FH_SUBAGENT_TEST_KEY", parallel_tool_calls=False)
     agent.items.extend([
-        {"role": "assistant", "content": [tool_use("bash", 1, command="echo earlier")]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "earlier"}]},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"type": "function", "id": "earlier", "function": {"name": "bash", "arguments": '{"command":"echo ok"}'}}]},
+        {"role": "tool", "tool_call_id": "earlier", "content": "ok"},
     ])
     monkeypatch.setenv(shellenv.ENV_DISABLE_TOOLS, "1")
     try:
@@ -803,8 +766,7 @@ def test_no_tools_anthropic_history_still_disables_new_tool_directives(tmp_path,
     finally:
         srv.close()
     body = srv.requests[0]
-    assert any(block.get("type") == "tool_use" for message in body["messages"]
-               if isinstance(message.get("content"), list) for block in message["content"])
+    assert any(message.get("tool_calls") for message in body["messages"])
     assert "tools" not in body and "tool_choice" not in body
 
 

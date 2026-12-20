@@ -12,55 +12,42 @@ import pytest
 
 from edit_helpers import (decoded_image_bytes, edit_transcript, image_data_url, journal_records, make_png,
                           read_transcript, request_notes, user_item)
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
-from fakes import FakeResponses, call, make_session, meta, say
+from fake_providers import FakeChat
+from fakes import FakeResponses, call, make_session, meta, say, send_json, send_sse
 from freehand import control, export, session
 from freehand.runtime import agent as agent_module
 from freehand.runtime import atomicfile, checkpointtool, compaction, providers, shellenv
 from freehand.runtime.agent import Agent
+from test_providers import cutoff_server
 
-RESPONSES, CHAT, ANTHROPIC = providers.RESPONSES, providers.CHAT, providers.ANTHROPIC
-PROVIDER_LIST = (RESPONSES, CHAT, ANTHROPIC)
+RESPONSES, CHAT = providers.RESPONSES, providers.CHAT
+PROVIDER_LIST = (RESPONSES, CHAT)
 PREFIX = "[harness] checkpoint "
-SERVERS = {RESPONSES: FakeResponses, CHAT: FakeChat, ANTHROPIC: FakeAnthropic}
+SERVERS = {RESPONSES: FakeResponses, CHAT: FakeChat}
 
 
 # ---- shared helpers ------------------------------------------------------------------------------------------------ #
 def reply(provider: str, text: str):
     if provider == RESPONSES:
         return [say(text)]
-    if provider == CHAT:
-        return {"content": text}
-    return [anthropic_text(text)]
+    return {"content": text}
 
 
 def tool_call(provider: str, name: str, number: int = 1, **args):
     if provider == RESPONSES:
         return [call(name, number, **args)]
-    if provider == CHAT:
-        return {"tool_calls": [(name, args)]}
-    return [tool_use(name, number, **args)]
+    return {"tool_calls": [(name, args)]}
 
 
 def multi_call(provider: str, *calls):
     pairs = [(name, args) for name, args in calls]
     if provider == RESPONSES:
         return [call(name, index + 1, **args) for index, (name, args) in enumerate(pairs)]
-    if provider == CHAT:
-        return {"tool_calls": pairs}
-    return [tool_use(name, index + 1, **args) for index, (name, args) in enumerate(pairs)]
+    return {"tool_calls": pairs}
 
 
 def session_for(root: Path, provider: str, srv, monkeypatch, **config):
-    opts = {"auth": "none", "status_line": False}
-    if provider == ANTHROPIC:
-        monkeypatch.setenv("FH_CHECKPOINT_KEY", "test-key")
-        opts = {"model": "claude-opus-5-5", "auth": "api_key", "api_key_env": "FH_CHECKPOINT_KEY"}
-    elif provider == CHAT:
-        opts = {"model": "deepseek-v4-pro", "auth": "none"}
-    else:
-        opts = {"model": "fake", "auth": "none"}
-    opts["status_line"] = False
+    opts = {"auth": "none", "status_line": False, "model": "deepseek-v4-pro" if provider == CHAT else "fake"}
     opts.update(config)
     if "checkpoint_tool" not in opts:
         opts["checkpoint_tool"] = {"enabled": True}
@@ -108,18 +95,14 @@ def item_text(item) -> str:
 def request_items(provider: str, request: dict) -> list[dict]:
     if provider == RESPONSES:
         return request.get("input", [])
-    if provider == CHAT:
-        messages = request.get("messages", [])
-        return messages[1:] if messages and messages[0].get("role") == "system" else messages
-    return request.get("messages", [])
+    messages = request.get("messages", [])
+    return messages[1:] if messages and messages[0].get("role") == "system" else messages
 
 
 def wire_prompt(provider: str, request: dict) -> str:
     if provider == RESPONSES:
         return request.get("instructions", "")
-    if provider == CHAT:
-        return request["messages"][0]["content"]
-    return request.get("system", "") if isinstance(request.get("system"), str) else ""
+    return request["messages"][0]["content"]
 
 
 def parse_call_args(raw) -> dict:
@@ -144,12 +127,6 @@ def checkpoint_calls_in_items(provider: str, items: list[dict]) -> list[tuple]:
                     function = tool.get("function") or {}
                     if function.get("name") == "checkpoint":
                         out.append((tool.get("id"), parse_call_args(function.get("arguments"))))
-        else:
-            if item.get("role") == "assistant" and isinstance(item.get("content"), list):
-                for block in item["content"]:
-                    if (isinstance(block, dict) and block.get("type") == "tool_use"
-                            and block.get("name") == "checkpoint"):
-                        out.append((block.get("id"), block.get("input")))
     return out
 
 
@@ -164,11 +141,6 @@ def tool_result_map(provider: str, items: list[dict]) -> dict:
         elif provider == CHAT:
             if item.get("role") == "tool":
                 results[item.get("tool_call_id")] = item.get("content")
-        else:
-            if item.get("role") == "user" and isinstance(item.get("content"), list):
-                for block in item["content"]:
-                    if isinstance(block, dict) and block.get("type") == "tool_result":
-                        results[block.get("tool_use_id")] = block.get("content")
     return results
 
 
@@ -202,12 +174,9 @@ def assert_checkpoint_schema(provider: str, request: dict) -> None:
         tool = next(t for t in request["tools"] if t.get("name") == "checkpoint")
         assert tool.get("strict") is False
         schema = tool["parameters"]
-    elif provider == CHAT:
+    else:
         tool = next(t["function"] for t in request["tools"] if t["function"]["name"] == "checkpoint")
         schema = tool["parameters"]
-    else:
-        tool = next(t for t in request["tools"] if t.get("name") == "checkpoint")
-        schema = tool["input_schema"]
     assert schema["type"] == "object"
     assert schema["required"] == ["summary"]
     assert schema["additionalProperties"] is False
@@ -578,10 +547,10 @@ def test_t05_validate_pairs_rejects_malformed_groups_and_accepts_reused_ids():
     ("chat-open-tool-call", CHAT,
      lambda: [user_item(CHAT, "old"), {"role": "assistant", "content": "", "tool_calls": [
          {"id": "c1", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}]}]),
-    ("anthropic-mixed-result-text", ANTHROPIC,
-     lambda: [user_item(ANTHROPIC, "old"),
-              {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "view_image",
-                                                 "input": {"path": "x"}}]},
+    ("mixed-result-text", CHAT,
+     lambda: [user_item(CHAT, "old"),
+              {"role": "assistant", "content": "", "tool_calls": [
+                  {"id": "t1", "type": "function", "function": {"name": "view_image", "arguments": '{"path":"x"}'}}]},
               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
                                            {"type": "text", "text": "extra"}]}]),
     ("unmatched-result", RESPONSES,
@@ -715,19 +684,17 @@ def test_t06_bad_checkpoint_arguments_produce_error_receipts(tmp_path, monkeypat
     assert "assistant one" in json.dumps(final_items, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("stop", ["max_tokens", "model_context_window_exceeded"])
-def test_t06_anthropic_cut_checkpoint_call_is_invalid(tmp_path, monkeypatch, stop):
-    srv = FakeAnthropic([[anthropic_text("assistant one")],
-                         ([tool_use("checkpoint", 1, summary="cut", keep_recent_turns=0)], stop),
-                         [anthropic_text("after")]])
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+def test_t06_cut_checkpoint_call_is_invalid(tmp_path, monkeypatch, provider):
+    srv = cutoff_server(["assistant one", [responses_checkpoint_call("cut")], "after"])
     try:
-        h, agent = start_session(tmp_path / "s", ANTHROPIC, srv, monkeypatch)
+        h, agent = start_session(tmp_path / "s", provider, srv, monkeypatch)
         assert agent.submit("first")[0] == "replied"
         assert agent.submit("second")[0] == "replied"
     finally:
         srv.close()
     final_items = read_transcript(h)
-    _, receipt = checkpoint_receipts(ANTHROPIC, final_items)[0]
+    _, receipt = checkpoint_receipts(provider, final_items)[0]
     assert receipt["status"] == "error" and receipt["compacted_items"] == 0
     assert "assistant one" in json.dumps(final_items, ensure_ascii=False)
 
@@ -936,19 +903,24 @@ def test_t10_managed_session_inherits_refreshes_and_keeps_previous_on_invalid(tm
 
 
 # ---- T11: API rejection rolls back to pre-checkpoint history ------------------------------------------------------- #
-def intercept_send(monkeypatch, agent: Agent, fail_at: int, fail):
-    original = agent.provider.send
-    seen = []
+def reject_checkpoint_request(srv, fail):
+    """Reject the checkpoint draft on the wire, leaving the next scripted reply for recovery."""
+    handler = srv.httpd.RequestHandlerClass
+    scripted = handler.do_POST
+    rejected = False
 
-    def send(ag, token, kind):
-        body = ag.provider.body(ag, kind == "chatgpt")
-        seen.append(body)
-        if len(seen) == fail_at:
-            fail(ag, body)
-        return original(ag, token, kind)
+    def respond(self):
+        nonlocal rejected
+        if rejected or len(srv.requests) != 2:
+            return scripted(self)
+        rejected = True
+        status, error = fail(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if status == 200:
+            send_sse(self, [{"type": "error", "error": error}])
+        else:
+            send_json(self, status, {"error": error})
 
-    monkeypatch.setattr(agent.provider, "send", send)
-    return seen
+    handler.do_POST = respond
 
 
 @pytest.mark.parametrize(("mode", "reason"), [("400", "HTTP 400"), ("422", "HTTP 422"),
@@ -981,7 +953,7 @@ def test_t11_api_rejection_rolls_back_checkpoint_draft(tmp_path, monkeypatch, mo
         h, agent = start_session(tmp_path / "s", RESPONSES, srv, monkeypatch)
         holder["h"] = h
 
-        def fail(ag, body):
+        def fail(body):
             items = body["input"]
             draft_json = json.dumps(items, ensure_ascii=False)
             assert "first human" in draft_json and "second human" in draft_json
@@ -996,19 +968,14 @@ def test_t11_api_rejection_rolls_back_checkpoint_draft(tmp_path, monkeypatch, mo
             assert "assistant one" not in json.dumps(saved["items"], ensure_ascii=False)
             assert checkpoint_receipts(RESPONSES, items)[0][1]["status"] == "ok"
             if mode == "400":
-                raise providers.HTTPStatusError(400, json.dumps({"error": {"message": "invalid request"}}))
+                return 400, {"message": "invalid request"}
             if mode == "422":
-                raise providers.HTTPStatusError(
-                    422, json.dumps({"error": {"message": "input[1].content: missing field `wrapped`"}}))
-            raise providers.StreamFailure(
-                "validation_error", json.dumps({"error": {
-                    "code": "validation_error",
-                    "message": "No tool call found for function call output with call_id call_checkpoint_1."}}))
+                return 422, {"message": "input[1].content: missing field `wrapped`"}
+            return 200, {"code": "validation_error",
+                         "message": "No tool call found for function call output with call_id call_checkpoint_1."}
 
-        intercept_send(monkeypatch, agent, 3, fail)
+        reject_checkpoint_request(srv, fail)
         assert agent.submit("first human") == ("replied", "assistant one")
-        # The first response is the assistant reply; the second submit triggers the checkpoint on request two.
-        srv.script = [[say("assistant one")], respond_checkpoint, recover]
         assert agent.submit("second human") == ("replied", "recovered")
     finally:
         srv.close()
@@ -1054,13 +1021,13 @@ def test_t12_valid_newer_edit_during_400_is_kept_without_revert(tmp_path, monkey
         h, agent = start_session(tmp_path / "s", RESPONSES, srv, monkeypatch)
         holder["h"] = h
 
-        def fail(ag, body):
+        def fail(body):
             items = read_transcript(h)
             assert "assistant one" not in json.dumps(items, ensure_ascii=False)
             edit_transcript(h, lambda current: [*current, user_item(RESPONSES, "newer manual revision")])
-            raise providers.HTTPStatusError(400, json.dumps({"error": {"message": "invalid request"}}))
+            return 400, {"message": "invalid request"}
 
-        intercept_send(monkeypatch, agent, 3, fail)
+        reject_checkpoint_request(srv, fail)
         assert agent.submit("first") == ("replied", "assistant one")
         assert agent.submit("second") == ("replied", "accepted newer")
     finally:
@@ -1111,11 +1078,11 @@ def test_t13_corrupt_draft_is_overwritten_and_rejected_checkpoint_not_resent(tmp
         h, agent = start_session(tmp_path / "s", RESPONSES, srv, monkeypatch)
         holder["h"] = h
 
-        def fail(ag, body):
+        def fail(body):
             (h / "transcript.json").write_text("{broken", encoding="utf-8")
-            raise providers.HTTPStatusError(400, json.dumps({"error": {"message": "invalid request"}}))
+            return 400, {"message": "invalid request"}
 
-        intercept_send(monkeypatch, agent, 3, fail)
+        reject_checkpoint_request(srv, fail)
         assert agent.submit("first") == ("replied", "assistant one")
         assert agent.submit("second") == ("replied", "recovered")
     finally:
@@ -1147,11 +1114,11 @@ def test_t13_corrupt_draft_then_max_turns_exhaustion_recovers(tmp_path, monkeypa
         h, agent = start_session(tmp_path / "s", RESPONSES, srv, monkeypatch, max_turns=2)
         holder["h"] = h
 
-        def fail(ag, body):
+        def fail(body):
             (h / "transcript.json").write_text("{broken", encoding="utf-8")
-            raise providers.HTTPStatusError(400, json.dumps({"error": {"message": "invalid request"}}))
+            return 400, {"message": "invalid request"}
 
-        intercept_send(monkeypatch, agent, 3, fail)
+        reject_checkpoint_request(srv, fail)
         assert agent.submit("first") == ("replied", "assistant one")
         status = agent.submit("second")
         assert status == ("stopped_max_turns", "max_turns=2 reached")
@@ -1575,45 +1542,43 @@ def test_t19_live_switch_api_keeps_checkpoint_pairs_and_originals(tmp_path, monk
     responses = FakeResponses([[say("assistant one")],
                                [responses_checkpoint_call("switch summary")],
                                [say("after checkpoint")]])
-    anthropic = FakeAnthropic([[anthropic_text("after switch")], [anthropic_text("after edit")]])
+    chat = FakeChat([{"content": "after switch"}, {"content": "after edit"}])
     try:
         h, agent = start_session(tmp_path / "s", RESPONSES, responses, monkeypatch)
         assert agent.submit("first human")[0] == "replied"
         assert agent.submit("second human")[0] == "replied"
-        agent.switch_api("claude-opus-5-5", ANTHROPIC, api_base=anthropic.url,
+        agent.switch_api("local-chat", CHAT, api_base=chat.url,
                          api_key_env="FH_CHECKPOINT_KEY", auth="api_key")
-        assert agent.provider.name == ANTHROPIC
+        assert agent.provider.name == CHAT
         converted = read_transcript(h)
-        assert_paired(ANTHROPIC, converted)
-        assert checkpoint_receipts(ANTHROPIC, converted)[0][1]["status"] == "ok"
+        assert_paired(CHAT, converted)
+        assert checkpoint_receipts(CHAT, converted)[0][1]["status"] == "ok"
         assert agent.submit("after switch") == ("replied", "after switch")
-        first_payload = json.dumps(anthropic.requests[0]["messages"], ensure_ascii=False)
+        first_payload = json.dumps(chat.requests[0]["messages"], ensure_ascii=False)
         assert "first human" in first_payload and "second human" in first_payload
         assert "checkpoint" in first_payload
 
         def bump(items):
             for item in items:
-                if item.get("role") == "assistant":
-                    for block in item.get("content") or []:
-                        if isinstance(block, dict) and isinstance(block.get("text"), str):
-                            block["text"] += "!"
-                            return
+                if item.get("role") == "assistant" and item.get("content"):
+                    item["content"] += "!"
+                    return
             raise AssertionError("no assistant text")
 
         edit_transcript(h, bump)
         agent.load_transcript_if_edited(when="between turns")
         assert agent.submit("after edit") == ("replied", "after edit")
-        second_payload = json.dumps(anthropic.requests[1]["messages"], ensure_ascii=False)
+        second_payload = json.dumps(chat.requests[1]["messages"], ensure_ascii=False)
         assert "first human" in second_payload and "second human" in second_payload
-        notes = request_notes(anthropic.requests[1], ANTHROPIC)
+        notes = request_notes(chat.requests[1], CHAT)
         assert not any("WARNING" in note or "missing or changed" in note for note in notes)
         saved_meta = meta(h)
         assert saved_meta["user_origins"]["complete"] is True
         assert len(saved_meta["user_origins"]["digests"]) == 4
-        assert_paired(ANTHROPIC, read_transcript(h))
+        assert_paired(CHAT, read_transcript(h))
     finally:
         responses.close()
-        anthropic.close()
+        chat.close()
 
 
 # ---- T20: output seams for success, error and noop ----------------------------------------------------------------- #

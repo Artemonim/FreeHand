@@ -4,7 +4,7 @@
 
 ```bash
 freehand login            # Continue with ChatGPT: requests count toward your ChatGPT plan (Plus or Pro)
-freehand login anthropic  # or save an API key instead (also: login openai); it is asked for, never an argument
+freehand login openai     # alternative: save an OpenAI API key at the hidden prompt
 freehand status           # which credentials are there
 cd your/project
 freehand                  # interactive session in this directory
@@ -14,8 +14,7 @@ freehand -p "..." --json  # headless with one JSON event per line on stdout
 freehand -c -p "and now the tests"   # headless: the next message of the last session here (--resume ID for another)
 git diff | freehand -p -  # headless: the task is read from standard input
 freehand check            # a few small live requests that confirm the sign-in works end to end
-freehand --provider anthropic        # Claude through the Anthropic API (ANTHROPIC_API_KEY)
-freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model <id> --api-key-env OPENROUTER_API_KEY
+freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
@@ -28,16 +27,13 @@ freehand gc               # reclaim disk space under ~/.freehand (--days 30, --d
 freehand update           # upgrade with whichever tool installed Freehand
 ```
 
-Without a ChatGPT sign-in, the OpenAI API key is used: `OPENAI_API_KEY`, or the one saved with
-`freehand login openai`. With nothing to sign in with, an interactive session opens on the choices (continue with
-ChatGPT, paste an OpenAI or an Anthropic API key, or how to set up a gateway or a local server) and sends nothing
-until one is there; a pasted key is typed unseen and kept in `~/.freehand/auth.json` only. `/login` brings the same
-list back at any time.
+The default OpenAI connection uses ChatGPT OAuth when available. Otherwise it uses `OPENAI_API_KEY` or the
+key saved with `freehand login openai`. Use `/login` to sign in during an interactive session.
 
 In Web and Desktop, choosing **Sign in with ChatGPT** again while a sign-in is pending reuses that
 attempt. You can finish it in the browser tab you already opened. Once the browser returns, the link
 disappears while Freehand finishes signing in. After success, failure or timeout, the next request starts
-a fresh sign-in. ChatGPT and GitHub Copilot each track their own progress.
+a fresh sign-in.
 
 For ChatGPT, the browser returns to a listener on `127.0.0.1`. Freehand tries port `1455` first and asks
 the OS for a free port if it is occupied.
@@ -65,7 +61,7 @@ This choice is saved in the session and used on resume. Set `"command_shell"` in
 select it for new sessions, including from the Web interface. CMD uses batch syntax, including `%%` for
 `FOR` variables and `exit /b` when setting a command's exit status.
 
-Set `OPENAI_API_KEY` for the default provider, or set `ANTHROPIC_API_KEY` and select `--provider anthropic`.
+Set `OPENAI_API_KEY` to use the OpenAI API.
 For an authenticated Chat Completions endpoint, set the variable passed to `--api-key-env`. For example, with
 a local Chat Completions endpoint and the model it serves, use the following commands.
 
@@ -102,19 +98,42 @@ server, configure its Windows executable and arguments directly, such as `node.e
 | Provider | Flag | Credentials |
 |---|---|---|
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
-| Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
-| OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
+| OpenRouter | `--provider openai-chat` | `freehand login openrouter` or `OPENROUTER_API_KEY` |
+| Kimi Coding | `--provider openai-chat` | `freehand login kimi-coding` or `KIMI_CODE_API_KEY` |
+| Local Chat Completions | `--provider openai-chat` | Optional `--api-key-env NAME` or no key |
 
-Claude subscriptions cannot be used; Claude models need an API key.
+For a preset, use `freehand login openrouter --default` or `freehand login kimi-coding --default` to set the
+endpoint and model for new sessions. To select a service for one run, specify the endpoint and model too.
+Replace `local-model` with the ID served by your local server.
 
-Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the
-model; with lower-tier models (GPT-6 Sol, Claude Sonnet 5.5, DeepSeek V4.1 Flash) the paper found each model's
-first-party harness scoring higher.
+```bash
+freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 \
+  --api-key-env OPENROUTER_API_KEY --model anthropic/claude-opus-5.5
+freehand --provider openai-chat --api-base https://api.kimi.ai/coding/v1 \
+  --api-key-env KIMI_CODE_API_KEY --model k3.1-pro
+freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model
+```
 
-`"provider": "anthropic"` in `~/.freehand/config.json` makes a provider the default, and so does
-`freehand login anthropic --default`. The first credential you add decides it by itself. A saved key is kept in
-`~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
-Every setting is in [config.md](config.md).
+The Claude example uses OpenRouter. Kimi Coding requires a subscription key and always enables thinking
+for `k3.1-pro`. See [model settings](config.md#model-and-provider) for effort levels.
+
+Save custom keys with `freehand login --key-env NAME` and specify the same name with `--api-key-env NAME`.
+[Credential settings](config.md#credentials) explain how environment variables and saved keys interact.
+
+### Continuing a legacy conversation
+
+Sessions from retired connections such as direct Anthropic, Copilot or a saved gateway open read-only.
+View the original in Web or Desktop, or export it with `freehand sessions export ID -o page.html`.
+
+- In a terminal, run `freehand --resume ID` and enter a connection number. Press Enter to cancel.
+- In Web or Desktop, open the session and click **Choose a connection**. If needed, add a supported
+  connection in **Settings → Models** first.
+
+Check the destination before selecting it. Freehand creates a new session linked to the original and copies
+the history, including recorded journal events. The new model context excludes provider-specific reasoning
+and replaces unavailable images with explanatory notes. The copy takes extra disk space and uses the chosen connection.
+It inherits no old credentials or running jobs. The original and the global default stay unchanged.
+Headless `--resume ID -p TASK` and `-c -p TASK` stop on a legacy session without sending the task.
 
 ## In a session
 
@@ -308,7 +327,7 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   set as math.
 - **Model and effort.** The chip by the send button opens one panel: type to narrow the models (a name the
   service does not list can still be used), ↑ ↓ and Enter pick one, and the reasoning effort is under them. The list
-  is fetched when the page opens and kept, so the panel does not wait for a gateway. A model's star (⌘D for the
+  is fetched when the page opens and kept, so the panel does not wait for the service. A model's star (⌘D for the
   highlighted one) keeps it among the favorites; favorites and recent choices are kept in this browser, separately
   from model configuration.
 - **Finding things.** ⌘K opens a switcher for sessions (including their contents), projects and existing interface
@@ -356,6 +375,7 @@ not start (no credentials, no task) and 130 when interrupted.
 - `-p -` reads the task from standard input. Standard input is read only when asked for like this.
 - `-c -p TASK` sends TASK as the next message of the most recent session in this directory, and
   `--resume ID -p TASK` of a given one. The session keeps its provider; `--model` and `--effort` apply to this run.
+  [Legacy conversations](#continuing-a-legacy-conversation) require interactive selection before you can continue.
 - Nobody is asked whether to trust the folder, so a folder you have not trusted runs without its `AGENTS.md` and
   project skills, and stderr says so when it has them.
 - A skill can appear anywhere in a task or message. Personal and trusted project command files, `/init`
@@ -443,7 +463,7 @@ model is writing (`response.steer`). The service lets the model finish the item 
 a thought, a tool call) and continues in a new response that has your message, so the model changes course without
 first finishing what it was doing. A response that ends in a command is not continued by the service; your message
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
-`true` turns it on for a gateway that supports it; headless runs never use it.
+`true` turns it on for a Responses endpoint that supports it; headless runs never use it.
 
 ### Image input and editable context
 

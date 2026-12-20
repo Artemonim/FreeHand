@@ -19,7 +19,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. freehand --provider anthropic
+        1. freehand --provider openai-responses
         2. ...
     validations:
       required: true

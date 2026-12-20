@@ -24,20 +24,13 @@ def image_data_url(data: bytes) -> str:
 
 
 def image_for(provider: str, data: bytes) -> dict[str, Any]:
-    if provider == providers.ANTHROPIC:
-        return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                            "data": base64.b64encode(data).decode()}}
-    if provider in (providers.CHAT, providers.COPILOT):
+    if provider == providers.CHAT:
         return {"type": "image_url", "image_url": {"url": image_data_url(data)}}
     return {"type": "input_image", "image_url": image_data_url(data)}
 
 
 def user_item(provider: str, text: str | None, images: list[bytes] | None = None) -> dict[str, Any]:
-    if provider == providers.ANTHROPIC:
-        content = [{"type": "text", "text": text}] if text is not None else []
-        content += [image_for(provider, data) for data in images or []]
-        return {"role": "user", "content": content}
-    if provider in (providers.CHAT, providers.COPILOT):
+    if provider == providers.CHAT:
         if not images:
             return {"role": "user", "content": text or ""}
         content = [{"type": "text", "text": text}] if text is not None else []
@@ -88,39 +81,14 @@ def _blocks(content: Any):
                 yield from _blocks(block.get("content"))
 
 
-def _anthropic_sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def ok(block: Any) -> bool:
-        if not isinstance(block, dict):
-            return True
-        if block.get("type") == "thinking":
-            return bool(block.get("signature"))
-        if block.get("type") == "redacted_thinking":
-            return bool(block.get("data"))
-        if block.get("type") == "text":
-            return bool(block.get("text"))
-        return True
-
-    out = []
-    for item in items:
-        content = item.get("content")
-        if isinstance(content, list):
-            kept = [block for block in content if ok(block)]
-            if not kept:
-                continue
-            item = item if len(kept) == len(content) else {**item, "content": kept}
-        elif not content:
-            continue
-        out.append(item)
-    return out
-
-
 def sendable_size(items: list[dict[str, Any]], provider: str) -> tuple[int, int]:
     """Independent projection of the documented text-size estimate: JSON chars without image payloads, image count."""
     if provider == providers.RESPONSES:
         items = [item for item in items if isinstance(item, dict)
                  and not (item.get("type") == "reasoning" and not item.get("encrypted_content"))]
-    elif provider == providers.ANTHROPIC:
-        items = _anthropic_sendable([item for item in items if isinstance(item, dict)])
+    elif provider == providers.CHAT:
+        # * A parts-only user edit has no Chat content. Its hidden attachment cannot count as prompt text.
+        items = [item for item in items if item.get("role") != "user" or item.get("content") is not None]
     image_ids = set()
     for item in items:
         if item.get("role") == "user":
@@ -165,19 +133,8 @@ def request_notes(request: dict[str, Any], provider: str) -> list[str]:
                 for part in item.get("content", []):
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         notes.append(part["text"])
-    elif provider == providers.ANTHROPIC:
-        for message in request.get("messages", []):
-            content = message.get("content")
-            if message.get("role") == "system" and isinstance(content, str) and "[harness]" in content:
-                notes.append(content[content.rfind("[harness]"):])
-            elif isinstance(content, list):
-                for block in content:
-                    if (isinstance(block, dict) and block.get("type") == "text"
-                            and str(block.get("text", "")).lstrip().startswith("[harness]")):
-                        notes.append(block["text"])
     else:
-        key = "items" if provider == providers.COPILOT else "messages"
-        for item in request.get(key, []):
+        for item in request.get("messages", []):
             content = item.get("content")
             if item.get("role") == "user" and isinstance(content, str) and content.lstrip().startswith("[harness]"):
                 notes.append(content)
@@ -210,12 +167,8 @@ def image_blocks(request: dict[str, Any], provider: str) -> list[dict[str, Any]]
                 found.extend(_collect_blocks(item.get("content")))
             elif item.get("type") == "function_call_output":
                 found.extend(_collect_blocks(item.get("output")))
-    elif provider == providers.ANTHROPIC:
-        for message in request.get("messages", []):
-            found.extend(_collect_blocks(message.get("content")))
     else:
-        key = "items" if provider == providers.COPILOT else "messages"
-        for item in request.get(key, []):
+        for item in request.get("messages", []):
             found.extend(_collect_blocks(item.get("content")))
     return found
 

@@ -358,121 +358,45 @@ def test_a_secret_is_typed_unseen_and_a_wait_can_be_given_up():
 # ---- signing in from inside a session ---------------------------------------------------------------------------- #
 def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_a_key_unseen(
         tmp_path, isolated_home, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     work = tmp_path / "work"
     work.mkdir()
     first = session.create(work, interactive=True)
     drv = Session(first, work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\r")                                    # Paste an Anthropic API key
-    drv.asked("Anthropic API key")
-    drv.send("sk-ant-never-shown\r")
+    drv.send("\x1b[B\x1b[B\r")                                    # * OpenRouter key
+    drv.asked("OpenRouter API key")
+    drv.send("sk-or-never-shown\r")
     drv.back()
-    assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-never-shown"
+    assert providers.api_key("OPENROUTER_API_KEY") == "sk-or-never-shown"
     assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
-    assert "Anthropic API key saved in" in drv.out and "New sessions use Anthropic" in drv.out
+    assert "OpenRouter API key saved in" in drv.out and "New sessions use OpenRouter" in drv.out
     cfg = drv.app.agent.cfg                                       # the session that had no key gave way to one that has
-    assert cfg["provider"] == "anthropic" and session.credentials_problem(cfg) is None
+    assert cfg["provider"] == "openai-chat" and session.credentials_problem(cfg) is None
     assert cfg["project_instructions"] is False                   # an untrusted folder stays untrusted
     assert drv.app.dir != first and not first.exists()
     drv.quit()
     for f in isolated_home.rglob("*"):                            # the key is in auth.json and nowhere else
         if f.is_file() and f.name != "auth.json":
-            assert "sk-ant-never-shown" not in f.read_text(errors="replace"), f
-    assert "sk-ant-never-shown" not in drv.out
+            assert "sk-or-never-shown" not in f.read_text(errors="replace"), f
+    assert "sk-or-never-shown" not in drv.out
 
 
-def test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it(tmp_path, isolated_home, monkeypatch):
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+def test_a_first_start_can_pick_kimi_coding_and_the_session_uses_it(tmp_path, isolated_home, monkeypatch):
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     work = tmp_path / "work"
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
-    drv.asked("Which service?")
-    drv.send("deepseek\r")
-    drv.asked("DeepSeek API key")
-    drv.send("sk-deepseek-never-shown\r")
+    drv.send("\x1b[B\x1b[B\x1b[B\r")
+    drv.asked("Kimi Coding API key")
+    drv.send("sk-kimi-never-shown\r")
     drv.back()
-    assert providers.api_key("DEEPSEEK_API_KEY") == "sk-deepseek-never-shown"
+    assert providers.api_key("KIMI_CODE_API_KEY") == "sk-kimi-never-shown"
     cfg = drv.app.agent.cfg                                       # no second question: it was picked by name
-    assert cfg["provider"] == "openai-chat" and cfg["api_base"] == "https://api.deepseek.com/v1"
-    assert cfg["model"] == session.SERVICES["deepseek"]["model"] and session.credentials_problem(cfg) is None
-    assert "This session now uses" in drv.out and "sk-deepseek-never-shown" not in drv.out
-    drv.quit()
-
-
-def test_a_first_start_can_pick_amazon_bedrock_and_name_its_region(tmp_path, isolated_home, monkeypatch):
-    for name in ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION"):
-        monkeypatch.delenv(name, raising=False)
-    work = tmp_path / "work"
-    work.mkdir()
-    drv = Session(session.create(work, interactive=True), work)
-    drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
-    drv.asked("Which service?")
-    drv.send("amazon bedrock\r")
-    drv.asked("Amazon Bedrock region")
-    drv.send("\x15eu-central-1\r")                                 # in place of the us-east-1 offered
-    drv.asked("Amazon Bedrock API key")
-    drv.send("bedrock-key-never-shown\r")
-    drv.back()
-    assert providers.api_key("AWS_BEARER_TOKEN_BEDROCK") == "bedrock-key-never-shown"
-    cfg = drv.app.agent.cfg
-    assert cfg["provider"] == "anthropic" and cfg["model"] == "global.anthropic.claude-opus-5-5"
-    assert cfg["api_base"] == "https://bedrock-runtime.eu-central-1.amazonaws.com/anthropic"
-    assert "bedrock-key-never-shown" not in drv.out
-    drv.quit()
-
-
-def test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deployment(tmp_path, isolated_home,
-                                                                                 monkeypatch):
-    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
-    work = tmp_path / "work"
-    work.mkdir()
-    drv = Session(session.create(work, interactive=True), work)
-    drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
-    drv.asked("Which service?")
-    drv.send("azure openai\r")
-    drv.asked("Azure OpenAI resource")
-    drv.send("contoso-ai\r")
-    drv.asked("Azure OpenAI deployment name")
-    drv.send("\x15prod-gpt\r")                                     # in place of the model offered
-    drv.asked("Azure OpenAI API key")
-    drv.send("azure-key-never-shown\r")
-    drv.back()
-    assert providers.api_key("AZURE_OPENAI_API_KEY") == "azure-key-never-shown"
-    cfg = drv.app.agent.cfg
-    assert cfg["provider"] == "openai-responses" and cfg["model"] == "prod-gpt"
-    assert cfg["api_base"] == "https://contoso-ai.openai.azure.com/openai/v1"
-    assert "azure-key-never-shown" not in drv.out
-    drv.quit()
-
-
-def test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for(tmp_path, isolated_home, monkeypatch):
-    gcloud = tmp_path / "gcloud"
-    gcloud.mkdir()
-    (gcloud / "application_default_credentials.json").write_text("{}")
-    monkeypatch.setenv("CLOUDSDK_CONFIG", str(gcloud))
-    for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("freehand.runtime.auth.google_installed", lambda: True)
-    work = tmp_path / "work"
-    work.mkdir()
-    drv = Session(session.create(work, interactive=True), work)
-    drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
-    drv.asked("Which service?")
-    drv.send("google vertex\r")
-    drv.asked("Google Vertex AI project")
-    drv.send("my-project\r")
-    drv.back()
-    cfg = drv.app.agent.cfg
-    assert cfg["provider"] == "openai-chat" and cfg["auth"] == "google" and cfg["model"] == "google/gemini-4-neon"
-    assert cfg["api_base"] == ("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
-                               "/endpoints/openapi")
-    assert "API key" not in drv.out
+    assert cfg["provider"] == "openai-chat" and cfg["api_base"] == "https://api.kimi.ai/coding/v1"
+    assert cfg["model"] == session.SERVICES["kimi-coding"]["model"] and session.credentials_problem(cfg) is None
+    assert "This session now uses" in drv.out and "sk-kimi-never-shown" not in drv.out
     drv.quit()
 
 
@@ -502,7 +426,7 @@ def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_bac
 
 
 def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isolated_home, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
     drv.asked("Set up Freehand")
     drv.send("\x1b")                                              # not now
@@ -510,11 +434,9 @@ def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isol
     said(drv, "Nothing to sign requests with yet: /login brings the choices back.")
     drv.send("/login\r")
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service: a gateway or a local server
-    drv.asked("Which service?")
-    drv.send("gateway\r")
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\r")
     drv.back()
-    said(drv, "docs/gateway.md")
+    said(drv, "api_base")
     drv.send("/login\r")
     drv.asked("Set up Freehand")
     drv.send("\x1b[B\r")                                          # an OpenAI key, then no key after all
@@ -527,35 +449,35 @@ def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isol
 
 
 def test_a_second_key_asks_before_it_changes_the_provider_of_new_sessions(tmp_path, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     auth.Store().set_api_key("OPENAI_API_KEY", "sk-openai")
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
     drv.back()                                                    # there is a key: no question at the start
     drv.send("/login\r")
     drv.asked("Sign in")
     drv.send("\x1b[B\x1b[B\r")
-    drv.asked("Anthropic API key")
-    drv.send("sk-ant-second\r")
-    drv.asked("Use Anthropic for new sessions?")
+    drv.asked("OpenRouter API key")
+    drv.send("sk-or-second\r")
+    drv.asked("Use OpenRouter for new sessions?")
     drv.send("\x1b[B\r")                                          # No
     drv.back()
-    assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-second" and "provider" not in session.load_settings()
+    assert providers.api_key("OPENROUTER_API_KEY") == "sk-or-second" and "provider" not in session.load_settings()
     assert drv.app.agent.cfg["provider"] == "openai-responses"
     drv.quit()
 
 
 def test_logout_removes_the_one_credential_or_asks_which(tmp_path, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     store = auth.Store()
     store.set_api_key("OPENAI_API_KEY", "sk-openai")
-    store.set_api_key("ANTHROPIC_API_KEY", "sk-ant")
+    store.set_api_key("KIMI_CODE_API_KEY", "sk-kimi")
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
     drv.back()
     drv.send("/logout\r")
     drv.asked("Remove which credential?")
-    drv.send("\r")                                                # the first: the Anthropic key
+    drv.send("\r")                                                # the first: the Kimi Coding key
     drv.back()
-    said(drv, "Removed the saved Anthropic API key.")
+    said(drv, "Removed the saved Kimi Coding API key.")
     assert store.api_keys() == {"OPENAI_API_KEY": "sk-openai"}
     drv.send("/logout\r")                                         # one left: no question
     said(drv, "Removed the saved OpenAI API key.")
@@ -565,7 +487,7 @@ def test_logout_removes_the_one_credential_or_asks_which(tmp_path, monkeypatch):
     said(drv, "Nothing to remove: no ChatGPT sign-in and no saved API key.")
     drv.back()
     drv.quit()
-    assert "sk-openai" not in drv.out and "sk-ant" not in drv.out
+    assert "sk-openai" not in drv.out and "sk-kimi" not in drv.out
 
 
 # ---- commands ---------------------------------------------------------------------------------------------------- #
@@ -593,9 +515,9 @@ def test_every_command_is_in_a_help_group_and_in_the_usage_document(tmp_path):
 
 
 def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path, isolated_home, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-the-environment")
-    auth.Store().set_api_key("ANTHROPIC_API_KEY", "sk-ant-saved")
+    auth.Store().set_api_key("KIMI_CODE_API_KEY", "sk-kimi-saved")
     session.save_setting("mcp_servers", {"files": {"command": "x"}, "docs": {"url": "http://127.0.0.1:9/mcp"}})
     skill = isolated_home / "skills" / "release"
     skill.mkdir(parents=True)
@@ -604,10 +526,10 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
     app = ui.Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
     app.status()
     out = app.c.file.getvalue()
-    assert "Credentials    ANTHROPIC_API_KEY saved · OPENAI_API_KEY in the environment" in out
+    assert "Credentials    KIMI_CODE_API_KEY saved · OPENAI_API_KEY in the environment" in out
     assert "Sandbox" not in out
     assert "Extras         2 MCP servers (/mcp) · 1 skill (/skills)" in out
-    assert "sk-ant-saved" not in out and "sk-from-the-environment" not in out
+    assert "sk-kimi-saved" not in out and "sk-from-the-environment" not in out
 
 
 def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeypatch):

@@ -53,7 +53,7 @@ def test_malformed_catalog_fields_and_private_fields_do_not_escape():
 
 def test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_empty_catalog(tmp_path):
     source, output = tmp_path / "catalog.json", tmp_path / "metadata.json"
-    source.write_text(json.dumps({"p": {"models": {"coder": catalog_entry()}}}))
+    source.write_text(json.dumps({"openai": {"models": {"gpt-6.1-sol": catalog_entry()}}}))
     script = Path(__file__).resolve().parents[1] / "scripts/model-metadata.py"
     command = [sys.executable, str(script), "--source", str(source), "--output", str(output)]
     subprocess.run(command, check=True, capture_output=True)
@@ -62,7 +62,7 @@ def test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_em
     assert output.read_bytes() == first
     generated = json.loads(first)
     assert generated["source"] == session.DEFAULT_CATALOG_URL and len(generated["sha256"]) == 64
-    assert generated["models"]["coder"]["max_output_tokens"] == 12000
+    assert generated["models"]["gpt-6.1-sol"]["max_output_tokens"] == 12000
     source.write_text("{}")
     assert subprocess.run(command, capture_output=True).returncode != 0
     assert output.read_bytes() == first
@@ -71,7 +71,7 @@ def test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_em
 def test_bundle_is_shipped_as_package_data_and_contains_only_valid_metadata():
     root = Path(__file__).resolve().parents[1]
     models = modelmetadata.bundled()
-    assert len(models) > 3900
+    assert {"gpt-6.1-sol", "anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-flash", "k3.1-pro"} <= models.keys()
     assert all(value == modelmetadata.clean(value) for value in models.values())
     assert '"model-metadata.json"' in (root / "pyproject.toml").read_text()
     assert "model-metadata.json" in (root / "THIRD_PARTY_NOTICES.md").read_text()

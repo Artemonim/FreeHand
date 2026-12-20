@@ -549,13 +549,13 @@ def test_windows_workspace_git_operations_never_run_local_git(tmp_path, bash, mo
     assert Snapshots(tmp_path, root).checkpoint("workspace")
 
 
-def test_windows_copilot_diagnostic_keeps_prerequisite(tmp_path, cli_env):
-    command = ("from freehand.cli import main; from freehand.runtime import copilot; "
-               "copilot.available = lambda: False; raise SystemExit(main())")
-    cli_settings(cli_env, provider="copilot")
+def test_windows_kimi_diagnostic_keeps_prerequisite(tmp_path, cli_env):
+    cli_env.pop("KIMI_CODE_API_KEY", None)
+    cli_settings(cli_env, provider="openai-chat", api_base="https://api.kimi.ai/coding/v1",
+                 model="k3.1-pro", api_key_env="KIMI_CODE_API_KEY")
     for args in (["doctor"], ["-p", "task"]):
-        result = subprocess.run([sys.executable, "-c", command, *args], cwd=tmp_path, env=cli_env, capture_output=True)
-        assert b"Install Copilot support with Python 3.11+" in result.stdout + result.stderr
+        result = cli_run(tmp_path, cli_env, *args)
+        assert b"KIMI_CODE_API_KEY" in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("added_during_turn", [False, True])

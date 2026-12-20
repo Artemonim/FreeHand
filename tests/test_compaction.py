@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text
+from fake_providers import FakeChat
 from freehand.runtime import compaction as c, providers
 
 
@@ -31,7 +31,6 @@ def agent(tmp_path, url="http://127.0.0.1:1", provider=providers.RESPONSES, **co
     a = mod.Agent(h)
     a.load_config()
     a.provider = mod._providers.get(provider)
-    a.credentials = lambda force_refresh=False: ("test-key", "api_key")
     a.load_prompt()
     a.items = history(provider)
     a.save_transcript()
@@ -39,12 +38,10 @@ def agent(tmp_path, url="http://127.0.0.1:1", provider=providers.RESPONSES, **co
     return a, mod
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_summary_and_continuation_use_current_provider_and_preserve_tail(tmp_path, provider):
     server = {providers.RESPONSES: lambda: FakeResponses([[say("checkpoint")], [say("finished")]]),
-              providers.CHAT: lambda: FakeChat([{"content": "checkpoint"}, {"content": "finished"}]),
-              providers.ANTHROPIC: lambda: FakeAnthropic([[anthropic_text("checkpoint")],
-                                                        [anthropic_text("finished")]])}[provider]()
+              providers.CHAT: lambda: FakeChat([{"content": "checkpoint"}, {"content": "finished"}])}[provider]()
     try:
         a, _ = agent(tmp_path, server.url, provider, reasoning_effort="low")
         events = []
@@ -95,9 +92,9 @@ def test_defaults_and_thresholds():
     cfg = {"context_window": 200000, "compaction": {"enabled": True}}
     assert c.threshold(cfg, c.settings(cfg)) == 183616
     cfg["compaction"].update(threshold_tokens=100000, model_overrides={
-        "anthropic/my-model": {"threshold_tokens": 80000, "keep_recent_tokens": 12000}})
+        "openai-chat/my-model": {"threshold_tokens": 80000, "keep_recent_tokens": 12000}})
     assert c.threshold(cfg, c.settings(cfg)) == 100000
-    cfg.update(provider="anthropic", model="my-model")
+    cfg.update(provider=providers.CHAT, model="my-model")
     assert c.threshold(cfg, c.settings(cfg)) == 80000
     assert c.settings(cfg)["keep_recent_tokens"] == 12000
     assert c.threshold({}, c.settings({})) is None
@@ -114,7 +111,7 @@ def test_invalid_settings(value):
         c.validate(value)
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_split_keeps_tool_pairs_and_native_reasoning(provider):
     items = [user("earlier task"), say("earlier answer"), user("current task"),
              {"type": "reasoning", "summary": [{"type": "summary_text", "text": "private thought"}],
@@ -319,7 +316,7 @@ def test_summary_request_isolated_from_live_context_but_cancel_reaches_transport
     assert a._summary_request is None
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_parallel_tool_calls_cannot_be_cut_between_results(provider):
     native = providers.convert([user("old user " + "x" * 12000), say("old answer"), user("new task"),
                                 call("bash", 1, command="first"), call("bash", 2, command="second"),

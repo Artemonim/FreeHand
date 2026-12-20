@@ -3,19 +3,19 @@ from __future__ import annotations
 
 import json
 import socket
-import ssl
 import threading
 
 import pytest
 
 from browser_ui import click, key, review_screenshots
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, tool_use
+from fake_providers import FakeChat
 from fakes import FakeResponses, TEST_PRICING, call, say
 from freehand import session
 from freehand.runtime import auth, prompt_cache, providers
 from repl_driver import wait_until
 from test_cache_probe import OPENROUTER, VirtualClock
-from test_keepalive import (ANTHROPIC_USAGE, CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical)
+from test_keepalive import CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical
+from test_provider_http import route_https_to_loopback
 import test_subagent as delegation
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -235,22 +235,7 @@ def test_openrouter_neon_idle_keepalive_keeps_the_authenticated_prefix(client, m
     ping_cost = 0.00042
     srv = FakeChat([{"content": "first", "reasoning_details": reasoning}, {"content": "ping"}],
                    usage={**CHAT_USAGE, "cost": ping_cost})
-    connect = socket.create_connection
-
-    # * The configured host still selects OpenRouter's wire format; the test replaces only its network and TLS.
-    def loopback(address, *args, **kwargs):
-        if address == ("openrouter.ai", 443):
-            address = srv.httpd.server_address
-        assert address[0] == "127.0.0.1", f"unexpected external destination {address[0]}"
-        return connect(address, *args, **kwargs)
-
-    def unwrap(_context, sock, *, server_hostname, **_kwargs):
-        assert server_hostname == "openrouter.ai"
-        return sock
-
-    monkeypatch.setattr(socket, "create_connection", loopback)
-    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", unwrap)
-    monkeypatch.setenv("no_proxy", "127.0.0.1,openrouter.ai")
+    route_https_to_loopback(srv, monkeypatch)
     monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai-key")
     session.save_setting("request_extra", {"service_tier": "flex"})
@@ -382,15 +367,15 @@ def test_saved_key_removal_rotation_and_logout_revoke_idle_http(client, operatio
         srv.close()
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_idle_cancellation_during_connect_never_writes_provider_bytes(client, monkeypatch, provider):
     """Cancellation after connect starts but before the first write must leave the HTTP server without a request."""
     if provider == providers.RESPONSES:
         srv = FakeResponses([[say("first")], [say("must not be sent")]], usage=RESPONSES_USAGE)
         model = "gpt-6.1-sol"
     else:
-        srv = FakeAnthropic([[anthropic_text("first")], [anthropic_text("must not be sent")]], usage=ANTHROPIC_USAGE)
-        model = "claude-sonnet-5-5"
+        srv = FakeChat([{"content": "first"}, {"content": "must not be sent"}], usage=CHAT_USAGE)
+        model = "local-chat"
     clock = VirtualClock(paused=True)
     sid, controller, events = configure(client, srv, clock, provider=provider, model=model)
     entered, release = threading.Event(), threading.Event()
@@ -398,22 +383,14 @@ def test_idle_cancellation_during_connect_never_writes_provider_bytes(client, mo
         state = complete_turn(client, events, sid, "first")
         before_threads = set(threading.enumerate())
         assert warm(client, sid, state["keepalive"]["turn"])[0] == 200
-        if provider == providers.RESPONSES:
-            import socket
-            original = socket.create_connection
-        else:
-            from httpcore2._backends.sync import SyncBackend
-            original = SyncBackend.connect_tcp
+        original = socket.create_connection
 
         def gated(*args, **kwargs):
             entered.set()
             assert release.wait(10), "the test did not release the external network boundary"
             return original(*args, **kwargs)
 
-        if provider == providers.RESPONSES:
-            monkeypatch.setattr(socket, "create_connection", gated)
-        else:
-            monkeypatch.setattr(SyncBackend, "connect_tcp", gated)
+        monkeypatch.setattr(socket, "create_connection", gated)
         clock.advance(80)
         assert entered.wait(10), "keep-alive did not reach the real provider connect path"
         worker = next(thread for thread in set(threading.enumerate()) - before_threads
@@ -536,14 +513,16 @@ def test_idle_api_rejects_ineligible_turns_without_a_ping(client, case):
         srv.close()
 
 
-def test_anthropic_idle_preserves_ordinary_system_text_tools_and_native_cache_markers(client):
-    srv = FakeAnthropic([
-        [tool_use("bash", 1, command="true")],
-        [anthropic_text("real answer")],
-        [anthropic_text("discard this ping")],
-    ], usage=ANTHROPIC_USAGE)
+def test_openrouter_claude_idle_preserves_system_text_tools_and_cache_markers(client, monkeypatch):
+    srv = FakeChat([
+        {"tool_calls": [("bash", {"command": "true"})]},
+        {"content": "real answer"},
+        {"content": "discard this ping"},
+    ], usage=CHAT_USAGE)
+    route_https_to_loopback(srv, monkeypatch)
     clock = VirtualClock(paused=True)
-    sid, controller, events = configure(client, srv, clock, provider=providers.ANTHROPIC, model="claude-sonnet-5-5")
+    sid, controller, events = configure(client, srv, clock, provider=providers.CHAT, api_base=OPENROUTER,
+                                        model="anthropic/claude-sonnet-5.5")
     try:
         state = complete_turn(client, events, sid, "run once")
         before = (controller.dir / "transcript.json").read_bytes()
@@ -553,17 +532,13 @@ def test_anthropic_idle_preserves_ordinary_system_text_tools_and_native_cache_ma
         wait_ping(events, 1, after=after)
         assert len(srv.requests) == 3
         original, ping = srv.requests[1], srv.requests[2]
-        assert original["messages"][-1]["role"] == "system"
-        suffix = assert_wire_prefix(original, ping, providers.ANTHROPIC)
-        ordinary = ping["messages"][len(original["messages"]) - 1]
-        assert ordinary["role"] == "system"
-        assert ordinary["content"][-1]["cache_control"] == original["cache_control"]
-        assert original["system"] == ping["system"] and original["tools"] == ping["tools"]
-        native = [block for message in original["messages"] if isinstance(message.get("content"), list)
-                  for block in message["content"] if isinstance(block, dict) and "cache_control" in block]
-        assert native, "the real second request must contain a native breakpoint from the first request"
+        suffix = assert_wire_prefix(original, ping, providers.CHAT)
+        assert original["messages"][0]["role"] == "system"
+        for message in (original["messages"][0], original["messages"][-1]):
+            assert message["content"][-1]["cache_control"] == {"type": "ephemeral"}
+        assert original["tools"] == ping["tools"]
         assert b"cache_control" not in canonical(suffix)
-        assert suffix[-1]["role"] == "user" and suffix[-1]["content"][-1]["text"] == "."
+        assert suffix[-1]["role"] == "user" and suffix[-1]["content"] == "."
         assert (controller.dir / "transcript.json").read_bytes() == before
     finally:
         stop_if_active(client, controller, sid)

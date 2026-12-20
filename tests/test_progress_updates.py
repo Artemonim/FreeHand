@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fake_providers import FakeChat
 from fakes import BASE_TOOL_SETTINGS, FakeResponses, call, expected_prompt, load_runtime, make_session, say, transcript
 from repl_driver import wait_until
 import test_subagent as delegation
@@ -68,15 +68,12 @@ def fake(provider, steps):
         args = {"command": "printf tool-output"}
         if provider == providers.RESPONSES:
             script.append(([say(update)] if update else []) + ([] if final else [call("bash", i, **args)]))
-        elif provider == providers.ANTHROPIC:
-            script.append(([text(update)] if update else []) + ([] if final else [tool_use("bash", i, **args)]))
         else:
             entry = {"content": update}
             if not final:
                 entry["tool_calls"] = [("bash", args)]
             script.append(entry)
-    return {providers.RESPONSES: FakeResponses, providers.ANTHROPIC: FakeAnthropic,
-            providers.CHAT: FakeChat}[provider](script)
+    return {providers.RESPONSES: FakeResponses, providers.CHAT: FakeChat}[provider](script)
 
 
 def agent(tmp_path, srv, provider=providers.RESPONSES, **cfg):
@@ -84,7 +81,6 @@ def agent(tmp_path, srv, provider=providers.RESPONSES, **cfg):
     a = load_runtime(h).Agent(h)
     a.log_to_stderr = False
     a.start()
-    a.credentials = lambda force_refresh=False: ("test-key", "api_key")
     return a
 
 
@@ -93,11 +89,10 @@ def runtime_agent(tmp_path, srv, provider=providers.RESPONSES, **cfg):
     a = Agent(h)
     a.log_to_stderr = False
     a.start()
-    a.credentials = lambda force_refresh=False: ("test-key", "api_key")
     return a
 
 
-@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_path, provider, enabled):
     srv = fake(provider, [None] * 6 + ["Done."])

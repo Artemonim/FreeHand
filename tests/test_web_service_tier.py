@@ -68,11 +68,10 @@ def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(clie
     save(chrome_page)
     loaded(chrome_page)
     assert session.read_settings()["model_options"]["custom"]["service_tier"] == "default"
-    for provider in ("anthropic", "openai-chat"):
-        choose(chrome_page, "Protocol", provider)
-        assert chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').hidden")
-        assert chrome_page.eval("document.querySelector('[aria-label=\"Override service_tier\"]')"
-                                ".closest('label').hidden")
+    choose(chrome_page, "Protocol", "openai-chat")
+    assert chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').hidden")
+    assert chrome_page.eval("document.querySelector('[aria-label=\"Override service_tier\"]')"
+                            ".closest('label').hidden")
     choose(chrome_page, "Authentication", "none")
     fill(chrome_page, "Endpoint", "http://localhost:9000/v1")
     fill(chrome_page, "Default model", "custom")

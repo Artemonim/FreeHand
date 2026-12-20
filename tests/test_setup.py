@@ -47,13 +47,14 @@ def test_a_setting_is_saved_next_to_the_others(isolated_home):
 
 # ---- credentials --------------------------------------------------------------------------------------------------- #
 def test_print_mode_without_credentials_says_how_to_get_them_and_sends_nothing(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     assert cli.main(["-p", "say hi"]) == 2
     err = capsys.readouterr().err
-    assert "freehand login " in err and "freehand login openai" in err and "freehand login anthropic" in err
-    assert cli.main(["--provider", "anthropic", "-p", "say hi"]) == 2
-    assert "freehand login anthropic" in capsys.readouterr().err
+    assert "freehand login openai" in err and "freehand login kimi-coding" in err
+    assert cli.main(["--provider", "openai-chat", "--model", "k3.1-pro",
+                     "--api-base", "https://api.kimi.ai/coding/v1", "-p", "say hi"]) == 2
+    assert "freehand login kimi-coding" in capsys.readouterr().err
     assert not list(session.sessions_dir().iterdir())                         # no session is left behind
 
 
@@ -92,20 +93,20 @@ def test_a_saved_api_key_signs_requests_and_is_never_printed(tmp_path, monkeypat
 
 
 def test_the_only_credential_decides_the_provider_of_new_sessions(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     session.save_setting("model", "gpt-6-astra")                              # set for the provider before it
-    monkeypatch.setattr(sys, "stdin", io.StringIO("sk-ant-saved\n"))
-    assert cli.main(["login", "anthropic"]) == 0
-    assert "New sessions use Anthropic" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "stdin", io.StringIO("sk-kimi-saved\n"))
+    assert cli.main(["login", "kimi-coding"]) == 0
+    assert "Kimi Coding" in capsys.readouterr().out
     settings = session.load_settings()
-    assert settings["provider"] == "anthropic" and "model" not in settings
+    assert settings["provider"] == "openai-chat" and settings["model"] == "k3.1-pro"
     assert settings["connections"]["current"]["config"]["model"] == "gpt-6-astra"
     cfg = json.loads((session.create(tmp_path, interactive=True) / "config.json").read_text())
-    assert cfg["provider"] == "anthropic" and cfg["model"] == "claude-opus-5-5"
+    assert cfg["provider"] == "openai-chat" and cfg["model"] == "k3.1-pro"
 
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-openai\n"))             # a second one changes nothing by itself
     assert cli.main(["login", "openai"]) == 0
-    assert session.load_settings()["provider"] == "anthropic" and "--default" in capsys.readouterr().out
+    assert session.load_settings()["provider"] == "openai-chat" and "--default" in capsys.readouterr().out
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-openai\n"))
     assert cli.main(["login", "openai", "--default"]) == 0
     assert session.load_settings()["provider"] == "openai-responses"
@@ -120,7 +121,7 @@ def test_a_key_for_another_service_is_saved_under_the_name_config_json_uses(monk
 
 
 def test_a_message_without_credentials_is_kept_in_the_input_and_nothing_is_sent(tmp_path, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
     auth.Store().set_api_key("OPENAI_API_KEY", "sk-about-to-go")              # so the session starts at the input
     d = session.create(tmp_path, interactive=True)
     drv = Driver(d, tmp_path)

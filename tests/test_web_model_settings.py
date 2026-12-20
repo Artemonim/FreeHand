@@ -11,7 +11,7 @@ import pytest
 
 from fakes import FakeAuth
 from freehand import session, ui
-from freehand.runtime import auth, copilot
+from freehand.runtime import auth
 from repl_driver import wait_until
 from test_server import deliver_chatgpt_callback
 import test_web_e2e as e2e
@@ -117,7 +117,7 @@ def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(clie
     assert session.read_settings()["auth"] == "none"
 
 
-def test_custom_connection_key_gateway_and_extra_parameters_round_trip(client, chrome_page):
+def test_custom_connection_key_and_extra_parameters_round_trip(client, chrome_page):
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     # the default connection is the one being edited, its endpoint folded away until asked for
@@ -139,13 +139,6 @@ def test_custom_connection_key_gateway_and_extra_parameters_round_trip(client, c
     assert auth.Store().api_keys()["MY_MODEL_KEY"] == "fixture-only-key"
     assert "fixture-only-key" not in json.dumps(client.request("/api/workbench/advanced")[1])
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == ""
-    chrome_page.eval("document.querySelector('[data-section=models] details').open=true")
-    gateway = {"api_base": "https://gateway.example/v1", "api_key_env": "GATEWAY_KEY", "accounts": {"gw-": "team"}}
-    fill(chrome_page, "Gateway (JSON)", json.dumps(gateway))
-    save(chrome_page)
-    chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('local-coder')")
-    loaded(chrome_page)
-    assert session.read_settings()["gateway"] == gateway
 
 
 def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(client, chrome_page):
@@ -250,16 +243,6 @@ def test_model_discovery_failure_keeps_custom_input_and_mobile_layout_fits(clien
                 image = chrome_page.call("Page.captureScreenshot", {"format": "png"})
                 (folder / f"models-{size}-{theme}.png").write_bytes(base64.b64decode(image["data"]))
 
-
-
-def test_gateway_can_configure_the_runtime_supported_anthropic_endpoint(client):
-    gateway = {"api_base": "https://gateway.example/v1", "anthropic_api_base": "https://claude.example"}
-    assert wb.post(client, "advanced", values={"gateway": gateway})[0] == 200
-    assert wb.get(client, "advanced")[1]["values"]["gateway"] == gateway
-    before = session.read_settings()
-    gateway["anthropic_api_base"] = "https://user:password@example.invalid"
-    assert wb.post(client, "advanced", values={"gateway": gateway})[0] == 400
-    assert session.read_settings() == before
 
 
 def test_slow_discovery_does_not_replace_choices_after_connection_changes(client, chrome_page):
@@ -392,17 +375,17 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     open_models(chrome_page)
     click(chrome_page, "Add connection")
     chrome_page.wait_for("Boolean(document.querySelector('[aria-label=\"Service preset\"]'))")
-    choose(chrome_page, "Service preset", "deepseek")
-    wait_editor(chrome_page, "DeepSeek")
-    assert chrome_page.eval("document.querySelector('[aria-label=Endpoint]').value") == "https://api.deepseek.com/v1"
-    edit(chrome_page, "Connection name", "Work DeepSeek")
+    choose(chrome_page, "Service preset", "openrouter")
+    wait_editor(chrome_page, "OpenRouter")
+    assert chrome_page.eval("document.querySelector('[aria-label=Endpoint]').value") == "https://openrouter.ai/api/v1"
+    edit(chrome_page, "Connection name", "Work OpenRouter")
     edit(chrome_page, "Default model", "work-model")
     edit(chrome_page, "API key", "fake-work-key")
     click(chrome_page, "Save")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(n=>n.textContent.includes('Connection saved'))")
-    wait_editor(chrome_page, "Work DeepSeek")
+    wait_editor(chrome_page, "Work OpenRouter")
     settings = session.read_settings()
-    work = next(cid for cid, p in settings["connections"].items() if p["name"] == "Work DeepSeek")
+    work = next(cid for cid, p in settings["connections"].items() if p["name"] == "Work OpenRouter")
     assert settings["active_connection"] == "current"
     assert chrome_page.eval("document.querySelector('.connection-row.selected').dataset.connection") == work
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == ""
@@ -426,10 +409,10 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Ollama (local)')")
     assert session.read_settings()["model"] == "local-b"
     pick(chrome_page, work)
-    wait_editor(chrome_page, "Work DeepSeek")
+    wait_editor(chrome_page, "Work OpenRouter")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "work-model"
     click(chrome_page, "Make default", "[data-section=models] .connection-row.selected")
-    chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Work DeepSeek')")
+    chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Work OpenRouter')")
     assert session.read_settings()["model"] == "work-model"
     assert client.hub.controller(sid).agent.cfg == before
     assert not chrome_page.exceptions
@@ -547,25 +530,11 @@ def test_models_page_lists_each_connection_with_its_model_and_key_and_edits_the_
 
 
 @pytest.mark.parametrize("exchange_schedule", ["poll_during_exchange", "done_between_polls"])
-def test_chatgpt_signin_after_redraw_keeps_one_connection_during_another_service_signin(
+def test_chatgpt_signin_after_redraw_keeps_one_connection_during_token_exchange(
         client, chrome_page, monkeypatch, exchange_schedule):
     srv = FakeAuth()
     monkeypatch.setenv("FREEHAND_AUTH_BASE", srv.url)
     exchange_started, release_exchange = threading.Event(), threading.Event()
-    copilot_done = threading.Event()
-    started = []
-
-    def invoke(operation, *, notify=None, timeout=300, data=None):
-        status = {"authenticated": True, "login": "octocat"}
-        if operation == "login":
-            started.append(data)
-            notify({"login": {"url": "https://github.com/login/device", "code": "DEVICE-CODE"}})
-            assert copilot_done.wait(15)
-            return status
-        return {"status": status, "models": []}
-
-    monkeypatch.setattr(copilot, "available", lambda: True)
-    monkeypatch.setattr(copilot, "invoke", invoke)
     srv.before_token_response = lambda form: (exchange_started.set(), release_exchange.wait(10))
     try:
         start(chrome_page, client, wb.create(client))
@@ -623,10 +592,6 @@ def test_chatgpt_signin_after_redraw_keeps_one_connection_during_another_service
 
         deliver_chatgpt_callback(srv, first_url)
         assert exchange_started.wait(10)
-        status, result = client.request("/api/login", {"service": "copilot", "allow_plaintext": True})
-        assert status == 200 and result["signin"]["code"] == "DEVICE-CODE"
-        latest = client.request("/api/settings")[1]["signin"]
-        assert latest["service"] == "copilot" and latest["code"] == "DEVICE-CODE"
 
         if exchange_schedule == "poll_during_exchange":
             chrome_page.eval("""(async () => {
@@ -643,8 +608,6 @@ def test_chatgpt_signin_after_redraw_keeps_one_connection_during_another_service
         release_exchange.set()
         wait_until(lambda: client.request("/api/settings?signin_service=chatgpt")[1]["signin"]["done"],
                    what="the ChatGPT sign-in to finish")
-        latest = client.request("/api/settings")[1]["signin"]
-        assert latest["service"] == "copilot" and latest["code"] == "DEVICE-CODE"
         if exchange_schedule == "poll_during_exchange":
             chrome_page.wait_for("window.heldSigninPolls.length === 1")
         attempts = chrome_page.eval("""(async () => {
@@ -668,9 +631,7 @@ def test_chatgpt_signin_after_redraw_keeps_one_connection_during_another_service
         saved = [item for item in connections["items"] if item["config"].get("auth") == "chatgpt"]
         assert len(saved) == 1 and connections["active"] == saved[0]["id"]
         assert client.request("/api/settings")[1]["current"] == "chatgpt"
-        assert started == [{"allow_plaintext": True}]
         assert not chrome_page.exceptions
     finally:
         release_exchange.set()
-        copilot_done.set()
         srv.close()

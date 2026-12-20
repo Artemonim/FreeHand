@@ -1829,19 +1829,18 @@ def test_deepseek_escaped_backticks_and_inline_code_preserve_trailing_call_strea
     ("cfg", "expect_call"),
     [
         pytest.param(
-            {"model": "gw-deepseek-chat", "accounts": {"gw-": "team-a"}},
+            {"model": "gw-deepseek-chat"},
             True,
-            id="account-prefix-deepseek",
+            id="prefix-deepseek",
         ),
         pytest.param(
-            {"model": "deepseek-gemini-4-carbon", "accounts": {"deepseek-": "team-a"}},
+            {"model": "other/gemini-4-carbon"},
             False,
-            id="account-prefix-non-deepseek",
+            id="other-vendor",
         ),
         pytest.param(
             {
-                "model": "deepseek/gemini-4-carbon@team-a",
-                "accounts": {"deepseek-": "team-a"},
+                "model": "google/gemini-4-carbon@team-a",
             },
             False,
             id="direct-cli-model-non-deepseek",
@@ -1849,16 +1848,14 @@ def test_deepseek_escaped_backticks_and_inline_code_preserve_trailing_call_strea
         pytest.param(
             {
                 "model": "deepseek/deepseek-chat",
-                "accounts": {"deepseek-": "team-a"},
-                "request_extra": {"model": "deepseek/gemini-4-carbon@team-a"},
+                "request_extra": {"model": "google/gemini-4-carbon@team-a"},
             },
             False,
             id="request-extra-non-deepseek",
         ),
         pytest.param(
             {
-                "model": "deepseek/deepseek-chat",
-                "accounts": {"deepseek-": "team-a"},
+                "model": "google/gemini-4-carbon",
                 "request_extra": {"model": "deepseek-chat"},
             },
             True,

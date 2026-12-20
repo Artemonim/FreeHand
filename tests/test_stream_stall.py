@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fake_providers import FakeAnthropic, FakeChat, text
+from fake_providers import FakeChat
 from fake_ws import GUID, FakeResponsesWS, _frame, _read_frame
 from fakes import FakeResponses, load_runtime, make_session, say, transcript
 from freehand.runtime import providers
@@ -81,17 +81,6 @@ def quick(mod):
     return mod
 
 
-def anthropic(tmp_path, monkeypatch):
-    srv = FakeAnthropic([[text("done")]])
-    monkeypatch.setenv("FH_ANTHROPIC_KEY", "sk-ant-test")
-    h = make_session(tmp_path, srv.url, provider="anthropic", api_key_env="FH_ANTHROPIC_KEY", model="claude-opus-5-5",
-                     pricing_per_token=None, stream_idle_timeout_ms=300)
-    head = _event("message_start", {"type": "message_start", "message": {
-        "id": "msg_0", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}})
-    return srv, h, head
-
-
 def chat(tmp_path, monkeypatch):
     srv = FakeChat([{"content": "done"}])
     h = make_session(tmp_path, srv.url + "/v1", provider="openai-chat", model="some/model", pricing_per_token=None,
@@ -106,9 +95,9 @@ def responses(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("service, beat", [
-    (anthropic, PING), (anthropic, COMMENT), (chat, COMMENT), (responses, COMMENT),
+    (chat, PING), (chat, COMMENT), (responses, COMMENT),
     (responses, _event("keepalive", {"type": "keepalive", "sequence_number": 7})),
-], ids=["anthropic-ping", "anthropic-comment", "chat-comment", "responses-comment", "responses-keepalive"])
+], ids=["chat-ping", "chat-comment", "responses-comment", "responses-keepalive"])
 def test_a_stream_of_only_keepalives_times_out_and_is_retried(tmp_path, monkeypatch, capsys, service, beat):
     srv, h, head = service(tmp_path, monkeypatch)
     stall = stall_first(srv, head, beat)
@@ -158,7 +147,7 @@ def test_a_websocket_that_only_pings_times_out_and_is_retried(tmp_path):
 
 def test_a_slow_reply_between_keepalives_is_not_cut(tmp_path, monkeypatch):
     """Each part of the reply comes well within the limit; the whole of it takes longer than the limit."""
-    srv, h, _head = anthropic(tmp_path, monkeypatch)
+    srv, h, _head = chat(tmp_path, monkeypatch)
     handler = srv.httpd.RequestHandlerClass
     took = []
 
@@ -168,14 +157,15 @@ def test_a_slow_reply_between_keepalives_is_not_cut(tmp_path, monkeypatch):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         began = time.monotonic()
-        for name, payload in srv.events([text("slow "), text("but "), text("all "), text("there")], "end_turn",
-                                        "claude-opus-5-5"):
-            self.wfile.write(_event(name, payload))
+        for char in "slow but all there":
+            chunk = {"choices": [{"index": 0, "delta": {"content": char}}]}
+            self.wfile.write(_event("message", chunk))
             for _ in range(2):
                 self.wfile.write(PING + COMMENT)
                 self.wfile.flush()
                 time.sleep(0.05)
         took.append(time.monotonic() - began)
+        self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
 
     handler.do_POST = do_POST
     try:

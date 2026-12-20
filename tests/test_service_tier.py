@@ -34,12 +34,11 @@ def test_responses_tier_is_explicit_and_independent(plan, tier):
     assert ("max_output_tokens" in body) is not plan
 
 
-def test_other_providers_do_not_take_the_responses_tier():
-    agent = _dummy_agent("claude-opus-5-5")
-    chat, anthropic = providers.Chat().body(agent), providers.Anthropic().params(agent)
+def test_chat_does_not_take_the_responses_tier():
+    agent = _dummy_agent("anthropic/claude-opus-5.5", "https://openrouter.ai/api/v1")
+    chat = providers.Chat().body(agent)
     agent.cfg["service_tier"] = "priority"
     assert providers.Chat().body(agent) == chat
-    assert providers.Anthropic().params(agent) == anthropic
 
 
 @pytest.mark.parametrize("auth", ["api_key", "chatgpt"])
@@ -136,10 +135,9 @@ def test_tier_profiles_and_advanced_clear_do_not_change_existing_session(client)
     assert "service_tier" not in session.read_settings()
     assert "service_tier" not in next(p for p in state(client)["items"] if p["id"] == a)["config"]
     assert c.agent.cfg == before
-    for provider in ("anthropic", "openai-chat"):
-        session.save_setting("service_tier", "priority")
-        assert "service_tier" not in session.new_config(client.hub.cwd, interactive=True,
-                                                       overrides={"provider": provider})
+    session.save_setting("service_tier", "priority")
+    assert "service_tier" not in session.new_config(client.hub.cwd, interactive=True,
+                                                   overrides={"provider": "openai-chat"})
 
 
 @pytest.mark.parametrize("tier", [True, 123, [], {}, "", " priority", "priority\n", "a" * 101])

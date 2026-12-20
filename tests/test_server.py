@@ -398,58 +398,45 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
             proc.kill()
 
 
-def test_a_model_that_another_api_serves_is_picked_through_the_gateway(tmp_path, client, monkeypatch):
-    from fake_providers import FakeAnthropic, text
-    monkeypatch.setenv("GW_KEY", "k")
-    gpt, claude = FakeResponses([[say("GPT here.")]]), FakeAnthropic([[text("Claude here.")]])
+def test_picking_a_model_preserves_the_endpoint_and_history_before_or_after_the_first_turn(tmp_path, client):
+    chat = FakeChat([{"content": "GPT here."}, {"content": "Claude here."}, {"content": "Fresh session."}])
     try:
-        session.save_setting("gateway", {"api_base": gpt.url + "/v1", "api_key_env": "GW_KEY",
-                                         "anthropic_api_base": claude.url})
+        session.save_setting("provider", "openai-chat")
+        session.save_setting("api_base", chat.url)
         session.save_setting("model", "gpt-6-astra")
         session.set_trust(tmp_path, True)
         sid, seen = client.request("/api/sessions", {})[1]["id"], []
         client.events(sid, seen)
         client.request(f"/api/sessions/{sid}/message", {"text": "hello"})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the first turn")
-        status, changed = client.request(f"/api/sessions/{sid}/config", {"key": "model", "value": "claude-opus-5-5"})
-        assert status == 200 and changed["state"]["model"] == "claude-opus-5-5"
-        assert changed["state"]["provider"] == "anthropic"
+        model = "anthropic/claude-opus-5.5"
+        status, changed = client.request(f"/api/sessions/{sid}/config", {"key": "model", "value": model})
+        assert status == 200 and changed["state"]["model"] == model
+        assert changed["state"]["provider"] == "openai-chat"
         client.request(f"/api/sessions/{sid}/message", {"text": "your turn"})
         wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the second turn")
-    finally:
-        gpt.close()
-        claude.close()
-    sent = json.dumps(claude.requests[0]["messages"])
-    assert claude.requests[0]["model"] == "claude-opus-5-5" and "GPT here." in sent
-    assert "was converted to the Anthropic Messages API format" in sent
-    saved = json.loads((session.sessions_dir() / sid / "config.json").read_text())
-    assert saved["provider"] == "anthropic" and saved["api_base"] == claude.url
+        assert chat.requests[1]["model"] == model and "GPT here." in json.dumps(chat.requests[1]["messages"])
+        saved = json.loads((session.sessions_dir() / sid / "config.json").read_text())
+        assert saved["provider"] == "openai-chat" and saved["api_base"] == chat.url
 
-    # A brand-new session (e.g. opened on openai-chat for a Gemini model) switches cleanly to Anthropic before any
-    # turn has happened: no empty transcript.json is written, no conversion note is queued, and the session stays out
-    # of the sidebar until a message is sent.
-    claude2 = FakeAnthropic([[text("Opus in a fresh session.")]])
-    try:
-        session.save_setting("gateway", {"api_base": "http://127.0.0.1:18765/v1", "api_key_env": "GW_KEY",
-                                         "anthropic_api_base": claude2.url, "accounts": {"gw-": "acct"}})
-        session.save_setting("model", "gw-gemini-4-carbon")
+        session.save_setting("model", "local-default")
         fresh_id, fresh_seen = client.request("/api/sessions", {})[1]["id"], []
         fresh_dir = session.sessions_dir() / fresh_id
         assert json.loads((fresh_dir / "config.json").read_text())["provider"] == "openai-chat"
-        status, changed = client.request(f"/api/sessions/{fresh_id}/config",
-                                         {"key": "model", "value": "my-gateway-claude-opus-5-5"})
-        assert status == 200 and changed["state"]["provider"] == "anthropic"
+        status, changed = client.request(f"/api/sessions/{fresh_id}/config", {"key": "model", "value": model})
+        assert status == 200 and changed["state"]["provider"] == "openai-chat"
         assert not (fresh_dir / "transcript.json").exists()
         assert fresh_id not in [x["id"] for x in client.request("/api/state")[1]["sessions"]]
         client.events(fresh_id, fresh_seen)
         client.request(f"/api/sessions/{fresh_id}/message", {"text": "first question"})
         wait_until(lambda: any(e["type"] == "idle" for e in fresh_seen), what="the fresh session turn")
     finally:
-        claude2.close()
-    first_req = claude2.requests[0]
-    assert first_req["model"] == "my-gateway-claude-opus-5-5"
-    assert "view_image" in first_req["system"] and "an image block" in first_req["system"]
-    assert "was converted to" not in json.dumps(first_req["messages"])
+        chat.close()
+    first_req = chat.requests[2]
+    assert first_req["model"] == model
+    system, user = first_req["messages"]
+    assert system["role"] == "system" and "view_image" in system["content"] and "image_url" in system["content"]
+    assert user["role"] == "user" and user["content"].endswith("first question")
 
 
 def test_what_a_turn_changed_is_shown_undone_and_rewound(project):
@@ -552,8 +539,7 @@ def test_a_message_carries_images_and_thinking_comes_back_with_the_history(proje
 def test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back(client):
     status, shown = client.request("/api/settings")
     assert status == 200
-    assert [c["id"] for c in shown["credentials"] if c.get("primary")] == ["chatgpt", "copilot", "openai", "anthropic"]
-    assert {"deepseek", "openrouter", "gemini"}.issubset({c["id"] for c in shown["credentials"]})
+    assert {c["id"] for c in shown["credentials"] if c.get("primary")} == {"chatgpt", *session.SERVICES}
     assert not any(c["present"] for c in shown["credentials"]) and client.request("/api/state")[1]["ready"] is False
 
     status, shown = client.request("/api/settings", {"key": "web_theme", "value": "dark"})
@@ -653,7 +639,7 @@ def test_chatgpt_signin_reuses_pending_attempt_and_clears_the_link_during_exchan
     assert start_chatgpt_signin(client)["url"] == first["url"]
     assert chatgpt_signin_settings(client, "chatgpt") == first
     assert chatgpt_signin_settings(client) == first
-    assert chatgpt_signin_settings(client, "copilot") == dict.fromkeys(first)
+    assert chatgpt_signin_settings(client, "openrouter") == dict.fromkeys(first)
 
     try:
         deliver_chatgpt_callback(fake_auth, first["url"])
@@ -823,14 +809,14 @@ def test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_
     signed_in = {"refresh_token": "r", "plan_usage": {"primary": {}}, "email": "a@b.c"}
     store.save({"active": "u", "accounts": {"u": signed_in}})
     store.set_api_key("OPENAI_API_KEY", "sk-openai")
-    store.set_api_key("DEEPSEEK_API_KEY", "sk-deepseek")
+    store.set_api_key("KIMI_CODE_API_KEY", "sk-kimi-test")
     shown = client.request("/api/settings")[1]
     assert shown["current"] == "chatgpt"                          # the sign-in signs when both are there
-    assert {c["id"]: c["name"] for c in shown["credentials"]}["gemini"] == "Google Gemini"
+    assert {c["id"]: c["name"] for c in shown["credentials"]}["openrouter"] == "OpenRouter"
     # the key and the sign-in share one provider: making the key the default must take it from the sign-in
     assert client.request("/api/provider", {"service": "openai"})[1]["current"] == "openai"
-    assert client.request("/api/provider", {"service": "deepseek"})[1]["current"] == "deepseek"
-    assert session.read_settings()["model"] == "deepseek-v4-pro"
+    assert client.request("/api/provider", {"service": "kimi-coding"})[1]["current"] == "kimi-coding"
+    assert session.read_settings()["model"] == "k3.1-pro"
     assert client.request("/api/provider", {"service": "chatgpt"})[1]["current"] == "chatgpt"
     assert "api_base" not in session.read_settings() and "model" not in session.read_settings()
     session.save_setting("api_base", "http://localhost:9999/v1")
@@ -1274,15 +1260,10 @@ def test_a_stopped_turn_read_back_ends_when_it_was_stopped(tmp_path):
     assert events[-2]["status"] == "stopped"             # stopped by the person, not "no result"
 
 
-def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(tmp_path, client, monkeypatch):
-    # The page used to send it, get "This waits until the model is done" and show nothing: the choice was lost.
-    from fake_providers import FakeAnthropic, text
-    monkeypatch.setenv("GW_KEY", "k")
-    gpt = FakeResponses([[call("bash", 1, command="sleep 2; echo step1")], [say("GPT done.")]])
-    claude = FakeAnthropic([[text("Claude here.")]])
+def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(tmp_path, client):
+    gpt = FakeResponses([[call("bash", 1, command="sleep 2; echo step1")], [say("GPT done.")], [say("Next.")]])
     try:
-        session.save_setting("gateway", {"api_base": gpt.url + "/v1", "api_key_env": "GW_KEY",
-                                         "anthropic_api_base": claude.url})
+        session.save_setting("api_base", gpt.url)
         session.save_setting("model", "gpt-6-astra")
         session.set_trust(tmp_path, True)
         sid, seen = client.request("/api/sessions", {})[1]["id"], []
@@ -1290,21 +1271,20 @@ def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_e
         client.events(sid, seen)
         client.request(at + "/message", {"text": "run it"})
         wait_until(lambda: any(e["type"] == "tool_start" for e in seen), what="the command to start")
-        status, mid = client.request(at + "/config", {"key": "model", "value": "claude-opus-5-5"})
+        status, mid = client.request(at + "/config", {"key": "model", "value": "gpt-6.1-sol"})
         assert status == 200 and mid["state"]["model"] == "gpt-6-astra"          # this turn stays on its model
         status, mid = client.request(at + "/config", {"key": "reasoning_effort", "value": "low"})
-        assert mid["state"]["pending"] == {"model": "claude-opus-5-5", "reasoning_effort": "low"}
+        assert mid["state"]["pending"] == {"model": "gpt-6.1-sol", "reasoning_effort": "low"}
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn to end")
         idle = next(e for e in seen if e["type"] == "idle")
-        assert idle["state"]["model"] == "claude-opus-5-5" and idle["state"]["provider"] == "anthropic"
+        assert idle["state"]["model"] == "gpt-6.1-sol" and idle["state"]["provider"] == "openai-responses"
         assert idle["state"]["reasoning_effort"] == "low" and idle["state"]["pending"] == {}
         client.request(at + "/message", {"text": "your turn"})
         wait_until(lambda: sum(e["type"] == "idle" for e in seen) == 2, what="the second turn")
     finally:
         gpt.close()
-        claude.close()
-    assert len(gpt.requests) == 2 and claude.requests[0]["model"] == "claude-opus-5-5"
-    assert "GPT done." in json.dumps(claude.requests[0]["messages"])
+    assert len(gpt.requests) == 3 and gpt.requests[2]["model"] == "gpt-6.1-sol"
+    assert "GPT done." in json.dumps(gpt.requests[2]["input"])
 
 
 def test_the_sidebar_search_finds_words_in_a_conversation_not_only_in_names(tmp_path):

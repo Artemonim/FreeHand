@@ -1302,7 +1302,7 @@
     // Models, as a newcomer meets it: what new conversations will use and whether it works, the connections as
     // rows that open in place (model from a list, effort from three steps, the key pasted where it is missing),
     // and adding one as two steps: pick a service, then sign in or paste its key. Everything else about a
-    // connection (protocol, endpoint, gateway, limits) is under its Advanced settings, the full editor.
+    // * Advanced settings expose the protocol, endpoint and per-model limits.
     async models(body, sid, options = {}) {
       if (modelsView.advanced === "active") {
         modelsView.advanced = (await request("connections")).active;
@@ -1326,25 +1326,23 @@
       const ordered = [...data.presets.filter((p) => p.id === "chatgpt"),
         ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
-      // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
-      // the endpoint left beside it
-      const serviceOf = (p) => p.config.gateway ? null : data.presets.find((x) => x.name === p.name)
+      const serviceOf = (p) => p.warning ? null : data.presets.find((x) => x.name === p.name)
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
           && x.config.provider === p.config.provider
           && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
       const mark = (p) => {
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
-        if (p.config.gateway) return brandTile([], initial);
+        if (p.warning) return brandTile([], initial);
         return service ? serviceTile(service.id, initial) : brandTile([p.config.model || p.default_model], initial);
       };
       // a model as people say it (Claude Opus 5.5), with the gateway's word for where it comes from (acme);
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
-        || (serviceOf(p)?.id === "chatgpt");
-      const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
-        : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
+      const signs = (p) => p.config.auth === "chatgpt" || serviceOf(p)?.id === "chatgpt";
+      const state = (p) => p.warning ? ["warn", tr("Read-only connection", "只读连接")]
+        : p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
+        : signs(p) ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
@@ -1407,7 +1405,7 @@
           badge.append(icon("check"), el("span", "", tr("Default", "默认")));
           badge.title = tr("New conversations use this connection", "新会话使用这个连接");
           line.append(badge);
-        } else {
+        } else if (!p.warning) {
           const use = button(tr("Make default", "设为默认"), async () => {
             await post("connection", { id: p.id, operation: "activate" });
             await loadOverview();
@@ -1439,17 +1437,9 @@
         const rows = [];
         const sub = (title, detail, ...controls) => { const c = card(title, detail, ...controls);
           c.classList.add("conn-sub"); return c; };
-        // the key first when it is missing: nothing else works without it
+        if (p.warning) return [sub(tr("Read-only connection", "只读连接"), p.warning)];
         const keyRow = () => {
           if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
-          if (p.config.provider === "copilot") {
-            return sub("GitHub Copilot", p.credential?.ready
-              ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
-              : tr("Requires the optional official SDK; uses your Copilot subscription.",
-                "需要安装可选的官方 SDK；使用你的 Copilot 订阅。"),
-            button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
-              .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
-          }
           if (signs(p)) {
             if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
               "已用你的 ChatGPT 订阅登录。"));
@@ -1457,11 +1447,6 @@
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
-          // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
-          if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
-            p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
-              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex].",
-                "请运行 `gcloud auth application-default login`，并安装 freehand-ai[vertex]。"));
           const box = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
           box.autocomplete = "new-password";
           box.setAttribute("aria-label", "API key");
@@ -1729,12 +1714,11 @@
             const tile = el("button", "service-tile");
             tile.type = "button";
             tile.dataset.service = preset.id;
-            const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
-              : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+            const hint = preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+              : preset.id === "kimi-coding" ? tr("Subscription key", "订阅密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
-                  : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
-                    : tr("API key", "API 密钥");
+                  : tr("API key", "API 密钥");
             const words = el("span", "words");
             words.append(el("b", "", preset.id === "chatgpt" ? "ChatGPT" : preset.name.replace(/ \(local\)$/, "")),
               el("span", "", hint));
@@ -1756,7 +1740,7 @@
         const rows = [];
         const config = { ...preset.config };
         const fieldsOf = {};
-        const named = textBox(name, "text", tr("e.g. Work gateway", "例如：工作网关"));
+        const named = textBox(name, "text", tr("e.g. Work server", "例如：工作服务器"));
         named.setAttribute("aria-label", tr("Name", "名称"));
         if (preset.id === "custom") {
           rows.push(card(tr("Name", "名称"), tr("How it is listed here.", "在列表中显示的名称。"), named));
@@ -1764,39 +1748,19 @@
           fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
           rows.push(card(tr("Address", "地址"), tr("The service's API address, usually ending in /v1.",
             "服务的 API 地址，通常以 /v1 结尾。"), fieldsOf.api_base));
-          const speaks = seg([["openai-chat", tr("OpenAI compatible", "OpenAI 兼容")], ["anthropic", "Anthropic"]],
+          const dialects = [["openai-chat", "Chat Completions"], ["openai-responses", "Responses"]];
+          const speaks = seg(dialects,
             config.provider, (v) => {
               config.provider = v;
               speaks.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.value === v));
             });
-          speaks.querySelectorAll("button").forEach((b, i) => { b.dataset.value = ["openai-chat", "anthropic"][i]; });
+          speaks.querySelectorAll("button").forEach((b, i) => { b.dataset.value = dialects[i][0]; });
           rows.push(card(tr("Speaks", "接口类型"), "", speaks));
         } else if (config.auth === "none") {
           fieldsOf.api_base = textBox(config.api_base || "", "url", "http://localhost…");
           fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
           rows.push(card(tr("Address", "地址"), tr("Where it runs on this computer.", "它在本机运行的地址。"),
             fieldsOf.api_base));
-        }
-        // what a service's address leaves open (Amazon Bedrock's region, an Azure resource), and the name Azure
-        // calls a model by: asked here and filled in when the connection is added
-        const placeNames = { region: [tr("Region", "区域"), tr("Where your account's models are enabled, like us-east-1.",
-          "账户中模型已启用的区域，例如 us-east-1。")], resource: [tr("Resource", "资源名"),
-          tr("Your resource's name, as it appears in its endpoint address.", "资源名称，即端点地址中的那一段。")],
-          project: [tr("Project", "项目"), tr("Your Google Cloud project's ID, as `gcloud config get project` shows it.",
-            "Google Cloud 项目 ID，即 `gcloud config get project` 显示的值。")] };
-        const places = Object.entries(preset.places || {}).map(([place, spec]) => {
-          const [title, hint] = placeNames[place] || [place, ""];
-          const box = textBox(spec.value || "", "text", { region: "us-east-1", project: "my-project" }[place]
-            || "my-resource");
-          box.setAttribute("aria-label", title);
-          rows.push(card(title, hint, box));
-          return { place, spec, title, box };
-        });
-        const deployment = preset.deployment ? textBox(config.model || "", "text", config.model || "") : null;
-        if (deployment) {
-          deployment.setAttribute("aria-label", tr("Deployment", "部署名"));
-          rows.push(card(tr("Deployment", "部署名"), tr("The name the model was given when it was deployed.",
-            "部署模型时为它起的名称。"), deployment));
         }
         const key = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
         key.autocomplete = "new-password";
@@ -1808,9 +1772,6 @@
             "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
             `在你的 ${name || "服务"} 账户中获取。`), key));
         }
-        // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
-        if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
-          preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
         let asDefault = true;
         rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
           tr("Use for new conversations", "用于新会话"))));
@@ -1822,20 +1783,6 @@
         };
         const create = async () => {
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
-          if (places.length) {
-            let address = preset.address;
-            for (const { place, spec, title, box } of places) {
-              const value = box.value.trim();
-              if (!new RegExp(`^(?:${spec.pattern})$`).test(value)) throw new Error(tr(`Enter ${spec.what}.`,
-                `请填写有效的${title}。`));
-              address = address.replace(`{${place}}`, value);
-            }
-            config.api_base = address;
-          }
-          if (deployment) {
-            if (!deployment.value.trim()) throw new Error(tr("Enter the deployment's name.", "请填写部署名。"));
-            config.model = deployment.value.trim();
-          }
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
@@ -1859,13 +1806,7 @@
           if (active(body)) draw();
           toast(tr("Connection added", "连接已添加"));
         };
-        if (preset.id === "copilot") {
-          const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
-          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
-            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
-          button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
-            () => ready ? create() : signIn(create, "copilot"), "ink")));
-        } else if (preset.id === "chatgpt") {
+        if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
@@ -1873,18 +1814,16 @@
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
-      // SDK startup can take time on first use; keep polling until the device code is ready.
-      const signIn = async (then, service = "chatgpt", agreed = false) => {
+      const signIn = async (then) => {
         // * The current form owns the pending sign-in until a redraw removes its notice.
         if (body.querySelector(".signin-notice")) return;
-        body.querySelector(".signin-consent")?.remove();
         const notice = el("div", "card signin-notice", tr("Starting sign-in…", "正在启动登录…"));
         notice.setAttribute("role", "status");
         body.prepend(notice);
         const current = () => active(body) && body.contains(notice);
         let signin;
         try {
-          ({ signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service }));
+          ({ signin } = await api("/api/login", { service: "chatgpt" }));
         } catch (error) {
           const report = current();
           notice.remove();
@@ -1892,24 +1831,8 @@
           return;
         }
         if (!current()) { notice.remove(); return; }
-        if (signin?.consent) {
-          // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
-          // code is issued, instead of authorizing on GitHub and being refused afterwards.
-          const ask = el("div", "card signin-consent", tr("Freehand runs the official Copilot runtime with its "
-            + "system keychain turned off, so your GitHub sign-in is kept in a file under "
-            + `${signin.consent} instead of the keychain.`,
-            "Freehand 运行官方 Copilot 运行时时关闭了系统钥匙串，因此你的 GitHub 登录信息会保存在 "
-            + `${signin.consent} 下的文件中，而不是钥匙串里。`));
-          ask.setAttribute("role", "group");
-          ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
-            button(tr("Continue", "继续"), () => {
-              if (active(body) && body.contains(ask)) return signIn(then, service, true);
-            }, "ink")));
-          notice.replaceWith(ask);
-          return;
-        }
         let opened = false;
-        const statusPath = `/api/settings?signin_service=${encodeURIComponent(service)}`;
+        const statusPath = "/api/settings?signin_service=chatgpt";
         try {
           for (let i = 0; i < 400 && current(); i++) {
             if (signin?.error) throw new Error(signin.error);
@@ -1918,11 +1841,9 @@
               window.open(signin.url, "_blank", "noopener");
               const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
               link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-              notice.replaceChildren(text(signin.code
-                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
-                : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+              notice.replaceChildren(text(tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
             }
-            if (service === "chatgpt" && !signin?.url && notice.querySelector("a")) {
+            if (!signin?.url && notice.querySelector("a")) {
               notice.replaceChildren(text(tr("Finishing sign-in…", "正在完成登录…")));
             }
             if (signin?.done) { await then(); return; }
@@ -1996,7 +1917,8 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
+        if (p.warning) return [p.config.model || "", tr("Read-only connection", "只读连接"), true];
+        const source = p.credential?.source, signs = p.config.auth === "chatgpt";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
@@ -2029,7 +1951,6 @@
           if (editing) { row.classList.add("selected"); row.setAttribute("aria-current", "true"); }
           const tile = brandTile(brands(p), ((p.name || "+").trim() || "+").slice(0, 1).toUpperCase());
           const what = el("div", "what");
-          // a name the person gave is theirs: "Gateway" stays Gateway in Chinese too
           what.append(el("b", p.name ? "raw" : "", p.name || tr("New connection", "新连接")));
           if (p.id) {
             const [model, state, missing] = status(p);
@@ -2043,7 +1964,7 @@
             badge.append(icon("check"), el("span", "", tr("Default", "默认")));
             badge.title = tr("New conversations use this connection", "新会话使用这个连接");
             row.append(badge);
-          } else if (p.id) {
+          } else if (p.id && !p.warning) {
             const makeDefault = button(tr("Make default", "设为默认"), async () => {
               if (dirty) throw new Error(tr("Save or cancel your changes first.", "请先保存或取消修改。"));
               await post("connection", { id: p.id, operation: "activate" });
@@ -2081,6 +2002,10 @@
         const title = profile.id ? tr(`Edit ${profile.name}`, `编辑 ${profile.name}`)
           : tr("New connection", "新连接");
         body.replaceChildren(heading(tr("Connections", "连接"), add), list, heading(title), editor);
+        if (profile.warning) {
+          editor.append(card(tr("Read-only connection", "只读连接"), profile.warning));
+          return;
+        }
         const footer = [];
         if (profile.id && profile.id !== data.active) footer.push(button(tr("Delete connection", "删除连接"),
           async () => {
@@ -2119,15 +2044,14 @@
       if (!active(body)) return;
       const profile = options.connection;
       const values = profile ? profile.config : data.values;
-      const profileName = textBox(profile?.name || "", "text", tr("e.g. Work gateway", "例如：工作网关"));
+      const profileName = textBox(profile?.name || "", "text", tr("e.g. Work server", "例如：工作服务器"));
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
-      const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
-        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
+      const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
@@ -2250,11 +2174,9 @@
       }
       const limitScope = () => {
         const base = fields.api_base.value.trim();
-        const gateway = fields.gateway.value.trim();
-        if (profile?.id && connectionState() === savedConnection && (gateway || (base && /[@?#]/.test(base)))) {
+        if (profile?.id && connectionState() === savedConnection && base && /[@?#]/.test(base)) {
           return { connection_id: profile.id };
         }
-        if (gateway) return {};
         // * Keep URL credentials and parameters out of the query string.
         if (base && /[@?#]/.test(base)) return {};
         return { provider: provider.value, api_base: base };
@@ -2311,13 +2233,9 @@
       });
       fields.model.addEventListener("change", () => { void refreshLimits(); });
       const requestFields = [
-        jsonField("gateway", tr("Gateway (JSON)", "网关（JSON）"), tr(
-          "Uses api_base, api_key_env, accounts and optional anthropic_api_base. Overrides the endpoint; "
-            + "routes by model name.",
-          "包含 api_base、api_key_env、accounts，可另设 anthropic_api_base。覆盖上面的地址，并按模型名称路由。")),
         jsonField("request_extra", tr("Extra request parameters (JSON)", "额外请求参数（JSON）"), tr(
-          "Chat Completions only. For example: {\"temperature\": 0.7}. Not applied to Responses or Anthropic.",
-          "仅用于 Chat Completions，例如 {\"temperature\": 0.7}；不作用于 Responses 或 Anthropic。")),
+          "Chat Completions only. For example: {\"temperature\": 0.7}. Not applied to Responses.",
+          "仅用于 Chat Completions，例如 {\"temperature\": 0.7}；不作用于 Responses。")),
       ];
       const modelOptions = el("div", "model-overrides");
       modelOptions.append(el("h4", "", tr("Per-model overrides", "单模型覆盖")), text(tr(
@@ -2374,7 +2292,7 @@
       modelOptions.append(addOverride);
       for (const [id, config] of Object.entries(values.model_options || {})) addModel(id, config);
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
-        fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
+        fields.api_key_env.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
       function normalizeApiBase(raw) {
         if (typeof raw !== "string") return null;
@@ -2392,17 +2310,7 @@
         const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
         if (!plain(endpoint) || endpoint.provider !== provider.value) return false;
         const draftBase = normalizeApiBase(fields.api_base.value);
-        if (draftBase === null || endpoint.api_base === null || draftBase !== endpoint.api_base) return false;
-        const rawGateway = fields.gateway.value.trim();
-        if (!rawGateway) return endpoint.gateway === null;
-        let parsed;
-        try { parsed = JSON.parse(rawGateway); } catch { return false; }
-        if (!plain(parsed) || typeof parsed.api_base !== "string" || !parsed.api_base.trim()
-            || !plain(endpoint.gateway)) return false;
-        const base = normalizeApiBase(parsed.api_base);
-        const anthropic = normalizeApiBase(parsed.anthropic_api_base ?? "");
-        return base !== null && anthropic !== null && base === endpoint.gateway.api_base
-          && anthropic === endpoint.gateway.anthropic_api_base;
+        return draftBase !== null && draftBase === endpoint.api_base;
       }
       const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
         if (picked) {
@@ -2424,11 +2332,11 @@
         clearTimeout(limitsTimer);
         limitsTimer = setTimeout(refreshLimits, 150);
       };
-      for (const node of [provider, fields.api_base, fields.gateway]) {
+      for (const node of [provider, fields.api_base]) {
         node.addEventListener("input", invalidateLimits);
         node.addEventListener("change", invalidateLimits);
       }
-      for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway, key]) {
+      for (const node of [provider, authentication, fields.api_base, fields.api_key_env, key]) {
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
       }
@@ -2501,7 +2409,7 @@
               if (!Object.keys(overrides[selectedModel]).length) delete overrides[selectedModel];
             }
             next[name] = null;
-          } else if (["gateway", "request_extra", "shell_environment_policy"].includes(name) && typed) {
+          } else if (["request_extra", "shell_environment_policy"].includes(name) && typed) {
             try {
               next[name] = JSON.parse(typed);
               if (!next[name] || Array.isArray(next[name]) || typeof next[name] !== "object") throw new Error();
@@ -2509,13 +2417,12 @@
           } else next[name] = !typed ? null : numbers.has(name) ? Number(typed) : typed;
         }
         next.model_options = Object.keys(overrides).length ? overrides : null;
-        const name = next.gateway?.api_key_env || next.api_key_env
-          || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
+        const name = next.api_key_env || "OPENAI_API_KEY";
         if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
-        if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
+        if (authentication.value === "chatgpt" && (next.provider !== "openai-responses"
             || next.api_base && next.api_base.replace(/\/+$/, "") !== "https://api.openai.com/v1")) {
           throw new Error(tr("ChatGPT sign-in is only for the official OpenAI Responses endpoint.",
             "ChatGPT 登录仅用于 OpenAI 官方 Responses 接口。"));
@@ -2571,8 +2478,7 @@
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
-          && ["chatgpt", "none"].includes(authentication.value));
+        keyCard.hidden = Boolean(profile) && ["chatgpt", "none"].includes(authentication.value);
       };
       authentication.addEventListener("change", showKey);
       showKey();

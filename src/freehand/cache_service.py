@@ -15,7 +15,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from freehand import connections, modelmetadata, session, ui
 from freehand.runtime import cache_probe, prompt_cache, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, LONG_CONTEXT_ABOVE, PRICING, Agent, base_model, plan_signs
+from freehand.runtime.agent import (DEFAULT_CONFIG, KEEPALIVE_PRICE_HOSTS, LONG_CONTEXT_ABOVE, PRICING, Agent,
+                                    base_model, plan_signs)
 
 MAX_MODELS = 20
 MAX_INSTANCES = 60
@@ -215,18 +216,18 @@ def _pricing(config: dict, cache: dict, model: str) -> dict:
     override = config.get("pricing_per_token")
     if isinstance(override, dict):
         return override
-    if config.get("gateway") or config.get("service_tier") not in (None, "default"):
+    if config.get("service_tier") not in (None, "default"):
         return {}
-    service = session.service_of(config["provider"], config["api_base"])
-    host = urlsplit(config["api_base"]).hostname
-    if not service or service in ("openrouter", "azure", "azure-claude", "bedrock", "bedrock-openai"):
+    # * Compatible servers can still publish rates without having their own login preset.
+    base = urlsplit(config["api_base"])
+    host = base.hostname
+    direct = KEEPALIVE_PRICE_HOSTS.get(host)
+    expected = providers.RESPONSES if host == "api.openai.com" else providers.CHAT
+    if (not direct or config["provider"] != expected or base.scheme != "https" or base.port not in (None, 443)
+            or base.path.rstrip("/") != "/v1"):
         return {}
     name = base_model(model)
-    direct = {"openai": ("gpt-",), "anthropic": ("claude-",), "gemini": ("gemini-",), "deepseek": ("deepseek-",),
-              "kimi": ("kimi-",), "kimi-cn": ("kimi-",), "qwen": ("qwen",), "qwen-cn": ("qwen",),
-              "zai": ("glm-",), "zhipu": ("glm-",), "minimax": ("minimax-",), "minimax-cn": ("minimax-",),
-              "xai": ("grok-",)}
-    builtin = PRICING.get(name, {}) if model.lower() == name and name.startswith(direct.get(service, ())) else {}
+    builtin = PRICING.get(name, {}) if model.lower() == name and name.startswith(direct[1:]) else {}
     tables = cache.get("prompt_cache_pricing")
     tables = tables if isinstance(tables, dict) else {}
     sources = [host, *(name for suffix, name in modelmetadata.HOST_PROVIDERS if host == suffix)]
@@ -236,11 +237,8 @@ def _pricing(config: dict, cache: dict, model: str) -> dict:
         if not isinstance(rated, dict):
             continue
         rates = rated.copy()
-        if "cache_write" not in rates:
-            if "cache_write" in builtin:
-                rates["cache_write"] = max(rates["input"], builtin["cache_write"])
-            elif config["provider"] == providers.ANTHROPIC:
-                continue
+        if "cache_write" not in rates and "cache_write" in builtin:
+            rates["cache_write"] = max(rates["input"], builtin["cache_write"])
         if "long" in builtin and "long" not in rates:
             # * A flat catalog price cannot replace a long-context tariff and its billing threshold.
             rates.update(long=builtin["long"], long_above=builtin.get("long_above", LONG_CONTEXT_ABOVE))
@@ -255,9 +253,6 @@ def _reduced_effort(config: dict, efforts: list[str]) -> str | None:
     lowest = efforts[0]
     if lowest == effort:
         return None
-    if provider == providers.ANTHROPIC and providers.claude_name(config["model"]).startswith(
-            providers.NO_ADAPTIVE_THINKING):
-        return None
     if provider == providers.CHAT:
         host, _, slug = providers._chat_target(config.get("api_base"), config["model"])
         if providers._chat_effort(effort, host, slug) == providers._chat_effort(lowest, host, slug):
@@ -269,8 +264,6 @@ def _route(cid: str, label: str, config: dict, model: str, cache: dict, effort_t
            ) -> cache_probe.Route:
     limits = ("context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier")
     cfg = {"reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], **config, "model": model}
-    if cfg.get("gateway"):
-        cfg.update(session.gateway_route(model, cfg["gateway"]))
     cfg.setdefault("model_defaults", {key: cfg.get(key) for key in limits})
     cfg.update(session.model_changes(cfg, model, models=cache.get("models") or {}, effort_tables=effort_tables))
     efforts = session.model_efforts(cfg, tables=effort_tables)
@@ -282,7 +275,7 @@ def _route(cid: str, label: str, config: dict, model: str, cache: dict, effort_t
     openrouter = _openrouter(cfg)
     tier = extra.get("service_tier") if openrouter and isinstance(extra, dict) else None
     key = prompt_cache.route_key(cfg)
-    if cfg["provider"] == providers.COPILOT or plan_signs(cfg):
+    if plan_signs(cfg):
         limitation = "output_cap_unsupported"
     elif not cfg.get("api_base"):
         limitation = "endpoint_unavailable"
@@ -334,6 +327,8 @@ class CacheService:
                 self.job.cancel()
 
     def _picker(self, cid: str, settings: dict) -> dict:
+        if session.legacy.unsupported(settings["connections"][cid]["config"]):
+            raise Conflict(session.legacy.WARNING)
         selected = settings
         if cid != settings["active_connection"]:
             selected = deepcopy(settings)
@@ -373,6 +368,8 @@ class CacheService:
         with self.lock:
             choices = {}
             for cid, connection in settings["connections"].items():
+                if session.legacy.unsupported(connection["config"]):
+                    continue
                 cfg = self._picker(cid, settings)
                 models = []
                 for model in self._known(cid, cfg, settings):
@@ -432,7 +429,7 @@ class CacheService:
         if route.limitation or not _openrouter(route.config):
             return route
         cfg = route.config
-        model = providers.deployment(route.model, cfg.get("accounts"))
+        model = route.model
         mode = cfg.get("auth") or "auto"
         if (mode not in ("auto", "api_key", "none") or model.lower().startswith("openrouter/")
                 or not re.fullmatch(r"[\w][\w.-]*/[\w][\w.-]*(?::(?:free|nitro|floor))?", model, re.ASCII)):
