@@ -214,11 +214,12 @@ const withCwd = (path) => view.cwd === undefined ? path
 // The other saved connections' model lists are fetched with fetch rather than api(): the panel's group requests
 // must not be mistaken for the default list's (an upstream picker test holds every /api/models request it sees).
 // Errors surface as the server's message, shown inline in the connection's group.
-const fetchConnectionModels = async (id) => {
+const fetchConnectionModels = async (id, scope = "") => {
   let response;
   try {
-    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
-                           { headers: window.freehandAuthHeaders() });
+    const query = new URLSearchParams({ connection: id });
+    if (scope) query.set("models_scope", scope);
+    response = await fetch(withCwd(`/api/models?${query}`), { headers: window.freehandAuthHeaders() });
   } catch {
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
@@ -2397,7 +2398,7 @@ function showEvent(ev) {
       break;
     }
     case "flags":                                     // pinned or archived in another tab
-      setState(ev.state);
+      applyFlags(ev.state);
       break;
     case "interrupt":
       closeBlocks();
@@ -4201,9 +4202,14 @@ function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
   ];
 }
 
+function applyFlags({ pinned, archived }) {
+  // * A flag snapshot can predate a rename delivered on another request.
+  if (view.state) setState({ ...view.state, pinned, archived });
+}
+
 const flagSession = guard(async (id, name, on, undone = false) => {
   const data = await api(`/api/sessions/${id}/flag`, { name, on });
-  if (id === view.session) setState(data.state);
+  if (id === view.session) applyFlags(data.state);
   await loadOverview();
   if (view.found) find.dispatchEvent(new Event("input"));     // a search showing it: found again, as it now is
   // archiving takes the session out of sight: one click brings it back, without a search for it
@@ -4216,7 +4222,7 @@ const renameSession = guard(async (id, title) => {
   const name = await askText("Rename", "A title for this session.", title || "", { action: "Rename" });
   if (!name) return;
   const data = await api(`/api/sessions/${id}/title`, { title: name });
-  if (id === view.session) setState(data.state);
+  if (id === view.session) setState({ ...view.state, title: data.state.title });
   await loadOverview();
 });
 
@@ -6888,6 +6894,153 @@ function toggle(on, change, label) {
   return button;
 }
 
+function renderTitleSettings(pane, saved, setEnabled, save) {
+  const { enabled, mode: savedMode, connection_id, model: savedModel, models_scope } = saved;
+  const expected = { enabled, mode: savedMode };
+  if (savedMode === "fixed") Object.assign(expected, { connection_id, model: savedModel, models_scope });
+  const field = (label, detail, node, cls) => {
+    const row = el("div", `wb-field ${cls}`);
+    const caption = el("span", "", label);
+    caption.append(el("small", "", detail));
+    row.append(caption, node);
+    pane.append(row);
+    return caption;
+  };
+  const toggleLabel = "Automatic titles";
+  const control = toggle(enabled, async (on) => {
+    control.setAttribute("aria-checked", String(enabled));
+    control.disabled = true;
+    try { await setEnabled(on, expected); }
+    finally { update(); }
+  }, toggleLabel);
+  field(toggleLabel, "For each title, the selected service receives your entire first message, including embedded "
+    + "file text and local paths, and up to 1,000 characters of the first reply. Separate images are excluded. "
+    + "This separate request may incur charges.", control, "title-setting");
+
+  const form = el("form", "title-options");
+  const label = field("Title model", "", form, "title-route");
+  const description = label.querySelector("small");
+  const profiles = saved.connections;
+  const selected = profiles.find((p) => p.id === saved.connection_id);
+  const active = el("small", "", "Saved title model");
+  active.append(" · ", el("span", saved.mode === "fixed" ? "raw" : "", saved.mode === "fixed"
+    ? [selected?.name || saved.connection_id, selected?.service, saved.model].filter(Boolean).join(" · ")
+    : "Current"));
+  label.append(active);
+  if (!saved.available) {
+    label.append(el("small", "raw", [saved.connection_id, saved.model].filter(Boolean).join(" · ")),
+      el("small", "warn",
+      "Title service unavailable. No title requests will be sent. Check Models or choose another service."));
+  }
+  const notice = el("small");
+  notice.setAttribute("role", "status");
+  label.append(notice);
+  const option = (value, text, raw = false) => {
+    const node = el("option", raw ? "raw" : "", text);
+    node.value = value;
+    return node;
+  };
+  const picker = (name, ...items) => {
+    const select = el("select");
+    select.setAttribute("aria-label", name);
+    select.append(...items);
+    form.append(select);
+    return select;
+  };
+  const mode = picker("Title model", option("current", "Current"), option("fixed", "Fixed model"));
+  mode.value = saved.mode;
+  const connection = picker("Title connection", option("", "Choose a connection"),
+    ...profiles.map((p) => option(p.id, `${p.name} · ${p.service}`, true)));
+  connection.value = selected?.id || "";
+  const models = picker("Available models");
+  const custom = el("input");
+  custom.type = "text";
+  custom.spellcheck = false;
+  custom.placeholder = "Model ID";
+  custom.setAttribute("aria-label", "Model ID");
+  const submit = el("button", "btn ink", "Save title model");
+  form.append(custom, submit);
+
+  const other = "\u0000other";
+  const model = () => models.value === other ? custom.value.trim() : models.value;
+  const profile = () => profiles.find((p) => p.id === connection.value);
+  const update = () => {
+    const fixed = mode.value === "fixed";
+    const target = profile();
+    description.classList.toggle("raw", fixed);
+    description.textContent = fixed ? [target?.name, target?.service, model()].filter(Boolean).join(" · ")
+      : "Each conversation uses its own model and service.";
+    connection.hidden = !fixed;
+    models.hidden = !fixed || !connection.value;
+    custom.hidden = models.hidden || models.value !== other;
+    submit.hidden = mode.value === saved.mode && (!fixed ||
+      (connection.value === saved.connection_id && model() === saved.model));
+    active.hidden = submit.hidden || !saved.available;
+    submit.disabled = fixed && (!target || !model());
+    // * Enabling titles must not send data to an old service while a new destination is still a draft.
+    control.disabled = !enabled && (!saved.available || !submit.hidden);
+    if (fixed && !profiles.length) notice.textContent = "Save a working connection in Models first.";
+  };
+  const list = (names, value) => {
+    const choices = [...new Set([value, ...names].filter((id) => id && id !== other))];
+    models.replaceChildren(option("", "Choose a model…"), ...choices.map((id) => option(id, id, true)),
+      option(other, "Other model…"));
+    models.value = value;
+    update();
+  };
+  let loading = 0, listed = false;
+  const loadModels = async () => {
+    const target = profile();
+    if (!target || listed) return;
+    const request = ++loading;
+    listed = true;
+    notice.textContent = "Loading models…";
+    try {
+      const reply = await fetchConnectionModels(target.id, target.models_scope);
+      if (request !== loading || !form.isConnected) return;
+      list(reply.models, models.value);
+      notice.textContent = "";
+    } catch (err) {
+      if (request !== loading || !form.isConnected) return;
+      notice.textContent = err.httpStatus === 409 ? err.message : "Could not list models. Enter a model ID manually.";
+    }
+  };
+  list([], selected ? saved.model : "");
+  mode.addEventListener("change", () => {
+    loading++;
+    listed = false;
+    notice.textContent = "";
+    update();
+  });
+  connection.addEventListener("change", () => {
+    loading++;
+    listed = false;
+    custom.value = notice.textContent = "";
+    list([], "");
+    void loadModels();
+  });
+  models.addEventListener("focus", loadModels);
+  models.addEventListener("change", () => { update(); if (!custom.hidden) custom.focus(); });
+  custom.addEventListener("input", update);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled || submit.hidden) return;
+    loading++;
+    const request = {mode: mode.value, expected};
+    if (mode.value === "fixed") {
+      Object.assign(request, {connection_id: connection.value, model: model(), models_scope: profile().models_scope});
+    }
+    control.disabled = true;
+    for (const node of form.elements) node.disabled = true;
+    try { await save(request); }
+    catch (err) { notice.textContent = err.message; }
+    finally {
+      for (const node of form.elements) node.disabled = false;
+      update();
+    }
+  });
+}
+
 function renderSubagentSettings(pane, config, options, save) {
   const panel = el("fieldset", "subagent-settings");
   pane.append(panel);
@@ -7615,6 +7768,10 @@ async function openSettings(tab = null, adding = null) {
         return true;
       } catch (err) {
         toast(err.message);
+        if (body.expected && err.httpStatus === 409 && alive()) {
+          data = null;
+          await load();
+        }
         return false;
       }
     };
@@ -7635,7 +7792,7 @@ async function openSettings(tab = null, adding = null) {
       setTimeout(() => no.focus());
       return [q, no, yes];
     };
-    let modelConnection = null;
+    let modelConnection = null, refreshGeneral = false;
     const panes = {
       cache() { renderPromptCache(pane, () => alive() && tab === "cache"); },
       subagents() {
@@ -7646,6 +7803,7 @@ async function openSettings(tab = null, adding = null) {
         });
       },
       account() {
+        refreshGeneral = true;
         const modelSettings = el("div", "settings-more model-settings");
         pane.append(modelSettings);
         window.freehandWorkbench?.render("models", modelSettings, {connectionId: modelConnection,
@@ -7656,6 +7814,13 @@ async function openSettings(tab = null, adding = null) {
         }});
       },
       defaults() {
+        // * The Models panel saves connection edits independently of this dialog's settings snapshot.
+        if (refreshGeneral && data.title_model) {
+          refreshGeneral = false;
+          data = null;
+          void load();
+          return;
+        }
         const v = data.values;
         pane.append(el("h3", "", "Conversation"));
         const communicationSetting = (key, words) => {
@@ -7748,6 +7913,25 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
+        if (data.title_model) {
+          renderTitleSettings(pane, data.title_model,
+            (on, expected) => post("/api/settings", { key: "session_titles", value: on ? "auto" : "off",
+              expected: on ? expected : undefined }), async (request) => {
+              let saved;
+              try { saved = await api("/api/settings/title_model", request); }
+              catch (err) {
+                if (err.httpStatus !== 409 || !alive()) throw err;
+                toast(err.message);
+                data = null;
+                await load();
+                return;
+              }
+              if (!alive()) return;
+              data.title_model = saved.title_model;
+              if (tab === "defaults") draw();
+              toast("Title model saved");
+            });
+        }
         const toolSetting = (key, label, detail) => {
           if (!data[key]) return;
           const cls = key.replace("_", "-") + "-setting";
@@ -8284,7 +8468,8 @@ $("title").addEventListener("click", () => {
     const cur = view.state?.title || "";
     const name = title.textContent.trim();
     if (!save || !view.session || !name || name === cur) { title.textContent = cur || "New conversation"; return; }
-    setState((await api(at("title"), { title: name })).state);
+    const { state } = await api(at("title"), { title: name });
+    if (state.id === view.session) setState({ ...view.state, title: state.title });
     loadOverview();
   });
   const keys = (event) => {

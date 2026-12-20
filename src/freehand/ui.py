@@ -2444,6 +2444,8 @@ class Interactive:
             raise SessionConfigError(problem)
         self.fresh = self.fresh and not self.agent.items
         asked = display if display is not None else export.without_skills(text)
+        candidate = not getattr(self, "titling", False) and session.auto_titles()
+        first = candidate and session.first_title_turn(self.dir)
         at, sent = len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2516,10 +2518,11 @@ class Interactive:
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
-            if not getattr(self, "titling", False) and session.auto_titles():
-                self.titling = True                       # one try per session opened: a failed one is not repeated
-                threading.Thread(target=session.auto_title, args=(self.dir,),
-                                 name="freehand-title", daemon=True).start()
+            if candidate:
+                self.titling = True
+                if first:
+                    threading.Thread(target=session.auto_title, args=(self.dir, dict(self.agent.cfg)),
+                                     name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":

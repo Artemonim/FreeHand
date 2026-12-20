@@ -516,6 +516,28 @@
     "Apply progress updates to": "进度汇报应用于",
     "Brief updates before tools, at key findings and when work goes quiet. On by default.":
       "在调用工具前、有重要发现或持续未汇报时简短更新。默认开启。",
+    "Automatic titles": "自动生成标题", "Title model": "标题模型", "Title connection": "标题服务连接",
+    "Saved title model": "已保存的标题模型",
+    "Title settings changed. Review the current selection and try again.":
+      "标题设置已更改。请检查当前选择后重试。",
+    "Current": "当前模型", "Fixed model": "固定模型", "Other model…": "其他模型…", "Model ID": "模型 ID",
+    "Choose a model…": "选择模型…", "Save title model": "保存标题模型", "Title model saved": "标题模型已保存",
+    ["For each title, the selected service receives your entire first message, including embedded "
+      + "file text and local paths, and up to 1,000 characters of the first reply. Separate images are excluded. "
+      + "This separate request may incur charges."]:
+      "生成标题时，所选服务会收到完整的首条消息（包括嵌入的文件文本和本地路径）以及首次回复的前 1,000 个字符。"
+      + "不会发送单独附加的图片。这次单独请求可能会产生费用。",
+    "Each conversation uses its own model and service.": "每个会话使用自己的模型和服务。",
+    "Title service unavailable. No title requests will be sent. Check Models or choose another service.":
+      "标题服务不可用，系统将跳过标题请求。请在“模型”中检查连接或选择其他服务。",
+    "Save a working connection in Models first.": "请先在“模型”中保存一个可用的连接。",
+    "Could not list models. Enter a model ID manually.": "无法加载模型列表。请手动输入模型 ID。",
+    "The connection changed. Reopen Settings to choose it again.": "连接已更改。请重新打开设置并再次选择。",
+    "Choose a saved connection and a single-line model ID (1–1000 characters).":
+      "请选择已保存的连接并输入单行模型 ID（1 至 1000 个字符）。",
+    "Title connection unavailable.": "标题服务连接不可用。",
+    "Check the title connection and its credentials in Models.": "请在“模型”中检查标题服务连接及其凭据。",
+    "Check the title model and its connection.": "请检查标题模型及其连接。",
     "Next question": "下一问建议", "Enable next-question suggestions?": "开启下一问建议？",
     "Enable suggestions": "开启建议", "Next-question suggestions saved": "下一问建议设置已保存",
     "Apply next-question suggestions to": "下一问建议应用于", "Suggested next message": "下一条消息建议",

@@ -1162,10 +1162,26 @@ def _move_to_trash(d: Path) -> Path:
 
 
 def set_title(d: Path, title: str) -> None:
-    path = d / "session.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["title"] = title
-    _atomic_write_json(path, data)
+    _write_title(d, title, automatic=False)
+
+
+@contextlib.contextmanager
+def header_lock(d: Path) -> Iterator[None]:
+    """Serialize title and flag updates to the same session header across clients."""
+    with filelock.hold(d / ".title.lock"):
+        yield
+
+
+def _write_title(d: Path, title: str, *, automatic: bool) -> bool:
+    # * A manual rename can land while the title service is answering, including from another client.
+    with header_lock(d):
+        path = d / "session.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if automatic and (not isinstance(data, dict) or data.get("title")):
+            return False
+        data["title"] = title
+        _atomic_write_json(path, data)
+        return True
 
 
 TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "
@@ -1177,63 +1193,31 @@ def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
 
-def auto_title(d: Path) -> str | None:
-    """Name a session after its first exchange, with one small call to its own model, and keep the name. Nothing is
-    done when the person named it already, or when the call fails: the first line of their message stays the name.
-    The model of the session never sees this call, and its tokens are not in the session's cost."""
-    import tempfile
-
+def first_title_turn(d: Path) -> bool:
+    """Check under the submission lease before the new question enters the journal."""
     from freehand import export
-    from freehand.runtime.agent import Agent
 
-    class TitleAgent(Agent):
-        title_only = True
+    try:
+        header = json.loads((d / "session.json").read_text("utf-8"))
+        if not isinstance(header, dict) or header.get("title"):
+            return False
+        # * Timeline applies rewinds and exposes shell context as shared entries, not questions.
+        return not any(e["kind"] == "user" and not e.get("queued") for e in export.timeline(d))
+    except (OSError, ValueError, TypeError, RecursionError):
+        # * An unreadable history must not block the conversation or resend an old exchange.
+        return False
 
-        def load_prompt(self) -> None:
-            self.prompt = TITLE_PROMPT
 
-        @property
-        def tools(self) -> list[dict[str, Any]]:
-            return []
+def auto_title(d: Path, config: dict[str, Any] | None = None) -> str | None:
+    """Name the first exchange separately from the session's transcript and cost."""
+    from freehand import titles
 
-    if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    try:
+        title = titles.generate(d, config)
+        return title if title and _write_title(d, title, automatic=True) else None
+    except (OSError, ValueError, TypeError, RecursionError):
+        # * The session can close or its settings become invalid while the background request is in flight.
         return None
-    entries = list(export.timeline(d))
-    asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
-    said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
-    if not asked:
-        return None
-    cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
-    with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
-        h = Path(td) / "title"
-        h.mkdir()
-        cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
-        # * Inherit routing and generation options without letting extensions redefine the task or its output.
-        extra = cfg.get("request_extra")
-        if extra is not None:
-            if not isinstance(extra, dict):
-                return None
-            allowed = {"model", "provider", "service_tier", "reasoning", "reasoning_effort", "thinking",
-                       "enable_thinking",
-                       "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty", "presence_penalty",
-                       "repetition_penalty", "max_tokens", "max_completion_tokens", "stream", "stream_options"}
-            cfg["request_extra"] = {key: value for key, value in extra.items() if key in allowed}
-        (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        agent = TitleAgent(h)
-        agent.log_to_stderr = False
-        try:
-            agent.start()
-            text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
-            agent.items = [agent.provider.user([{"type": "input_text", "text": text}])]
-            _, calls, reply = agent.provider.digest(agent.call_model(), False)
-        except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
-            return None
-    title = clean_title(reply)
-    if not title or calls or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
-        return None                                   # named by the person meanwhile: theirs stays
-    set_title(d, title)
-    return title
 
 
 def clean_title(reply: str) -> str:

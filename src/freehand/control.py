@@ -1024,11 +1024,13 @@ class Controller:
                        "queue_id": removed["id"] if removed else None,
                        "state": self.state()})
 
-    def name(self) -> None:
+    def name(self, config: dict[str, Any] | None = None) -> None:
         """The session's name, from its first exchange, when the person has not given it one."""
-        title = session.auto_title(self.dir)
+        title = session.auto_title(self.dir, config)
         if title:
-            self.emit({"type": "title", "title": title})
+            with self.lock:
+                if session.info(self.dir).get("title") == title:
+                    self.emit({"type": "title", "title": title})
 
     def asked(self) -> list[dict[str, Any]]:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
@@ -1160,6 +1162,8 @@ class Controller:
                 raise SessionConfigError(problem)
             self.fresh = self.fresh and not self.agent.items
             self.invalidate_suggestion()
+        candidate = not self.titling and session.auto_titles()
+        first = candidate and session.first_title_turn(self.dir)
         at, sent = len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
         self._turn_tools = 0
@@ -1232,9 +1236,12 @@ class Controller:
                    "elapsed_s": elapsed_s})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
-        if not self.closed and status in ("replied", "done") and not self.titling and session.auto_titles():
-            self.titling = True                           # one try per session opened: a failed one is not repeated
-            threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
+        if candidate and not self.closed and status in ("replied", "done"):
+            self.titling = True
+            if first:
+                # * A pending model change can apply before the background thread starts.
+                threading.Thread(target=self.name, args=(dict(self.agent.cfg),),
+                                 name="freehand-title", daemon=True).start()
         return status in ("replied", "done")
 
     def report_changes(self, commit: str | None) -> None:

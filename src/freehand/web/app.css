@@ -1449,6 +1449,11 @@ dialog.settings .wb-field > span { flex: 1; min-width: 0; font-size: 14px; color
 dialog.settings .wb-field > span small { display: block; margin-top: 3px; font-size: 13px; line-height: 1.5;
   color: var(--muted); font-weight: 400; }
 dialog.settings .wb-field:has(textarea) { flex-direction: column; align-items: stretch; gap: 10px; padding: 16px 20px; }
+dialog.settings .title-route small { overflow-wrap: anywhere; }
+dialog.settings .title-route small:empty { display: none; }
+dialog.settings .title-route small.warn { color: var(--amber); }
+dialog.settings .title-options { display: grid; gap: 8px; justify-items: end; width: min(48%, 280px); margin: 0; }
+dialog.settings .title-options :is(select, input[type="text"]) { width: 100%; min-width: 0; max-width: none; }
 dialog.settings .appearance-row > span { flex: 1; font-weight: 500; }
 
 /* controls in a row: pills of one height */
@@ -1584,6 +1589,8 @@ dialog.settings .keys-button.recording { box-shadow: var(--ring); background: va
   dialog.settings .subagent-settings .what { min-width: 112px; }
   dialog.settings :is(.progress-scope, .suggestion-scope) { flex-direction: column; align-items: stretch; gap: 8px; }
   dialog.settings :is(.progress-scope, .suggestion-scope) select { width: 100%; max-width: none; min-width: 0; }
+  dialog.settings .wb-field.title-route { flex-direction: column; align-items: stretch; gap: 8px; }
+  dialog.settings .title-options { width: 100%; }
   dialog.settings { width: calc(100vw - 16px); height: calc(100dvh - 16px); border-radius: 14px; }
   .settings-select { display: block; width: calc(100% - 64px); margin: 12px 16px; padding: 8px 30px 8px 10px;
     font: inherit; background-color: var(--fill); color: var(--ink); border: 0; border-radius: 8px; }

@@ -586,9 +586,21 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | end-of-turn notifications (see below) |
 | `session_titles` | `auto`, `off` | `auto` | automatic session naming after the first exchange |
+| `title_model` | object | absent | optional saved connection and model for automatic titles |
 
-Automatic titles use one small, low-effort call to the session's model, excluded from the session cost.
-`off` keeps the first line of your first message. Freehand preserves names you give.
+In **Settings → General**, **Current** uses each conversation's own service and effective model, including a
+Chat Completions `request_extra.model` override. **Fixed model** sends title requests for all conversations to
+the saved connection you choose. Pick a listed model or choose **Other model…** and type its ID. For example,
+`"title_model": {"connection_id": "YOUR_CONNECTION_ID", "model": "YOUR_MODEL_ID"}` uses the connection's
+credentials and model options. The explicit model ID takes precedence over `request_extra.model`. Removing
+`title_model` restores **Current**. Neither choice changes the default connection or a conversation's settings.
+
+The selected service receives the **entire first message as displayed**, including embedded file text and local
+paths, and up to 1,000 characters from the first reply. This separate request excludes separately attached images,
+project context, expanded skill instructions and tools.
+The service may charge for it. Its usage is excluded from the conversation's cost counter. If the saved connection
+is unavailable, Settings shows a warning and Freehand skips the request. A rejected request leaves the name
+unchanged. `"session_titles": "off"` disables the request and keeps the model choice. Manual names take priority.
 
 The terminal rings its bell after turns lasting at least 30 seconds by default. With `notify` set to `system`,
 Windows plays a WAV sound and macOS shows a notification after the same interval. Other terminals use the bell.

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
-from freehand import cache_service
+from freehand import cache_service, titles
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, bash_jobs, providers, shellenv, subagent
@@ -74,7 +74,7 @@ PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", 
                  "skills", "login", "settings", "help", "pin", "archive")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
-            "next_question": (None, False, True)}
+            "next_question": (None, False, True), "session_titles": (None, "auto", "off")}
 KEYS = {name: (f"{spec['label']} API key", spec["provider"], spec["api_key_env"])
         for name, spec in session.SERVICES.items() if spec.get("api_key_env")}
 
@@ -456,14 +456,15 @@ class Hub:
         its session.json, as its title is."""
         c = self.controller(sid)
         path = c.dir / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if on:
-            data[name] = True
-        else:
-            data.pop(name, None)
-        if name == "archived" and on:
-            data.pop("pinned", None)                         # an archived session is out of the list, pins too
-        session._atomic_write_json(path, data)
+        with session.header_lock(c.dir):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if on:
+                data[name] = True
+            else:
+                data.pop(name, None)
+            if name == "archived" and on:
+                data.pop("pinned", None)
+            session._atomic_write_json(path, data)
         c.emit({"type": "flags", "state": c.state()})       # the other tabs
 
     def search(self, q: str, limit: int = 40) -> list[dict[str, Any]]:
@@ -597,6 +598,8 @@ class Hub:
         """What the settings panel shows: credentials, the defaults of new sessions, MCP servers, skills."""
         s = session.load_settings()
         profile = session.legacy.active_profile(s)
+        profiles, cid = s.get("connections"), s.get("active_connection")
+        active = profiles.get(cid) if isinstance(profiles, dict) and isinstance(cid, str) else None
         user = session.user_file()
         skills = session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True)
         shared, managed = session.skill_dirs(cwd or auth.home(), project=False)
@@ -617,9 +620,10 @@ class Hub:
                 "current": self.current_service(profile),
                 "warning": session.legacy.WARNING if session.legacy.unsupported(profile) else None,
                 "api_base": profile.get("api_base"),
-                "connection_name": (s.get("connections", {}).get(s.get("active_connection")) or {}).get("name"),
+                "connection_name": active.get("name") if isinstance(active, dict) else None,
                 "connection_credential": connections.credential(profile),
                 "values": {k: s.get(k) for k in SETTINGS},
+                "title_model": titles.settings_view(s),
                 "file_tools": session.filetools.settings(s.get("file_tools", {})),
                 "todo_tool": session.todotool.settings(s.get("todo_tool", {})),
                 "subagent": session.subagent_settings(s.get("subagent")),
@@ -983,6 +987,8 @@ class Handler(BaseHTTPRequestHandler):
             cid = query.get("connection")
             if cid:                                   # another saved connection's models, grouped in the picker
                 cfg = connections.picker_config(cid, hub.location(query) or hub.cwd)
+                if "models_scope" in query and query["models_scope"] != ui.models_scope(cfg):
+                    raise ApiError(409, "The connection changed. Reopen Settings to choose it again.")
             else:
                 cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
             try:
@@ -1264,10 +1270,15 @@ class Handler(BaseHTTPRequestHandler):
                     or (key in ("progress_updates", "next_question")
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
-            if value is None:
+            if value is None or key == "session_titles":
                 with session._settings_lock():
                     kept = session.read_settings()
-                    kept.pop(key, None)
+                    if key == "session_titles" and value != "off":
+                        titles.check_destination(kept, data.get("expected"), enabling=True)
+                    if value is None:
+                        kept.pop(key, None)
+                    else:
+                        kept[key] = value
                     session.write_settings(kept)
             else:
                 session.save_setting(key, value)
@@ -1298,6 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"file_tools": session.save_file_tools_settings(data)}
             except session.SettingsError as exc:
                 raise ApiError(400, str(exc)) from None
+        if parts == ["api", "settings", "title_model"]:
+            return {"title_model": titles.save_settings(data)}
         if parts == ["api", "settings", "subagent"]:
             try:
                 return {"subagent": session.save_subagent_settings(data)}
@@ -1464,8 +1477,10 @@ class Handler(BaseHTTPRequestHandler):
                 return {"state": c.state()}
             if action == "title":
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
-                c.emit({"type": "title", "title": c.state().get("title") or ""})   # the other tabs
-                return {"state": c.state()}
+                with c.lock:
+                    state = c.state()
+                    c.emit({"type": "title", "title": state.get("title") or ""})
+                return {"state": state}
         raise ApiError(404, "Not found.")
 
 
