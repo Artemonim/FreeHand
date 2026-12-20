@@ -140,6 +140,7 @@
     "Stream idle timeout (milliseconds)": "流空闲超时（毫秒）", "Wait for network recovery": "等待网络恢复",
     "On": "开启", "Waiting for network": "正在等待网络恢复", "Retrying request": "正在重试请求",
     "Retrying empty reply": "正在重试空回复", "Reconnecting": "正在重新连接", "Retrying now": "正在重试",
+    "Service overloaded": "服务过载", "Continue from the saved conversation": "从已保存的对话继续",
     "Falling back from WebSockets to HTTPS transport.": "正在从 WebSocket 切换到 HTTPS 连接。",
     "Connection interrupted — reconnecting…": "连接中断，正在重新连接…",
     "Gateway JSON (api_base, api_key_env)": "网关配置 JSON（api_base、api_key_env）",
@@ -334,6 +335,7 @@
     [/^Retrying in (\d+)s$/, "$1 秒后重试"],
     [/^Reconnecting (\d+\/\d+)$/, "正在重新连接 $1"],
     [/^Retrying request (\d+\/\d+)$/, "正在重试请求 $1"],
+    [/^Service overloaded (\d+\/\d+)$/, "服务过载 $1"],
     [/^Retrying empty reply (\d+\/\d+)$/, "正在重试空回复 $1"],
     [/^Changes since “(.+)”$/, "自“$1”以来的改动"], [/^(\d+) files? · $/, "$1 个文件 · "],
     [/^ since “(.+)”$/, " 自“$1”以来"],
@@ -647,7 +649,7 @@
     + "#session-loading .name";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#session-loading,#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest,#log .step [data-chrome]";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#log .receipt[data-retry-id],#latest,#log .step [data-chrome]";
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {

@@ -72,7 +72,7 @@ class FakeAnthropic(_Server):
             if callable(entry):
                 entry = entry(body)
             if isinstance(entry, tuple) and entry and entry[0] == "error":
-                send_json(handler, entry[1], entry[2])
+                send_json(handler, entry[1], entry[2], entry[3] if len(entry) > 3 else None)
                 return
             if isinstance(entry, tuple) and entry and entry[0] == "cut":
                 _sse(handler, [e for e in self.events(entry[1], "end_turn", body.get("model"))

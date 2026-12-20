@@ -302,13 +302,38 @@ class Snapshots:
         self._save(entries)
         return commit
 
+    def resume(self, commit: str) -> str:
+        """Start tool work on a continuation without adding a user-visible checkpoint."""
+        with self._locked():
+            entries = self.entries()
+            if (not entries or not commit or entries[-1].get("commit") != commit
+                    or entries[-1].get("owner") != self.index.parent.name):
+                raise SnapshotError("The original message checkpoint is unavailable.")
+            turn = entries[-1]
+            tail = (turn.get("segments") or [turn])[-1]
+            if turn.get("retry_pending") or not tail.get("end"):
+                raise SnapshotError("The previous tool work has no verified end checkpoint.")
+            # * A failed comparison or final snapshot must not leave the old end usable for a partial undo.
+            turn["retry_pending"] = True
+            self._save(entries)
+            start = time.time()
+            found = self.diff(tail["end"], max_chars=0)
+            if not found["files"]:
+                return tail["commit"]
+            # * The diff already captured the files before the first tool, including intervening edits.
+            turn.setdefault("segments", []).append({"commit": found["to"], "time": start})
+            self._save(entries)
+            return found["to"]
+
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
         with self._locked():
             entries = self.entries()
             for entry in entries:
-                if entry["commit"] == commit:
-                    entry.update(end=end, end_time=time.time())
+                tail = (entry.get("segments") or [entry])[-1]
+                if tail["commit"] == commit:
+                    tail.update(end=end, end_time=time.time())
+                    entry.pop("retry_pending", None)
             self._save(entries)
 
     def plan(self, entries: list[dict[str, Any]]) -> tuple[str, list[tuple[str, str, Any, str]]] | None:
@@ -318,6 +343,14 @@ class Snapshots:
         change), "conflict" (someone changed the same lines; *result* is then the file before the first turn).
         *result*: (mode, object) from commit *source*, merged bytes, or None (no file). Also returns the commit of
         the files now. None for older checkpoints without an end boundary."""
+        # * Keep logical boundaries in the index. Only the reverse application plan needs individual intervals.
+        grouped = any(e.get("segments") for e in entries)
+        if any(e.get("retry_pending") for e in entries):
+            raise SnapshotError("A continued turn has no verified end checkpoint. Cannot safely restore its files.")
+        if grouped:
+            entries = [part for turn in entries for part in (turn, *turn.get("segments", []))]
+            if not all(e.get("commit") and e.get("end") for e in entries):
+                raise SnapshotError("A checkpoint is missing from the continued turn. Cannot safely restore its files.")
         if not entries or not all(e.get("end") for e in entries):
             return None  # Older snapshots have no end boundary; their original semantics are retained.
         first, last = entries[0], entries[-1]
@@ -333,10 +366,14 @@ class Snapshots:
                 continue
             if Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
                 continue
-            for other in others:
+            for pos, other in enumerate(others):
                 if other.get("owner") != index.parent.name or other.get("commit") in {e["commit"] for e in entries}:
                     continue
-                if other.get("time", 0) < last["end_time"] and other.get("end_time", float("inf")) > first["time"]:
+                other_end = (other.get("segments") or [other])[-1].get("end_time", float("inf"))
+                if other.get("retry_pending"):
+                    # * The next leased turn bounds an incomplete retry without making it safe to undo.
+                    other_end = others[pos + 1]["time"] if pos + 1 < len(others) else float("inf")
+                if other.get("time", 0) < last["end_time"] and other_end > first["time"]:
                     raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
                                         "ambiguous; review the diff and restore individual changes in Git, or use "
                                         "separate worktrees for parallel work.")
@@ -363,9 +400,38 @@ class Snapshots:
                 result, how = merged, "kept"
             unchanged = (result == trees[now].get(path) or isinstance(result, bytes)
                          and result == self._text(trees[now].get(path)))
-            if not unchanged:
+            if not unchanged or (grouped and how == "conflict"):
                 out.append((path, how, result, source))
+        if grouped:
+            self._check_group_paths(out, trees[now])
+            # * Remove planned obstructions before writing a file where a directory used to be, or vice versa.
+            out.sort(key=lambda step: step[2] is not None)
         return now, out
+
+    def _check_group_paths(self, steps: list[tuple[str, str, Any, str]], current: dict[str, tuple[str, str]]) -> None:
+        """A missing blob can mean a directory. Never clear files outside the grouped restore plan."""
+        removals = {self.workdir / path for path, _, result, _ in steps if result is None}
+        writes = {self.workdir / path for path, _, result, _ in steps if result is not None}
+
+        def unreadable(error: OSError) -> None:
+            raise error
+
+        try:
+            for target in writes | removals:
+                if target in writes and target.relative_to(self.workdir).as_posix() not in current and target.is_file():
+                    raise SnapshotError(f"Cannot overwrite {target}: the current snapshot does not contain it.")
+                for parent in target.parents:
+                    if parent == self.workdir:
+                        break
+                    if ((parent in writes and target in writes)
+                            or (parent not in removals and parent.exists() and not parent.is_dir())):
+                        raise SnapshotError(f"Cannot safely restore files across a file/directory change at {parent}.")
+                if target.is_dir():
+                    for directory, _, files in os.walk(target, onerror=unreadable):
+                        if any(Path(directory) / name not in removals for name in files):
+                            raise SnapshotError(f"Cannot replace {target}: it contains files outside the restore plan.")
+        except OSError as exc:
+            raise SnapshotError(f"Cannot check continued turn restore paths: {exc}") from None
 
     def _tree(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str]]:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
@@ -407,6 +473,14 @@ class Snapshots:
             except (OSError, subprocess.SubprocessError):
                 return None
         return out.stdout if out.returncode == 0 else None
+
+    def restore_changes(self, commit: str) -> list[tuple[str, str]]:
+        """Preview logical changes when an intervening edit can cancel out of the whole-folder diff."""
+        entries = self.entries()
+        at = next((i for i, entry in enumerate(entries) if entry["commit"] == commit), len(entries))
+        if any(entry.get("segments") or entry.get("retry_pending") for entry in entries[at:]):
+            return [(row["status"], row["path"]) for row in self.preview_restore_to(commit)]
+        return self.changes_since(commit)
 
     def changes_since(self, commit: str) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,

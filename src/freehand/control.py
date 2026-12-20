@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -171,7 +172,8 @@ def history(d: Path) -> list[dict[str, Any]]:
         elif k == "refusal":
             out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
         elif k == "turn_end":
-            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
+            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts"),
+                        **({"retry_id": e["retry_id"]} if e.get("retry_id") else {})})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
         elif k in filetools.NAMES:
@@ -351,6 +353,7 @@ class Controller:
         self._snapshot_error: str | None = None
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
+        self._retry_snapshot: dict[str, Any] | None = None
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
         self._active_tools: dict[str, dict[str, Any]] = {}
@@ -456,7 +459,7 @@ class Controller:
     def _snapshot(self) -> dict[str, Any]:
         """Read the current state under the controller lock without consuming more journal records."""
         cfg, m = self.agent.cfg, self.agent.meta
-        info = session.info(self.dir)
+        info = session.header(self.dir)
         waiting = [{k: v for k, v in e.items() if not k.startswith("_")} | {"text": _waiting_text(e)}
                    for e in self.waiting]
         queued = [e["text"] for e in waiting]
@@ -464,6 +467,7 @@ class Controller:
                 **session.copy_path_fields(self.dir),
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
+                "retry_id": None if self.busy or self.elsewhere or self.closed else self.agent.model_retry_id(),
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -814,6 +818,8 @@ class Controller:
                         self.tail.set()
                 self.emit(_bash_event(data))
         elif kind == "tool_start":
+            if not self._turn_tools and self._retry_snapshot is not None:
+                self._retry_snapshot["commit"] = self._retry_commit(self._retry_snapshot["retry_id"])
             self._turn_tools += 1
             name, args = data["name"], data["args"]
             if name in filetools.NAMES:
@@ -943,16 +949,8 @@ class Controller:
                         raise ControlError(problem)
             except (SessionBusy, OSError, ValueError) as exc:
                 raise ControlError(str(exc)) from None
-            self.invalidate_suggestion(persist=False)
-            self.agent.reset_cancel()
-            self.stopping = False
-            can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
-                       and not plan_signs(self.agent.cfg))
-            self.busy = True
+            self._begin_work()
             self.agent.meta["run_cost_usd"] = 0.0
-            self._warm_turn = uuid.uuid4().hex if can_arm else None
-            self._warm_armed = bool(self._warm_turn and self._warm_repeat)
-            self.asked_at = time.time()
         self.emit({"type": "user", "text": _display_text(text, origin), "images": len(images or []),
                    "n": len(self.asked())})
         self.observe("usage", {})
@@ -966,6 +964,46 @@ class Controller:
                                            name="freehand-turn", daemon=True)
             self.worker.start()
         return "started"
+
+    def _begin_work(self) -> None:
+        self.invalidate_suggestion(persist=False)
+        self.agent.reset_cancel()
+        self.stopping = False
+        can_arm = (self.agent.keepalive_policy() and self.agent.provider.name != providers.COPILOT
+                   and not plan_signs(self.agent.cfg))
+        self.busy = True
+        self._warm_turn = uuid.uuid4().hex if can_arm else None
+        self._warm_armed = bool(self._warm_turn and self._warm_repeat)
+        self.asked_at = time.time()
+
+    def retry_model(self, retry_id: str) -> str:
+        """Acknowledge only after the worker owns the validated session, without an optimistic user event."""
+        accepted: Future[str] = Future()
+
+        def resume() -> None:
+            with contextlib.ExitStack() as lease:
+                try:
+                    with self.lock:
+                        self.idle()
+                        if self.closed or self.stopping or self.shell_proc is not None:
+                            raise ControlError("The conversation is not idle.")
+                        lease.enter_context(self.agent.submission(retry_id=retry_id))
+                        if problem := session.credentials_problem(self.agent.cfg):
+                            raise ControlError(problem)
+                        self._begin_work()
+                        self.worker = threading.current_thread()
+                        self._said = ""
+                except Exception as exc:
+                    accepted.set_exception(exc)
+                    return
+                accepted.set_result("started")
+                self.work(None, [], retry_lease=lease.pop_all())
+
+        threading.Thread(target=resume, name="freehand-turn", daemon=True).start()
+        try:
+            return accepted.result()
+        except (SessionBusy, SessionConfigError, OSError) as exc:
+            raise ControlError(str(exc)) from None
 
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
         """Delivery and withdrawal must not consume an identical message queued in the other mode."""
@@ -1051,14 +1089,23 @@ class Controller:
         else:
             self.emit({"type": "returned", "texts": typed, "images": images})
 
-    def work(self, text: str, images: list[tuple[str, bytes]], origin: dict[str, str] | None = None) -> None:
+    def work(self, text: str | None, images: list[tuple[str, bytes]], origin: dict[str, str] | None = None,
+             *, retry_lease: contextlib.ExitStack | None = None) -> None:
         completed = False
         follow_up = False
         try:
             message: str | None = text
-            while message and not self.closed:
+            while retry_lease is not None or (message and not self.closed):
                 completed = False
-                completed = self.turn(message, images, follow_up=follow_up, **(origin or {}))
+                if retry_lease is not None:
+                    # * Release the first lease before processing any separate queued turn.
+                    with retry_lease:
+                        self.emit({"type": "retry_started", "state": self.state()})
+                        completed = self._turn_locked(None, [], "", True, None, None)
+                    retry_lease = None
+                else:
+                    assert message is not None
+                    completed = self.turn(message, images, follow_up=follow_up, **(origin or {}))
                 follow_up = True
                 if not completed:
                     break
@@ -1141,11 +1188,11 @@ class Controller:
                        "summary": f"{exc}. Your message was not sent."})
             return False
 
-    def _turn_locked(self, text: str, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
+    def _turn_locked(self, text: str | None, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
                      display: str | None, source: str | None) -> bool:
         with self.lock:
             self._consume_journal(local=True)
-            if problem := session.credentials_problem(self.agent.cfg):
+            if text is not None and (problem := session.credentials_problem(self.agent.cfg)):
                 raise SessionConfigError(problem)
             self.fresh = self.fresh and not self.agent.items
             self.invalidate_suggestion()
@@ -1168,16 +1215,22 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if text is None:
+            snap["retry_id"] = self.agent.meta["model_retry"]["id"]
+            self._retry_snapshot = snap
+            ready = threading.Event()
+            ready.set()
+        elif self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, command_shell=self.agent.command_shell,
                                          mcp_names=self.mcp_names, model=self.agent.cfg.get("model")) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
-        self.mcp_refresh = None
-        ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
-        self._last_snap = self.agent.tools_gate = ready
+        if text is not None:
+            self.mcp_refresh = None
+            ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
+            self._last_snap = self.agent.tools_gate = ready
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -1214,17 +1267,52 @@ class Controller:
             return False
         finally:
             self.agent.tools_gate = None
+            self._retry_snapshot = None
         ready.wait()
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
+        retry = self.agent.meta.get("model_retry")
+        if retry:
+            self._bind_retry_snapshot(snap, retry["id"])
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
-        hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
-                                      "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
+                   "elapsed_s": elapsed_s, **({"retry_id": retry["id"]} if retry else {})})
+        if text is not None:
+            hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
+                                          "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if not self.closed and status in ("replied", "done") and not self.titling and session.auto_titles():
             self.titling = True                           # one try per session opened: a failed one is not repeated
             threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
         return status in ("replied", "done")
+
+    def _bind_retry_snapshot(self, snap: dict[str, Any], retry_id: str) -> None:
+        """Bind the receipt to the original message under its lease, including repeated tool-free failures."""
+        try:
+            records = self.messages()
+            if not records or not records[-1].get("commit"):
+                return
+            if snap.get("retry_id"):
+                if records[-1].get("retry_id") != snap["retry_id"]:
+                    return
+            elif records[-1]["commit"] != snap.get("commit"):
+                return
+            records[-1]["retry_id"] = retry_id
+            self.save_messages(records)
+        except (OSError, ValueError) as exc:
+            self.agent.log(f"Could not bind the retry to its message checkpoint: {exc}")
+
+    def _retry_commit(self, retry_id: str) -> str | None:
+        """Bind every continuation to the original message, even when the last tool interval starts later."""
+        if self.snaps.disabled:
+            return None
+        try:
+            records = self.messages()
+            if not records or records[-1].get("retry_id") != retry_id or not records[-1].get("commit"):
+                raise SnapshotError("The retry has no matching message checkpoint.")
+            return self.snaps.resume(records[-1]["commit"])
+        except (OSError, ValueError, SnapshotError) as exc:
+            self.snaps.disabled = f"Undo is off until the next checkpoint succeeds: {exc}"
+            self.agent.log(f"Could not verify the retry checkpoint: {exc}")
+            return None
 
     def report_changes(self, commit: str | None) -> None:
         """After a turn: which files it changed, kept in the journal so the conversation shows it again later."""
@@ -1457,7 +1545,7 @@ class Controller:
             raise ControlError(self.snaps.disabled or "No saved file checkpoint for this message.")
         if record and record.get("commit") and not self.snaps.disabled:
             try:
-                changes = self.snaps.changes_since(record["commit"])
+                changes = self.snaps.restore_changes(record["commit"])
             except SnapshotError as exc:
                 if code:
                     raise ControlError(f"The files could not be restored: {exc}") from None

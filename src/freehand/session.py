@@ -50,8 +50,8 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
                     "shown to them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
-                 "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "command_shell", "send_reasoning",
+                 "overload_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
+                 "progress_updates", "next_question", "command_shell", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools",
                  "bash_jobs", "checkpoint_tool", "todo_tool")
 RETRY_BUDGET_S = None
@@ -953,12 +953,21 @@ def copy_path_fields(d: Path) -> dict[str, str]:
     return {"session_folder_path": str(directory)}
 
 
-def info(d: Path) -> dict[str, Any]:
+def header(d: Path) -> dict[str, Any]:
+    """Read the session description and fallback title without opening the active turn's state files."""
     try:
         data = json.loads((d / "session.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
+        return {}
+    data["title"] = data.get("title") or first_user_text(d)
+    return data
+
+
+def info(d: Path) -> dict[str, Any]:
+    data = header(d)
+    if not data:
         return {}
     try:
         meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
@@ -976,7 +985,6 @@ def info(d: Path) -> dict[str, Any]:
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
         data["asked"], data["has_messages"] = 0.0, False
     data["asked"] = data["asked"] or data["updated"]
-    data["title"] = data.get("title") or first_user_text(d)
     data["path"] = d
     data["meta"] = meta
     return data
@@ -1060,14 +1068,18 @@ def history_boundary(meta: dict[str, Any], items: list[dict[str, Any]], provider
     meta["transcript_edit_pending"] = False
     meta.pop("rollback_user_origins", None)
     meta.pop("pending_edit_report", None)
+    meta.pop("model_retry", None)
 
 
 def save_rewind_meta(agent: Agent, *, conversation: bool) -> dict[str, Any] | None:
     """Keep the notice through a restart without appending a plan or a reminder to the transcript."""
     state = agent.todo_state()
+    retry = agent.meta.pop("model_retry", None)
     if state["todos"]:
         agent.meta["todos_preserved"] = True
     elif not conversation:
+        if retry is not None:
+            agent.save_meta()
         return None
     agent.save_meta()
     if not conversation:
@@ -1254,7 +1266,7 @@ def auto_title(d: Path) -> str | None:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
+                    "progress_updates": False, "overload_max_retries": 0})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
         agent = Agent(h)

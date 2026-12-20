@@ -38,6 +38,7 @@ replaced by defaults and never written over.
 | `bash_timeout_s` | seconds | `120` | foreground limit when the model omits the command timeout |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
+| `overload_max_retries` | 0–3 | `3` | delayed attempts after a provider reports overload; `0` disables them |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | response timeout, quadrupled for keep-alives alone |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
@@ -360,7 +361,21 @@ their saved configuration; Settings → Endpoint & gateway sets defaults for new
 WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
 show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
 blocks are removed together before a new attempt; completed tool results stay. Final errors keep the provider's
-details. The **Try again** button resends the last user message after rewinding only the conversation; files stay.
+details.
+
+If the model service explicitly reports overload (including `server_is_overloaded` in an HTTP 200 stream),
+Freehand can wait for the service to recover after normal retries run out. The extra waits are 30, 90 and 180
+seconds, subject to `overload_max_retries`, `retry_budget_s` and server advice. The extra attempts share a
+limit of 900 seconds of waiting across the turn, including tool steps. Freehand never shortens a server-requested
+wait to fit a budget. A generic HTTP 200, a billing or authentication error, a tool failure
+or a message mentioning overload is not enough. The active turn keeps the session lease while waiting. Stop
+interrupts the wait. Closing the browser does not stop a server-side wait; restarting the process does.
+
+In the browser and desktop app, **Try again** continues an eligible failed model request from the last saved
+conversation state. It does not rewind, resend the original user message, or replay completed tools. Delivered
+follow-ups, tool results, attachments and usage stay in the conversation. It cannot revive cancelled jobs or
+reconstruct a conversation already rewound. A stale button cannot start another turn. To discard history,
+use **Rewind** explicitly.
 
 ### Reasoning effort
 

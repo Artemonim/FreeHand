@@ -413,6 +413,11 @@ snapshotted, nor are files over 1 MB (data, media, archives) or folders that can
 while the model is first called, so it does not hold the model up; the model's first command waits for it. Undo
 is off when the working directory is your home directory.
 
+**Try again** continues the same message. One Undo covers the original work and its continuations. If you changed
+files between attempts, Freehand records the work in separate intervals so it can keep your intervening edits.
+Undo stops before applying a conflicting or incomplete plan. As with ordinary turns, a snapshot cannot distinguish
+edits made concurrently while the agent is working from the agent's own changes.
+
 ## Files
 
 | Path | Contents |

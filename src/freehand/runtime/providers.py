@@ -65,7 +65,7 @@ class StreamFailure(Exception):
                 data = json.loads(body)
                 error = data.get("error") or data
                 self.retry_after = _retry_after({"Retry-After": float(error["retry_after_ms"]) / 1000})
-            except (ValueError, TypeError, KeyError, AttributeError):
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 pass
 
 
@@ -775,15 +775,12 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 agent._response_started = True
                 agent._resp = resp
                 try:
+                    # * A JSON error may be decoded after this response has already closed.
+                    agent._response_retry_after = _retry_after(resp.headers)
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
-                        try:
-                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
-                                return read_stream(watch.lines(resp))
-                        except StreamFailure as exc:
-                            if exc.retry_after is None:
-                                exc.retry_after = _retry_after(resp.headers)
-                            raise
+                        with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                            return read_stream(watch.lines(resp))
                     return json.loads(resp.read().decode("utf-8"))
                 finally:
                     agent._resp = None

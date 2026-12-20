@@ -1211,6 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         jobs = {}
         commands = {}
+        returned = []
         with c.lock:
             # * A rewind must not pair pre-rewind revisions with a post-rewind snapshot.
             state = c.state()
@@ -1219,9 +1220,20 @@ class Handler(BaseHTTPRequestHandler):
             missed = gap if after is not None else None
             jobs_resync = cursor is not None and gap is None
             if after is None and jobs_after is not None:
-                # * Replay only idempotent child revisions over a fresh history. A missing parent needs a reload.
+                # * Drafts and their images have no journal entry, even in a second history snapshot.
+                draft_events = gap or ()
+                if gap is None and 0 <= jobs_after < c.seq:
+                    # * A missing prefix requires resync, but rewind clears the buffer and only newer drafts survive.
+                    draft_events = (event for event in c.buffer if event["seq"] > jobs_after)
+                for ev in draft_events:
+                    if ev["type"] == "returned":
+                        returned.append(ev)
+                    elif ev["type"] == "turn_end" and (ev.get("give_back") or ev.get("returned_images")):
+                        returned.append({"type": "returned", "seq": ev["seq"], "texts": ev.get("give_back", []),
+                                         "images": ev.get("returned_images", []), "not_sent": ev.get("not_sent", [])})
+                # * A completed turn can include a reply missing from the snapshot, even without a tool or retry ID.
                 jobs_resync = jobs_resync or any(
-                    ev["type"] == "external" or (
+                    ev["type"] in ("external", "retry_started", "turn_end") or (
                         ev["type"] in ("tool_start", "tool_end")
                         and ev.get("name") in (*COMMAND_TOOLS, "bash_jobs", "subagent", "subagent_jobs"))
                     for ev in gap or ())
@@ -1240,7 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
             pending: list[dict[str, Any]] = [
                 {"type": "hello", "state": state, "resumed": after is not None and missed is not None,
                  "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values()),
-                 "bash_jobs": list(commands.values())},
+                 "bash_jobs": list(commands.values()), **({"returned": returned} if returned else {})},
             ]
             # * Replayed conversation events must keep the current plan, usage and warming state advertised by hello.
             keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
@@ -1423,6 +1435,16 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
             if parts[3] == "interrupt" and "target" in data and data["target"] not in ("shell", "turn"):
                 raise ApiError(400, "Choose the command or the turn to stop.")
+            if parts[3] == "retry":
+                retry_id = data.get("retry_id")
+                if set(data) != {"retry_id"} or not isinstance(retry_id, str) or not retry_id:
+                    raise ApiError(400, "Choose a failed model request.")
+                # * Opening a controller runs session hooks. A stale click must never open another session.
+                with hub.lock:
+                    c = hub.controllers.get(parts[2])
+                if c is None:
+                    raise ApiError(409, "Reopen the conversation before retrying.")
+                return {"result": c.retry_model(retry_id)}
             c, action = hub.controller(parts[2]), parts[3]
             if action == "file-action":
                 path = linked_file(c, data.get("path", ""))

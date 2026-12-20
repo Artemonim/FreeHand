@@ -2649,7 +2649,7 @@ class Interactive:
                 # * Even the preview creates a commit in the snapshot repository.
                 with self.agent._session_lock():
                     check_selection()
-                    changes = self.snaps.changes_since(record["commit"])
+                    changes = self.snaps.restore_changes(record["commit"])
             except (SessionBusy, OSError, ValueError) as exc:
                 self.say(f"Cannot rewind this session. {exc}", "err")
                 return
@@ -2797,7 +2797,7 @@ class Interactive:
             return
         last = entries[-1]
         try:
-            changes = self.snaps.changes_since(last["commit"])
+            changes = self.snaps.restore_changes(last["commit"])
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return

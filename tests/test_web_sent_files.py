@@ -12,11 +12,14 @@ attachments = attach.attachments
 PREFIX, NAME = attach.PREFIX, attach.NAME
 
 
-def sent(page, text="我测试一下", name=NAME):
+def sent(page, text="我测试一下", name=NAME, *, expect_error=False):
     page.eval(f"setInput({json.dumps(text)}); grow()")
     attach.drop(page, name)
     page.eval("send()")
-    page.wait_for("document.body.textContent.includes('Read the file reference.') && !view.state.busy")
+    if expect_error:
+        page.wait_for("Boolean(document.querySelector('button.again')) && !view.state.busy")
+    else:
+        page.wait_for("document.body.textContent.includes('Read the file reference.') && !view.state.busy")
 
 
 def assert_message(page, text="我测试一下", name=NAME):
@@ -31,13 +34,14 @@ def assert_message(page, text="我测试一下", name=NAME):
 
 def test_sent_file_and_text_are_separate_live_after_reload_and_reopening(attachments):
     page, model = attachments
-    sent(page)
+    model.script[0] = ("error", 400, {"error": {"type": "invalid_request_error", "message": "bad input"}})
+    sent(page, expect_error=True)
     assert_message(page)
     original = f"我测试一下\n\n{PREFIX}{NAME}"
     assert model.requests[0]['input'][0]['content'][0]['text'].endswith(original)
     assert page.eval("api(`/api/sessions/${view.session}`)"
                      ".then(data => data.history.find(e => e.type === 'user').text)") == original
-    page.eval("window.copied = null; copy = (text) => { copied = text; }")
+    page.eval("window.copied = null; navigator.clipboard.writeText = async text => { window.copied = text; }")
     click(page, '.you button[title="Copy"]')
     assert page.eval("copied") == original
     sid = page.eval("view.session")
@@ -61,10 +65,13 @@ def test_sent_file_and_text_are_separate_live_after_reload_and_reopening(attachm
         review_screenshots(page, f'sent-file-{width}')
     page.set_viewport(1440, 900)
     model.script.append([say("Retried with file")])
-    page.eval(f"tryAgain(0, {json.dumps(original)})")
+    page.wait_for("Boolean(document.querySelector('button.again'))")
+    click(page, 'button.again')
     page.wait_for("document.body.textContent.includes('Retried with file') && !view.state.busy")
     assert_message(page)
     assert model.requests[-1]['input'][0]['content'][0]['text'].endswith(original)
+    assert model.requests[-1]['input'] == model.requests[0]['input']
+    assert page.eval("document.querySelectorAll('.you').length") == 1
     click(page, '.you .back')
     page.wait_for("Boolean(document.querySelector('.rewind-confirm:not(:disabled)'))")
     click(page, '.rewind-confirm')

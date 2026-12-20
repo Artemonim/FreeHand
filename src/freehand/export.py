@@ -345,7 +345,7 @@ def _timeline(d: Path, *, for_rewind: bool = False,
             yield {"kind": "refusal", "details": ev.get("details")}
         elif kind == "turn_end":
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
-                   "ts": ev.get("ts")}
+                   "ts": ev.get("ts"), **({"retry_id": ev["retry_id"]} if ev.get("retry_id") else {})}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
 
