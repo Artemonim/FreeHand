@@ -221,6 +221,15 @@ manual edit. If there is nothing to remove, the tool reports `noop`. Freehand wr
 atomically and keeps the previous accepted history for rollback if the API rejects the change. You and the
 model can still edit `transcript.json` manually.
 
+In Web and Desktop, **Compacted** includes model-requested checkpoints. It estimates how many tokens were
+removed over the session, not the current context size or a billing credit. A reduction counts once the next
+ordinary model request accepts the shorter history. A retry keeps it pending; reverting the change or rewinding
+before acceptance discards it. Rewinding later does not subtract past savings. Branches inherit the journal's totals.
+
+New checkpoints record size estimates in the session journal only. For older checkpoints without these estimates,
+Freehand shows the number of checkpoints separately, not a token estimate based on item counts or the difference
+between adjacent requests. Those requests may also differ in instructions, tools or other input.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

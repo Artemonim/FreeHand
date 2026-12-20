@@ -3460,6 +3460,38 @@ function drawTodos() {
   if (view.state.todos_preserved) box.append(el("div", "", "The rewind kept this task plan."));
 }
 
+function drawCompacted(state, label) {
+  const meter = $("session-compaction");
+  const value = $("session-compacted");
+  const saved = state.compacted_tokens || 0;
+  const count = state.compacted_checkpoints || 0;
+  if (!count) {
+    value.textContent = saved ? `≈${saved.toLocaleString()}` : "0";
+    meter.title = label("Estimated tokens freed by summaries and context edits this session");
+    return;
+  }
+  const number = (n) => n.toLocaleString(document.documentElement.lang);
+  const checkpoints = (n, items) => {
+    const name = `${number(n)} checkpoint${n === 1 ? "" : "s"}`;
+    return label(items == null ? name : `${name} (${number(items)} item${items === 1 ? "" : "s"})`);
+  };
+  const missing = state.compacted_unestimated_checkpoints;
+  const missingItems = state.compacted_unestimated_items;
+  const measured = count - missing;
+  // * A cut can round to zero tokens, for example when it only removes unsent reasoning.
+  const showEstimate = saved > 0 || (measured > 0 && missing > 0);
+  value.textContent = showEstimate ? `≈${tokens(saved)}${missing ? ` + ${checkpoints(missing)}` : ""}`
+    : `· ${checkpoints(count, state.compacted_items)}`;
+  const lines = [];
+  if (saved || measured) lines.push(`${label("Estimated tokens freed this session")} · ${number(saved)}`);
+  if (measured) {
+    const included = checkpoints(measured, state.compacted_items - missingItems);
+    lines.push(`${included} · ${label("Included in the estimate")}`);
+  }
+  if (missing) lines.push(`${checkpoints(missing, missingItems)} · ${label("No token estimate recorded")}`);
+  meter.title = lines.join("\n");
+}
+
 function drawUsage() {
   const state = view.state;
   $("session-usage").hidden = !state;
@@ -3469,11 +3501,10 @@ function drawUsage() {
   context.textContent = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}`
     : used ? tokens(used) : "—";
   context.title = state.context_share == null ? "" : `${Math.round(state.context_share * 100)}%`;
-  const compacted = state.compacted_tokens || 0;
-  $("session-compacted").textContent = compacted ? `≈${compacted.toLocaleString()}` : "0";
+  const label = (text) => window.freehandTranslate?.(text) ?? text;
+  drawCompacted(state, label);
   $("run-cost").textContent = state.run_cost || "—";
   const team = state.subagents_count > 0;
-  const label = (text) => window.freehandTranslate?.(text) ?? text;
   $("session-cost-label").textContent = label(team ? "Root cost" : "Session cost");
   $("session-cost").textContent = label((team && state.root_cost_text) || state.cost || "—");
   const delegates = $("session-subagents");

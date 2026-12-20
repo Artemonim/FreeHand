@@ -1255,11 +1255,11 @@ class Handler(BaseHTTPRequestHandler):
                  "bash_jobs": list(commands.values()), **({"returned": returned} if returned else {})},
             ]
             # * Replayed conversation events must keep the current plan, usage and warming state advertised by hello.
-            keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
+            keys = ("context_tokens", "context_window", "context_share", "cost", "run_cost",
                     "keepalive", "background_jobs", "bash_jobs", "todos", "todos_error", "todos_preserved")
             usage = {key: state[key] for key in keys}
             usage.update((key, value) for key, value in state.items()
-                         if key.startswith(("subagents_", "root_cost_", "team_")))
+                         if key.startswith(("compacted_", "subagents_", "root_cost_", "team_")))
             for event in missed or ():
                 if event.get("type") in ("usage", "keepalive", "todos"):
                     continue

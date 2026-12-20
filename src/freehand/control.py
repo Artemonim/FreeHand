@@ -15,7 +15,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -266,10 +266,15 @@ class ContextSavings:
     def __init__(self, directory: Path) -> None:
         self.path = directory / "log" / "journal.jsonl"
         self.lock = threading.Lock()
-        self.offset = self.total = self.pending = 0
+        self.offset = 0
+        self.total = Counter(compacted_tokens=0, compacted_checkpoints=0, compacted_items=0,
+                             compacted_unestimated_checkpoints=0, compacted_unestimated_items=0)
+        self.pending: Counter[str] = Counter()
+        self.checkpoint_before: int | None = None
+        self.checkpoint_rollback_valid = False
         self.baseline: tuple[int, int, int] | None = None
 
-    def tokens(self) -> int:
+    def usage(self) -> dict[str, int]:
         # * An external writer can still be finishing a line. Advance only through complete records.
         with self.lock:
             try:
@@ -288,34 +293,64 @@ class ContextSavings:
             except OSError:
                 # * The journal may not exist yet, or a concurrent move may make it temporarily unavailable.
                 pass
-            return self.total
+            return dict(self.total)
+
+    @staticmethod
+    def accepts(row: dict[str, Any]) -> bool:
+        # * A truncated reply still accepts the input. Older records can omit the response status.
+        return (row.get("kind") == "model_call" and row.get("purpose") != "compaction"
+                and row.get("status") in (None, "completed", "incomplete"))
 
     def _record(self, row: dict[str, Any]) -> None:
-        # * A successful summary call alone cannot confirm that the provider accepts the edited transcript.
         kind = row.get("kind")
-        if kind in ("transcript_revert", "rewind"):
-            self.pending = 0
+        if kind in ("transcript_revert", "rewind") or self.accepts(row):
+            if kind == "model_call":
+                self.total.update(self.pending)
+            self.pending.clear()
+            self.checkpoint_before = None
+            self.checkpoint_rollback_valid = False
             self.baseline = None
-        elif kind == "model_call" and row.get("purpose") != "compaction":
-            self.total += self.pending
-            self.pending = 0
-            self.baseline = None
-        elif kind in ("compaction", "transcript_edit"):
+        elif kind in ("compaction", "transcript_edit") or (kind == "tool_result" and row.get("tool") == "checkpoint"):
             before = row.get("tokens_before")
             after = row.get("estimated_tokens_after" if kind == "compaction" else "tokens_after_est")
+            if kind == "tool_result":
+                items = row.get("compacted_items")
+                if row.get("ok") is not True or row.get("status") != "ok" or type(items) is not int or items <= 0:
+                    return
+                self.pending["compacted_checkpoints"] += 1
+                self.pending["compacted_items"] += items
+                # * Older receipts identify the cut but carry no sizes. Adjacent requests can differ in other inputs.
+                if not all(type(n) is int and n >= 0 for n in (before, after)):
+                    self.pending["compacted_unestimated_checkpoints"] += 1
+                    self.pending["compacted_unestimated_items"] += items
+                    return
+                self.checkpoint_before = before
+                self.checkpoint_rollback_valid = True
+                self.pending["compacted_tokens"] = max(0, before - after)
+                return
+            if kind == "transcript_edit" and self.checkpoint_before is not None:
+                # * A branch can inherit the journal but use the compacted draft as its own rollback history.
+                if row.get("edit_pending_before") is False:
+                    self.checkpoint_rollback_valid = False
+                after = row.get("history_tokens_after_est")
+                if self.checkpoint_rollback_valid and row.get("restored_last_good") is True:
+                    self.pending["compacted_tokens"] = 0
+                elif row.get("history_unchanged") is not True and type(after) is int and after >= 0:
+                    self.pending["compacted_tokens"] = max(0, self.checkpoint_before - after)
+                return
             # * After an interrupt, edits can undo a reduction before the next accepted model request.
             # * Reuse the original scale because new messages change the text-to-token ratio between edits.
             chars, images = row.get("chars_after"), row.get("images_after")
             if self.baseline and type(chars) is int and type(images) is int and min(chars, images) >= 0:
                 before, original_chars, original_images = self.baseline
                 after, _, _ = estimate_from_sizes(before, (original_chars, original_images), (chars, images))
-                self.pending = 0
+                self.pending["compacted_tokens"] = 0
             elif not self.baseline:
                 chars, images = row.get("chars_before"), row.get("images_before")
                 if all(type(n) is int and n >= 0 for n in (before, chars, images)) and before and chars:
                     self.baseline = before, chars, images
             if type(before) is int and type(after) is int and min(before, after) >= 0:
-                self.pending = max(0, self.pending + before - after)
+                self.pending["compacted_tokens"] = max(0, self.pending["compacted_tokens"] + before - after)
 
 
 class Controller:
@@ -499,7 +534,7 @@ class Controller:
                 "subagents_text": ui.delegation_text(totals),
                 "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
-                "compacted_tokens": self.context_savings.tokens(),
+                **self.context_savings.usage(),
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
                 "cost": ui.cost_text(self.agent, long=False)}
 
@@ -749,6 +784,9 @@ class Controller:
             self.journal_size = size
             if notify and metrics_changed:
                 self.observe("keepalive", {})
+            # * The external writer can confirm a pending reduction in a batch containing only the model call.
+            if notify and any(self.context_savings.accepts(row) for row in rows):
+                self.observe("usage", {})
             return
         try:
             if not now:

@@ -1433,14 +1433,14 @@ class Chat:
         return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
-    def body(self, agent: Any) -> dict[str, Any]:
-        cfg = agent.cfg
-        host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
-        send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
+    def history(self, cfg: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Prepare the transcript using the request's reasoning policy."""
+        host, _, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
-        messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(agent.items):
+        messages: list[dict[str, Any]] = []
+        for it in self.normalize_parts(items):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1463,6 +1463,12 @@ class Chat:
                 # A tool result the model wrote as content parts is refused by a gateway that wants a
                 # string there; the transcript keeps what the model wrote.
                 messages.append({**it, "content": _plain(it.get("content"))} if role == "tool" else it)
+        return messages
+
+    def body(self, agent: Any) -> dict[str, Any]:
+        cfg = agent.cfg
+        host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        messages = [{"role": "system", "content": agent.prompt}, *self.history(cfg, agent.items)]
         if "openrouter.ai" in host and ("anthropic/" in raw or slug.startswith("claude-")):
             messages = _chat_mark_anthropic_cache(messages)
         stream = bool(cfg.get("stream", True))

@@ -703,7 +703,9 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
                  margin-inline-start: auto; max-width: 100%;
                  color: var(--muted); font-variant-numeric: tabular-nums; }
 #session-usage > span { white-space: nowrap; }
-#session-usage > :is(#session-subagents, #session-team) { white-space: normal; overflow-wrap: anywhere; }
+#session-usage > :is(#session-compaction, #session-subagents, #session-team) {
+  white-space: normal; overflow-wrap: anywhere;
+}
 #session-team { color: var(--ink); font-weight: 500; }
 .keepalive-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; }
 .keepalive-status:empty { display: none; }

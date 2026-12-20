@@ -441,8 +441,12 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _json_bytes(data: Any) -> bytes:
+    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def write_json(path: Path, data: Any, *, expected_sha: str | None = None) -> bytes:
-    raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    raw = _json_bytes(data)
     if expected_sha is not None and sha(path.read_bytes()) != expected_sha:
         raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
     _atomicfile.write_bytes(path, raw)
@@ -614,6 +618,12 @@ def estimate_from_sizes(t0: int, before: tuple[int, int], after: tuple[int, int]
         return None, bi, ai
     text = max(t0 - bi * IMAGE_TOKENS_EST, 0)
     return round(text * a / b + ai * IMAGE_TOKENS_EST), bi, ai
+
+
+def _unscaled_tokens(size: tuple[int, int]) -> int:
+    """Estimate transcript tokens independently of prompt and tool overhead."""
+    chars, images = size
+    return (chars + 3) // 4 + images * IMAGE_TOKENS_EST
 
 
 IMAGE_TYPES = ("input_image", "image", "image_url")     # Responses, Messages, Chat Completions
@@ -1880,6 +1890,34 @@ class Agent:
                 return cfg.get("provider") or self.provider.name
         return self.provider.name
 
+    def _history_size(self, items: list[dict[str, Any]], provider: str) -> tuple[int, int]:
+        if provider == _providers.CHAT:
+            # * Cold resume adopts disk edits before loading the session adapter and its reasoning policy.
+            cfg = self.cfg if self.state_loaded else {**DEFAULT_CONFIG, **read_json(self.h / "config.json", {})}
+            items = _providers.Chat().history(cfg, items)
+        elif provider == _providers.RESPONSES:
+            items = [{k: v for k, v in it.items() if k != "id"}
+                     if it.get("type") in _providers.Responses.UNSENT_ID and "id" in it else it for it in items]
+        return text_size(items, provider)
+
+    def _edit_sizes(self, items: list[dict[str, Any]], provider: str, *, pending: bool) -> dict[str, Any]:
+        fields: dict[str, Any] = {"edit_pending_before": pending}
+        try:
+            fields["history_tokens_after_est"] = _unscaled_tokens(self._history_size(items, provider))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+            # * Optional journal diagnostics must not prevent adoption of a manual edit.
+            pass
+        if not pending:
+            return fields
+        try:
+            rollback = self._pending_rollback()
+            if isinstance(rollback, dict) and items == rollback.get("items"):
+                fields["restored_last_good"] = True
+        except (OSError, ValueError, RecursionError):
+            # * The size remains usable even if the rollback snapshot is unavailable.
+            pass
+        return fields
+
     def load_transcript_if_edited(self, when: str = "before the call", *, baseline: str = "") -> bool:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
         results, when the edit happened mid-turn through bash) are kept after the edited items."""
@@ -1904,6 +1942,8 @@ class Agent:
             return False
         before = self.saved_len
         old = self.items[:before]
+        pending = self.edited_pending
+        previous_sha = self.transcript_sha
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = items + tail
         self.transcript_sha = sha(raw)
@@ -1918,7 +1958,7 @@ class Agent:
         size_before, size_after = text_size(old, provider), text_size(items, provider)
         t1, i0, i1 = estimate_from_sizes(t0, size_before, size_after)
         if t1 is None:
-            t1 = (size_after[0] + 3) // 4 + i1 * IMAGE_TOKENS_EST
+            t1 = _unscaled_tokens(size_after)
         self.context_est = t1
         _, fields = _origin_status(self.meta["user_origins"], self.items, provider)
         added, keys = _added_images(old, items, provider)
@@ -1931,10 +1971,21 @@ class Agent:
         })
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
+        sizes = self._edit_sizes(items, provider, pending=pending)
+        if not baseline and old == items:
+            sizes["history_unchanged"] = True
+        elif baseline and pending and not sizes.get("restored_last_good"):
+            # * On cold resume, only the saved digest identifies the draft including any partial response.
+            try:
+                if sha(_json_bytes({"items": items})) == previous_sha:
+                    sizes["history_unchanged"] = True
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                # * Keep the size estimate when the draft bytes cannot be reconstructed.
+                pass
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      chars_before=size_before[0], chars_after=size_after[0],
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields)
+                     images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields, **sizes)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed, added_images=added, tail=len(tail), **fields)
@@ -3204,9 +3255,11 @@ class Agent:
         self._tool_end(call, result, cancelled=stop is not None, **details)
         return stop
 
-    def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
+    def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True,
+                        **sizes: int | None) -> None:
         ok = details["status"] != "error"
-        self.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **details)
+        self.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok,
+                     **details, **sizes)
         self._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
 
     def _run_checkpoint_tool(self, call: _ToolCall) -> _Checkpoint | None:
@@ -3242,6 +3295,17 @@ class Agent:
             self.context_est = _compaction.context_tokens(self)
         if self.cfg.get("status_line", True):
             self.append_note(self.status_line())
+
+    def _checkpoint_sizes(self, original: list[dict[str, Any]], before: int, after: int) -> dict[str, int]:
+        try:
+            # * The current tool pair, steering and notes belong to both snapshots, including after a later edit.
+            old = self._history_size(original[:before] + self.items[after:], self.provider.name)
+            new = self._history_size(self.items, self.provider.name)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+            # * A diagnostic failure after publication leaves a valid checkpoint with no recorded estimate.
+            return {}
+        return dict(tokens_before=_unscaled_tokens(old), tokens_after_est=_unscaled_tokens(new),
+                    chars_before=old[0], chars_after=new[0], images_before=old[1], images_after=new[1])
 
     def _apply_checkpoint(self, plan: _Checkpoint) -> bool:
         """Publish the shorter history and the current pair together, or leave the saved prefix intact."""
@@ -3283,7 +3347,8 @@ class Agent:
         self.meta.pop("compaction_usage", None)
         self.save_meta()
         self.trace.edit(self.meta["turn"], "checkpoint", original[:before], plan.prefix)
-        self._checkpoint_end(plan.call, details, append_result=False)
+        sizes = self._checkpoint_sizes(original, before, len(plan.prefix))
+        self._checkpoint_end(plan.call, details, append_result=False, **sizes)
         return True
 
     def _run_todo_tool(self, call: _ToolCall) -> None:
