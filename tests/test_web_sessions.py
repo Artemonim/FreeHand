@@ -15,6 +15,8 @@ from freehand import server
     "superseded_abort", "chunked_replay_cancel", "failed_load_recovery", "sent_pics_leaks",
     "jobs_resync_pending_drain",
     "overview_stale_passive", "overview_passive_queued", "startup_overview_keep_and_user_navigation",
+    "overview_poll_single_flight", "overview_events_coalesce", "overview_navigation_late",
+    "overview_timeout_recovery", "overview_error_keeps_trailing",
 ])
 def test_browser_session_switching(case):
     node = shutil.which("node")

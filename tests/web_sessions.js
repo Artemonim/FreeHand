@@ -22,7 +22,8 @@ function browser(render = false) {
   let visible = [], hash = "";
   const input = { value: "", disabled: false, focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
-  const node = { focus() {}, classList, dataset: {}, textContent: "", isContentEditable: false,
+  const node = { focus() {}, classList, dataset: {}, textContent: "", isContentEditable: false, scrollTop: 0,
+                 contains() { return false; }, querySelectorAll() { return []; },
                  setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; } };
   const context = vm.createContext({
     view, input, console, setTimeout, clearTimeout, AbortController, localStorage,
@@ -64,7 +65,10 @@ function browser(render = false) {
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
     drawHistory(events) { visible = Array.from(events); },
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
-    document: { querySelector() { return null; }, getElementById() { return null; },
+    getComputedStyle: () => ({ colorScheme: "light" }),
+    document: { hidden: false, hasFocus: () => true, activeElement: undefined,
+                documentElement: { dataset: {}, lang: "en", classList },
+                querySelector() { return null; }, getElementById() { return null; },
                 querySelectorAll() { return []; } },   // no menu is open over the page
     dialog: { open: false }, notice() {}, guard: (fn) => (...args) => fn(...args),
     addEventListener() {}, backlog: { at: -1 },
@@ -74,6 +78,9 @@ function browser(render = false) {
   vm.runInContext(app.slice(app.indexOf("const recall ="), app.indexOf("view.folded =")), context);
   vm.runInContext(app.slice(app.indexOf("async function loadOverview("), app.indexOf("const SHOWN =")), context);
   vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("// Status takes precedence")), context);
+  // The sidebar poll reads the page's warming state and refreshes it beside the overview.
+  vm.runInContext(app.slice(app.indexOf("let warmRows = new Map()"),
+                            app.indexOf("function sessionRow(")), context);
   vm.runInContext(app.slice(app.indexOf("const at ="), app.indexOf("const withTicket")), context);
   vm.runInContext(app.slice(app.indexOf("const keepAliveMoney ="),
                             app.indexOf('window.addEventListener("pagehide"')), context);
@@ -110,6 +117,10 @@ function browser(render = false) {
   return { context, view, requests, streams, shown, request, answer, greet, open, data,
            visible: () => visible, users: () => visible.filter((node) => node.type === "user"), hash: () => hash };
 }
+
+const overviewOf = (cwd, sessions = [], extra = {}) => ({
+  cwd, projects: [{ path: cwd, name: "Project", count: sessions.length, sessions }], ...extra,
+});
 
 const cases = {
   async overview_stale_passive() {
@@ -178,6 +189,279 @@ const cases = {
     assert.equal(b.view.overview.trailing, true);
     assert.equal(stateCalls().filter((url) => url === "/api/state?cwd=%2FA").length, 1);
     assert.equal(stateCalls().filter((url) => url === "/api/state?cwd=%2FB").length, 2);
+  },
+  async overview_poll_single_flight() {
+    const b = browser();
+    Object.assign(b.context, { desktop: { lastFolder: async () => "/A", rememberFolder() {} },
+                               withCwd: (path) => path });
+    b.context.location.hash = "";
+    let poll = null;
+    b.context.setInterval = (fn) => { poll = fn; return 0; };
+    const startup = startApp(b);
+    await flush();
+    b.request("/api/state?cwd=%2FA").resolve(overviewOf("/A",
+      [{ id: "X", title: "Worker", busy: true, updated: 1 }], { marker: "initial" }));
+    await flush();
+    b.request("/api/settings").resolve({ values: {} });
+    await startup;
+    await flush();
+    assert.ok(poll, "the page installs its sidebar poll");
+    assert.equal(b.view.cwd, "/A");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/A");
+
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state"));
+    const before = stateCalls().length;
+    poll();
+    await flush();
+    assert.equal(stateCalls().length, before + 1, "a due poll opens one background GET");
+    const held = b.request("/api/state?cwd=%2FA");
+    assert.ok(held.signal instanceof AbortSignal);
+    for (let i = 0; i < 14; i++) { poll(); await tick(); }
+    await flush();
+    assert.equal(stateCalls().length, before + 1,
+      "ticks during a slow background GET are skipped instead of stacking requests");
+    held.resolve(overviewOf("/A", [{ id: "X", title: "Worker", busy: true, updated: 2 }],
+                            { marker: "polled" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "polled", "the polled overview is applied");
+    assert.equal(stateCalls().length, before + 1, "settling a poll does not by itself repeat the request");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/A");
+    poll();
+    await flush();
+    assert.equal(stateCalls().length, before + 2, "the next tick polls again once the slot is free");
+    b.request("/api/state?cwd=%2FA").resolve(overviewOf("/A",
+      [{ id: "X", title: "Worker", busy: true, updated: 3 }], { marker: "next" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "next");
+  },
+  async overview_events_coalesce() {
+    const b = browser(true);
+    const stream = await b.open("A");
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state")).map((r) => r.url);
+    b.view.projectsShown = 2;
+    stream.emit({ type: "title", title: "Renamed" });
+    assert.equal(b.view.state.title, "Renamed", "the title event takes effect immediately");
+    await flush();
+    assert.deepEqual(stateCalls(), ["/api/state?cwd=%2Fwork&projects=2"]);
+    const active = b.request("/api/state?cwd=%2Fwork&projects=2");
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false, title: "Renamed" } });
+    assert.equal(b.view.state.busy, false, "the idle event takes effect immediately");
+    await flush();
+    assert.equal(stateCalls().length, 1, "a burst during a pending GET does not add a concurrent request");
+    b.view.projectsShown = 5;
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false, title: "Renamed" } });
+    await flush();
+    assert.equal(stateCalls().length, 1);
+    active.resolve({ cwd: "/work", projects: [], marker: "active" });
+    await flush();
+    assert.deepEqual(stateCalls(),
+      ["/api/state?cwd=%2Fwork&projects=2", "/api/state?cwd=%2Fwork&projects=5"],
+      "the burst settles as one trailing GET built from the current query parameters");
+    b.request("/api/state?cwd=%2Fwork&projects=5")
+      .resolve({ cwd: "/work", projects: [], marker: "trailing" });
+    await flush();
+    assert.equal(b.view.overview.marker, "trailing", "the trailing response is applied");
+    assert.equal(stateCalls().length, 2, "no request follows the single trailing GET");
+  },
+  async overview_navigation_late() {
+    const b = browser(true);
+    vm.runInContext(app.slice(app.indexOf("let folderLoad = 0;"), app.indexOf("const newConversation =")),
+                    b.context);
+    const notes = [];
+    b.context.desktop = { notify: (title, body, id) => notes.push({ title, body, id }),
+                          attention() {}, rememberFolder() {} };
+    b.view.notify = "system";
+    b.context.document.hidden = true;
+    b.context.document.hasFocus = () => false;
+    const openingA = vm.runInContext('openFolder("/A")', b.context);
+    await flush();
+    b.request("/api/state?cwd=%2FA").resolve(overviewOf("/A",
+      [{ id: "X", title: "Background worker", busy: true, updated: 1 }], { marker: "A0" }));
+    await openingA;
+    assert.equal(b.view.cwd, "/A");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/A");
+
+    const pendingS = b.context.openSession("S");
+    b.request("/api/sessions/S").resolve({ state: { id: "S", cwd: "/A", busy: false }, history: [],
+                                           asset_ticket: "test-ticket" });
+    await flush();
+    const stream = b.streams.at(-1);
+    stream.emit({ type: "hello", state: { id: "S", cwd: "/A", busy: false } });
+    await pendingS;
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/A", busy: false } });
+    await flush();
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state"));
+    assert.equal(stateCalls().length, 2, "the idle event starts one background refresh in A");
+    const held = b.request("/api/state?cwd=%2FA");
+    stream.emit({ type: "title", title: "Still A" });
+    await flush();
+    assert.equal(stateCalls().length, 2, "an event during the pending refresh queues one trailing read");
+    assert.equal(b.view.state.title, "Still A");
+
+    const openingB = vm.runInContext('openFolder("/B")', b.context);
+    await flush();
+    assert.equal(stateCalls().length, 3, "opening B requests its own overview without waiting for A's GET");
+    const wantedB = b.request("/api/state?cwd=%2FB");
+    wantedB.resolve(overviewOf("/B", [{ id: "S", title: "Open", busy: false, updated: 2 }], { marker: "B0" }));
+    await openingB;
+    await flush();
+    assert.equal(b.view.cwd, "/B");
+    assert.equal(b.view.overview.marker, "B0");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+
+    held.resolve(overviewOf("/A", [{ id: "X", title: "Background worker", busy: false, updated: 3 }],
+                            { marker: "late-A" }));
+    await flush();
+    assert.equal(b.view.cwd, "/B", "a late answer from A must not move the folder back");
+    assert.equal(b.view.overview.marker, "B0");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+    assert.equal(notes.length, 0, "a late answer from A must not announce the end of its busy session");
+    assert.deepEqual(stateCalls().map((r) => r.url),
+      ["/api/state?cwd=%2FA", "/api/state?cwd=%2FA", "/api/state?cwd=%2FB", "/api/state?cwd=%2FB"],
+      "the queued trailing read follows the newly opened folder");
+    b.request("/api/state?cwd=%2FB")
+      .resolve(overviewOf("/B", [{ id: "S", title: "Open", busy: false, updated: 3 }], { marker: "B-trailing" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "B-trailing");
+    assert.equal(b.view.cwd, "/B");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/B");
+    assert.equal(notes.length, 0);
+  },
+  async overview_timeout_recovery() {
+    const b = browser(true);
+    const timers = new Map();
+    let count = 0;
+    b.context.setTimeout = (fn, ms) => { const id = ++count; timers.set(id, { fn, ms }); return id; };
+    b.context.clearTimeout = (id) => { timers.delete(id); };
+    const notes = [];
+    b.context.desktop = { notify: (...args) => notes.push(args), attention() {}, rememberFolder() {} };
+    b.view.notify = "system";
+    b.context.document.hidden = true;
+    b.context.document.hasFocus = () => false;
+    const pending = b.context.openSession("S");
+    b.request("/api/sessions/S").resolve({ state: { id: "S", cwd: "/work", busy: false }, history: [],
+                                           asset_ticket: "test-ticket" });
+    await flush();
+    const stream = b.streams.at(-1);
+    stream.emit({ type: "hello", state: { id: "S", cwd: "/work", busy: false } });
+    await pending;
+    const initial = b.context.loadOverview("/work");
+    b.request("/api/state?cwd=%2Fwork").resolve(overviewOf("/work",
+      [{ id: "X", title: "Worker", busy: true, updated: 1 }], { marker: "initial" }));
+    await initial;
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state"));
+    assert.equal(b.view.cwd, "/work");
+
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 2);
+    const first = b.request("/api/state?cwd=%2Fwork");
+    assert.equal(timers.size, 1, "a background refresh runs under one timer");
+    const firstTimer = [...timers.values()][0];
+    assert.ok(Number.isFinite(firstTimer.ms) && firstTimer.ms > 0, "the refresh timeout is finite");
+    firstTimer.fn();
+    assert.equal(first.aborted, true, "the timeout aborts the in-flight background GET");
+    await flush();
+    assert.equal(timers.size, 0, "the timeout is cleared after it fires");
+
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 3, "the next event starts a fresh refresh after the timeout");
+    const second = b.request("/api/state?cwd=%2Fwork");
+    assert.equal(timers.size, 1);
+    first.resolve(overviewOf("/work", [{ id: "X", title: "Worker", busy: false, updated: 2 }],
+                            { marker: "late-aborted" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "initial", "a late answer from the aborted GET is ignored");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/work");
+    assert.equal(notes.length, 0, "a late answer must not announce a finished session");
+    assert.equal(timers.size, 1, "the newer refresh keeps its own timer");
+    second.resolve(overviewOf("/work", [{ id: "X", title: "Worker", busy: true, updated: 3 }],
+                              { marker: "recovered" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "recovered");
+    assert.equal(timers.size, 0, "the timer is cleared after a successful refresh");
+
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    const third = b.request("/api/state?cwd=%2Fwork");
+    assert.equal(timers.size, 1);
+    third.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    await flush();
+    assert.equal(timers.size, 0, "the timer is cleared after an aborted refresh fails");
+    assert.equal(b.view.overview.marker, "recovered");
+    assert.equal(notes.length, 0);
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 5, "a failed refresh releases the slot for the next one");
+    b.request("/api/state?cwd=%2Fwork").resolve(overviewOf("/work",
+      [{ id: "X", title: "Worker", busy: true, updated: 4 }], { marker: "after-abort" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "after-abort");
+    assert.equal(timers.size, 0, "no timer is left after settling");
+
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 6);
+    const timedOut = b.request("/api/state?cwd=%2Fwork");
+    assert.equal(timers.size, 1);
+    const timeoutTimer = [...timers.values()][0];
+    timeoutTimer.fn();
+    assert.equal(timedOut.aborted, true);
+    await flush();
+    assert.equal(timers.size, 0);
+    timedOut.resolve(overviewOf("/work", [{ id: "X", title: "Worker", busy: false, updated: 5 }],
+                                { marker: "late-before-next" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "after-abort",
+      "a late answer settling before the next GET is ignored by the aborted request's guard");
+    assert.equal(b.context.localStorage.getItem("freehand.cwd"), "/work");
+    assert.equal(notes.length, 0, "the late answer must not announce a finished session");
+    assert.equal(timers.size, 0, "no timer remains pending after the ignored late answer");
+
+    stream.emit({ type: "idle", state: { id: "S", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 7, "the slot stays free after the ignored late answer");
+    const applied = b.request("/api/state?cwd=%2Fwork");
+    assert.equal(timers.size, 1);
+    applied.resolve(overviewOf("/work", [{ id: "X", title: "Worker", busy: false, updated: 6 }],
+                               { marker: "actual-idle" }));
+    await flush();
+    assert.equal(b.view.overview.marker, "actual-idle");
+    assert.equal(timers.size, 0);
+    assert.equal(notes.length, 1, "the applied busy-to-idle snapshot notifies once");
+    assert.equal(notes[0][2], "X", "the notification names the session that finished");
+    assert.equal(notes[0][0], "Worker");
+    assert.equal(notes[0][3].ok, true);
+  },
+  async overview_error_keeps_trailing() {
+    const b = browser(true);
+    const stream = await b.open("A");
+    const stateCalls = () => b.requests.filter((r) => r.url.startsWith("/api/state"));
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 1);
+    const failed = b.request("/api/state?cwd=%2Fwork");
+    stream.emit({ type: "title", title: "Burst title" });
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 1, "events during a pending refresh do not open parallel requests");
+    failed.reject(Object.assign(new Error("Failed to fetch"), { name: "TypeError" }));
+    await flush();
+    assert.deepEqual(stateCalls().map((r) => r.url),
+      ["/api/state?cwd=%2Fwork", "/api/state?cwd=%2Fwork"],
+      "a failed refresh keeps its one trailing refresh");
+    const trailing = b.request("/api/state?cwd=%2Fwork");
+    trailing.resolve({ cwd: "/work", projects: [], marker: "trailing-after-error" });
+    await flush();
+    assert.equal(b.view.overview.marker, "trailing-after-error");
+    stream.emit({ type: "idle", state: { id: "A", cwd: "/work", busy: false } });
+    await flush();
+    assert.equal(stateCalls().length, 3, "later events keep refreshing after an error");
+    const later = b.request("/api/state?cwd=%2Fwork");
+    later.resolve({ cwd: "/work", projects: [], marker: "later" });
+    await flush();
+    assert.equal(b.view.overview.marker, "later");
   },
   async startup_overview_keep_and_user_navigation() {
     const fresh = (desktop = null) => {

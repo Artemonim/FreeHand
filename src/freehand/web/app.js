@@ -2158,7 +2158,7 @@ function showEvent(ev) {
       if (view.deleting === view.session) break;
       toast("this session was deleted (moved to Freehand's trash folder)");
       clearSession();
-      loadOverview().catch(() => {});
+      refreshOverview();
       break;
     case "suggestion":
       if (!view.replaying) window.freehandSuggestions?.display(ev);
@@ -2171,7 +2171,7 @@ function showEvent(ev) {
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { loadOverview().catch(() => {}); refreshChanged(); }
+      if (ev.type === "idle") { refreshOverview(); refreshChanged(); }
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -2236,7 +2236,7 @@ function showEvent(ev) {
       break;
     case "title":                                     // named after its first exchange
       if (document.activeElement !== $("title")) setState({ ...view.state, title: ev.title });
-      loadOverview().catch(() => {});
+      refreshOverview();
       break;
     case "shell_start":
       if (view.replaying) break;
@@ -2263,7 +2263,7 @@ function showEvent(ev) {
       view.retry = null;
       drawRetry();
       // the message is on disk by now (the request is being made), so the sidebar can list and order it
-      if (view.relist) { view.relist = false; loadOverview().catch(() => {}); }
+      if (view.relist) { view.relist = false; refreshOverview(); }
       closeBlocks();
       working("thinking");
       break;
@@ -2390,7 +2390,7 @@ function showEvent(ev) {
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
       refreshChanged();
-      loadOverview().catch(() => {});
+      refreshOverview();
       if (ev.done) {
         announce("The model is done.");
         ended(view.session, view.state && view.state.title, "The model is done.", true);
@@ -3728,6 +3728,40 @@ async function loadOverview(cwd, current = () => true, signal, onApplied = null)
   applyOverview(data);
   onApplied?.();
   return data;
+}
+
+// * Only automatic refreshes share a slot. Actions need their own response, including the model scope.
+async function refreshOverview() {
+  if (loadOverview.refreshing) {
+    loadOverview.refreshAgain = true;
+    return;
+  }
+  loadOverview.refreshing = true;
+  try {
+    do {
+      // * Events during navigation belong to the same pending read of the confirmed folder.
+      while (loadOverview.navPromise) await loadOverview.navPromise;
+      loadOverview.refreshAgain = false;
+      const controller = new AbortController();
+      const { signal } = controller;
+      let timer;
+      try {
+        // * Release the slot even if abort is slow to settle. A late snapshot must not trigger notifications.
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => { controller.abort(); resolve(); }, 45000);
+          // * A pending background read alone should not keep a Node event loop alive.
+          timer?.unref?.();
+        });
+        await Promise.race([loadOverview(undefined, () => !signal.aborted, signal), timeout]);
+      } catch {
+        // * The next event or poll retries a failed background read.
+      } finally {
+        clearTimeout(timer);
+      }
+    } while (loadOverview.refreshAgain);
+  } finally {
+    loadOverview.refreshing = false;
+  }
 }
 
 function fetchOverview(where, signal) {
@@ -5495,7 +5529,7 @@ async function send(mode = "steer") {
       view.turnStart = Date.now();
       // The event stream can finish a fast turn before its HTTP acknowledgement reaches this window.
       if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
-      loadOverview().catch(() => {});                 // on the sidebar's list from its first message
+      refreshOverview();                             // on the sidebar's list from its first message
       view.relist = true;                             // and again once it is on disk: see model_call
     }
   } catch (err) {
@@ -5794,7 +5828,7 @@ function prefetchModels() {
     .then((got) => {
       if (!current()) return;
       if (got.models_scope && got.models_scope !== scope) {
-        loadOverview().catch(() => {});              // the default connection changed while discovery was in flight
+        refreshOverview();                           // the default connection changed while discovery was in flight
         return;
       }
       view.models = got.models || [];
@@ -8763,12 +8797,12 @@ window.addEventListener("hashchange", () => {
   let last = Date.now();
   setInterval(() => {
     if (!document.hidden && !warmingRequest) refreshWarming();
-    if (view.opening || loadOverview.navPromise) return;
+    if (view.opening || loadOverview.navPromise || loadOverview.refreshing) return;
     const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;
     if (!working && Date.now() - last < 20000) return;
     last = Date.now();
-    loadOverview().catch(() => {});
+    refreshOverview();
   }, 3000);
 })();
