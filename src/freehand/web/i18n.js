@@ -102,7 +102,7 @@
     "Close settings": "关闭设置", "Workspace": "工作区", "Workspace tools": "工作区工具",
     "Workspace overview": "工作区总览", "Hide terminal": "隐藏终端",
     "Language": "语言", "Font": "字体", "Density": "密度", "Keyboard shortcuts": "快捷键",
-    "Settings": "设置", "Account": "账户", "Defaults": "默认选项", "MCP servers": "MCP 服务",
+    "Settings": "设置", "Account": "账户", "Defaults": "默认选项",
     "Skills": "技能", "About": "关于", "Close": "关闭", "Cancel": "取消", "OK": "确定", "Save": "保存",
     "Remove": "移除", "Delete": "删除", "Replace": "替换", "Continue": "继续", "Open": "打开",
     "Copy path": "复制路径", "Refresh": "刷新", "Copy": "复制", "Download": "下载", "Preview": "预览",
@@ -154,9 +154,7 @@
     "Draft storage is connected.": "草稿存储已连接。",
     "Back up and reset invalid configuration": "备份并重置无效配置", "Theme": "主题", "Light": "浅色", "Dark": "深色",
     "Notifications": "通知", "Off": "关闭", "Full": "完整", "Titles": "仅标题", "Model": "模型",
-    "Connect": "连接", "Sign out": "退出登录", "Sign in": "登录", "Add a server": "添加服务",
-    "Environment (or headers, for an address): NAME=VALUE, separated by spaces": "环境变量（或 HTTP 请求头）：NAME=VALUE，空格分隔",
-    "The command that starts it, or its address": "启动命令或服务地址", "Add": "添加", "Pin": "置顶",
+    "Connect": "连接", "Sign out": "退出登录", "Sign in": "登录", "Add": "添加", "Pin": "置顶",
     "Unpin": "取消置顶", "Archive": "归档", "Rename": "重命名", "Export": "导出", "Split": "分栏", "Wrap": "折行",
     "Undo these": "撤销这些改动", "Nothing here. Running, failed and unread conversations appear automatically.":
       "暂无任务。运行中、失败和未读会话会自动显示在这里。",
@@ -386,9 +384,6 @@
     ["Defaults for new conversations. Existing conversations keep their configuration. Keys stay in Account "
       + "settings or environment variables, never in the endpoint URL."]:
       "新会话的默认配置，已有会话保持各自的配置。密钥只保存在“账户”设置或环境变量中，不会写进服务地址。",
-    ["A session is told their names; the model reaches them from bash with `freehand mcp`, and lists a server's "
-      + "tools only when it wants them."]:
-      "会话只会被告知这些服务的名称；模型在 bash 中通过 `freehand mcp` 访问它们，需要时才列出某个服务的工具。",
     ["Instructions you keep for particular kinds of task, one SKILL.md each. A session is told their names and "
       + "descriptions; the model reads one when the task matches."]:
       "为特定类型任务保存的指令，每个技能一份 SKILL.md。会话会被告知它们的名称和描述，任务匹配时模型才读取。",
@@ -408,8 +403,6 @@
     ["Deleted conversations can be restored with their history, attachments and snapshots. Permanent deletion "
       + "does not delete their working files."]:
       "已删除的会话可以连同历史、附件和快照一起恢复。永久删除不会删除它们的工作文件。",
-    ["The terminal has the same sessions: `freehand -c` continues the latest one here, `freehand --resume` "
-      + "picks one."]: "终端里也是同一批会话：`freehand -c` 继续这里最近的一个，`freehand --resume` 可以挑选。",
     ["Start your dev server in Terminal, then connect here. This does not start commands or proxy credentials. "
       + "Only local servers are allowed."]:
       "先在终端启动开发服务器，再在这里连接。这里不会运行命令，也不会代理凭据，只允许本机服务。",
@@ -561,8 +554,6 @@
     "The services that run your models. Keys stay on this computer.": "运行模型的服务。密钥只保存在这台电脑上。",
     "What happens when a long conversation outgrows the model's context window.":
       "长对话超出模型上下文窗口时的处理方式。",
-    "Tools from MCP servers. The model reaches them from bash with freehand mcp.":
-      "来自 MCP 服务器的工具。模型通过 bash 中的 freehand mcp 使用它们。",
     "Type / followed by a skill name to include its instructions in your message.":
       "输入 / 和技能名称，即可在消息中包含该技能的说明。",
     "Shared personal skills (read-only)": "共享的个人技能（只读）",
@@ -596,7 +587,6 @@
     "Notify when a reply is ready": "回复完成时通知",
     ["Notifications are blocked for this page: allow them in the browser's settings for this site, then turn "
       + "this on again."]: "此页面的通知已被阻止：请在浏览器的站点设置中允许通知，然后再次开启。",
-    "Servers": "服务器", "No MCP servers yet.": "还没有 MCP 服务器。",
     "Subagents": "子代理", "Routes": "路由", "No subagent routes yet.": "还没有子代理路由。",
     "Routes the model can delegate to. Changes apply on the next turn you start.":
       "模型可以委派任务的路由。更改会在你开始下一轮时生效。",
@@ -627,15 +617,11 @@
     "Idle timeout (seconds)": "空闲超时（秒）", "Provider arguments": "服务商参数",
     "Enter arguments as a JSON array of strings.": "请以 JSON 字符串数组输入参数。",
     "Enter arguments as a JSON array of strings. Leave blank to clear.": "请以 JSON 字符串数组输入参数。留空即可清除。",
-    "How the model refers to it": "模型如何称呼它", "Command or address": "命令或地址",
-    "What starts it, or its http(s) address": "启动它的命令，或它的 http(s) 地址", "Environment": "环境变量",
-    "NAME=VALUE pairs (headers, for an address)": "NAME=VALUE 形式（地址则为请求头）", "Add server": "添加服务器",
-    "Ask the server which tools it offers": "询问服务器提供哪些工具", "Asking…": "正在询问…",
-    "It answers, and offers no tools.": "它有响应，但没有提供工具。",
     "From this project": "来自此项目", "Instructions for every conversation": "每个会话的说明",
     "Where things are": "文件位置",
-    "The terminal has the same conversations: freehand -c continues the latest one here, freehand --resume picks one.":
-      "终端里是同样的会话：freehand -c 继续最近的一个，freehand --resume 选择一个。",
+    ["In the project directory, run freehand -c -p TASK to continue the latest "
+      + "session, or freehand --resume ID -p TASK to continue a specific session."]:
+      "在项目目录中运行 freehand -c -p TASK 继续最近的会话，或运行 freehand --resume ID -p TASK 继续指定的会话。",
     "No changes yet": "还没有改动", "Nothing changed": "没有改动", "Changes are not tracked here": "这里不跟踪改动",
     "Side by side": "左右对比", "Wrap long lines": "长行换行",
     "Its own folder": "独立目录", "Search projects": "搜索项目", "Choose a project": "选择项目",

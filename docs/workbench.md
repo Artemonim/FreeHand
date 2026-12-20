@@ -23,8 +23,8 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
   worktree** on the start page creates an isolated branch and working tree under `~/.freehand/worktrees/` while
   keeping the conversation listed under its parent project. **Merge into…** in the Git menu merges the branch back;
   creating a pull request uses `gh` when installed, otherwise opens GitHub's compare page.
-- **Settings:** one window grouped into General, Appearance, Shortcuts, Models, Context, Tools (MCP servers, Skills),
-  Data (Usage, Workspaces, Trash) and Freehand (Advanced, About / Service health).
+- **Settings:** one window grouped into General, Appearance, Shortcuts, Models, Prompt Cache, Context,
+  Tools (Subagents, Skills), Data (Usage, Workspaces, Trash) and Freehand (About / Service health).
 
 ## Capabilities and boundaries
 
@@ -76,20 +76,20 @@ merge-back also checks the destination for active background commands. Open term
 Wait for work to finish or cancel it through the [session API](web-ui.md#background-command-api).
 A branch keeps the conversation while running commands and pending results stay with the source session.
 
-Completed turns record both start and end snapshots, in the browser, the desktop app and the terminal. Undo and
-code rewind take back only the lines those turns changed, newest turn first, as `git revert` would, and leave other
-files untouched:
+Web and Desktop record snapshots at the start and end of each completed turn. Headless runs (`freehand -p TASK`,
+including resumed sessions) create no snapshots, so Undo and code rewind cannot restore their edits.
+
+For turns with both snapshots, Undo and code rewind take back only the lines those turns changed, newest turn first,
+as `git revert` would, and leave other files untouched:
 
 - If you (or anything else) changed a file after the agent did, in other places, those changes are kept: only the
   agent's own lines go back. The rewind preview marks such files "Keeps your changes".
 - If you changed the same lines the agent did, nothing is restored at first, and the preview marks the file
-  "Overwrites your changes". **Revert anyway** (the terminal asks "Overwrite those changes too?") then puts the
-  whole file back as it was. Your version is kept: **Put them back** in the browser, or the next `/undo` in the
-  terminal, restores it. Binary files, links, and a file the agent created and you then edited count as the same
-  lines.
+  "Overwrites your changes". **Revert anyway** then puts the whole file back as it was. **Put them back** restores
+  your version. Binary files, links, and a file the agent created and you then edited count as the same lines.
 - If another conversation overlapped in the same folder, one-click undo is refused because edits cannot be reliably
   attributed; use a worktree when working in parallel.
-- Older snapshots without an end boundary are also refused in the browser; the terminal restores them whole.
+- Older snapshots without an end boundary are also refused in the browser.
 
 Conversation-only rewind leaves files untouched. Directory snapshots cannot identify arbitrary external editors or
 provide filesystem-level transactions.

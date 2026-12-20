@@ -45,7 +45,7 @@ Both suites must pass before merging code changes. In addition:
 - `src/freehand/runtime/` uses only the standard library and must import on Python 3.12.
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
 - Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
-- For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
+- For visual or interactive changes (CLI, web UI, desktop, HTML export), attach a before/after screenshot,
   terminal snippet, or short recording in the pull request description.
 
 AI-assisted pull requests are welcome. Please test the change yourself, describe in plain language what changed and
@@ -56,10 +56,9 @@ loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request tem
 
 ```
 src/freehand/runtime/    stdlib-only agent loop (agent.py, providers.py, auth.py, run.sh); also runs in task containers
-src/freehand/cli.py      command line; ui.py the interactive session; tui.py the input area and pickers;
+src/freehand/cli.py      command line and headless runs
                          session.py sessions and first-message context; export.py the HTML export
 src/freehand/control.py  a session driven by a program; server.py and web/ the browser interface on top of it
-src/freehand/mcp.py      MCP client behind `freehand mcp`
 desktop/                 Electron shell around `freehand web`
 src/freehand/prompt.md   system prompt ({transcript_path} and {image_part} are filled in at startup)
 src/freehand/integrations/harbor.py   Harbor adapter for benchmark runs

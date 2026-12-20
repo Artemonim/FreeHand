@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from freehand import session, ui
+from freehand import model_catalog, session
 import test_connections as conn
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -25,7 +25,7 @@ def no_page_exceptions(chrome_page):
 
 @pytest.fixture(autouse=True)
 def offline_discovery(monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: [])
 
 
 def save_list(client, cid, names):
@@ -58,7 +58,7 @@ def click_tool(page, text):
 
 
 def test_typed_and_discovered_names_are_saved_together(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["svc-a", "svc-b"])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: ["svc-a", "svc-b"])
     cid = conn.add(client, name="Hand", config={"provider": "openai-chat", "auth": "none", "model": "hand-typed",
                                                 "api_base": "http://localhost:9000/v1"}, default=True)
     sid = wb.create(client)
@@ -92,7 +92,7 @@ def test_typed_and_discovered_names_are_saved_together(client, chrome_page, monk
 
 
 def test_saving_follows_the_checklists_display_order(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["d-a", "d-b", "d-c"])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: ["d-a", "d-b", "d-c"])
     cid = conn.add(client, name="Order", config={"provider": "openai-chat", "auth": "none", "model": "def",
                                                  "api_base": "http://localhost:9000/v1"}, default=True)
     start(chrome_page, client, wb.create(client))
@@ -112,7 +112,7 @@ def test_saving_follows_the_checklists_display_order(client, chrome_page, monkey
 
 def test_a_big_discovery_is_not_preticked_and_save_explains_the_limit(client, chrome_page, monkeypatch):
     names = [f"svc-{i:04d}" for i in range(1200)]
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: names)
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: names)
     cid = conn.add(client, name="Big", config={"provider": "openai-chat", "auth": "none"})
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
@@ -128,7 +128,7 @@ def test_a_big_discovery_is_not_preticked_and_save_explains_the_limit(client, ch
 
 
 def test_ticking_keeps_focus_and_scroll(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [f"svc-{i:02d}" for i in range(30)])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: [f"svc-{i:02d}" for i in range(30)])
     cid = conn.add(client, name="Scroll", config={"provider": "openai-chat", "auth": "none", "model": "svc-00"},
                    default=True)
     start(chrome_page, client, wb.create(client))
@@ -186,7 +186,7 @@ def test_opening_the_models_card_adds_no_connection_models_request(client, chrom
 def test_the_conversation_picker_offers_the_saved_list_and_the_edit(client, chrome_page, monkeypatch):
     def unavailable(cfg):
         raise RuntimeError("discovery must not run")
-    monkeypatch.setattr(ui, "_fetch_models", unavailable)
+    monkeypatch.setattr(model_catalog, "_fetch_models", unavailable)
     cid = conn.add(client, name="Saved", config={"provider": "openai-chat", "auth": "none", "model": "one",
                                                  "api_base": "http://localhost:9000/v1"}, default=True)
     save_list(client, cid, ["one", "two"])
@@ -219,7 +219,7 @@ def test_the_conversation_picker_offers_the_saved_list_and_the_edit(client, chro
 
 
 def test_the_new_session_page_offers_the_saved_list(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: pytest.fail("discovery must not run"))
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: pytest.fail("discovery must not run"))
     cid = conn.add(client, name="Saved", config={"provider": "openai-chat", "auth": "none", "model": "one",
                                                  "api_base": "http://localhost:9000/v1"}, default=True)
     save_list(client, cid, ["one", "two"])
@@ -234,7 +234,7 @@ def test_the_new_session_page_offers_the_saved_list(client, chrome_page, monkeyp
 
 def test_a_pending_pick_survives_a_list_edit(client, chrome_page, monkeypatch):
     lists = {"now": ["one", "two"]}
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: list(lists["now"]))
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: list(lists["now"]))
     conn.add(client, name="A", config={"provider": "openai-chat", "auth": "none", "model": "one",
                                        "api_base": "http://localhost:9000/v1"}, default=True)
     start(chrome_page, client, wb.create(client))
@@ -258,7 +258,7 @@ def test_a_pending_pick_survives_a_list_edit(client, chrome_page, monkeypatch):
 
 
 def test_use_the_services_list_goes_back_to_discovery(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["live-a", "live-b"])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: ["live-a", "live-b"])
     cid = conn.add(client, name="Reset", config={"provider": "openai-chat", "auth": "none", "model": "live-a",
                                                  "api_base": "http://localhost:9000/v1"}, default=True)
     save_list(client, cid, ["live-a", "saved-x"])

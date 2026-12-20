@@ -7,7 +7,7 @@ import threading
 from fake_providers import FakeChat
 from freehand import session
 from freehand.runtime import providers
-from repl_driver import wait_until
+from waiting import wait_until
 import test_connections as conn
 import test_web_e2e as e2e
 import test_workbench as wb

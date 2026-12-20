@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from freehand import server
-from repl_driver import wait_until
+from waiting import wait_until
 import test_web_e2e as e2e
 import test_web_files as files
 from browser_ui import click, key

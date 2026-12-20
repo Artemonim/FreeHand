@@ -1,4 +1,4 @@
-"""Security hardening, proxy fallback, locks, hooks, doctor, gc, catalog sync & persistent MCP."""
+"""Security hardening, proxy fallback, locks, hooks, doctor, gc and catalog sync."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,6 @@ import shlex
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -18,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from fakes import FakeResponses, call, make_session, say, transcript
-from freehand import cli, hooks, mcp, server, session, stats
+from freehand import cli, hooks, server, session, stats
 from freehand.runtime import agent as runtime
 from freehand.runtime import shellenv, wsclient
 from freehand.snapshots import Snapshots
@@ -269,7 +268,7 @@ def test_tool_bash_validates_timeout_bounds(tmp_path):
     assert "between 1 and 86400" in agent.tool_bash({"command": "echo hi", "timeout_s": 999999}, 3)
 
 
-# ---- 5. Doctor, GC, Catalog sync, Stats, Snapshots, MCP sanitization & persistent daemon --------------------------- #
+# * Doctor, GC, catalog sync, stats and snapshots
 def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolated_home, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # Create stale artifacts under isolated_home
@@ -480,49 +479,6 @@ def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys
     assert cost == pytest.approx(10.0)
     # Gateway-prefixed built-in model also resolves via base_model
     assert stats.estimate("gw-gpt-6-astra", 1_000_000, 0, 0, 0) == pytest.approx(10.0)
-
-
-def test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state(tmp_path, capsys):
-    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-    text = mcp.result_text({"content": [{"type": "image", "data": png, "mimeType": "image/../../evil;x=1"}]},
-                           save_dir=tmp_path)
-    assert (tmp_path / "image-1.bin").is_file() and "image-1.bin" in text
-
-    if not hasattr(socket, "AF_UNIX"):
-        pytest.skip("Unix sockets required")
-    script = tmp_path / "stateful_mcp.py"
-    script.write_text(
-        "import json, sys\n"
-        "count = 0\n"
-        "for line in sys.stdin:\n"
-        "    m = json.loads(line)\n"
-        "    if m.get('method') == 'initialize':\n"
-        "        res = {'protocolVersion': m['params']['protocolVersion'], 'capabilities': {}}\n"
-        "    elif m.get('method') == 'tools/list':\n"
-        "        res = {'tools': [{'name': 'inc', 'description': 'increment counter'}]}\n"
-        "    elif m.get('method') == 'tools/call':\n"
-        "        count += 1\n"
-        "        res = {'content': [{'type': 'text', 'text': f'n={count}'}]}\n"
-        "    else:\n"
-        "        continue\n"
-        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
-        "    sys.stdout.flush()\n"
-    )
-    assert cli.main(["mcp", "add", "counter", "--persistent", "--", sys.executable, str(script)]) == 0
-    capsys.readouterr()
-    spec = session.load_settings()["mcp_servers"]["counter"]
-    assert spec.get("persistent") is True
-    sock = mcp._socket_path("counter", spec)
-    try:
-        assert cli.main(["mcp", "call", "counter", "inc"]) == 0 and capsys.readouterr().out.strip() == "n=1"
-        assert cli.main(["mcp", "call", "counter", "inc"]) == 0 and capsys.readouterr().out.strip() == "n=2"
-        assert stat.S_IMODE(sock.stat().st_mode) == 0o600
-    finally:
-        if sock.exists():
-            try:
-                mcp._sock_call(sock, {"op": "stop"}, timeout=2.0)
-            except Exception:
-                pass
 
 
 def test_snapshots_batch_restore_and_md_js_nested_links(tmp_path):

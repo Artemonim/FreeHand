@@ -332,7 +332,7 @@ def test_parallel_tool_calls_cannot_be_cut_between_results(provider):
 
 
 def test_compaction_notifications_survive_history_and_html_export(tmp_path):
-    from freehand import control, export, ui
+    from freehand import control, export, textutil
     server = FakeResponses([[say("checkpoint")], [say("finished")]])
     try:
         a, _ = agent(tmp_path, server.url)
@@ -341,14 +341,14 @@ def test_compaction_notifications_survive_history_and_html_export(tmp_path):
         event = next(e for e in messages if e.get("type") == "compaction")
         assert "Context compacted:" in event["note"] and "archived" in event["note"]
         assert "Context compacted:" in export.export_html(a.h)
-        assert ui.compaction_note({"error": "summary failed"}) == "Context compaction skipped: summary failed"
+        assert textutil.compaction_note({"error": "summary failed"}) == "Context compaction skipped: summary failed"
     finally:
         server.close()
 
 
 def test_headless_events_and_main_request_baseline_follow_compaction(tmp_path):
     import io
-    from freehand.ui import JsonEvents
+    from freehand.headless import JsonEvents
     server = FakeResponses([[say("checkpoint")], [say("finished")]])
     try:
         a, _ = agent(tmp_path, server.url)
@@ -393,8 +393,8 @@ def test_with_summaries_off_a_fallback_waits_for_the_window_edge(tmp_path):
     event = [e for e in map(json.loads, (a.log_dir / "journal.jsonl").read_text().splitlines())
              if e["kind"] == "compaction"][-1]
     assert event["reason"] == "fallback" and event["fallback"] is True
-    from freehand import ui
-    assert ui.compaction_note(event).startswith("Context nearly full, compacted as a fallback: ")
+    from freehand import textutil
+    assert textutil.compaction_note(event).startswith("Context nearly full, compacted as a fallback: ")
 
 
 def test_fallback_needs_a_known_window_before_the_overflow(tmp_path):

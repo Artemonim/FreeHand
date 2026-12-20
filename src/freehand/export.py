@@ -18,6 +18,7 @@ from typing import Any, BinaryIO, Callable, Iterator
 from freehand import __version__, session, usercommands
 from freehand.runtime import filetools, legacy, subagent_usage
 from freehand.runtime.agent import COMMAND_TOOLS, image_mime
+from freehand.textutil import compaction_note, edit_note, viewed_note
 
 MAX_OUTPUT_LINES = 400
 _JOB_GROUPS = ("running", "completed", "cancelled")
@@ -520,6 +521,24 @@ def background_parts(job: dict[str, Any]) -> tuple[str, bool, str]:
     return _display(job.get("tail")), ok, f"{label} · {_one_line(job.get('job_id'))}"
 
 
+def bash_parts(result: str) -> tuple[str, bool, str]:
+    """A bash result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
+    if result.startswith("{") and result.endswith("}"):
+        try:
+            job = json.loads(result)
+        except (ValueError, RecursionError):
+            job = None
+        if isinstance(job, dict) and job.get("job_id") and (
+                job.get("status") == "running_in_background" or job.get("state") in ("running", "terminal")):
+            return background_parts(job)
+    body, _, tail = result.rpartition("\n")
+    if not tail.startswith("["):
+        body, tail = result, ""
+    ok = tail.startswith("[exit 0")
+    parts = tail.strip("[]").split(", ") if tail else ["not run"]
+    return body, ok, " · ".join(parts[1:] if ok else parts)
+
+
 def _number(value: float) -> str:
     text = f"{value:.3f}".rstrip("0").rstrip(".")
     return text or "0"
@@ -1014,9 +1033,13 @@ footer { color:var(--dim); font-size:12px; margin-top:48px; text-align:center; }
 """
 
 
-def _md(text: str) -> str:
+def markdown_parser() -> Any:
     from markdown_it import MarkdownIt
-    return MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough").render(text)
+    return MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough")
+
+
+def _md(text: str) -> str:
+    return markdown_parser().render(text)
 
 
 def _img(path: Path) -> str:
@@ -1128,14 +1151,11 @@ def export_html(d: Path) -> str:
             cut = '<p class="note">… the rest of this reply was not kept in the log</p>' if e.get("partial") else ""
             out.append(f'<div class="entry done reply">{_md(e["summary"])}{cut}</div>')
         elif k == "edit" and e.get("viewed"):
-            from freehand.ui import viewed_note
             out.append('<div class="entry">' + _tool("", "View", viewed_note(e["viewed"]), "", "") + "</div>")
         elif k == "edit":
             who = "You edited the context" if e["you"] else "The model edited its context"
-            from freehand.ui import edit_note
             out.append(f'<div class="note">✂ {who}: {html.escape(edit_note(e))}</div>')
         elif k in ("compaction", "compaction_failed"):
-            from freehand.ui import compaction_note
             out.append(f'<div class="note">{html.escape(compaction_note(e))}</div>')
         elif k == "interrupt":
             out.append('<div class="note">Interrupted</div>')

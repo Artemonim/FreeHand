@@ -11,7 +11,7 @@ from fakes import FakeResponses, say
 from freehand import session
 from freehand.runtime import bash_jobs, checkpointtool, filetools, progress, providers
 from freehand.runtime.agent import Agent
-from repl_driver import wait_until
+from waiting import wait_until
 from test_provider_http import route_https_to_loopback
 
 client = api.client

@@ -108,21 +108,21 @@ def test_install_runs_the_fixed_npm_command_only_when_confirmed(client, tmp_path
 
 
 def test_the_sidebar_names_the_service_in_use(monkeypatch, tmp_path):
-    from freehand import ui
+    from freehand.model_catalog import service_text
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
-    assert ui.service_text({"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1"}) == "OpenRouter API"
+    assert service_text({"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1"}) == "OpenRouter API"
     for cfg in ({"provider": "openai-responses", "api_base": "http://127.0.0.1:4000/v1"},
                 {"provider": "openai-chat", "api_base": "http://127.0.0.1:4000/v1"}):
-        assert ui.service_text(cfg) == "127.0.0.1:4000"
-    assert ui.service_text({"provider": "openai-chat", "api_base": "https://api.kimi.ai/coding/v1"}) == "Kimi Coding"
-    assert ui.service_text({"provider": "openai-responses", "auth": "api_key"}) == "OpenAI API"
-    assert ui.service_text({"provider": "openai-responses", "auth": "auto"}, "chatgpt") == "ChatGPT plan"
-    assert ui.service_text({"provider": "openai-chat", "api_base": "https://llm.example/v1"}) == "llm.example"
-    assert ui.service_text({"provider": "openai-chat"}) == "No service set"
+        assert service_text(cfg) == "127.0.0.1:4000"
+    assert service_text({"provider": "openai-chat", "api_base": "https://api.kimi.ai/coding/v1"}) == "Kimi Coding"
+    assert service_text({"provider": "openai-responses", "auth": "api_key"}) == "OpenAI API"
+    assert service_text({"provider": "openai-responses", "auth": "auto"}, "chatgpt") == "ChatGPT plan"
+    assert service_text({"provider": "openai-chat", "api_base": "https://llm.example/v1"}) == "llm.example"
+    assert service_text({"provider": "openai-chat"}) == "No service set"
 
 
 def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
-    from freehand import ui
+    from freehand.model_catalog import PLAN_SERVICES, service_text
     from test_no_project import record
     sid = test_workbench.create(client, True)
     c = client.hub.controller(sid)
@@ -131,7 +131,7 @@ def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     def row():
         return next(r for r in get(client, "usage")[1]["items"] if r["id"] == sid)
     config = json.loads((c.dir / "config.json").read_text(encoding="utf-8"))
-    assert row()["service"] == ui.service_text(config) and row()["plan"] is (row()["service"] in ui.PLAN_SERVICES)
+    assert row()["service"] == service_text(config) and row()["plan"] is (row()["service"] in PLAN_SERVICES)
     c.agent.meta["auth"] = "chatgpt"                    # as after a call signed with the ChatGPT sign-in
     c.agent.save_meta()
     config.update(provider="openai-responses", api_base="https://api.openai.com/v1")

@@ -11,7 +11,7 @@ import test_web_e2e as e2e
 from browser_ui import click
 from fakes import FakeResponses, call, say
 from freehand import server, session
-from repl_driver import wait_until
+from waiting import wait_until
 from test_web_e2e_more import serve, stop
 
 chrome_page = e2e.chrome_page

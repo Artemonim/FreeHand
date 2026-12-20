@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 from freehand import gitflow, session
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import Client
 from test_workbench import create, get, git, post
 

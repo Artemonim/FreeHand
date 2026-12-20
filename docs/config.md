@@ -16,8 +16,7 @@ from `~/.agents/skills/` even when `$FREEHAND_HOME` is set.
 
 ## `config.json`
 
-One JSON object. Every key is optional. Slash commands write some of them (`/model`, `/effort`, `/theme`,
-`/thinking`), and so does the question about trusting a folder.
+One JSON object. Every key is optional. Web and Desktop save settings and folder trust decisions here.
 
 A file that is not valid JSON stops Freehand at startup with the line and column of the mistake. It is never
 replaced by defaults and never written over.
@@ -41,7 +40,6 @@ replaced by defaults and never written over.
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | response timeout, quadrupled for keep-alives alone |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
-| `mcp_servers` | `{"<name>": {...}}` | none | [MCP servers](usage.md#mcp-servers) set by `freehand mcp add` |
 
 See [Providers](usage.md#providers) for login commands and local server examples. Kimi Coding uses
 `openai-chat` at `https://api.kimi.ai/coding/v1` with `KIMI_CODE_API_KEY`. The `k3.1-pro` model requires
@@ -58,7 +56,7 @@ file; a session started with another `--provider` does not take them.
 File tools, background commands, automatic command handoff, checkpoints and task plans are on by default.
 Delegation stays off by default. When enabled, it supports automatic handoff on every provider.
 
-Run `freehand --vanilla`, `freehand --vanilla -p "TASK"`, or `freehand web --vanilla` to disable file tools,
+Run `freehand --vanilla -p "TASK"` or `freehand web --vanilla` to disable file tools,
 background commands, checkpoints, task plans and automatic subagent handoff for this process. `freehand --vanilla web`
 works too. The switch preserves configured subagent routes and explicit background delegation.
 Use `--no-subagent` to disable delegation, or `--no-tools` to disable all tools, including shell and image access.
@@ -143,7 +141,7 @@ without cancelling the job. See [Background limits and progress](subagents.md#ba
 
 The built-in `view_image(path)` accepts PNG, JPEG, GIF and WebP files. Relative paths start in the session working
 directory. Absolute paths can point outside it. The tool sends the original file without resizing.
-`image_max_bytes` (default 4,000,000 bytes per file) applies to `view_image` and terminal image attachments.
+`image_max_bytes` (default 4,000,000 bytes per file) applies to `view_image`.
 Set it in the session's own `config.json` or the standalone runtime's `config.json`. New sessions do not inherit
 this setting from `~/.freehand/config.json`.
 Web and Desktop message attachments have a fixed limit of 4,000,000 bytes per image.
@@ -253,7 +251,7 @@ default in the same step.
 **Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
 last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
 the profile's `name` and `config` in `config.json` (a `models` key), and the composer's model picker — in a
-conversation and on the new-session page — and the terminal's `/model` then offer exactly that list without asking
+conversation and on the new-session page — then offers exactly that list without asking
 the service. **Use the service's list** removes the key and pickers ask the service again; the connection check and
 **Load models** always ask the service live.
 
@@ -362,7 +360,7 @@ three attempts so the missing server can be fixed. A configured `retry_budget_s`
 300-second default, remains an additional cap on waits; it is not a wall-clock deadline. Existing sessions keep
 their saved configuration. Change the connection defaults in Settings for new conversations.
 
-WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
+WebSocket failures can fall back to HTTPS. The interface announces the switch. Web and Desktop
 show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
 blocks are removed together before a new attempt; completed tool results stay. Final errors keep the provider's
 details. The **Try again** button resends the last user message after rewinding only the conversation; files stay.
@@ -387,7 +385,7 @@ with `cost unknown` for partial or missing prices. Set `"status_line": false` to
 
 ### Progress updates
 
-Interactive sessions (terminal, browser and desktop) give brief progress updates by default: one short sentence
+Web and Desktop give brief progress updates by default: one short sentence
 before the first tool call, then meaningful updates at findings, changes of direction or blockers, without narrating
 internal deliberation. The extra instructions, messages and reminders use a few more tokens; turn it off in
 **Settings → General → Progress updates**. Headless runs (`freehand -p`) and runs of the bare runtime leave it off
@@ -422,8 +420,7 @@ When disabled, neither the extra prompt nor new reminders are added; earlier con
 
 **Settings → General → Next question** is off by default and has its own cost confirmation and scope selector.
 Choose **This conversation and new ones** or **New conversations**; other existing conversations are unchanged.
-The setting is `"next_question": true` in the user or session `config.json`. It has no effect on headless or terminal
-agent runs.
+The setting is `"next_question": true` in the user or session `config.json`. It has no effect on headless runs.
 
 After a successful reply, an open conversation with an empty composer may request one short suggestion from its
 own model, using only bounded, recent user/assistant text. This is a separate inference request, not free UI
@@ -529,7 +526,7 @@ For different models, for example:
 ```
 
 The Context settings page can save only new-session defaults, or apply to the current session and new defaults.
-Changes to a running session take effect after its current turn. Terminal users can edit the defaults file for
+Changes to a running session take effect after its current turn. You can also edit the defaults file for
 new sessions, or the existing session's `config.json` while it is idle; the next turn reloads it. No main prompt,
 tool description, or status-line format is changed by this setting.
 
@@ -577,14 +574,9 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `theme` | `dark`, `light`, `auto` | from terminal | set by `/theme`. `auto` asks the terminal at every start |
-| `editor_mode` | `emacs`, `vim` | `emacs` | the input's keys; written by `/vim` |
-| `mouse` | `true`, `false` | `true` | `false` leaves selection and scrolling to the terminal; written by `/mouse` |
-| `show_thinking` | `titles`, `full`, `off` | `titles` | terminal only (`/thinking`); ignored by web/desktop |
 | `web_theme` | `dark`, `light`, `system` | `dark` | the colours of `freehand web` and the desktop app |
 | `web_projects` | lists `added`, `hidden` | none | folders added to, and taken off, the page's projects |
-| `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
-| `notify` | `bell`, `system`, `off` | `bell` | end-of-turn notifications (see below) |
+| `notify` | `bell`, `system`, `off` | unset | `system` enables Web and Desktop notifications |
 | `session_titles` | `auto`, `off` | `auto` | automatic session naming after the first exchange |
 | `title_model` | object | absent | optional saved connection and model for automatic titles |
 
@@ -602,11 +594,9 @@ The service may charge for it. Its usage is excluded from the conversation's cos
 is unavailable, Settings shows a warning and Freehand skips the request. A rejected request leaves the name
 unchanged. `"session_titles": "off"` disables the request and keeps the model choice. Manual names take priority.
 
-The terminal rings its bell after turns lasting at least 30 seconds by default. With `notify` set to `system`,
-Windows plays a WAV sound and macOS shows a notification after the same interval. Other terminals use the bell.
-While you are away, `system` also shows a Desktop card or a permitted browser notification and plays a WAV sound
-(`done` for success, `question` for failure) if playback is allowed; a background session noticed through the
-overview uses `done` because its result is not known. Windows uses the same sounds.
+While you are away, `system` shows a Desktop card or a permitted browser notification and plays a WAV sound
+(`done` for success, `question` for failure) if playback is allowed. A background session noticed through the
+overview uses `done` because its result is unknown.
 Choose `off` to disable turn notifications.
 
 ## A session's own `config.json`
@@ -627,15 +617,10 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 |---|---|
 | `FREEHAND_HOME` | where all of the above lives, instead of `~/.freehand` |
 | `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `KIMI_CODE_API_KEY` | Keys for the respective services |
-| `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
 | `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |
-
-An entry of `mcp_servers` is `{"command": "...", "args": [...], "env": {...}}` for a server started as a process,
-or `{"url": "...", "headers": {...}}` for one over HTTP. `${NAME}` in `env` and `headers` values is read from the
-environment at each call.
 
 ## There is no project configuration
 
 A repository cannot change Freehand's settings: a file in it could point requests (and your key) at another
-server, add a hook, or add an MCP server. What a repository can give the model is instructions
+server or add a hook. What a repository can give the model is instructions
 (`AGENTS.md`) and skills, and only in a folder you trust.

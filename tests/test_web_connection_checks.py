@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from freehand import session, ui
+from freehand import model_catalog, session
 import test_connections as conn
 import test_web_model_settings as settings
 import test_workbench as wb
@@ -15,7 +15,7 @@ STATUS = "document.querySelector('.connection-check-status')?.textContent"
 
 @pytest.fixture
 def editor(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: [])
     sid = wb.create(client)
     settings.start(chrome_page, client, sid)
     chrome_page.wait_for("!view.modelsLoading")

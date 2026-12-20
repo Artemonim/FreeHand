@@ -13,11 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, default_tool_names, load_runtime, make_session, meta, say, transcript
-from freehand import control, export, session, ui
+from freehand import control, export, headless, session, textutil
 from freehand.runtime import compaction, imagetool, providers, shellenv
 import test_subagent as _delegation
 
@@ -710,7 +709,7 @@ def test_compaction_protects_pending_view_image_until_the_next_assistant_output(
     result = compaction.prepare(native, 0)
     assert result is not None
     assert result["kept"] == native[result["cut"]:]
-    assert any(ui.is_view_image_item(item) for item in result["kept"])
+    assert any(textutil.is_view_image_item(item) for item in result["kept"])
     assert "queued follow-up" in compaction.serialize(result["kept"], planner)
     assert not providers.get(provider).open_calls(result["kept"])
     summarized = compaction.serialize(result["history"], planner) + compaction.serialize(result["prefix"], planner)
@@ -720,7 +719,7 @@ def test_compaction_protects_pending_view_image_until_the_next_assistant_output(
                                     + responses_items[6:], providers.RESPONSES, provider)
     ended = compaction.prepare(ended_items, 0)
     assert ended is not None
-    assert not any(ui.is_view_image_item(item) for item in ended["kept"])
+    assert not any(textutil.is_view_image_item(item) for item in ended["kept"])
     assert "[harness] view_image" in (compaction.serialize(ended["history"], planner)
                                       + compaction.serialize(ended["prefix"], planner))
 
@@ -807,7 +806,7 @@ VIEW_IMAGE_ITEMS = [
 
 @pytest.mark.parametrize(("item", "expected"), VIEW_IMAGE_ITEMS)
 def test_is_view_image_item_recognizes_only_caption_with_attachment_or_marker(item, expected):
-    assert ui.is_view_image_item(item) is expected
+    assert textutil.is_view_image_item(item) is expected
 
 
 @pytest.mark.parametrize("note", [
@@ -818,9 +817,9 @@ def test_is_view_image_item_recognizes_only_caption_with_attachment_or_marker(it
 def test_rewind_cut_point_returns_the_checkpoint_before_harness_notes(note):
     target = "target message"
     items = [human("earlier"), note, note, human(target)]
-    assert ui.rewind_cut_point(items, {"items": 1}, target, 0) == 1
+    assert textutil.rewind_cut_point(items, {"items": 1}, target, 0) == 1
     direct = [human("earlier"), human(target)]
-    assert ui.rewind_cut_point(direct, {"items": 1}, target, 0) == 1
+    assert textutil.rewind_cut_point(direct, {"items": 1}, target, 0) == 1
 
 
 @pytest.mark.parametrize("barrier", [
@@ -831,7 +830,7 @@ def test_rewind_cut_point_returns_the_checkpoint_before_harness_notes(note):
 ])
 def test_rewind_cut_point_returns_the_human_after_a_barrier(barrier):
     items = [human("earlier"), barrier, human("target message")]
-    assert ui.rewind_cut_point(items, {"items": 1}, "target message", 0) == 2
+    assert textutil.rewind_cut_point(items, {"items": 1}, "target message", 0) == 2
 
 
 def test_rewind_cut_point_fallbacks_skip_service_captions_and_match_literal_copies():
@@ -840,19 +839,19 @@ def test_rewind_cut_point_fallbacks_skip_service_captions_and_match_literal_copi
         {"type": "input_text", "text": caption},
         {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
     items = [human("start"), service, human("first repeated"), human("second repeated")]
-    assert ui.rewind_cut_point(items, None, "repeated", 0) == 2
-    assert ui.rewind_cut_point(items, None, "repeated", 1) == 3
-    assert ui.rewind_cut_point(items, None, "repeated", 9) == 3
-    assert ui.rewind_cut_point(items, {"items": 99}, "repeated", 1) == 3
-    assert ui.rewind_cut_point(items, {"items": 1}, "repeated", 0) == 2
+    assert textutil.rewind_cut_point(items, None, "repeated", 0) == 2
+    assert textutil.rewind_cut_point(items, None, "repeated", 1) == 3
+    assert textutil.rewind_cut_point(items, None, "repeated", 9) == 3
+    assert textutil.rewind_cut_point(items, {"items": 99}, "repeated", 1) == 3
+    assert textutil.rewind_cut_point(items, {"items": 1}, "repeated", 0) == 2
     merged = caption + providers.IMAGE_REMOVED
     copied = [human("start"), {"type": "message", "role": "user", "content": [
         {"type": "input_text", "text": merged}]}]
-    assert ui.is_view_image_item(copied[1]) is True
-    assert ui.rewind_cut_point(copied, {"items": 1}, merged, 0) == 1
-    assert ui.rewind_cut_point(copied, {"items": 1}, "not present", 0) is None
-    assert ui.rewind_cut_point(copied, None, merged, 0) is None
-    assert ui.rewind_cut_point(items, None, "   ", 0) is None
+    assert textutil.is_view_image_item(copied[1]) is True
+    assert textutil.rewind_cut_point(copied, {"items": 1}, merged, 0) == 1
+    assert textutil.rewind_cut_point(copied, {"items": 1}, "not present", 0) is None
+    assert textutil.rewind_cut_point(copied, None, merged, 0) is None
+    assert textutil.rewind_cut_point(items, None, "   ", 0) is None
 
 
 @pytest.mark.parametrize("status_line", [False, True], ids=["no-status-line", "status-line"])
@@ -882,26 +881,23 @@ def test_rewind_cut_point_survives_chat_to_responses_shift(status_line):
     human_index = next(i for i, item in enumerate(converted)
                        if item.get("role") == "user" and "next request" in item_text(item))
     assert human_index == (12 if status_line else 11)
-    cut = ui.rewind_cut_point(converted, {"items": at}, "next request", 0)
+    cut = textutil.rewind_cut_point(converted, {"items": at}, "next request", 0)
     assert cut == human_index
     kept = converted[:cut]
-    assert len([item for item in kept if ui.is_view_image_item(item)]) == 3
+    assert len([item for item in kept if textutil.is_view_image_item(item)]) == 3
     assert any(item.get("role") == "assistant" and "Assistant reply." in item_text(item) for item in kept)
 
 
-def test_rewind_cut_point_control_and_interactive_delegate():
+def test_rewind_cut_point_in_control():
     target = "target message"
     items = [human("earlier"), {"role": "developer", "content": "[harness] status"}, human(target)]
     record = {"items": 1}
-    expected = ui.rewind_cut_point(items, record, target, 0)
+    expected = textutil.rewind_cut_point(items, record, target, 0)
     assert expected == 1
     ctl = object.__new__(control.Controller)
     ctl.agent = SimpleNamespace(items=items)
     assert control.Controller.cut_point(ctl, record, target, 0) == expected
     assert control.Controller.cut_point(ctl, None, "absent", 0) is None
-    interactive = object.__new__(ui.Interactive)
-    interactive.agent = SimpleNamespace(items=items)
-    assert ui.Interactive.cut_point(interactive, record, target, 0) == expected
 
 
 # ---- P1: input modalities and prompt updates --------------------------------------------------------- #
@@ -1021,7 +1017,7 @@ def test_write_file_manual_transcript_edit_keeps_image_and_viewed_journal(tmp_pa
     assert [entry["viewed"] for entry in edits] == [expected]
 
 
-def test_renderer_live_and_replay_show_view_image_ok_and_error(tmp_path):
+def test_headless_output_and_timeline_show_view_image_ok_and_error(tmp_path):
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
     (work / "pic.png").write_bytes(png_bytes(7, 5))
@@ -1041,25 +1037,20 @@ def test_renderer_live_and_replay_show_view_image_ok_and_error(tmp_path):
     ends = {data["call_id"]: data for kind, data in events
             if kind == "tool_end" and data.get("name") == "view_image"}
     assert set(starts) == set(ends) == {"call_view_image_1", "call_view_image_2"}
-    for live in (True, False):
-        success = io.StringIO()
-        renderer = ui.Renderer(Console(file=success, force_terminal=False, width=120),
-                               live=live, draw_spinner=False)
-        renderer("tool_start", starts["call_view_image_1"])
-        renderer("tool_end", ends["call_view_image_1"])
-        text = success.getvalue()
-        assert "pic.png" in text and "PNG" in text and "7x5" in text
-        assert "failed" not in text.lower()
+    success = io.StringIO()
+    renderer = headless.PlainEvents(success)
+    renderer("tool_start", starts["call_view_image_1"])
+    renderer("tool_end", ends["call_view_image_1"])
+    text = success.getvalue()
+    assert "pic.png" in text and "PNG" in text and "7x5" in text
+    assert "failed" not in text.lower()
 
-        error = io.StringIO()
-        renderer = ui.Renderer(Console(file=error, force_terminal=False, width=120),
-                               live=live, draw_spinner=False)
-        renderer("tool_start", starts["call_view_image_2"])
-        renderer("tool_end", ends["call_view_image_2"])
-        text = error.getvalue()
-        assert "view_image:" in text and "Dimensions" not in text
-        if live:
-            assert "failed" in text.lower()
+    error = io.StringIO()
+    renderer = headless.PlainEvents(error)
+    renderer("tool_start", starts["call_view_image_2"])
+    renderer("tool_end", ends["call_view_image_2"])
+    text = error.getvalue()
+    assert "view_image:" in text and "Dimensions" not in text
 
     entries = [entry for entry in export.timeline(h) if entry["kind"] == "view_image"]
     assert len(entries) == 2
@@ -1067,16 +1058,6 @@ def test_renderer_live_and_replay_show_view_image_ok_and_error(tmp_path):
     error_entry = next(entry for entry in entries if entry["result"]["ok"] is False)
     assert success_entry["args"] == {"path": "pic.png"}
     assert error_entry["args"] == {"path": "missing.png"}
-    for entry, ok in ((success_entry, True), (error_entry, False)):
-        output = io.StringIO()
-        renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120),
-                               live=False, draw_spinner=False)
-        renderer.replay(entry)
-        text = output.getvalue()
-        if ok:
-            assert "failed" not in text.lower() and "pic.png" in text
-        else:
-            assert "failed" in text.lower() and "view_image" in text
 
 
 @pytest.mark.parametrize("cancelled", [False, True], ids=["completed", "stopped-third-call"])
@@ -1399,7 +1380,7 @@ def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tm
     finally:
         srv.close()
     items = transcript(h)
-    removed = [item for item in items if ui.is_view_image_item(item)]
+    removed = [item for item in items if textutil.is_view_image_item(item)]
     assert len(removed) == 1
     assert providers.IMAGE_REMOVED in item_text(removed[0])
     assert not [part for item in items for part in image_parts(item)]
@@ -1410,12 +1391,12 @@ def test_api_image_rejection_strips_image_and_rewind_skips_view_image_caption(tm
     assert any(entry.get("kind") == "image_strip" for entry in journal)
     next_index = next(i for i, item in enumerate(items)
                       if item.get("role") == "user" and item_text(item).strip() == "next request"
-                      and not ui.is_view_image_item(item))
-    assert ui.rewind_cut_point(items, None, "next request", 0) == next_index
-    assert ui.rewind_cut_point(items, {"items": next_index}, "next request", 0) == next_index
-    assert ui.rewind_cut_point(items, None, "[harness] view_image pic.png", 0) is None
+                      and not textutil.is_view_image_item(item))
+    assert textutil.rewind_cut_point(items, None, "next request", 0) == next_index
+    assert textutil.rewind_cut_point(items, {"items": next_index}, "next request", 0) == next_index
+    assert textutil.rewind_cut_point(items, None, "[harness] view_image pic.png", 0) is None
     removed_index = items.index(removed[0])
-    assert ui.rewind_cut_point(items, {"items": removed_index},
+    assert textutil.rewind_cut_point(items, {"items": removed_index},
                                "[harness] view_image pic.png", 0) is None
     assert meta(h)["status"] == "idle"
 
@@ -1493,21 +1474,11 @@ def test_invalid_view_image_arguments_render_without_crash_or_marker(tmp_path, a
     ends = [data for kind, data in events if kind == "tool_end" and data.get("name") == "view_image"]
     assert len(starts) == 1 and len(ends) == 1
     assert starts[0]["args"] == {} and ends[0]["ok"] is False
-    for live in (True, False):
-        output = io.StringIO()
-        renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120),
-                               live=live, draw_spinner=False)
-        renderer("tool_start", starts[0])
-        renderer("tool_end", ends[0])
-        text = output.getvalue()
-        assert "view_image:" in text and "<img" not in text and "None" not in text
-        if live:
-            assert "failed" in text.lower()
+    output = io.StringIO()
+    renderer = headless.PlainEvents(output)
+    renderer("tool_start", starts[0])
+    renderer("tool_end", ends[0])
+    text = output.getvalue()
+    assert "view_image:" in text and "<img" not in text and "None" not in text
     timeline_entries = [entry for entry in export.timeline(h) if entry["kind"] == "view_image"]
     assert len(timeline_entries) == 1 and timeline_entries[0]["args"] == {}
-    output = io.StringIO()
-    renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120),
-                           live=False, draw_spinner=False)
-    renderer.replay(timeline_entries[0])
-    text = output.getvalue()
-    assert "failed" in text.lower() and "<img" not in text and "None" not in text

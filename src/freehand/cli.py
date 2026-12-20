@@ -1,8 +1,7 @@
-"""Command line entry point: the interactive session, headless runs and the subcommands."""
+"""Command line entry point: headless runs and subcommands."""
 from __future__ import annotations
 
 import argparse
-import contextlib
 import io
 import json
 import os
@@ -18,15 +17,17 @@ from typing import Any
 from freehand import __version__, session
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, providers, shellenv, winshell
+from freehand.textutil import clean
 
-PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
 SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
 KEY_SERVICES = {name: (spec["label"], spec["provider"], spec["api_key_env"])
                 for name, spec in session.SERVICES.items()}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
-                      "run `freehand` here once and trust the folder.")
+                      "run `freehand web` here and trust the folder.")
+USAGE_HINT = ("Use `freehand web` for the browser, `freehand -p TASK` for a headless run, "
+              "or `freehand --resume ID -p TASK` to continue a session.")
 CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the bash tool with command "
               "'echo freehand-check && cat check_token.txt' right now, then reply with its output.")
 
@@ -84,7 +85,6 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     """Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential there is or
     *default* is set, make its provider (and service preset) the one new sessions use. Returns what to tell the
     person, and whether another provider/service is still the default."""
-    from freehand import session
     store = auth.Store()
     others = store.has_login() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
     store.set_api_key(name, key)
@@ -105,16 +105,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     return said, not same_service
 
 
-def read_line(prompt: str, offered: str = "") -> str:
-    """A line typed at a terminal, or *offered* when nothing is typed or nobody is there to type it."""
-    if not sys.stdin.isatty():
-        return offered
-    print(f"{prompt} [{offered}]: " if offered else f"{prompt}: ", end="", flush=True)
-    return sys.stdin.readline().strip() or offered
-
-
 def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
-    from freehand import session
     try:
         key = read_secret(f"{label} API key (not shown): ")
     except (EOFError, KeyboardInterrupt):
@@ -129,7 +120,8 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
         extra = session.service_settings(args.service or "")
         flags = f"--provider {provider}" + (
             f" --api-base {extra['api_base']} --api-key-env {name} --model {extra['model']}" if extra else "")
-        print(f"Use it with `freehand {flags}`, or make it the default: `freehand login {args.service} --default`.")
+        print(f"Use it with `freehand {flags} -p TASK`, or make it the default: "
+              f"`freehand login {args.service} --default`.")
     return 0
 
 
@@ -170,7 +162,6 @@ def cmd_login(args: argparse.Namespace) -> int:
               f"your usage at {auth.USAGE_URL}\n")
     print(plan_line())
     if args.default:
-        from freehand import session
         session.set_default_provider(providers.RESPONSES)
     return 0
 
@@ -195,9 +186,6 @@ def cmd_logout(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     """Every credential Freehand could use, without showing any of them."""
-    import os
-
-    from freehand import session
     store = auth.Store()
     acct = store.active()
     signed_in = bool(acct and acct.get("refresh_token"))
@@ -226,7 +214,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     """The models of the provider new sessions use (or --provider), with whatever credential a session would."""
-    from freehand import connections, session
+    from freehand import connections
     if getattr(args, "sync", False):
         try:
             count = session.sync_catalog(url=args.catalog_url or None)
@@ -286,7 +274,6 @@ def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
 def cmd_check(args: argparse.Namespace) -> int:
     """Live check of a provider or the ChatGPT sign-in: model list, then a tiny agent run that streams, calls bash,
     carries reasoning and harness status messages across requests, and finishes."""
-    from freehand import session as sess
     ok = True
 
     def report(passed: bool, text: str) -> None:
@@ -295,7 +282,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"  {'✓' if passed else '✗'} {text}")
 
     service = getattr(args, "service", None) or ""
-    preset = sess.SERVICES.get(service) or {}
+    preset = session.SERVICES.get(service) or {}
     model_arg = getattr(args, "model", None) or getattr(args, "session_model", None)
     overrides = {k: v for k, v in (
         ("provider", getattr(args, "provider", None) or preset.get("provider")),
@@ -304,16 +291,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     ) if v}
     if getattr(args, "api_key_env", None) is not None:
         overrides["api_key_env"] = args.api_key_env
-    cfg = sess.new_config(Path.cwd(), interactive=False, overrides=overrides)
+    cfg = session.new_config(Path.cwd(), interactive=False, overrides=overrides)
     if preset.get("api_key_env") and "api_key_env" not in overrides:
-        address = sess.SERVICES[service].get("api_base") or ""
-        base = sess._normalized_api_base(cfg.get("api_base"))
+        address = preset.get("api_base") or ""
+        base = session._normalized_api_base(cfg.get("api_base"))
         own = address or providers.get(preset["provider"]).api_base
-        matches = base == sess._normalized_api_base(own)
+        matches = base == session._normalized_api_base(own)
         if base and matches:
             cfg["api_key_env"] = overrides["api_key_env"] = preset["api_key_env"]
-    if sess.legacy.unsupported(cfg):
-        print(sess.legacy.WARNING, file=sys.stderr)
+    if session.legacy.unsupported(cfg):
+        print(session.legacy.WARNING, file=sys.stderr)
         return 1
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
     store = auth.Store()
@@ -339,7 +326,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6}
     else:
-        problem = sess.credentials_problem(cfg)
+        problem = session.credentials_problem(cfg)
         if problem:
             print(problem, file=sys.stderr)
             return 1
@@ -349,7 +336,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
-            listed = sess.refresh_models(key or "", base, prov_name)
+            listed = session.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
             report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
         except Exception as exc:  # noqa: BLE001
@@ -367,8 +354,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         sdir.mkdir()
         work.mkdir()
         (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
-        shutil.copyfile(PROMPT, sdir / "prompt.md")
-        context = sess.context_block(work, project=False, model=model)
+        shutil.copyfile(session.PROMPT, sdir / "prompt.md")
+        context = session.context_block(work, project=False, model=model)
         (sdir / "task.md").write_text(context + CHECK_TASK + "\n", encoding="utf-8")
         (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
         agent = runtime.Agent(sdir)
@@ -403,23 +390,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if ok and rc == 0 else 1
 
 
-def ask_trust(cwd: Path) -> bool | None:
-    """The first time in a folder: whether the person trusts what is in it. None when they backed out."""
-    from freehand import session, style, tui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
-    rows = [("Yes, I trust this folder", "its AGENTS.md and project skills are loaded"),
-            ("No", "its AGENTS.md and project skills are left out")]
-    pick = tui.select("Do you trust the files in this folder?", rows, style=style.pt_style(palette), filterable=False,
-                      subtitle=f"{session.project_key(cwd)}\n Either way, commands run with your permissions: Freehand "
-                               "has no sandbox. Use a container for code you do not trust.")
-    if pick is None:
-        return None
-    session.set_trust(cwd, pick == 0)
-    return pick == 0
-
-
 def _headless_error(message: str, *, as_json: bool) -> int:
-    print(message, file=sys.stderr)
+    print(clean(message), file=sys.stderr, flush=True)
     if as_json:
         print(json.dumps({"type": "result", "status": "error", "summary": message}), flush=True)
     return 2
@@ -466,9 +438,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
               resume: str | None = None) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
-    from rich.console import Console
-
-    from freehand import session, ui, usercommands
+    from freehand import headless, usercommands
     if task.strip() == "-":
         if sys.platform == "win32":
             _windows_utf8(sys.stdin)
@@ -496,7 +466,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     if d is not None:
         try:
             if session.legacy.source(d):
-                return _headless_error(f"{session.legacy.CONTINUE} Run freehand --resume {d.name} in a terminal.",
+                return _headless_error(f"{session.legacy.CONTINUE} Open the session with `freehand web`.",
                                        as_json=as_json)
         except (OSError, ValueError) as exc:
             return _headless_error(f"Cannot read the saved session. {exc}", as_json=as_json)
@@ -506,15 +476,15 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     if os.environ.get(shellenv.ENV_DISABLE_TOOLS) != "1":
         if problem := _command_shell_problem(kind):
             return _headless_error(problem, as_json=as_json)
-    console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
         bound = [k for k in ("provider", "api_base", "api_key_env", "command_shell") if k in overrides]
         if bound:                                    # a session keeps the API it was started with
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
             print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
-                                      overrides={k: v for k, v in overrides.items() if k not in bound})
+        rc, summary = headless.run_headless(
+            d, stderr=sys.stderr, json_out=json_out, message=task.strip(),
+            overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
         trusted = session.trust(cwd) is True
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
@@ -531,150 +501,18 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             if sys.platform == "win32":
                 problem = "Credentials are not configured. " + _windows_auth_hint(agent.cfg, problem)
             return _headless_error(problem, as_json=as_json)
-        # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
-        # text it stands for, as the terminal sends it
-        task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
-        context = session.context_block(cwd, project=trusted, command_shell=agent.command_shell,
-                                        model=agent.cfg.get("model"))
+        task = usercommands.expand_headless(cwd, task.strip(), trusted)
+        context = session.context_block(cwd, project=trusted, model=agent.cfg.get("model"))
         (d / "task.md").write_text(context + task + "\n", encoding="utf-8")
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out)
+        rc, summary = headless.run_headless(d, stderr=sys.stderr, json_out=json_out)
     if summary:
-        # the answer is what stdout is for: `x=$(freehand -p ...)` must not take an error for one
-        print(summary, file=sys.stdout if rc == 0 else sys.stderr)
+        # * Shell pipelines consume the answer, while errors always go to stderr.
+        out = sys.stdout if rc == 0 else sys.stderr
+        print(clean(summary, keep_separators=rc == 0 and not out.isatty()), file=out, flush=True)
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
-                 "--command-shell"}
-
-
-def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
-    """`freehand "fix the failing test"`: a first word that is not a subcommand is treated as the session's first
-    message. Returns the arguments without it, and the message."""
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--":
-            return argv, None
-        if arg.startswith("-"):
-            i += 2 if arg in VALUE_OPTIONS else 1
-            if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
-                i += 1                                  # its optional session ID
-            continue
-        if arg in commands:
-            return argv, None
-        return argv[:i] + argv[i + 1:], arg
-    return argv, None
-
-
-def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
-    """`mcp add NAME -- COMMAND ...`: before Python 3.12 argparse rejects what follows `--` once options came before
-    it, so the server's command is taken off first and handed over as it is."""
-    cut = argv.index("--") if "--" in argv else -1
-    if cut > 0 and "mcp" in argv[:cut]:
-        args = parser.parse_args(argv[:cut])
-        if getattr(args, "action", None) == "add":
-            args.argv = argv[cut + 1:]
-            return args
-    return parser.parse_args(argv)
-
-
-def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
-    from freehand import session
-    if wanted:
-        root = session.sessions_dir()
-        matches = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(wanted)) if root.is_dir() else []
-        if len(matches) != 1:
-            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.",
-                  file=sys.stderr)
-            return None
-        return matches[0]
-    found = session.for_cwd(cwd)
-    if not found:
-        print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-        return None
-    if latest:
-        return found[0]["path"]
-    from freehand import style, tui, ui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
-    pick = tui.select("Resume a session", ui.session_rows(found), style=style.pt_style(palette),
-                      subtitle="Esc starts a new session")
-    return found[pick]["path"] if pick is not None else None
-
-
-def choose_continuation(d: Path) -> Path | None:
-    """Select an explicit destination. Neither a default nor a first list entry is implicit consent."""
-    from freehand import connections
-    print(session.legacy.CONTINUE)
-    profiles = [p for p in connections.overview()["items"] if not p["warning"]]
-    for i, profile in enumerate(profiles, 1):
-        cfg = profile["config"]
-        model = cfg.get("model") or profile["default_model"] or "no default model"
-        print(f"{i}. {profile['name']} ({model})")
-    if not profiles:
-        print("Add a connection in Settings or use freehand login.", file=sys.stderr)
-        return None
-    choice = read_line("Connection number (Enter to cancel)")
-    if not choice:
-        return None
-    if not choice.isdecimal() or not 1 <= int(choice) <= len(profiles):
-        raise ValueError("Choose one of the listed connections.")
-    return session.continue_legacy(d, profiles[int(choice) - 1]["id"])
-
-
-def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
-    if not sys.stdin.isatty():
-        print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
-        return 2
-    from freehand import session, ui
-    d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
-    resumed = d is not None
-    source = d if getattr(args, "fork", False) else None
-    try:
-        if d is not None and session.legacy.source(d):
-            d = choose_continuation(d)
-            if d is None:
-                return 0
-            print(f"Continued in session {d.name}.", file=sys.stderr)
-            cwd = Path(session.info(d).get("cwd") or cwd)
-            source = None
-    except (ValueError, RuntimeError, OSError) as exc:
-        return _headless_error(str(exc), as_json=False)
-    try:
-        # * Loading the saved shell can initialize runtime directories. Refuse an occupied source first.
-        with session.exclusive_lock(source) if source is not None else contextlib.nullcontext():
-            kind = (_saved_command_shell(d) if d is not None else
-                    overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
-            if problem := _command_shell_problem(kind):
-                return _headless_error(problem, as_json=False)
-            if source is not None:
-                d = session.fork(source, acquire_lock=False)
-                print(f"Forked {source.name} into {d.name}.", file=sys.stderr)
-    except (RuntimeError, OSError, ValueError) as exc:
-        if source is None:
-            raise
-        return _headless_error(f"Cannot fork session {source.name}. {exc}", as_json=False)
-    if d is None:
-        if not overrides.get("provider") and session.legacy.unsupported(session.legacy.active_profile(
-                session.read_settings())):
-            return _headless_error(session.legacy.WARNING, as_json=False)
-        if session.trust(cwd) is None and ask_trust(cwd) is None:
-            return 0
-        d = session.create(cwd, interactive=True, overrides=overrides)
-    app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
-    if resumed:
-        bound = [k for k in ("provider", "api_base", "api_key_env", "command_shell") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.",
-                  file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
-    return app.run()
-
-
 def cmd_sessions(args: argparse.Namespace) -> int:
-    from freehand import session
     if args.action in ("rm", "export"):
         d = session.find(args.id) if args.id else None
         if d is None:
@@ -693,7 +531,6 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         if not args.yes and input(
                 f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
             return 1
-        import shutil
         from freehand.runtime import calltrace
         try:
             with session.removal_lock(d):
@@ -720,8 +557,6 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
 def cmd_trace(args: argparse.Namespace) -> int:
     """What every model call of a session was sent and got back, from its log/trace (see runtime/calltrace.py)."""
-    import json
-    from freehand import session
     from freehand.runtime import calltrace
     if args.id:
         d = session.find(args.id)
@@ -778,7 +613,6 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
 def cmd_skills(args: argparse.Namespace) -> int:
     """The skills a session started here would be told about, and where they are looked for."""
-    from freehand import session
     cwd = Path.cwd()
     trusted = session.trust(cwd) is True
     found = session.skills(cwd, project=trusted)
@@ -791,113 +625,6 @@ def cmd_skills(args: argparse.Namespace) -> int:
     if not trusted:
         print("This folder is not trusted, so its own skills are left out.")
     return 0
-
-
-def cmd_mcp(args: argparse.Namespace) -> int:
-    """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
-    import re
-
-    from freehand import mcp, session
-    settings = session.read_settings()
-    raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
-    known = mcp.servers(settings)
-    action = args.action or "list"
-    if action in ("list", "tools", "call") and os.environ.get("FREEHAND_SESSION"):
-        from freehand import acp_mcp
-        try:
-            known = acp_mcp.servers(settings, Path(os.environ["FREEHAND_SESSION"]))
-        except mcp.McpError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-    if action == "list":
-        for name, spec in known.items():
-            tag = " (persistent)" if spec.get("persistent") else ""
-            label = "ACP session server" if "_acp_socket" in spec else mcp.describe(spec)
-            print(f"{name}  {label}{tag}")
-        if not known:
-            print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
-                  "`freehand mcp add NAME --url URL`.")
-        return 0
-    if action == "add":
-        pairs = {}
-        for kind, items in (("env", args.env), ("headers", args.header)):
-            bad = [i for i in items if "=" not in i]
-            if bad:
-                print(f"{bad[0]!r} is not NAME=VALUE.", file=sys.stderr)
-                return 2
-            pairs[kind] = dict(i.split("=", 1) for i in items)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.server):
-            print("A server's name is letters, digits, `_`, `.` and `-`.", file=sys.stderr)
-            return 2
-        if bool(args.url) == bool(args.argv):
-            print("Give either --url URL or, after `--`, the command that starts the server.", file=sys.stderr)
-            return 2
-        spec = ({"url": args.url, **({"headers": pairs["headers"]} if pairs["headers"] else {})} if args.url else
-                {"command": args.argv[0], "args": args.argv[1:], **({"env": pairs["env"]} if pairs["env"] else {}),
-                 **({"persistent": True} if getattr(args, "persistent", False) else {})})
-        session.save_setting("mcp_servers", {**raw, args.server: spec})
-        print(f"Added {args.server}: {mcp.describe(spec)}\nNew sessions are told about it; "
-              f"`freehand mcp tools {args.server}` checks that it answers.")
-        return 0
-    if action == "remove":
-        if args.server not in raw:
-            print(f"No MCP server is called {args.server!r}.", file=sys.stderr)
-            return 1
-        session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != args.server})
-        print(f"Removed {args.server}.")
-        return 0
-    spec = known.get(args.server)
-    if spec is None:
-        print(f"No MCP server is called {args.server!r}" + (f"; there are: {', '.join(known)}." if known else
-              "; none is set up (`freehand mcp add`)."), file=sys.stderr)
-        return 2
-    if action == "_daemon":
-        return mcp.serve_daemon(args.server, spec)
-    try:
-        if action == "call":
-            text = sys.stdin.read() if args.arguments == "-" else args.arguments
-            try:
-                arguments = json.loads(text or "{}")
-            except ValueError as exc:
-                print(f"The arguments are not valid JSON ({exc}).", file=sys.stderr)
-                return 2
-            if not isinstance(arguments, dict):
-                print("The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.", file=sys.stderr)
-                return 2
-        with mcp.open_client(args.server, spec, timeout=args.timeout) as client:
-            if action == "call":
-                result = client.call(args.tool, arguments)
-                print(mcp.result_text(result))
-                return 1 if result.get("isError") else 0
-            tools = client.tools()
-            if args.json:
-                print(json.dumps(tools, ensure_ascii=False, indent=1))
-            elif args.tool:
-                tool = next((t for t in tools if t["name"] == args.tool), None)
-                if tool is None:
-                    print(f"{args.server} has no tool {args.tool!r}; it has: {', '.join(t['name'] for t in tools)}.",
-                          file=sys.stderr)
-                    return 1
-                print(f"{tool['name']}\n{str(tool.get('description') or '').strip()}\n\nInput schema:\n"
-                      + json.dumps(tool.get("inputSchema") or {}, ensure_ascii=False, indent=1))
-            else:
-                for t in tools:
-                    first = (str(t.get("description") or "").strip().splitlines() or [""])[0]
-                    print(f"{t['name']}  {first[:160]}")
-                if not tools:
-                    print(f"{args.server} offers no tools.")
-    except mcp.McpError as exc:
-        print(f"{args.server}: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def cmd_acp(args: argparse.Namespace) -> int:
-    from freehand import acp
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
-                                  ("provider", args.provider), ("api_base", args.api_base),
-                                  ("api_key_env", args.api_key_env)) if v}
-    return acp.run(overrides)
 
 
 def cmd_web(args: argparse.Namespace) -> int:
@@ -974,10 +701,8 @@ def _proxy_display(value: str) -> str:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Offline environment and security self-check: zero API calls, zero cost."""
-    import os as _os
     import stat
 
-    from freehand import session
     windows = sys.platform == "win32"
     ok = True
 
@@ -989,13 +714,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  {mark} {label:<16} {detail}")
 
     print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
-    # 1. Git (needed for /undo snapshots and @file indexing)
+    # * Snapshots and file suggestions use the same Git discovery as this check.
     git_bin = shellenv.find_windows_git(os.environ) if windows else shutil.which("git")
     if git_bin:
         ver = subprocess.run([git_bin, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
         row(True, "git", ver)
     else:
-        row(None, "git", "not found (/undo snapshots disabled)")
+        row(None, "git", "not found (snapshots disabled)")
     # 2. Shell
     if windows:
         try:
@@ -1025,13 +750,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
     # 4. Proxy & tools
-    proxies = [f"{k}={_proxy_display(_os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-               if _os.environ.get(k)]
+    proxies = [f"{k}={_proxy_display(os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+               if os.environ.get(k)]
     proxy_detail = "configured" if windows and proxies else ", ".join(proxies)
     row(True, "proxy", proxy_detail or "none")
-    editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
-    clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
-    row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
+    row(True, "tools", f"node={'yes' if shutil.which('node') else 'no'}")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
     total = sum(sizes.values())
@@ -1043,7 +766,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_gc(args: argparse.Namespace) -> int:
     """Reclaim disk space under ~/.freehand (old trash, orphan traces, stale snapshots, rotated logs, old outputs)."""
-    from freehand import session
     home = auth.home()
     cutoff = time.time() - max(0.0, float(args.days)) * 86400.0
     dry = bool(args.dry_run)
@@ -1178,28 +900,31 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+class _CommandParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # * argparse includes rejected positional text and option values in its default diagnostics.
+        self.exit(2, f"freehand: error: {USAGE_HINT}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     windows = sys.platform == "win32"
     if windows:
         _windows_utf8(sys.stdout)
         _windows_utf8(sys.stderr)
-    parser = argparse.ArgumentParser(prog="freehand", description=(
-        "An agent harness that leaves the decisions to the model. "
-        "Run without a command for an interactive session in the current directory."))
+    parser = _CommandParser(prog="freehand", description=USAGE_HINT)
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
     parser.add_argument("--command-shell", choices=("bash", *winshell.WINDOWS_COMMAND_SHELLS),
                         help="command shell for a new Windows session (default: Bash)")
-    parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
+    parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK once; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
                         "(text, tool_start, tool_end, context_edit, ..., then result)")
     parser.add_argument("-c", "--continue", dest="cont", action="store_true",
-                        help="continue the most recent session in this directory (with -p: TASK is its next message)")
+                        help="with -p, send TASK to the most recent session in this directory")
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
-                        help="resume a session by ID (prefix), or pick one from this directory")
-    parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
-                        help="with --resume or -c: go on in a copy of the session, leaving it as it was")
+                        help="with -p, resume by ID (prefix) or use the latest session in this directory")
+    parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1251,35 +976,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
-    p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
-    p.set_defaults(func=cmd_mcp)
-    m = p.add_subparsers(dest="action")
-    m.add_parser("list", help="the servers in config.json")
-    a = m.add_parser("add", help="add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`")
-    a.add_argument("server", metavar="NAME")
-    a.add_argument("--url", help="a server reached over HTTP")
-    a.add_argument("--header", action="append", default=[], metavar="NAME=VALUE",
-                   help="a header for --url; ${VAR} is taken from the environment at each call")
-    a.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
-                   help="a variable for the server's process; ${VAR} is taken from the environment at each call")
-    a.add_argument("--persistent", action="store_true",
-                   help="keep a stdio server running in the background across calls (idle timeout 5 min)")
-    a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
-    m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
-    d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
-    d_mcp.add_argument("server", metavar="NAME")
-    t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")
-    t.add_argument("server", metavar="NAME")
-    t.add_argument("tool", nargs="?")
-    t.add_argument("--json", action="store_true", help="every tool with its schema, as JSON")
-    c = m.add_parser("call",
-                     help="call a tool: `call NAME TOOL '{\"key\": \"value\"}'` (`-` reads the JSON from stdin)")
-    c.add_argument("server", metavar="NAME")
-    c.add_argument("tool")
-    c.add_argument("arguments", nargs="?", default="{}")
-    for x in (t, c):
-        x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
-    sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--vanilla", action="store_true", default=argparse.SUPPRESS, help=vanilla_help)
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
@@ -1313,12 +1009,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", default="low", choices=["low", "medium", "high", "max"],
                    help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
-    commands = set(sub.choices)
-    rest, first = first_message(raw, commands)
-    args = parse(parser, rest)
-    args.first = first
-    if first is not None and args.task is not None:
-        parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    args = parser.parse_args(raw)
+    if args.command is None:
+        if args.task is None:
+            return _headless_error(USAGE_HINT, as_json=False)
+    elif args.task is not None or args.cont or args.resume is not None or args.fork:
+        return _headless_error(USAGE_HINT, as_json=False)
     flags = []
     if args.vanilla:
         flags.append(shellenv.ENV_VANILLA)
@@ -1340,16 +1036,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run_cli(args: argparse.Namespace, windows: bool) -> int:
     if windows:
-        if args.command is None and args.task is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
-            return _headless_error('Start a native Windows interactive session in a terminal, or use '
-                                   '`freehand -p TASK` for scripts. WSL2 is also available via `wsl --install`.',
-                                   as_json=False)
-        if args.command not in {None, "doctor", "web", "status", "login", "logout", "mcp", "skills"}:
-            return _headless_error("Use WSL2 for this command (`wsl --install`). Native Windows supports the terminal, "
-                                   "`freehand -p TASK`, and `freehand web`.", as_json=False)
+        if args.command not in {None, "doctor", "web", "status", "login", "logout", "skills"}:
+            return _headless_error("Use WSL2 for this command (`wsl --install`). Native Windows supports "
+                                   "`freehand -p TASK` and `freehand web`.", as_json=False)
         if args.task is not None and args.fork:
             return _headless_error("Run a headless Windows session without --fork.", as_json=args.json)
-    from freehand import session
     try:
         # The browser's recovery panel must open even with a broken config.
         if args.command != "web":
@@ -1383,9 +1074,8 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
             print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2
-    if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
-    return run_interactive(cwd, args, overrides)
+    return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+
 
 if __name__ == "__main__":
     sys.exit(main())

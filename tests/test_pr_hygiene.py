@@ -15,12 +15,12 @@ def test_visual_change_without_proof_triggers_reminder():
 
 def test_visual_change_with_screenshot_or_code_snippet_passes():
     assert hygiene.evaluate_pr(
-        ["src/freehand/tui.py"],
+        ["src/freehand/export.py"],
         "![after](https://github.com/user-attachments/assets/abc)",
-        "fix/tui",
+        "fix/export",
     ) == []
     assert hygiene.evaluate_pr(
-        ["src/freehand/ui.py"],
+        ["src/freehand/headless.py"],
         "Terminal output:\n```\n$ freehand --version\n```",
         "fix/ui",
     ) == []

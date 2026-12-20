@@ -6,7 +6,7 @@ import json
 import pytest
 
 from browser_ui import review_screenshots
-from freehand import modelmetadata, session, ui
+from freehand import model_catalog, modelmetadata, session
 import test_web_e2e as e2e
 import test_web_model_settings as settings
 import test_workbench as wb
@@ -21,8 +21,8 @@ def catalog(monkeypatch):
     models = {"catalog-one": {"context_window": 96000, "max_output_tokens": 12000},
               "catalog-two": {"context_window": 48000, "max_output_tokens": 6000}}
     monkeypatch.setattr(modelmetadata, "bundled", lambda: models)
-    monkeypatch.setattr(ui, "list_models", lambda cfg: [*models, "private-model"])
-    monkeypatch.setattr(ui, "models_now", ui.list_models)
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: [*models, "private-model"])
+    monkeypatch.setattr(model_catalog, "models_now", model_catalog.list_models)
     session.write_settings({**session.read_settings(), "provider": "openai-chat",
                             "api_base": "https://custom.example/v1", "auth": "none", "model": "private-model"})
     return models
@@ -207,8 +207,8 @@ def test_lookup_failure_keeps_custom_model_usable(client, chrome_page, catalog):
 def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page, monkeypatch):
     chrome_page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
     # Only model discovery is scripted; the limits shown in the screenshot are from the shipped snapshot.
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["anthropic/claude-opus-5.5"])
-    monkeypatch.setattr(ui, "models_now", ui.list_models)
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: ["anthropic/claude-opus-5.5"])
+    monkeypatch.setattr(model_catalog, "models_now", model_catalog.list_models)
     status, _ = wb.post(client, "connection", name="自定义模型连接", default=True, config={
         "provider": "openai-chat", "api_base": "https://gateway.example/v1", "auth": "none",
         "model": "anthropic/claude-opus-5.5"})

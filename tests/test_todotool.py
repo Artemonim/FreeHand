@@ -11,7 +11,7 @@ from fakes import FakeResponses, call, load_runtime, make_session, say
 from freehand import control, session
 from freehand.runtime import compaction, shellenv, todotool
 from freehand.runtime.agent import Agent
-from repl_driver import wait_until
+from waiting import wait_until
 from test_compaction import agent as compaction_agent
 from test_compaction import user as response_user
 from test_providers import cutoff_server

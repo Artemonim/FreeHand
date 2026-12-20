@@ -27,13 +27,12 @@ from types import SimpleNamespace
 
 import pytest
 from markdown_it import MarkdownIt
-from rich.console import Console
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, developer_texts, make_session, say, transcript
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import Client
-from freehand import cli, control, export, session, tui, ui
+from freehand import cli, control, export, headless, session, textutil
 from freehand.runtime import providers, shellenv, subagent, subagent_jobs
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy
 
@@ -1456,21 +1455,15 @@ def test_subagent_events_flow_through_control_renderers_and_safe_exports(tmp_pat
     history = [event for event in control.history(saved) if event.get("name") == "subagent"]
     assert [event["ok"] for event in history[:4]] == [True, False, False, False]
     assert history[-1]["status"] == "stopped" and history[-1]["done"] is False
-    for live in (False, True):
-        output = io.StringIO()
-        renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120), live=live, draw_spinner=False)
-        for payload in payloads:
-            renderer("tool_start", {"name": "subagent", "args": args})
-            assert "Subagent" in renderer.doing()
-            assert renderer.header_parts("subagent", args, 100)
-            renderer("tool_end", {"name": "subagent", "args": args, "result": json.dumps(payload)})
-            renderer.expand_last()
-        for entry in export.timeline(saved):
-            renderer.replay(entry)
-        assert "\x1b" not in output.getvalue()
+    output = io.StringIO()
+    renderer = headless.PlainEvents(output)
+    for payload in payloads:
+        renderer("tool_start", {"name": "subagent", "args": args})
+        renderer("tool_end", {"name": "subagent", "args": args, "result": json.dumps(payload)})
+    assert "\x1b" not in output.getvalue()
 
     json_output = io.StringIO()
-    events_json = ui.JsonEvents(json_output)
+    events_json = headless.JsonEvents(json_output)
     events_json("tool_start", {"name": "subagent", "args": args})
     events_json("tool_end", {"name": "subagent", "args": args, "result": json.dumps(payloads[1])})
     assert [json.loads(line)["type"] for line in json_output.getvalue().splitlines()] == ["tool_start", "tool_end"]
@@ -2406,99 +2399,6 @@ def test_cli_headless_resume_reaps_and_publishes_background_results_before_exit(
                       if row["kind"] == "subagent_job" and row["state"] == "terminal"]
         assert persisted["job_id"] == terminal["job_id"] and persisted["status"] == "ok"
     finally:
-        srv.close()
-
-
-@pytest.mark.parametrize("during_redraw", [False, True], ids=["while-idle", "during-redraw"])
-def test_tui_updates_background_cards_after_the_parent_reply_and_can_stop_a_remaining_job(
-        tmp_path, relay, relay_gate, during_redraw):
-    """The full-screen TUI must update the original child rows and Stop must work without a foreground turn."""
-    work = tmp_path / "terminal-project"
-    work.mkdir()
-    session.set_trust(work, True)
-    routes = {route: {"provider": "Pi", "model": f"test/{route}"} for route in ("review", "verify")}
-
-    def inspect_jobs(request):
-        return [call("subagent_jobs", 2, action="status",
-                     job_ids=[note["job_id"] for note in job_notices(request)])]
-
-    srv = FakeResponses([
-        [call("subagent", 1, description="Review twice", prompt="Inspect files",
-              models=["review", "verify"], background=True)],
-        [say("I started the background review.")],
-        inspect_jobs, [say("I checked both outcomes.")],
-    ])
-    settings = {"model": "fake", "api_base": srv.url, "auth": "none",
-                "subagent": relay_config(relay.script, routes, audit="off")}
-    root = session.create(work, interactive=True, overrides=settings)
-    screen = tui.ScreenLog()
-    console = Console(file=screen, force_terminal=True, width=160, color_system=None)
-    app = ui.Interactive(root, work, console=console)
-    app.log, app.logc = screen, tui.LogConsole(console, screen)
-    app.renderer.logc, app.renderer.live_blocks = app.logc, True
-
-    def shown():
-        return "\n".join("".join(text for _, text in line) for line in screen.view(120))
-
-    try:
-        app.handle("Review in the background")
-        relay_gate.next()
-        relay_gate.next()
-        app.worker.join(timeout=20)
-        assert not app.worker.is_alive() and not app.busy and app.background_active
-        batch = job_call_result(srv.requests[1]["input"], "subagent", 1)
-        review, verify = [job["job_id"] for job in batch["jobs"]]
-        initial = shown()
-        assert review in initial and verify in initial and "offline answer" not in initial
-
-        pid = next(attempt["pid"] for attempt in traces(relay) if attempt["model"] == "test/review")
-        if during_redraw:
-            on_change = screen.on_change
-            redraw = threading.current_thread()
-            jobs = app.agent.subagent_jobs
-
-            def finish_during_redraw():
-                if threading.current_thread() is not redraw or screen.mark() == 0:
-                    return
-                screen.on_change = on_change
-                relay_gate.release(pid)
-                # * The worker persists the result before publishing it to the live renderer.
-                with jobs.changed:
-                    assert jobs.changed.wait_for(lambda: any(job["job_id"] == review and job["state"] == "terminal"
-                                                             for job in jobs.snapshot()), timeout=15)
-
-            screen.on_change = finish_during_redraw
-            try:
-                app.redraw_conversation(every=True)
-            finally:
-                screen.on_change = on_change
-        else:
-            relay_gate.release(pid)
-        wait_until(lambda: "offline answer" in shown(), what="the completed child's terminal card")
-        assert app.background_active and len(srv.requests) == 2
-        app.interrupt()
-        assert not app.background_active
-        updated = shown()
-        # * Copying the log joins wraps. Job IDs in artifact paths are not standalone fields.
-        screen.sel = ((0, 0), (len(screen.lines) - 1, console.width))
-        rows = [line.split() for line in screen.selected().splitlines()]
-        screen.sel = None
-        for job_id, route, status in [(review, "review", "ok"), (verify, "verify", "cancelled")]:
-            header, = [row for row in rows if job_id in row]
-            assert {route, "read_only", status}.issubset(header), header
-        assert updated.count("offline answer") == 1 and "I started the background review." in updated
-
-        app.handle("Check what happened to both jobs")
-        app.worker.join(timeout=20)
-        assert not app.worker.is_alive()
-        displayed = shown().splitlines()
-        assert any("subagent_jobs" in row and "status" in row for row in displayed)
-        assert any(review in row and "ok" in row for row in displayed)
-        assert any(verify in row and "cancelled" in row for row in displayed)
-    finally:
-        if app.busy:
-            app.interrupt()
-        app.agent.drain_subagents(cancel=True)
         srv.close()
 
 
@@ -3511,8 +3411,8 @@ def test_post_scan_stops_while_an_os_read_is_pending(tmp_path, relay, monkeypatc
         pool.shutdown(wait=True)
 
 
-def test_out_of_order_call_ids_correlate_control_tui_and_both_exports(tmp_path):
-    """Completion order must not cross results between cards, terminal blocks, HTML, or Markdown."""
+def test_out_of_order_call_ids_correlate_control_headless_and_both_exports(tmp_path):
+    """Completion order must not cross results between cards, headless output, HTML, or Markdown."""
     h = make_session(tmp_path, "http://127.0.0.1:1")
     controller = control.Controller(h, tmp_path / "work")
     events = []
@@ -3568,17 +3468,15 @@ def test_out_of_order_call_ids_correlate_control_tui_and_both_exports(tmp_path):
                       if token.type == "fence" and token.content.startswith("status: ok"))
         assert f"{name.lower()} unique result" in result.content
 
-    for live in (False, True):
-        output = io.StringIO()
-        renderer = ui.Renderer(Console(file=output, force_terminal=False, width=120), live=live, draw_spinner=False)
-        for name, call_id in (("First", "c1"), ("Second", "c2")):
-            renderer("tool_start", {"name": "subagent", "args": args[name], "call_id": call_id})
-        renderer("tool_end", {"name": "subagent", "args": args["Second"],
-                              "result": json.dumps(payloads["Second"]), "call_id": "c2"})
-        assert renderer.phase == "tool"
-        renderer("tool_end", {"name": "subagent", "args": args["First"],
-                              "result": json.dumps(payloads["First"]), "call_id": "c1"})
-        assert "First" in output.getvalue() and "Second" in output.getvalue()
+    output = io.StringIO()
+    renderer = headless.PlainEvents(output)
+    for name, call_id in (("First", "c1"), ("Second", "c2")):
+        renderer("tool_start", {"name": "subagent", "args": args[name], "call_id": call_id})
+    renderer("tool_end", {"name": "subagent", "args": args["Second"],
+                          "result": json.dumps(payloads["Second"]), "call_id": "c2"})
+    renderer("tool_end", {"name": "subagent", "args": args["First"],
+                          "result": json.dumps(payloads["First"]), "call_id": "c1"})
+    assert "First" in output.getvalue() and "Second" in output.getvalue()
 
 
 def test_role_route_fields_validate_types_paths_and_unicode():
@@ -4428,7 +4326,7 @@ def test_freehand_resume_usage_delta_and_parent_aggregate(job_session, relay, mo
 
 
 def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monkeypatch):
-    """Parent telemetry stays in metadata, API state and TUI lines after history changes and one unknown price."""
+    """Parent telemetry stays in metadata, API state and CLI output after history changes and one unknown price."""
     monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
     pi_events = tmp_path / "pi-events.jsonl"
     pi_events.write_text("\n".join([
@@ -4501,7 +4399,7 @@ def test_usage_totals_survive_compaction_rewind_and_reopen(tmp_path, relay, monk
         state = data["state"]
         assert state["subagents_count"] == 2 and state["subagents_cost_usd"] == 0.10
         assert state["subagents_cost_known"] is False and state["subagents_tokens"] == 170
-        text = ui.delegation_text(reopened.meta)
+        text = textutil.delegation_text(reopened.meta)
         assert "2" in text and "170" in text and "$0.1" in text
 
         terminal = next(event for event in job_journal(reopened)
@@ -5130,20 +5028,20 @@ def test_headless_delegated_child_uses_uuid_for_directory_relay_and_meta(
         session.save_setting("command_shell", "bash")
         work = tmp_path / "work"
         work.mkdir()
-        console = Console(file=io.StringIO(), width=80, force_terminal=False)
+        stderr = io.StringIO()
         monkeypatch.setenv(shellenv.ENV_SUBAGENT_DEPTH, "1")
         child = session.create(work, interactive=False)
         assert re.fullmatch(r"[0-9a-f]{32}", child.name)
         assert json.loads((child / "session.json").read_text(encoding="utf-8"))["id"] == child.name
         (child / "task.md").write_text("hello", encoding="utf-8")
         out = io.StringIO()
-        assert ui.run_headless(child, console=console, json_out=out)[0] == 0
+        assert headless.run_headless(child, stderr=stderr, json_out=out)[0] == 0
         header = json.loads(out.getvalue().splitlines()[0])
         assert header["type"] == "session" and header["id"] == child.name and header["resumed"] is False
         meta = json.loads((child / ".state" / "meta.json").read_text(encoding="utf-8"))
         assert meta["session_id"] == child.name
         resumed_out = io.StringIO()
-        assert ui.run_headless(child, console=console, json_out=resumed_out, message="again")[0] == 0
+        assert headless.run_headless(child, stderr=stderr, json_out=resumed_out, message="again")[0] == 0
         resumed_header = json.loads(resumed_out.getvalue().splitlines()[0])
         assert resumed_header["id"] == child.name and resumed_header["resumed"] is True
         meta = json.loads((child / ".state" / "meta.json").read_text(encoding="utf-8"))
@@ -5153,7 +5051,7 @@ def test_headless_delegated_child_uses_uuid_for_directory_relay_and_meta(
         assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", legacy.name)
         (legacy / "task.md").write_text("hello", encoding="utf-8")
         legacy_out = io.StringIO()
-        assert ui.run_headless(legacy, console=console, json_out=legacy_out)[0] == 0
+        assert headless.run_headless(legacy, stderr=stderr, json_out=legacy_out)[0] == 0
         assert json.loads(legacy_out.getvalue().splitlines()[0])["id"] == legacy.name
         legacy_meta = json.loads((legacy / ".state" / "meta.json").read_text(encoding="utf-8"))
         assert re.fullmatch(r"[0-9a-f]{32}", legacy_meta["session_id"])

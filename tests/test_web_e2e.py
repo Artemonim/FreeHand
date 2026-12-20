@@ -263,7 +263,7 @@ def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(
 
 def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(
         tmp_path, isolated_home, chrome_page, monkeypatch):
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+    monkeypatch.setattr("freehand.model_catalog._fetch_models", lambda cfg: [])
     srv = FakeResponses([
         [call("bash", 1, command="echo e2e-ok > ran.txt")],
         [say("Here is **bold** and [link https://a.test](https://b.test).")],

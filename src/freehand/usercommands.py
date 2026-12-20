@@ -28,6 +28,10 @@ SKILL_FENCE = r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$)"
 SKILL_TOKEN = re.compile("|".join((SKILL_HEADER.pattern, SKILL_CALL.pattern, SKILL_FENCE)))
 # * A template can put an argument next to "=". Only validation of existing blocks accepts that boundary.
 SKILL_TOKEN_LOOSE = re.compile("|".join((SKILL_HEADER.pattern, r"(?<![\w/\\.-])/" + SKILL_CALL_BODY, SKILL_FENCE)))
+# * Preserve literal uses of built-in slash commands in scripts, even when a project defines a matching skill.
+HEADLESS_RESERVED = ("diff", "undo", "copy", "fork", "context", "thinking", "export", "new", "resume", "rename",
+                     "status", "quit", "model", "effort", "usage", "login", "logout", "mcp", "skills", "theme",
+                     "vim", "mouse", "help")
 BUILTIN = {
     "init": ("write an AGENTS.md for this repository",
              "Look through this repository and write an AGENTS.md at its root for coding agents that work here: "
@@ -185,6 +189,11 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions
     if not blocks:
         return result
     return "\n\n".join([*blocks, result if result is not None else text.strip()])
+
+
+def expand_headless(cwd: Path, text: str, trusted: bool) -> str:
+    """Apply the same command and skill rules on the first task and subsequent messages."""
+    return expand(cwd, text, project=trusted, taken=HEADLESS_RESERVED) or text
 
 
 def _without_front_matter(text: str) -> str:

@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, limits, session, workbench_state
+from freehand import __version__, limits, session, ui_state
 from freehand.runtime import auth, filelock, shellenv, subagent_usage
 from freehand.terminals import Terminal
 
@@ -200,15 +199,6 @@ def endpoint(value: Any) -> str:
     return value.rstrip("/")
 
 
-def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
-    try:
-        argv, entries = shlex.split(command), shlex.split(pairs)
-    except ValueError as exc:
-        raise WorkbenchError(f"Check the quotes: {exc}") from None
-    require(all("=" in item and item.split("=", 1)[0] for item in entries), "Use NAME=VALUE for each entry.")
-    return argv, dict(item.split("=", 1) for item in entries)
-
-
 def scripts(project: str | None) -> list[dict]:
     """The person's own commands for a project (Run in the header), from their config.json, never from the
     repository: opening a folder runs nothing from it."""
@@ -359,12 +349,12 @@ class Workbench:
             from freehand import connections
             return connections.overview()
         if action == "state":
-            return workbench_state.read()
+            return ui_state.read()
         if action == "health":
             return {"version": __version__, "pid": os.getpid(), "started": self.started,
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
                     "git": bool(shutil.which("git")), "disk_free": shutil.disk_usage(auth.home()).free,
-                    "ui_bytes": workbench_state.size(), "terminals": len(self.terminals),
+                    "ui_bytes": ui_state.size(), "terminals": len(self.terminals),
                     "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
         if action == "trash":
             return {"items": [{"id": s["id"], "title": s.get("title"), "cwd": s.get("cwd"),
@@ -382,9 +372,9 @@ class Workbench:
                              "partial": cut, "owners": owners})
             return {"items": rows, "free": shutil.disk_usage(auth.home()).free}
         if action in ("usage", "tasks"):
-            from freehand import ui                 # here, not at the top: ui is heavy and imports half the package
+            from freehand import model_catalog
             rows = []
-            seen = json.loads(workbench_state.read().get("freehand.seen", "{}"))
+            seen = json.loads(ui_state.read().get("freehand.seen", "{}"))
             for s in self.hub.listed_sessions():
                 row = self.hub.row(s)
                 meta = s.get("meta") or {}
@@ -395,11 +385,11 @@ class Workbench:
                 if not row["busy"] and meta.get("status") == "running":
                     state = "interrupted"
                 config = read_json(s["path"] / "config.json")
-                service = ui.service_text(config, str(meta.get("auth") or ""))
+                service = model_catalog.service_text(config, str(meta.get("auth") or ""))
                 row.update({"updated": s["updated"], "cost": meta.get("cost_usd", 0),
                             "cost_known": meta.get("cost_known", True), "model": config.get("model", ""),
                             # a plan is not billed by the token: its cost is what the same use would cost by key
-                            "service": service, "plan": service in ui.PLAN_SERVICES,
+                            "service": service, "plan": service in model_catalog.PLAN_SERVICES,
                             "input": meta.get("input_tokens", 0), "output": meta.get("output_tokens", 0),
                             "status": state, "seen": seen.get(s["id"], 0),
                             "summary": str(ended.get("summary") or "") if outcome == state else ""})
@@ -538,7 +528,7 @@ class Workbench:
             require(data.get("confirm") is True, "Confirm the installation first.")
             return limits.install(str(data.get("service") or ""))
         if action == "state":
-            return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            return ui_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
         if action == "restore":
             name = data.get("id")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")

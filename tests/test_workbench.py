@@ -9,10 +9,10 @@ from urllib.parse import quote
 
 import pytest
 
-from freehand import session, workbench, workbench_state
+from freehand import session, ui_state, workbench
 from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import Client
 
 
@@ -134,17 +134,16 @@ def test_empty_and_trashed_sessions_keep_workspace_ownership(client):
     assert not cwd.exists()
 
 
-def test_mcp_quotes_advanced_settings_and_skill_management(client):
-    assert client.request("/api/mcp", {"name": "space", "command_line": '"/path with spaces/server" "one two" ""',
-                                       "pairs_line": 'HOME="a b" ARG="a=b"'})[0] == 200
-    spec = session.read_settings()["mcp_servers"]["space"]
-    assert spec == {"command": "/path with spaces/server", "args": ["one two", ""], "env": {"HOME": "a b",
-      "ARG": "a=b"}}
-    assert client.request("/api/mcp", {"name": "bad", "command_line": '"unterminated'})[0] == 400
+def test_advanced_settings_and_skill_management(client):
+    legacy = {"space": {"command": "/path with spaces/server", "args": ["one two", ""],
+                        "env": {"HOME": "a b", "ARG": "a=b"}}}
+    session.save_setting("mcp_servers", legacy)
     config = {"provider": "openai-chat", "api_base": "https://gateway.example/v1", "api_key_env": "CUSTOM_API_KEY",
               "request_extra": {"temperature": 0.1}, "bash_timeout_s": 30}
     assert post(client, "advanced", values=config)[0] == 200
-    assert get(client, "advanced")[1]["values"]["request_extra"] == {"temperature": 0.1}
+    advanced = get(client, "advanced")[1]["values"]
+    assert advanced["request_extra"] == {"temperature": 0.1} and "mcp_servers" not in advanced
+    assert session.read_settings()["mcp_servers"] == legacy
     for value in ("http://remote.example/v1", "https://user:password@example.com", "file:///tmp/api"):
         assert post(client, "advanced", values={"api_base": value})[0] == 400
     assert post(client, "advanced", values={"unknown": True})[0] == 400
@@ -254,21 +253,19 @@ def test_health_invalid_config_backup_and_no_model_calls(client):
 
 
 def test_state_bad_values_are_transactional():
-    workbench_state.patch({"freehand.drafts": {"A": "kept"}})
+    ui_state.patch({"freehand.drafts": {"A": "kept"}})
     with pytest.raises(ValueError):
-        workbench_state.patch({"freehand.drafts": {"A": "bad"}, "freehand.large": 123})
-    assert json.loads(workbench_state.read()["freehand.drafts"])["A"] == "kept"
-    with pytest.raises(workbench.WorkbenchError):
-        workbench.parse_mcp("test", "missing-equals")
+        ui_state.patch({"freehand.drafts": {"A": "bad"}, "freehand.large": 123})
+    assert json.loads(ui_state.read()["freehand.drafts"])["A"] == "kept"
 
 
 def test_out_of_order_unload_writes_cannot_replace_newer_draft():
-    workbench_state.patch({"freehand.drafts": {"A": "new"}}, "tab", 2)
-    workbench_state.patch({"freehand.drafts": {"A": "old", "B": "other"}}, "tab", 1)
-    assert json.loads(workbench_state.read()["freehand.drafts"]) == {"A": "new", "B": "other"}
-    workbench_state.patch({"freehand.drafts": {"A": None}}, "tab", 3)
-    workbench_state.patch({"freehand.drafts": {"A": "new"}}, "tab", 2)
-    assert json.loads(workbench_state.read()["freehand.drafts"]) == {"B": "other"}
+    ui_state.patch({"freehand.drafts": {"A": "new"}}, "tab", 2)
+    ui_state.patch({"freehand.drafts": {"A": "old", "B": "other"}}, "tab", 1)
+    assert json.loads(ui_state.read()["freehand.drafts"]) == {"A": "new", "B": "other"}
+    ui_state.patch({"freehand.drafts": {"A": None}}, "tab", 3)
+    ui_state.patch({"freehand.drafts": {"A": "new"}}, "tab", 2)
+    assert json.loads(ui_state.read()["freehand.drafts"]) == {"B": "other"}
 
 
 def test_explicit_project_move_leaves_original_context_and_empty_folder(client, tmp_path):

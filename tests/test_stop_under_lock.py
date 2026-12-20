@@ -10,14 +10,13 @@ import json
 import threading
 
 import pytest
-from rich.console import Console
 
 # These tests stand in for the other process with a flock on the POSIX lock file; Windows locks elsewhere.
 fcntl = pytest.importorskip("fcntl")
 
 from fakes import FakeResponses, call, say, transcript
-from repl_driver import wait_until
-from freehand import server, session, ui
+from waiting import wait_until
+from freehand import headless, server, session
 from freehand.runtime.agent import Agent, SessionBusy
 
 
@@ -122,22 +121,13 @@ def test_output_is_not_shared_into_a_turn_another_window_is_running(tmp_path):
     session.set_trust(tmp_path, True)
     hub = server.Hub(tmp_path)
     c = hub.controller(session.create(tmp_path, interactive=True).name)
-    output = io.StringIO()
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path,
-                         console=Console(file=output, width=160, force_terminal=False))
-    for d in (c.dir, app.dir):
-        (d / ".state").mkdir(exist_ok=True)
-    with open(c.dir / ".state" / "session.lock", "a+") as web, open(app.dir / ".state" / "session.lock", "a+") as tty:
+    (c.dir / ".state").mkdir(exist_ok=True)
+    with open(c.dir / ".state" / "session.lock", "a+") as web:
         fcntl.flock(web, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(tty, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        before = [saved(d) for d in (c.dir, app.dir)]
+        before = saved(c.dir)
         event = c.shell("echo from-the-browser")
-        app.shell("!echo from-the-terminal")
-        assert [saved(d) for d in (c.dir, app.dir)] == before
+        assert saved(c.dir) == before
     assert event["shared"] is False and "from-the-browser" in event["output"] and c.elsewhere
-    shown = " ".join(output.getvalue().split())
-    assert "from-the-terminal" in shown and "this output was not shared" in shown
-    assert "The model will see this output" not in shown
     # once the other window is done, the same command is shared as before
     assert c.shell("echo from-the-browser")["shared"] is True
     assert said_by_the_person(c.dir) == ["[exit 0]"]
@@ -148,18 +138,18 @@ def test_a_message_run_without_the_interface_is_tidied_once_under_the_lock(tmp_p
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        console = Console(file=io.StringIO(), width=80, force_terminal=False)
+        stderr = io.StringIO()
         (d / "task.md").write_text("say first")
-        assert ui.run_headless(d, console=console)[0] == 0
-        finish, was_free = ui.Agent.finish, []
+        assert headless.run_headless(d, stderr=stderr)[0] == 0
+        finish, was_free = Agent.finish, []
 
         def stop(self, kind, **data):
             if kind == "tool_start":
                 raise KeyboardInterrupt
 
-        monkeypatch.setattr(ui.Agent, "observe", stop)
-        monkeypatch.setattr(ui.Agent, "finish", lambda self, *a: (was_free.append(free(d)), finish(self, *a)))
-        assert ui.run_headless(d, console=console, message="run a command") == (130, "")
+        monkeypatch.setattr(Agent, "observe", stop)
+        monkeypatch.setattr(Agent, "finish", lambda self, *a: (was_free.append(free(d)), finish(self, *a)))
+        assert headless.run_headless(d, stderr=stderr, message="run a command") == (130, "")
     finally:
         srv.close()
     assert was_free == [False]
@@ -178,20 +168,20 @@ def test_headless_json_interrupt_emits_session_header_and_terminal_interrupted_r
         d = session.create(tmp_path, interactive=True)
         if message is None:
             (d / "task.md").write_text("run a command", encoding="utf-8")
-        console = Console(file=io.StringIO(), width=80, force_terminal=False)
+        stderr = io.StringIO()
 
         def stop(self, kind, **data):
             if kind == "tool_start":
                 raise KeyboardInterrupt
 
-        monkeypatch.setattr(ui.Agent, "observe", stop)
+        monkeypatch.setattr(Agent, "observe", stop)
         out = io.StringIO()
-        assert ui.run_headless(d, console=console, json_out=out, message=message) == (130, "")
+        assert headless.run_headless(d, stderr=stderr, json_out=out, message=message) == (130, "")
     finally:
         srv.close()
     lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
     header = lines[0]
-    assert header["type"] == "session" and header["schema"] == ui.JSON_SCHEMA
+    assert header["type"] == "session" and header["schema"] == headless.JSON_SCHEMA
     assert header["id"] == d.name and header["path"] == str(d) and header["resumed"] is (message is not None)
     results = [event for event in lines if event["type"] == "result"]
     assert len(results) == 1 and lines[-1] is results[0]

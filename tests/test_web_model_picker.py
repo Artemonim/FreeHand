@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from freehand import ui
+from freehand import model_catalog
 import test_connections as connections
 import test_model_discovery as discovery
 import test_web_e2e as e2e
@@ -24,7 +24,7 @@ def services(client, monkeypatch, provider="openai-responses"):
                                       "model": CLAUDE}, default=True)
     b = connections.add(client, "B", {"provider": "openai-chat", "api_base": "https://b.example/v1",
                                       "model": DEEPSEEK[0], "auth": "none"})
-    monkeypatch.setattr(ui, "models_now", lambda cfg: [CLAUDE, "shared"]
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: [CLAUDE, "shared"]
                         if cfg["api_base"] == "https://a.example/v1" else [*DEEPSEEK, "shared"])
     return a, b
 
@@ -207,7 +207,7 @@ def test_unavailable_discovery_keeps_manual_input_without_advertising_global_his
             raise LookupError("This fixture has no model discovery")
         return DEEPSEEK if discovery == "listed" else []
 
-    monkeypatch.setattr(ui, "models_now", unavailable)
+    monkeypatch.setattr(model_catalog, "models_now", unavailable)
     sid = wb.create(client)
     start(page, client, sid)
     page.eval(f"keep('freehand.recentModels', [{json.dumps(CLAUDE)}]); "
@@ -274,7 +274,7 @@ def test_editing_a_connection_invalidates_its_cache_but_preserves_the_old_sessio
     scope = page.eval("view.overview.models_scope")
     assert connections.post(client, id=b, name="Edited B", config={"provider": "openai-chat", "auth": "none",
                             "api_base": "https://edited.example/v1", "model": "new-model"})[0] == 200
-    monkeypatch.setattr(ui, "models_now", lambda cfg: ["new-model"]
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: ["new-model"]
                         if cfg["api_base"] == "https://edited.example/v1" else DEEPSEEK)
     page.eval("loadOverview()")
     assert page.eval("view.overview.models_scope") != scope
@@ -320,10 +320,10 @@ def test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope(client
 def test_model_scope_changes_with_connection_identity(change):
     cfg = {"connection_id": "one", "provider": "openai-chat", "api_base": "https://one.example/v1",
            "api_key_env": "ONE_KEY", "auth": "none"}
-    scope = ui.models_scope(cfg)
+    scope = model_catalog.models_scope(cfg)
     assert len(scope) == 64 and set(scope) <= set("0123456789abcdef")
-    assert ui.models_scope({**cfg, **change}) != scope
-    assert ui.models_scope({**cfg, "model": "custom", "reasoning_effort": "high"}) == scope
+    assert model_catalog.models_scope({**cfg, **change}) != scope
+    assert model_catalog.models_scope({**cfg, "model": "custom", "reasoning_effort": "high"}) == scope
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
@@ -337,7 +337,7 @@ def test_safe_discovery_errors_keep_manual_model_entry(
     if failure == "timeout":
         def timeout(cfg):
             raise TimeoutError(discovery.PRIVATE)
-        monkeypatch.setattr(ui, "models_now", timeout)
+        monkeypatch.setattr(model_catalog, "models_now", timeout)
     else:
         model_service.status = failure
     start(page, client, wb.create(client))

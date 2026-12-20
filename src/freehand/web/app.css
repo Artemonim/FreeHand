@@ -1439,9 +1439,6 @@ dialog.settings .card.link:hover .what b { color: var(--ink); }
 dialog.settings .card.link > .i { color: var(--faint); width: 15px; height: 15px; }
 dialog.settings .card .count { color: var(--muted); font-size: 13px; }
 dialog.settings .card .ask { font-size: 13px; color: var(--soft); margin-right: 4px; }
-dialog.settings div.tools { font: 12px/1.6 var(--mono); color: var(--muted); white-space: pre-wrap;
-  margin: 0; padding: 0 20px; background: var(--set-card); border: 1px solid var(--set-line); border-top: 0; }
-dialog.settings div.tools:empty { display: none; }
 
 /* a field as a row: what it is on the left, the box on the right; a large text below its name */
 dialog.settings .wb-field { flex-direction: row; justify-content: space-between; }

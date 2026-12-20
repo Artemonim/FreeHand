@@ -1,16 +1,16 @@
 """Per-turn snapshots and /undo."""
 from __future__ import annotations
 
-import re
 
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from fakes import FakeResponses, call, developer_texts, say
-from repl_driver import Driver, wait_until
-from freehand import session
+from waiting import wait_until
+from freehand import control, session
 from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
 
 
@@ -120,7 +120,29 @@ def test_undo_is_off_in_the_home_directory(tmp_path):
     assert snaps.disabled and snaps.checkpoint("x") is None
 
 
-def test_undo_command_in_the_repl_restores_files_and_tells_the_model(tmp_path):
+def test_diff_shows_file_changes_since_the_last_message(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "main.py").write_text("print('hi')\nprint('bye')\n")
+    (work / "old.txt").write_text("old\n")
+    script = [[call("bash", 1, command="printf \"print('hello')\\nprint('bye')\\n\" > main.py; "
+                                       "echo notes > notes.md; rm old.txt")], [say("Changed.")]]
+    with closing(FakeResponses(script)) as srv:
+        session.save_setting("api_base", srv.url)
+        with closing(control.Controller(session.create(work, interactive=True), work)) as c:
+            assert not c.changes()["files"]
+            c.send("change the greeting")
+            wait_until(lambda: not c.busy, what="the greeting edit")
+            changes = c.changes()
+    assert changes["label"] == "change the greeting"
+    assert [(f["status"], f["path"], f["added"], f["deleted"]) for f in changes["files"]] == [
+        ("M", "main.py", 1, 1), ("A", "notes.md", 1, 0), ("D", "old.txt", 0, 1)]
+    assert "@@ -1,2 +1,2 @@\n-print('hi')\n+print('hello')\n print('bye')" in changes["patch"]
+    assert "+notes" in changes["patch"] and "-old" in changes["patch"]
+    assert (work / "main.py").read_text() == "print('hello')\nprint('bye')\n"
+
+
+def test_undo_restores_files_and_tells_the_model(tmp_path):
     work = tmp_path / "project"
     work.mkdir()
     (work / "keep.txt").write_text("original")
@@ -128,50 +150,41 @@ def test_undo_command_in_the_repl_restores_files_and_tells_the_model(tmp_path):
                          [say("Understood.")]])
     try:
         session.save_setting("api_base", srv.url)
-        drv = Driver(session.create(work, interactive=True), work)
-        drv.turn("change the files")
-        assert (work / "keep.txt").read_text() == "changed\n"
-        drv.send("/undo\r")
-        wait_until(lambda: "Restore the files" in drv.out, what="the undo question")
-        time.sleep(0.3)
-        drv.send("\x1b[B\r")                                 # the picker starts on "No, keep them": down, Enter
-        wait_until(lambda: "Undone: 2 files restored" in drv.out, what="the undo")
-        drv.turn("what now?")
-        drv.quit()
+        d = session.create(work, interactive=True)
+        with closing(control.Controller(d, work)) as controller:
+            controller.send("change the files")
+            wait_until(lambda: not controller.busy, what="the file changes")
+            assert (work / "keep.txt").read_text() == "changed\n"
+            restored = controller.undo()
+            controller.send("what now?")
+            wait_until(lambda: not controller.busy, what="the reply after undo")
     finally:
         srv.close()
     assert (work / "keep.txt").read_text() == "original" and not (work / "added.txt").exists()
-    assert re.search(r"remove \(added\) +added\.txt", drv.out) and re.search(r"restore +keep\.txt", drv.out)
+    assert {(f["status"], f["path"]) for f in restored["files"]} == {("A", "added.txt"), ("M", "keep.txt")}
     notes = developer_texts(srv.requests[2]["input"])
     assert any("the user undid the file changes" in t and "keep.txt" in t for t in notes)
 
 
-def test_undo_in_the_repl_asks_before_overwriting_an_edit_and_the_next_undo_puts_it_back(tmp_path):
+def test_conflicting_edit_requires_forced_restore_and_can_be_put_back(tmp_path):
     work = tmp_path / "project"
     work.mkdir()
     (work / "keep.txt").write_text("original\n")
     srv = FakeResponses([[call("bash", 1, command="echo changed > keep.txt")], [say("Done.")], [say("Understood.")]])
     try:
         session.save_setting("api_base", srv.url)
-        drv = Driver(session.create(work, interactive=True), work)
-        drv.turn("change the file")
-        (work / "keep.txt").write_text("mine\n")
-        drv.send("/undo\r")
-        wait_until(lambda: "Restore the files" in drv.out, what="the undo question")
-        time.sleep(0.3)
-        drv.send("\x1b[B\r")
-        wait_until(lambda: "keep.txt changed after the agent edited it, in the same places" in drv.out,
-                   what="the conflict, then the overwrite question")
-        time.sleep(0.3)
-        drv.send("\x1b[B\r")                                 # "No, keep my changes" first: down, Enter
-        wait_until(lambda: "Undone: 1 file restored" in drv.out, what="the forced undo")
-        assert (work / "keep.txt").read_text() == "original\n"
-        drv.send("/undo\r")
-        time.sleep(0.6)                                      # the put-back question
-        drv.send("\x1b[B\r")
-        wait_until(lambda: "Put back 1 file" in drv.out, what="the put-back")
-        drv.turn("what now?")
-        drv.quit()
+        d = session.create(work, interactive=True)
+        with closing(control.Controller(d, work)) as controller:
+            controller.send("change the file")
+            wait_until(lambda: not controller.busy, what="the file change")
+            (work / "keep.txt").write_text("mine\n")
+            with pytest.raises(control.ControlError, match="keep.txt"):
+                controller.undo()
+            assert controller.rewind(0, "code", force=True)["overwritten"] == ["keep.txt"]
+            assert (work / "keep.txt").read_text() == "original\n"
+            assert [f["path"] for f in controller.put_back()["files"]] == ["keep.txt"]
+            controller.send("what now?")
+            wait_until(lambda: not controller.busy, what="the reply after restoring the user's edit")
     finally:
         srv.close()
     assert (work / "keep.txt").read_text() == "mine\n"
@@ -233,7 +246,7 @@ def test_a_nested_repository_with_no_commit_yet_is_left_out_and_undo_stays_on(tm
 
 
 def test_the_first_model_call_does_not_wait_for_the_snapshot_but_commands_do(tmp_path, monkeypatch):
-    from freehand import control, snapshots
+    from freehand import snapshots
     real = snapshots.Snapshots.checkpoint
     taken = {}
 
@@ -250,17 +263,16 @@ def test_the_first_model_call_does_not_wait_for_the_snapshot_but_commands_do(tmp
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(work, interactive=True)
-        c = control.Controller(d, work)
-        c.agent.observer = lambda kind, data: asked.append((kind, time.time())) if kind == "model_call" else None
-        c.send("make a file")
-        wait_until(lambda: not c.busy, what="the turn")
+        with closing(control.Controller(d, work)) as c:
+            c.listeners.append(lambda e: asked.append(time.time()) if e["type"] == "model_call" else None)
+            c.send("make a file")
+            wait_until(lambda: not c.busy, what="the turn")
+            assert asked[0] < taken["at"]
+            assert (work / "made.txt").exists()
+            assert c.undo()["files"] == [{"status": "A", "path": "made.txt"}]
+            assert not (work / "made.txt").exists()
     finally:
         srv.close()
-    first_call = asked[0][1]
-    assert first_call < taken["at"]                                       # the model was asked while it was taken
-    assert (work / "made.txt").exists()
-    assert c.undo()["files"] == [{"status": "A", "path": "made.txt"}]    # and the command came after it
-    assert not (work / "made.txt").exists()
 
 
 def objects_in(git_dir: Path) -> int:

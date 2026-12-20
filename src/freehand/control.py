@@ -1,9 +1,8 @@
-"""A session driven by a program instead of the terminal interface: the web and desktop interface (server.py).
+"""Session control for the Web and Desktop interfaces.
 
-A Controller owns one session's Agent. It runs each turn in a thread, as the terminal interface does (a snapshot of
-the files first, the environment and instructions in front of the first message, messages typed meanwhile delivered at
-the model's next step), and reports what happens as plain dicts to whoever listens. What has happened before is read
-back from the journal with history(), in the same shapes.
+A Controller owns one session's Agent and runs each turn in a thread. It snapshots the files, supplies the
+environment and instructions with the first message and delivers steering messages at the next model step.
+Listeners receive plain dicts. history() reads the same event shapes back from the journal.
 """
 from __future__ import annotations
 
@@ -19,7 +18,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import export, hooks, model_catalog, session, textutil, user_shell
 from freehand.runtime import filetools, legacy, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     estimate_from_sizes, image_part, message_origin, plan_signs)
@@ -131,9 +130,9 @@ def _tool_history_state(entry: dict[str, Any]) -> dict[str, Any]:
 
 def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
     if data.get("viewed"):
-        return {"type": "context_edit", "viewed": True, "note": ui.viewed_note(data["viewed"])}
+        return {"type": "context_edit", "viewed": True, "note": textutil.viewed_note(data["viewed"])}
     before, after = data.get("tokens_before"), data.get("tokens_after_est")
-    return {"type": "context_edit", "you": you, "note": ui.edit_note(data),
+    return {"type": "context_edit", "you": you, "note": textutil.edit_note(data),
             "tokens_before": before, "tokens_after": after}
 
 
@@ -163,7 +162,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             keys = ("tokens_before", "tokens_after_est", "before", "after", "viewed", "images_before", "images_after")
             out.append(edit_event({key: e.get(key) for key in keys}, bool(e.get("you"))))
         elif k in ("compaction", "compaction_failed"):
-            out.append({"type": "compaction", "note": ui.compaction_note(e)})
+            out.append({"type": "compaction", "note": textutil.compaction_note(e)})
         elif k == "interrupt":
             if out and out[-1]["type"] == "assistant":
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
@@ -253,9 +252,6 @@ def item_summary(item: Any) -> dict[str, Any]:
     if kind == "user" and preview.startswith("[harness]"):
         kind = "note"
     return {"kind": kind, "chars": size, "preview": preview, "images": images}
-
-
-said_item = ui.said_item
 
 
 class ContextSavings:
@@ -367,8 +363,6 @@ class Controller:
         self.elsewhere_since: float | None = None
         self.context_savings = ContextSavings(self.dir)
         self.closed = False
-        self.mcp_names: list[str] | None = None
-        self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -476,10 +470,10 @@ class Controller:
                                     if job["background"] and job["state"] != "terminal"],
                 "bash_jobs": [_bash_event(job) for job in self.agent.bash_jobs.snapshot(include_external=True)],
                 **self.agent.todo_state(),
-                "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
+                "provider": cfg.get("provider") or "openai-responses", "models_scope": model_catalog.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
-                "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
+                "account": self.account(), "service": model_catalog.service_text(cfg, str(m.get("auth") or "")),
                 **self.usage(),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
@@ -493,12 +487,13 @@ class Controller:
         prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
         totals = self.agent.subagent_totals()
         return {**totals, **subagent_usage.breakdown(self.agent.meta, totals),
-                "subagents_text": ui.delegation_text(totals),
+                "subagents_text": textutil.delegation_text(totals),
                 "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
-                "context_window": self.agent.cfg.get("context_window"), "context_share": ui.context_share(self.agent),
+                "context_window": self.agent.cfg.get("context_window"),
+                "context_share": textutil.context_share(self.agent),
                 "compacted_tokens": self.context_savings.tokens(),
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
-                "cost": ui.cost_text(self.agent, long=False)}
+                "cost": textutil.cost_text(self.agent, long=False)}
 
     def publish_keepalive(self) -> None:
         with self.lock:
@@ -600,7 +595,7 @@ class Controller:
             worker = self.worker
             shell = self.shell_proc[0] if self.shell_proc else None
         if shell is not None:
-            inputs.stop_shell(shell)
+            user_shell.stop_shell(shell)
         if self._watch_thread is not threading.current_thread():
             self._watch_thread.join()
         if worker and worker is not threading.current_thread() and worker.is_alive():
@@ -646,18 +641,17 @@ class Controller:
                 self.emit({"type": "suggestion", **result})
 
     def account(self) -> str:
-        """How this session signs its requests, in the page's words: the terminal's commands are not where a person
-        in the browser signs in, and a service of its own address that needs no key is not "not signed in"."""
+        """Show how the session signs requests, including local services that need no key."""
         if self.agent.read_only:
             if self.agent.legacy_recovered:
                 return ("Read-only. Showing the last valid transcript because transcript.json is invalid. "
                         "Fix the edit before continuing in a new session with a supported connection.")
             return legacy.CONTINUE
-        text = ui.plan_text(self.agent)
-        if session.credentials_problem(self.agent.cfg) is None and (text.startswith("Not signed in")
-                                                                     or text.endswith(("no API key", ui.NAME_A_KEY))):
+        text = model_catalog.plan_text(self.agent)
+        if session.credentials_problem(self.agent.cfg) is None and (
+                text.startswith("Not signed in") or text.endswith(("no API key", model_catalog.NAME_A_KEY))):
             return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
-        return text.replace("/login, or set", "sign in under Settings, or set")
+        return text
 
     # ---- another process at work on this session ------------------------------------------------------------------ #
     def _journal_size(self) -> int:
@@ -849,7 +843,7 @@ class Controller:
                 if data.get("cancelled"):
                     output, ok, status = "", False, "stopped"
                 elif data["name"] in COMMAND_TOOLS:
-                    output, ok, status = ui.bash_parts(output)
+                    output, ok, status = export.bash_parts(output)
                 elif data["name"] == "view_image" and not data.get("ok"):
                     ok, status = False, "failed"
                 elif data["name"] in ("checkpoint", "todo"):
@@ -860,7 +854,7 @@ class Controller:
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
-            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+            self.emit({"type": "compaction", "note": textutil.compaction_note(data), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -1185,12 +1179,8 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, command_shell=self.agent.command_shell,
-                                         mcp_names=self.mcp_names, model=self.agent.cfg.get("model")) + text
+            text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model")) + text
             self.fresh = False
-        elif self.mcp_refresh is not None:
-            text = self.mcp_refresh + "\n\n" + text
-        self.mcp_refresh = None
         ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
         self._last_snap = self.agent.tools_gate = ready
         t0 = time.time()
@@ -1203,7 +1193,7 @@ class Controller:
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
             nonlocal kept
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
-            kept = said_item(self.agent.provider.name, cut) if cut else None
+            kept = textutil.said_item(self.agent.provider.name, cut) if cut else None
             if kept:
                 self.agent.journal("assistant", text=cut)
             self.agent.interrupted()
@@ -1264,7 +1254,7 @@ class Controller:
             return []
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
-        """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
+        """Save the message records used by rewind and undo."""
         session._atomic_write_json(self.dir / "messages.json", records)
 
     def interrupt(self, *, target: str | None = None) -> None:
@@ -1282,7 +1272,7 @@ class Controller:
                 self.stopping = True
         if stop_shell:
             if shell is not None:
-                inputs.stop_shell(shell)
+                user_shell.stop_shell(shell)
             return
         if not busy:
             # * Stopping only children leaves the completed reply's cache prefix valid.
@@ -1308,7 +1298,7 @@ class Controller:
     # ---- the person's own commands -------------------------------------------------------------------------------- #
     def shell(self, command: str, share: bool = True) -> dict[str, Any]:
         """`!command`: run in the person's shell, in the working directory; the model gets the output with the next
-        message unless *share* is off. The words the model reads are the terminal interface's."""
+        message unless *share* is off."""
         self._require_writable()
         command = command.strip()
         if not command:
@@ -1327,13 +1317,13 @@ class Controller:
             with self.lock:
                 box.append(proc)
             if cancel.is_set():
-                inputs.stop_shell(proc)
+                user_shell.stop_shell(proc)
 
         try:
             self.emit({"type": "shell_start", "command": command})
             with self.agent.subagent_activity(self.cwd):
                 limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
-                rc, output = inputs.run_shell(command, self.cwd, limit, started=started)
+                rc, output = user_shell.run_shell(command, self.cwd, limit, started=started)
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None
@@ -1417,7 +1407,7 @@ class Controller:
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        return ui.rewind_cut_point(self.agent.items, record, text, nth)
+        return textutil.rewind_cut_point(self.agent.items, record, text, nth)
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
@@ -1450,7 +1440,7 @@ class Controller:
     def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
-        restores them). The notes to the model are the terminal interface's."""
+        restores them)."""
         self.idle()
         self.invalidate_suggestion(persist=False)
         self.agent.keepalive.invalidate()
@@ -1470,7 +1460,7 @@ class Controller:
         offset = len(shown) - len(records)                 # records line up with the newest messages
         record = records[n - offset] if 0 <= n - offset < len(records) else None
         text = shown[n]["text"]
-        cut = self.cut_point(record, *ui.rewind_match(shown, n))
+        cut = self.cut_point(record, *textutil.rewind_match(shown, n))
         code, talk = what in ("code", "both"), what in ("conversation", "both")
         changes: list[tuple[str, str]] = []
         if code and (self.snaps.disabled or not record or not record.get("commit")):
@@ -1562,7 +1552,7 @@ class Controller:
         if n + 1 < len(shown):                             # a reply before the last: cut before the next message
             nxt = n + 1
             record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
-            cut = self.cut_point(record, *ui.rewind_match(shown, nxt))
+            cut = self.cut_point(record, *textutil.rewind_match(shown, nxt))
             if cut is None:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
@@ -1637,7 +1627,7 @@ class Controller:
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
             if value not in offered:
-                raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
+                raise ControlError(f"{model} takes the effort {model_catalog.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):
             if type(value) is not bool:

@@ -12,7 +12,7 @@ import pytest
 
 from freehand import server
 from browser_ui import click, key, review_screenshots
-from repl_driver import wait_until
+from waiting import wait_until
 import test_web_e2e as e2e
 import test_web_files as files
 from test_web_preview import sample_pdf, menu_item

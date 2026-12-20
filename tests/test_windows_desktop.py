@@ -10,7 +10,6 @@ import time
 import pytest
 
 from fakes import FakeResponses, call, say
-from test_mcp import STDIO_SERVER
 from freehand import daemon
 
 
@@ -60,23 +59,13 @@ def test_installed_windows_desktop_runs_and_reuses_its_service(tmp_path):
     env.update(FREEHAND_HOME=str(home), FREEHAND_DESKTOP_SMOKE_HOME=str(home),
                FREEHAND_DESKTOP_SMOKE="1", NO_PROXY="127.0.0.1")
     state_file = home / "web.json"
-    mcp_script = tmp_path / "stdio server.py"
-    mcp_script.write_text(STDIO_SERVER, encoding="utf-8")
-
-    def ask_for_tool(request):
-        context = request["input"][0]["content"][0]["text"]
-        invocation = f"{shlex.quote(str(bundled))} -m freehand mcp"
-        assert "\n- desktop\n" in context and " mcp call <server>" in context
-        cmd = f"{invocation} call desktop echo " + shlex.quote('{"text":"MCP in packaged app"}')
-        return [call("bash", 1, command="printf installed > marker; " + cmd)]
-
-    model = FakeResponses([ask_for_tool, [say("Packaged answer.")]])
+    model = FakeResponses([[call("bash", 1, command="printf installed > marker; cat marker")],
+                           [say("Packaged answer.")]])
     handle = None
     state = None
     try:
         config = {"api_base": model.url, "model": "fake", "auth": "none", "next_question": False,
-                  "session_titles": "off",
-                  "mcp_servers": {"desktop": {"command": sys.executable, "args": [str(mcp_script)]}}}
+                  "session_titles": "off"}
         (home / "config.json").write_text(json.dumps(config), encoding="utf-8")
         launch_app(app, env)
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -100,7 +89,7 @@ def test_installed_windows_desktop_runs_and_reuses_its_service(tmp_path):
         assert (work / "marker").read_text(encoding="utf-8") == "installed"
         assert any(item.get("text") == "Packaged answer." for item in snapshot["history"])
         tool = next(item["output"] for item in model.requests[1]["input"] if item.get("type") == "function_call_output")
-        assert "MCP in packaged app" in tool and "[exit 0" in tool
+        assert "installed" in tool and "[exit 0" in tool
 
         launch_app(app, env)
         reused_pid = json.loads(state_file.read_text(encoding="utf-8"))["pid"]

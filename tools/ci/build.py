@@ -42,7 +42,6 @@ WINDOWS_TESTS = [
     "tests/test_windows_headless.py",
     "tests/test_windows_locks.py",
     "tests/test_daemon.py",
-    "tests/test_mcp.py",
     "tests/test_auth.py",
     "tests/test_windows_command_shells.py",
     "tests/test_ci.py",
@@ -53,12 +52,8 @@ WINDOWS_TESTS = [
 WINDOWS_BROWSER = (
     "tests/test_web_daily.py::test_integrated_terminal_renders_real_shell_output"
 )
-# * test_ci's nested collection imports the full tree, including POSIX-only fcntl/termios modules.
-POSIX_MODULES = (
-    "test_fullscreen",
-    "test_terminal_startup_cleanup",
-    "test_terminal_theme",
-)
+# * test_ci's nested collection imports the POSIX-only fcntl module.
+POSIX_MODULES = ("test_terminal_startup_cleanup",)
 # * These Linux/macOS bundle fixtures create symlinks, unavailable on stock Windows.
 BUNDLE_CASES = (
     "test_prepare_chrome_restores_app_bundle_and_preserves_resources_and_source",

@@ -11,7 +11,7 @@ import pytest
 from browser_ui import click
 from fakes import FakeResponses, say
 from freehand import control, server, session
-from repl_driver import wait_until
+from waiting import wait_until
 import test_web_e2e as e2e
 
 PNG = base64.b64decode(
@@ -1030,9 +1030,9 @@ def _settings_switch(page):
 
 
 def test_settings_save_does_not_overwrite_a_replaying_conversation_with_welcome(tmp_path, page, monkeypatch):
-    from freehand import ui
+    from freehand import model_catalog
 
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: [])
     a = _seed(tmp_path, title="Alpha", journal=_turns(1, "Alpha"))
     b = _seed(tmp_path, title="Big Beta", journal=_turns(12, "Beta", markdown=True))
     httpd, hub = _server(tmp_path)

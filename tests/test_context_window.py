@@ -6,16 +6,14 @@ import json
 import re
 import time
 from http.server import BaseHTTPRequestHandler
-from types import SimpleNamespace
 
 import pytest
 
 from fakes import (FakeAuth, FakeResponses, call, developer_texts, load_runtime, make_session, say, send_json,
-                   signed_in_store, transcript)
+                   transcript)
 from edit_helpers import edit_transcript, expected_edit_estimate, read_transcript, user_item
-from freehand import cli, session, ui
+from freehand import cli, model_catalog, session, textutil
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import Agent
 from test_runtime import serve
 
 
@@ -125,7 +123,7 @@ def test_status_bar_shows_used_over_window(tmp_path):
     agent = load_runtime(h).Agent(h)
     agent.start()
     agent.meta["last_context_tokens"] = 450000
-    assert "prev request: 450.0K/500.0K (90%) input tokens" in ui.status_text(agent)
+    assert "prev request: 450.0K/500.0K (90%) input tokens" in textutil.status_text(agent)
 
 
 def test_every_current_claude_model_through_a_gateway_has_its_window():
@@ -338,7 +336,7 @@ def test_status_line_marks_edited_transcript_with_estimate_and_clears_on_accept(
         assert "prev request: 1,000 input tokens" in line
         assert "transcript edited since" not in line
         assert _status_clock_fields(line) == (expected_time, 0.0, 0.0)
-        assert "prev request:" in ui.status_text(agent) and "input tokens" in ui.status_text(agent)
+        assert "prev request:" in textutil.status_text(agent) and "input tokens" in textutil.status_text(agent)
 
         baseline = read_transcript(h)
         after = edit_transcript(h, lambda items: [
@@ -391,7 +389,7 @@ def test_openrouter_refresh_merges_into_its_source_and_preserves_other_providers
 
     monkeypatch.setattr(auth, "get_json", get_json)
     cfg = {"provider": providers.CHAT, "api_base": "https://openrouter.ai/api/v1", "auth": "api_key"}
-    assert ui._fetch_models(cfg) == ["deepseek/deepseek-v4.1-flash", "vendor/other"]
+    assert model_catalog._fetch_models(cfg) == ["deepseek/deepseek-v4.1-flash", "vendor/other"]
     assert calls == [("https://openrouter.ai/api/v1/models", None)]
     cache = json.loads((auth.home() / "models.json").read_text())
     assert cache["models"]["gpt-6.1-sol"]["context_window"] == 500000
@@ -434,7 +432,7 @@ def test_openrouter_discovery_filters_hidden_models_in_models_shape_and_keeps_da
     assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
     assert capsys.readouterr().out.splitlines() == ["visible-first", "visible-second"]
     assert seen[0] == ("https://openrouter.ai/api/v1/models", None)
-    fetched = ui._fetch_models({"provider": providers.CHAT, "api_base": "https://openrouter.ai/api/v1",
+    fetched = model_catalog._fetch_models({"provider": providers.CHAT, "api_base": "https://openrouter.ai/api/v1",
                                 "auth": "api_key", "api_key_env": "OPENROUTER_API_KEY"})
     assert fetched == ["data-first", "data-second"]
     assert seen[1] == ("https://openrouter.ai/api/v1/models", None)
@@ -646,95 +644,3 @@ def test_refresh_models_drops_non_string_ids_and_window_lookup_ignores_non_strin
     assert session.context_window(42) is None
     assert session.context_window(42, provider="openai-chat", api_base="https://a.example/v1") is None
     assert session._undated_model(42) is None
-
-
-class _SyncThread:
-    def __init__(self, target=None, name=None, daemon=None):
-        self.target = target
-
-    def start(self):
-        self.target()
-
-
-def _interactive(tmp_path, overrides):
-    d = session.create(tmp_path, interactive=True, overrides=overrides)
-    agent = Agent(d)
-    agent.start()
-    interactive = ui.Interactive.__new__(ui.Interactive)
-    interactive.dir = d
-    interactive.agent = agent
-    return interactive, d, agent
-
-
-def _cache_window(window):
-    session._atomic_write_json(auth.home() / "models.json", {
-        "fetched": time.time(),
-        "models": {"gpt-6.1-sol": {
-            "context_window": window, "context_window_source": "openai-responses|https://api.openai.com/v1"}},
-        "sources": {"openai-responses|https://api.openai.com/v1": {
-            "fetched": time.time(), "models": {"gpt-6.1-sol": {"context_window": window}}}},
-    })
-
-
-def test_refresh_models_later_requires_the_official_address_and_a_plan_sign_in(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(session, "refresh_models", lambda *a, **kw: calls.append(a))
-    monkeypatch.setattr(ui, "threading", SimpleNamespace(Thread=_SyncThread))
-    interactive, _d, agent = _interactive(tmp_path, {"model": "gpt-6.1-sol"})
-    interactive.refresh_models_later()
-    assert calls == []
-    signed_in_store(auth.home(), access="fixture-access")
-    agent.cfg["api_base"] = "https://gateway.example/v1"
-    interactive.refresh_models_later()
-    assert calls == []
-    assert agent.cfg["context_window"] == 500000
-
-
-def test_refresh_models_later_applies_fresh_discovery_without_overrides(tmp_path, monkeypatch):
-    signed_in_store(auth.home(), access="fixture-access")
-    calls = []
-
-    def fake(token, api_base, provider=providers.RESPONSES, timeout=60):
-        calls.append((token, api_base))
-        _cache_window(777777)
-
-    monkeypatch.setattr(session, "refresh_models", fake)
-    monkeypatch.setattr(ui, "threading", SimpleNamespace(Thread=_SyncThread))
-    interactive, d, agent = _interactive(tmp_path, {"model": "gpt-6.1-sol"})
-    interactive.refresh_models_later()
-    assert calls == [("fixture-access", "https://api.openai.com/v1")]
-    assert agent.cfg["context_window"] == 777777
-    assert json.loads((d / "config.json").read_text())["context_window"] == 777777
-    interactive.refresh_models_later()
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("overrides", [
-    {"model": "gpt-6.1-sol", "model_options": {"gpt-6.1-sol": {"context_window": 600000}}},
-    {"model": "gpt-6.1-sol", "context_window": 600000},
-])
-def test_refresh_models_later_keeps_explicit_context_window_overrides(tmp_path, monkeypatch, overrides):
-    signed_in_store(auth.home(), access="fixture-access")
-    monkeypatch.setattr(session, "refresh_models", lambda *a, **kw: _cache_window(777777))
-    monkeypatch.setattr(ui, "threading", SimpleNamespace(Thread=_SyncThread))
-    interactive, d, agent = _interactive(tmp_path, overrides)
-    interactive.refresh_models_later()
-    assert agent.cfg["context_window"] == 600000
-    assert json.loads((d / "config.json").read_text())["context_window"] == 600000
-
-
-def test_refresh_models_later_aborts_when_the_connection_changes_during_refresh(tmp_path, monkeypatch):
-    signed_in_store(auth.home(), access="fixture-access")
-    holder = {}
-
-    def fake(token, api_base, provider=providers.RESPONSES, timeout=60):
-        _cache_window(777777)
-        holder["agent"].cfg["api_base"] = "https://other.example/v1"
-
-    monkeypatch.setattr(session, "refresh_models", fake)
-    monkeypatch.setattr(ui, "threading", SimpleNamespace(Thread=_SyncThread))
-    interactive, d, agent = _interactive(tmp_path, {"model": "gpt-6.1-sol"})
-    holder["agent"] = agent
-    interactive.refresh_models_later()
-    assert agent.cfg["context_window"] == 500000
-    assert json.loads((d / "config.json").read_text())["context_window"] == 500000

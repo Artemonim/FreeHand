@@ -11,7 +11,7 @@ import pytest
 
 from fake_providers import FakeChat
 from fakes import BASE_TOOL_SETTINGS, FakeResponses, call, expected_prompt, load_runtime, make_session, say, transcript
-from repl_driver import wait_until
+from waiting import wait_until
 import test_subagent as delegation
 from freehand.runtime.agent import Agent
 from freehand.runtime import progress, providers

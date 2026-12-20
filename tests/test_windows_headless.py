@@ -414,7 +414,7 @@ def test_windows_cli_headless(tmp_path, cli_env, mode):
     model = FakeResponses([[call("bash", 1, command="printf 'tool 한글' > '작업 이름.txt'; cat '작업 이름.txt'")],
                            [say(output)]])
     try:
-        cli_settings(cli_env, api_base=model.url, model="fake", auth="none", hooks={}, mcp_servers={})
+        cli_settings(cli_env, api_base=model.url, model="fake", auth="none", hooks={})
         args = ["-p", "-" if mode == "stdin" else prompt]
         if mode == "json":
             args.append("--json")
@@ -532,7 +532,7 @@ def test_windows_git_inspection_uses_installed_git_and_decodes_unicode(tmp_path,
 
 
 def test_windows_workspace_git_operations_never_run_local_git(tmp_path, bash, monkeypatch):
-    from freehand import inputs
+    from freehand.server import Hub
     from freehand.snapshots import Snapshots
 
     root = tmp_path / "workspace"
@@ -545,7 +545,7 @@ def test_windows_workspace_git_operations_never_run_local_git(tmp_path, bash, mo
     (root / ".gitignore").write_text("ignored.txt\ngit.exe\n", encoding="utf-8")
     (root / "ignored.txt").touch()
     (root / "한글🔧.txt").write_text("work", encoding="utf-8")
-    files = inputs.FileIndex(root).list()
+    files = Hub(root).files(root, ".txt")
     assert "한글🔧.txt" in files and "ignored.txt" not in files
     assert Snapshots(tmp_path, root).checkpoint("workspace")
 
@@ -596,25 +596,25 @@ def test_windows_hook_timeout_and_background_handoff(tmp_path, cli_env, monkeypa
 def test_windows_user_shell_streams_and_can_be_cancelled(tmp_path, bash, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from freehand import inputs
+    from freehand import user_shell
 
     monkeypatch.setenv("FREEHAND_BASH", bash)
     command = "printf '실시간'; printf ' stderr' >&2; sleep 30"
     processes, chunks = [], []
     with ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(inputs.run_shell, command, tmp_path, started=processes.append, output=chunks)
+        result = pool.submit(user_shell.run_shell, command, tmp_path, started=processes.append, output=chunks)
         try:
             deadline = time.monotonic() + 5
             while b"stderr" not in b"".join(chunks) and not result.done() and time.monotonic() < deadline:
                 time.sleep(0.025)
-            assert inputs.shown_so_far(chunks) == "실시간 stderr"
+            assert b"".join(chunks).decode("utf-8") == "실시간 stderr"
             assert not result.done()
         finally:
             if processes and not result.done():
-                inputs.stop_shell(processes[0])
+                user_shell.stop_shell(processes[0])
         code, output = result.result(timeout=5)
     assert code != 0 and output == "실시간 stderr"
-    assert inputs.run_shell("exit 7", tmp_path) == (7, "")
+    assert user_shell.run_shell("exit 7", tmp_path) == (7, "")
 
 
 def test_windows_foreground_web_starts_real_turns(tmp_path, cli_env):

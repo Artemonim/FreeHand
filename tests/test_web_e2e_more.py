@@ -560,8 +560,8 @@ def test_overview_changes_follow_a_running_turn_and_an_undo(tmp_path, isolated_h
         stop(httpd, srv)
 
 
-def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_path, isolated_home, page, monkeypatch):
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+def test_settings_ask_before_removing_and_say_what_they_did(tmp_path, isolated_home, page, monkeypatch):
+    monkeypatch.setattr("freehand.model_catalog._fetch_models", lambda cfg: [])
     srv = FakeResponses([])
     httpd, hub = serve(tmp_path, srv.url, page)
     pane = "document.querySelector('#dialog .pane')"
@@ -587,22 +587,6 @@ def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_pat
         page.eval("[...document.querySelectorAll('dialog[open] button.danger')].pop().click()")
         page.wait_for(f"!{pane}.textContent.includes('OpenRouter')")
 
-        page.eval("[...document.querySelectorAll('#dialog nav button')].find(b => b.dataset.tab === 'mcp').click()")
-        fill = ("(() => { const f = [...document.querySelectorAll('#dialog .pane form input')];"
-                " const set = (n, v) => { f[n].value = v; f[n].dispatchEvent(new Event('input')); };"
-                " set(0, 'files'); set(1, %s); document.querySelector('#dialog .pane form').requestSubmit(); })()")
-        page.eval(fill % "'echo one'")
-        page.wait_for("$('toasts').textContent.includes('Files added')")
-        page.eval(fill % "'echo two'")
-        page.wait_for(f"{pane}.textContent.includes('There is a server named files already. Replace it?')")
-        page.eval(click % "'Replace'")
-        page.wait_for(f"{pane}.textContent.includes('echo two')")
-        assert session.load_settings()["mcp_servers"]["files"]["command"] == "echo"
-        assert session.load_settings()["mcp_servers"]["files"]["args"] == ["two"]
-        page.eval(click % "'Remove'")
-        page.wait_for(f"{pane}.textContent.includes('Remove files?')")
-        page.eval(click % "'Remove'")
-        page.wait_for(f"{pane}.textContent.includes('No MCP servers yet.')")
         page.eval("document.getElementById('dialog').close()")
 
         base = server.address(httpd, hub).split("/?")[0]
@@ -922,7 +906,7 @@ def test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort(t
         fetched.append(1)
         time.sleep(1.5)
         return ["claude-haiku", "gpt-luna", "gpt-sol"]
-    monkeypatch.setattr("freehand.ui._fetch_models", slow)
+    monkeypatch.setattr("freehand.model_catalog._fetch_models", slow)
     srv = FakeResponses([[say("on luna")]])
     httpd, hub = serve(tmp_path, srv.url, page)
     # each row says the model's name as people say it; the service's own spelling is its tooltip
@@ -960,7 +944,7 @@ def test_before_the_list_comes_the_panel_says_so_and_fills_in(tmp_path, page, mo
     def held(cfg):
         gate.wait(10)
         return ["only-one"]
-    monkeypatch.setattr("freehand.ui._fetch_models", held)
+    monkeypatch.setattr("freehand.model_catalog._fetch_models", held)
     srv = FakeResponses([])
     httpd, hub = serve(tmp_path, srv.url, page)
     try:
@@ -1066,7 +1050,8 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
     host = urllib.parse.urlparse(srv.url).hostname
     monkeypatch.setattr("freehand.modelmetadata.bundled_efforts",
                         lambda: {host: {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}})
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"])
+    monkeypatch.setattr("freehand.model_catalog._fetch_models",
+                        lambda cfg: ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"])
     httpd, hub = serve(tmp_path, srv.url, page)
     seg = "[...document.querySelectorAll('.pop.models .seg button')].map(b => b.textContent)"
 

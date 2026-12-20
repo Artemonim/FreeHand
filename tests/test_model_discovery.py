@@ -7,7 +7,6 @@ import inspect
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 import subprocess
 import sys
 import threading
@@ -15,9 +14,9 @@ import time
 
 import pytest
 
-from freehand import cli, session, ui
+from freehand import cli, model_catalog, session
 from freehand.runtime import auth
-from repl_driver import Driver, wait_until
+from waiting import wait_until
 import test_connections as conn
 import test_workbench as wb
 
@@ -108,7 +107,7 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(ui, "models_now", fail)
+    monkeypatch.setattr(model_catalog, "models_now", fail)
     for route in ["/api/models", f"/api/sessions/{sid}/models"]:
         status, result = client.request(route)
         assert status == 502 and result["code"].startswith("discovery_")
@@ -116,14 +115,6 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
     monkeypatch.setattr(auth, "get_json", fail)
     assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 1
     assert capsys.readouterr().err.strip() == result["error"]
-    shown = []
-    terminal = object.__new__(ui.Interactive)
-    terminal.agent = SimpleNamespace(cfg={})
-    terminal.model_cache = {}
-    terminal.wait = fail
-    terminal.say = lambda text, style: shown.append(text)
-    terminal.models()
-    assert len(shown) == 1 and PRIVATE not in str(shown)
 
 
 def test_missing_kimi_key_keeps_freehands_own_guidance(client, monkeypatch):
@@ -136,20 +127,6 @@ def test_missing_kimi_key_keeps_freehands_own_guidance(client, monkeypatch):
         status, result = client.request(route)
         assert status == 502 and result["code"] == "discovery_credentials"
         assert "freehand login kimi-coding" in result["error"] and variable in result["error"]
-
-
-def test_terminal_picker_uses_safe_error(client, model_service):
-    configure(client, model_service)
-    controller = client.hub.controller(wb.create(client))
-    driver = Driver(controller.dir, controller.cwd)
-    try:
-        driver.send("/model\r")
-        wait_until(lambda: "Authentication failed (HTTP 401)" in driver.out,
-                   timeout=15, what="safe model discovery error")
-        driver.wait_idle()
-        assert PRIVATE not in driver.out
-    finally:
-        driver.quit()
 
 
 def test_chatgpt_cli_bounds_signin_and_model_requests(monkeypatch, capsys):
@@ -182,3 +159,20 @@ def test_cli_times_out_without_retrying_a_silent_service(client, model_service, 
     assert 4 <= time.monotonic() - start < 10
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip() == "Connection check timed out. Try again later."
+
+
+def test_the_model_list_is_kept_and_fetched_again_behind_it_when_old(monkeypatch):
+    calls = []
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: calls.append(1) or [f"m{len(calls)}"])
+    cfg = {"provider": "openai-responses", "api_base": "https://example.test/v1", "api_key_env": "K"}
+    assert model_catalog.models_now(cfg) == ["m1"] and model_catalog.models_now(cfg) == ["m1"] and len(calls) == 1
+    model_catalog.warm_models(cfg)
+    monkeypatch.setattr(model_catalog, "WARM", True)
+    key = model_catalog.models_key(cfg)
+    model_catalog._models_seen[key] = (time.time() - model_catalog.MODELS_FRESH_S - 1, ["m1"])
+    assert model_catalog.models_now(cfg) == ["m1"]
+    wait_until(lambda: model_catalog._models_seen[key][1] == ["m2"], what="the list fetched again")
+    other = {**cfg, "api_base": "https://other.test/v1"}
+    model_catalog.warm_models(other)
+    wait_until(lambda: model_catalog.models_key(other) in model_catalog._models_seen, what="the warm fetch")
+    assert len(calls) == 3

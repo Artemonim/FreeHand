@@ -30,7 +30,7 @@ def test_documentation_allowlist(path):
 
 
 @pytest.mark.parametrize('path', [
-    'src/freehand/ui.py', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
+    'src/freehand/headless.py', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
     'tests/test_ci.py', 'pyproject.toml', 'uv.lock', 'AGENTS.md', 'docs/script.py', 'docs/site.js',
     'docs/package.json', 'README.py', 'new-file',
 ])
@@ -46,7 +46,7 @@ def route(paths, event_name='push', ref='refs/heads/main', workflow='CI', base=B
 @pytest.mark.parametrize('event', ['push', 'pull_request'])
 def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
     assert not route(['README.md', 'docs/releasing.md'], event_name=event)
-    assert route(['README.md', 'src/freehand/ui.py'], event_name=event)
+    assert route(['README.md', 'src/freehand/headless.py'], event_name=event)
     assert route([], event_name=event)
 
 

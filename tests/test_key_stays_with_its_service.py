@@ -11,7 +11,7 @@ import pytest
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, say
-from freehand import cli, connections, session, ui
+from freehand import cli, connections, model_catalog, session
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent
 
@@ -156,7 +156,7 @@ def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tm
 def test_the_banner_does_not_name_a_key_that_is_not_sent(tmp_path, keys, overrides, shown):
     agent = Agent(session.create(tmp_path, interactive=True, overrides=overrides))
     agent.start()
-    assert ui.plan_text(agent) == shown
+    assert model_catalog.plan_text(agent) == shown
 
 
 def test_a_key_typed_for_another_address_is_not_saved_over_the_openai_key(keys):

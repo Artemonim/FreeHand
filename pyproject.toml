@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 requires-python = ">=3.12"
-dependencies = ["prompt_toolkit>=3.0.43", "rich>=13.7"]
+dependencies = ["markdown-it-py>=4"]
 
 [project.urls]
 Homepage = "https://github.com/microsoft/FreeHand"

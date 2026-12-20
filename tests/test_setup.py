@@ -5,14 +5,15 @@ import io
 import json
 import stat
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from fakes import FakeResponses, call, meta, say
-from repl_driver import Driver, wait_until
-from freehand import cli, session
+from freehand import cli, control, headless, model_catalog, session
 from freehand.runtime import auth, providers
+from freehand.runtime.agent import Agent
 
 
 # ---- settings ------------------------------------------------------------------------------------------------------ #
@@ -25,7 +26,7 @@ def test_settings_that_are_not_valid_json_stop_the_command_line_and_are_never_wr
     err = capsys.readouterr().err
     assert "config.json is not valid JSON (line 2, column " in err and "Fix it" in err
     with pytest.raises(session.SettingsError):
-        session.save_setting("theme", "light")          # e.g. /theme in a session that was already open
+        session.save_setting("theme", "light")
     assert (isolated_home / "config.json").read_text() == broken
     assert session.load_settings() == {}
 
@@ -63,6 +64,38 @@ def test_a_gateway_or_a_local_server_needs_no_credentials():
     assert session.credentials_problem({"provider": "openai-chat", "api_base": "http://127.0.0.1:11434/v1"}) is None
     assert session.credentials_problem({"provider": "openai-responses", "auth": "none"}) is None
     assert "freehand login" in session.credentials_problem({"provider": "openai-responses"})
+
+
+def test_status_names_the_credentials_without_showing_keys(tmp_path, isolated_home, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-the-environment")
+    auth.Store().set_api_key("KIMI_CODE_API_KEY", "sk-kimi-saved")
+    skill = isolated_home / "skills" / "release"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: release\ndescription: Cut a release\n---\n")
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "KIMI_CODE_API_KEY: saved" in out and "OPENAI_API_KEY: environment" in out
+    assert "sk-kimi-saved" not in out and "sk-from-the-environment" not in out
+    assert cli.main(["skills"]) == 0
+    assert "release" in capsys.readouterr().out
+
+
+def test_status_names_the_key_in_use_the_way_the_credentials_list_does(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("GATEWAY_KEY", raising=False)
+    auth.Store().set_api_key("GATEWAY_KEY", "sk-gw-test")
+    auth.Store().set_api_key("OPENROUTER_API_KEY", "sk-ant-test")
+    d = session.create(tmp_path, interactive=True, overrides={
+        "provider": "openai-responses", "api_base": "http://127.0.0.1:4000", "api_key_env": "GATEWAY_KEY",
+        "model": "claude-haiku-4-5"})
+    agent = Agent(d)
+    agent.load_config()
+    assert "GATEWAY_KEY saved via 127.0.0.1:4000" in model_catalog.plan_text(agent)
+    assert cli.main(["status"]) == 0
+    creds = capsys.readouterr().out
+    assert "GATEWAY_KEY: saved" in creds and "OPENROUTER_API_KEY: saved" in creds
 
 
 def test_a_saved_api_key_signs_requests_and_is_never_printed(tmp_path, monkeypatch, capsys, isolated_home):
@@ -120,21 +153,14 @@ def test_a_key_for_another_service_is_saved_under_the_name_config_json_uses(monk
     assert cli.main(["logout", "--key-env", "GATEWAY_API_KEY"]) == 0 and providers.api_key("GATEWAY_API_KEY") is None
 
 
-def test_a_message_without_credentials_is_kept_in_the_input_and_nothing_is_sent(tmp_path, monkeypatch):
+def test_a_message_without_credentials_is_not_sent(tmp_path, monkeypatch):
     monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
-    auth.Store().set_api_key("OPENAI_API_KEY", "sk-about-to-go")              # so the session starts at the input
-    d = session.create(tmp_path, interactive=True)
-    drv = Driver(d, tmp_path)
-    auth.Store().set_api_key("OPENAI_API_KEY", None)
-    drv.send("hello there\r")
-    wait_until(lambda: drv.app.asking == "Set up Freehand", what="the ways to sign in")
-    drv.send("\x1b")                                                          # not now
-    wait_until(lambda: drv.app.prompt.app.is_running and drv.app.prompt.buffer.text == "hello there",
-               what="the message back in the input")
-    assert not drv.app.busy and drv.app.prefill == "" and drv.app.turns_started == 0
-    assert "Nothing to sign requests with yet: /login brings the choices back." in drv.out
-    drv.send("\x15")                                                          # ctrl+u: clear the input, then leave
-    drv.quit()
+    auth.Store().set_api_key("OPENAI_API_KEY", "sk-about-to-go")
+    with closing(control.Controller(session.create(tmp_path, interactive=True), tmp_path)) as controller:
+        auth.Store().set_api_key("OPENAI_API_KEY", None)
+        with pytest.raises(control.ControlError):
+            controller.send("hello there")
+        assert not controller.busy and not controller.agent.meta["model_calls"] and not controller.asked()
 
 
 # ---- what the first message carries -------------------------------------------------------------------------------- #
@@ -408,3 +434,86 @@ def test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none(monke
     monkeypatch.delenv("SSH_CONNECTION")
     monkeypatch.delenv("SSH_TTY", raising=False)
     assert cli.remote_sign_in() is None or "container" in cli.remote_sign_in()
+
+
+def test_print_mode_writes_the_summary_to_stdout(tmp_path, monkeypatch, capsys):
+    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("said hi")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "say hi", "--model", "test-model"]) == 0
+    finally:
+        srv.close()
+    captured = capsys.readouterr()
+    assert captured.out == "said hi\n" and " ├─ $ echo hi" in captured.err
+    assert srv.requests[0]["model"] == "test-model"
+    assert srv.requests[0]["input"][0]["content"][0]["text"].endswith("</context>\n\nsay hi\n")
+
+
+def test_renderer_shows_text_commands_output_and_context_edits():
+    buf = io.StringIO()
+    r = headless.PlainEvents(buf)
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "Checking "}})
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "the tests."}})
+    r("stream", {"event": "response.output_item.done", "data": {}})
+    r("tool_start", {"name": "bash", "args": {"command": "pytest -q", "timeout_s": 600}})
+    r("tool_end", {"name": "bash", "args": {},
+                   "result": "\n".join(f"line {i}" for i in range(20)) + "\n[exit 1, 2.0s]"})
+    r("transcript_edit", {"when": "mid-turn", "before": 40, "after": 12})
+    out = buf.getvalue()
+    assert " ├─ Checking the tests." in out and " ├─ $ pytest -q · timeout 10m 00s" in out
+    assert " │    line 0" in out and "… +15 lines" in out and "line 19" in out and "exit 1 · 2.0s" in out
+    assert " ◆ The model edited its own context · 40 → 12 items" in out
+
+
+def test_the_headless_summary_is_one_line_the_terminal_wraps(tmp_path):
+    srv = FakeResponses([[say("done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=False)
+        buf = io.StringIO()
+        headless.run_headless(d, stderr=buf, message="go")
+    finally:
+        srv.close()
+    last = [line for line in buf.getvalue().splitlines() if "session " in line]
+    assert last and last[-1].endswith(str(d)) and not last[-1].rstrip().endswith("·")
+
+
+def test_windows_shows_web_and_headless_guidance_without_a_command(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "win32")
+    rc = cli.main([])
+    err = capsys.readouterr().err
+    assert rc == 2 and "freehand web" in err and "freehand -p" in err
+    # * Version lookup works without a command.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == 0
+
+
+def test_trace_finds_headless_session_in_cwd_and_check_keeps_toplevel_flags(tmp_path, isolated_home, monkeypatch,
+                                                                            capsys):
+    monkeypatch.chdir(tmp_path)
+    srv = FakeResponses([[say("headless-done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        rc = cli.main(["-p", "say hi"])
+        assert rc == 0
+        capsys.readouterr()
+        # * `freehand trace --verify` with no ID must find the latest headless `-p` session in cwd.
+        assert cli.main(["trace", "--verify"]) == 0
+        out = capsys.readouterr().out
+        assert "verified" in out.lower() or "ok" in out.lower() or "request" in out.lower()
+    finally:
+        srv.close()
+    # * Top-level `--provider` / `--api-base` before `check` must not be overwritten by subparser defaults.
+    monkeypatch.setenv("CUSTOM_CHECK_KEY", "sk-test")
+    srv2 = FakeResponses([[say("ok")]])
+    try:
+        rc2 = cli.main(["--provider", "openai-responses", "--api-base", srv2.url,
+                        "--api-key-env", "CUSTOM_CHECK_KEY", "--model", "gpt-6-astra", "check"])
+        out2 = capsys.readouterr().out + capsys.readouterr().err
+        assert "Not signed in" not in out2 and srv2.url in out2
+        assert rc2 in (0, 1)
+    finally:
+        srv2.close()

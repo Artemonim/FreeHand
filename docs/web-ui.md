@@ -76,8 +76,8 @@ Both bearer-authenticated routes validate the session ID, directory, and registr
 - Preview has a browser's bar: reload, the address (a local one only), panel or phone width, and open in your
   browser. The page fills the panel; until one is opened, the panel says how to start a dev server.
 - A right-click on a session or project in the sidebar opens the same menu as its ⋯ button.
-- Settings is one window with a sidebar of pages: General, Appearance, Shortcuts, Models, Context; Tools (MCP
-  servers, Skills); Data (Usage, Workspaces, Trash); and Freehand (Advanced, About, with the service's health). Each
+- Settings is one window with a sidebar of pages: General, Appearance, Shortcuts, Models, Prompt Cache, Context,
+  Tools (Subagents, Skills), Data (Usage, Workspaces, Trash) and Freehand (About, with service health). Each
   page has a title and a line on what it is for; its settings are rows grouped into cards, a name on the left and
   the control on the right. Settings opens on General once a model is connected, on Models before. Small windows
   use a section picker above the content.
@@ -106,8 +106,7 @@ Both bearer-authenticated routes validate the session ID, directory, and registr
   output are still available by expanding the work. The latest description stays through subsequent model calls,
   until another description or the turn ends; turns without descriptions keep the usual fallback.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
-  bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
-  the terminal's `/thinking` setting remains independent.
+  bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data.
 - Inside expanded work, each bash step uses its description as its title when available. Open the step to inspect
   the complete original command and its output. Described steps start collapsed, including while running; failed
   steps still open automatically. Older steps without descriptions continue to show the command as their title.

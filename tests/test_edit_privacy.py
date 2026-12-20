@@ -7,7 +7,7 @@ import re
 
 from edit_helpers import (edit_transcript, journal_records, make_png, request_notes, user_item, write_transcript)
 from fakes import FakeResponses, make_session, say
-from freehand import ui
+from freehand import textutil
 from freehand.runtime import providers
 from freehand.runtime.agent import Agent
 
@@ -99,7 +99,7 @@ def test_harness_events_notes_and_meta_do_not_leak_user_content_images_or_digest
         if kind == "transcript_edit":
             for info in data.get("added_images", []):
                 assert set(info) <= ALLOWED_IMAGE_META
-            note = ui.edit_note(data)
+            note = textutil.edit_note(data)
             assert not any(value in note for value in forbidden)
 
     notes = [note for request in srv.requests for note in request_notes(request, RESPONSES)]

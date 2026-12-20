@@ -33,17 +33,20 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   `subagent_jobs.py`, `compaction.py`, `keepalive.py`, `winshell.py`, plus Windows-only `winprocess.py`). Standard
   library only, Python 3.12+. Harbor copies this directory without the installed package. Only Harbor setup may
   provision Python; it passes the checked interpreter to `run.sh`, which validates it and never installs packages.
-- `src/freehand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.12+.
+- `src/freehand/`: Python 3.12+ CLI and shared session code. Use `freehand web` for interactive work or
+  `freehand -p TASK` / `freehand --resume ID -p TASK` for headless runs. `headless.py` separates progress on
+  stderr from the answer or schema 1 JSONL on stdout. Plain progress and HTML export use `markdown-it-py`.
+  `model_catalog.py`, `textutil.py` and `user_shell.py` are independent of terminal UI libraries.
 - `src/freehand/control.py`, `server.py`, `workbench.py`, `web/`: the browser interface (`freehand web`), including
   `panels.js` and `workbench.js`. Standard library and plain JavaScript, no build step and no dependency.
   `desktop/` is an Electron shell around it and holds no agent code.
 - `run.ps1` / `build.ps1`: Windows build/update helpers for the local fork (`status`, `update`, `build`, `autostart`).
 - `TODO.md`: active roadmap and track specifications for this fork.
-- `src/freehand/mcp.py`: the MCP client behind `freehand mcp`. Servers are reached from bash; they are never turned
-  into tools of the model.
+- `src/freehand/ui_state.py`: revision-aware draft and preference storage in `workbench.sqlite3`.
+  `/api/ui-state` and the legacy `/api/workbench/state` share this store during the UI migration.
 - `src/freehand/prompt.md`: the system prompt.
-- `tests/`: offline tests. `fakes.py` and `fake_providers.py` script the model APIs; `repl_driver.py` drives the
-  interactive interface in a pseudo-terminal.
+- `tests/`: offline tests. `fakes.py` and `fake_providers.py` script the model APIs; `waiting.py` provides the
+  shared wait helper for asynchronous work.
 
 ## Rules
 
@@ -102,5 +105,5 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   quarantine/mirror infrastructure to upstream files or fork modules, and do not reopen that class in reviews. In
   scope for browser-facing surfaces: validating `(session_id, job_id)` on Web/REST endpoints such as `bash_jobs`
   `tail`/`cancel` (no arbitrary file paths or path traversal), keeping the session lease consistent across
-  TUI/Web/CLI clients, and preserving default behavior byte-for-byte when an opt-in feature is off
+  Desktop/Web/CLI clients, and preserving default behavior byte-for-byte when an opt-in feature is off
   (`bash_jobs.enabled = false`).

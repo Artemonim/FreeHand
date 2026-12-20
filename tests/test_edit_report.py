@@ -289,7 +289,7 @@ def test_f12_excluded_message_image_does_not_inflate_size_estimate_or_notes(tmp_
     assert (images_before, images_after) == (0, 0) and estimate == 1000
     assert chars_after == chars_before and chars_after < len(image_data_url(large_png))
 
-    from freehand import ui
+    from freehand import textutil
     reports = []
     for event, observed, request in (
             (event_a, observed_a, request_a), (event_b, observed_b, request_b)):
@@ -309,11 +309,11 @@ def test_f12_excluded_message_image_does_not_inflate_size_estimate_or_notes(tmp_
         assert "WARNING:" not in note
         base64_marker = base64.b64encode(large_png).decode()[80:200]
         assert base64_marker not in note and base64_marker not in json.dumps(event)
-        assert base64_marker not in ui.edit_note(event) and "1.0K" in ui.edit_note(event)
+        assert base64_marker not in textutil.edit_note(event) and "1.0K" in textutil.edit_note(event)
     assert event_a["items_after"] == len(after_a) == len(baseline_a)
     assert event_b["items_after"] == len(after_b) == len(baseline_b) - 1
     assert event_a["items_after"] != event_b["items_after"]
-    assert ui.edit_note(event_a) == ui.edit_note(event_b)
+    assert textutil.edit_note(event_a) == textutil.edit_note(event_b)
     assert "WARNING:" not in reports[1] and "old excluded text" not in reports[0]
 
 

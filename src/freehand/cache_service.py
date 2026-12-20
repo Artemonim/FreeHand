@@ -13,7 +13,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from freehand import connections, modelmetadata, session, ui
+from freehand import connections, model_catalog, modelmetadata, session
 from freehand.runtime import cache_probe, prompt_cache, providers
 from freehand.runtime.agent import (DEFAULT_CONFIG, KEEPALIVE_PRICE_HOSTS, LONG_CONTEXT_ABOVE, PRICING, Agent,
                                     base_model, plan_signs)
@@ -342,7 +342,7 @@ class CacheService:
         saved = settings["connections"][cid].get("models")
         discovered = self.discovered.get(cid)
         known = saved if isinstance(saved, list) and saved else (
-            discovered[1] if discovered and discovered[0] == ui.models_scope(cfg) else [])
+            discovered[1] if discovered and discovered[0] == model_catalog.models_scope(cfg) else [])
         return list(dict.fromkeys(name for name in (cfg.get("model"), *known) if prompt_cache.valid_key(name)
                                   and len(name) <= 400))
 
@@ -352,9 +352,9 @@ class CacheService:
             if discover not in settings["connections"]:
                 raise ValueError("Connection not found.")
             cfg = self._picker(discover, settings)
-            scope = ui.models_scope(cfg)
+            scope = model_catalog.models_scope(cfg)
             try:
-                names = ui.offered_models(cfg)
+                names = model_catalog.offered_models(cfg)
             except Exception as exc:
                 code, _ = connections.discovery_error(exc)
                 raise Conflict(f"Model discovery failed ({code}).") from None

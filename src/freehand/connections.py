@@ -342,10 +342,10 @@ def _connection_endpoint(config: dict) -> dict:
 
 
 def models(request: dict, cwd: Path) -> dict:
-    from freehand import ui
+    from freehand import model_catalog
     raw, cfg = _connection_config(request.get("id"), cwd)
     try:
-        names = ui.list_models(cfg)
+        names = model_catalog.list_models(cfg)
         cache = session.models_cache()
 
         def metadata(name: str) -> dict:

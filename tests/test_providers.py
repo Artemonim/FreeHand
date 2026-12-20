@@ -9,7 +9,7 @@ import pytest
 from fake_providers import FakeChat, _Server, _sse
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, expected_prompt, load_runtime,
                    make_session, meta, say, send_sse, stream_events, transcript)
-from freehand import session, ui
+from freehand import session, textutil
 from freehand.runtime import providers
 
 
@@ -486,7 +486,7 @@ def test_openrouter_flex_cost_reaches_the_interactive_session_total(tmp_path):
     assert m["cost_known"] is True
     assert m["cost_usd"] == pytest.approx(2 * 0.008241)
     assert (m["input_tokens"], m["output_tokens"]) == (4868, 1224)
-    assert "$0.02" in ui.status_text(agent)
+    assert "$0.02" in textutil.status_text(agent)
     events = (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
     assert [e["cost_usd"] for e in map(json.loads, events) if e["kind"] == "model_call"] == pytest.approx(
         [0.008241, 0.008241])

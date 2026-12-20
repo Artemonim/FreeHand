@@ -457,7 +457,7 @@ def test_models_rows_wear_brand_marks_and_keep_lesser_actions_out_of_sight(page)
 def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monkeypatch):
     from freehand import connections
     from freehand.runtime import auth
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+    monkeypatch.setattr("freehand.model_catalog._fetch_models", lambda cfg: [])
     page.eval("void openSettings('account')")
     # nothing works yet: what new conversations would use says so, and the services are there to pick from
     page.wait_for("Boolean(document.querySelector('#dialog .service-tile[data-service=openai]'))")
@@ -484,7 +484,7 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
     it; a custom endpoint keeps its address, protocol and key, the key under a variable of its own."""
     import http.server
     import threading
-    from freehand import ui as model_ui
+    from freehand import model_catalog
     from freehand import connections
     from freehand.runtime import auth
 
@@ -503,8 +503,8 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
     local = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Models)
     threading.Thread(target=local.serve_forever, daemon=True).start()
     address = f"http://127.0.0.1:{local.server_address[1]}/v1"
-    fetch = model_ui._fetch_models
-    monkeypatch.setattr(model_ui, "_fetch_models", lambda cfg: fetch(cfg) if cfg["api_base"] == address else [])
+    fetch = model_catalog._fetch_models
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: fetch(cfg) if cfg["api_base"] == address else [])
     try:
         page.eval("void openSettings('account', 'ollama')")
         page.wait_for("Boolean(document.querySelector('#dialog input[type=url]'))")

@@ -9,7 +9,7 @@ import pytest
 import test_server as api
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
-from repl_driver import wait_until
+from waiting import wait_until
 from freehand import session, suggestions
 from freehand.runtime.agent import Agent
 

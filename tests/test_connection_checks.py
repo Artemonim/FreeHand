@@ -6,7 +6,7 @@ import urllib.error
 
 import pytest
 
-from freehand import session, ui
+from freehand import model_catalog, session
 from freehand.runtime import auth, providers
 import test_connections as conn
 import test_workbench as wb
@@ -15,7 +15,7 @@ client = wb.client
 
 
 def test_save_requests_a_check_only_when_connection_details_change(client, monkeypatch):
-    monkeypatch.setattr(ui, "list_models", lambda cfg: pytest.fail("saving must not contact the service"))
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: pytest.fail("saving must not contact the service"))
     config = {"provider": "openai-chat", "api_base": "https://work.example/v1", "auth": "api_key",
               "api_key_env": "FIXTURE_CHECK_KEY", "model": "custom"}
     status, made = conn.post(client, name="Work", config=config)
@@ -58,7 +58,7 @@ def test_check_failure_keeps_saved_config_and_never_echoes_third_party_text(clie
     def fail(cfg):
         raise error
 
-    monkeypatch.setattr(ui, "list_models", fail)
+    monkeypatch.setattr(model_catalog, "list_models", fail)
     status, result = wb.post(client, "connection-models", id=cid)
     assert status == 502 and result["code"] == "discovery_" + code
     assert detail in result["error"] and "fixture-private" not in str(result)
@@ -91,7 +91,7 @@ def test_discovery_fetches_once_with_a_short_timeout(client, monkeypatch, mode):
 
 
 def test_empty_model_list_is_not_an_authentication_failure(client, monkeypatch):
-    monkeypatch.setattr(ui, "list_models", lambda cfg: [])
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: [])
     cid = conn.add(client)
     assert wb.post(client, "connection-models", id=cid) == (200, {
         "models": [], "current": "custom", "metadata": {},
@@ -113,7 +113,7 @@ def test_connection_endpoint_strips_credentials_query_fragment_and_trailing_slas
             "crafted": {"name": "Crafted", "config": raw},
         },
     })
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["custom"])
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: ["custom"])
     status, result = wb.post(client, "connection-models", id="crafted")
     assert status == 200, result
     assert result["endpoint"] == {"provider": "openai-chat",

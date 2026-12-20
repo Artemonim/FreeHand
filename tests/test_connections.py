@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from freehand import connections, session, ui
+from freehand import connections, model_catalog, session
 from freehand.runtime import auth
 import test_workbench as wb
 
@@ -116,8 +116,8 @@ def test_explicit_discovery_uses_selected_saved_connection_not_active_gateway(cl
     cfg = {"provider": "openai-chat", "api_base": "http://localhost:9000/v1", "auth": "none", "model": "local"}
     cid = add(client, "Local", cfg)
     calls = []
-    monkeypatch.setattr(ui, "models_now", lambda config: calls.append(config.copy()) or ["local", "other"])
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+    monkeypatch.setattr(model_catalog, "models_now", lambda config: calls.append(config.copy()) or ["local", "other"])
+    monkeypatch.setattr(model_catalog, "list_models", model_catalog.models_now)
     assert wb.post(client, "connection-models", id=cid)[1]["models"] == ["local", "other"]
     assert len(calls) == 1 and calls[0]["api_base"] == cfg["api_base"]
     assert calls[0].get("gateway") is None and calls[0]["auth"] == "none"
@@ -128,8 +128,8 @@ def test_discovery_errors_do_not_echo_secret_response_content(client, monkeypatc
     cid = add(client)
     def fail(config):
         raise RuntimeError("header Bearer fake-secret")
-    monkeypatch.setattr(ui, "models_now", fail)
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+    monkeypatch.setattr(model_catalog, "models_now", fail)
+    monkeypatch.setattr(model_catalog, "list_models", model_catalog.models_now)
     status, result = wb.post(client, "connection-models", id=cid)
     assert status == 502 and "fake-secret" not in json.dumps(result)
     assert "manually" in result["error"]
@@ -155,14 +155,14 @@ def test_model_options_apply_to_new_sessions_and_switch_without_sticky_limits(cl
 def test_existing_session_gateway_and_discovery_cache_are_not_global(client):
     session.save_setting("gateway", {"api_base": "https://old.example/v1", "api_key_env": "OLD_KEY"})
     original = session.new_config(Path.cwd(), interactive=True)
-    key = ui.models_key(original)
+    key = model_catalog.models_key(original)
     session.save_setting("gateway", {"api_base": "https://new.example/v1", "api_key_env": "NEW_KEY"})
-    assert ui.models_key(original) == key
+    assert model_catalog.models_key(original) == key
     cid = add(client, config={"provider": "openai-chat", "auth": "none", "model": "local",
                              "api_base": "http://localhost:9000/v1"}, default=True)
     cfg = session.new_config(Path.cwd(), interactive=True)
     assert cfg.get("gateway") is None and cfg["connection_id"] == cid
-    assert ui.models_key(cfg) != key
+    assert model_catalog.models_key(cfg) != key
 
 
 def test_discovery_does_not_send_chatgpt_token_to_custom_or_api_key_connection(client, monkeypatch):
@@ -174,7 +174,7 @@ def test_discovery_does_not_send_chatgpt_token_to_custom_or_api_key_connection(c
     for mode, base, expected in [("auto", "https://work.example/v1", "fake-work"),
                                  ("api_key", "https://api.openai.com/v1", "fake-work"),
                                  ("none", "https://work.example/v1", None)]:
-        assert ui._fetch_models({"provider": "openai-responses", "api_base": base,
+        assert model_catalog._fetch_models({"provider": "openai-responses", "api_base": base,
                                  "api_key_env": "WORK_KEY", "auth": mode}) == ["x"]
         assert calls[-1] == (expected, base)
 

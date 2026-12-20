@@ -14,7 +14,7 @@ function run(command, args, env = process.env) {
 
 run("uv", ["run", "--with", "pyinstaller", "pyinstaller", "--noconfirm", "--clean", "--onedir", "--name", "freehand",
   "--distpath", "desktop/runtime", "--workpath", "desktop/.pyinstaller", "--specpath", "desktop/.pyinstaller",
-  "--collect-all", "freehand", "--collect-all", "prompt_toolkit", "--collect-all", "rich",
+  "--collect-all", "freehand",
   "--hidden-import", "freehand.terminal_child", "--hidden-import", "freehand.__main__", "desktop/bundle_entry.py"]);
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-bundle-"));

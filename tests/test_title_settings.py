@@ -4,12 +4,13 @@ from __future__ import annotations
 import base64
 import json
 import threading
+from contextlib import closing
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, say
-from freehand import session
+from freehand import control, session
 from freehand.runtime import auth, providers
-from repl_driver import Driver, wait_until
+from waiting import wait_until
 import test_connections as conn
 import test_workbench as wb
 
@@ -386,27 +387,24 @@ def test_fixed_route_isolation_and_unavailable_skip(client, monkeypatch):
         srv_b.close()
 
 
-def test_tui_shell_command_is_not_first_question_and_title_uses_first_exchange(tmp_path, monkeypatch):
+def test_responses_title_uses_first_exchange_after_shared_shell_output(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "auto_titles", REAL_AUTO_TITLES)
-    srv = FakeResponses([[say("TUI answer.")], [say("TUI title")]])
+    srv = FakeResponses([[say("First answer.")], [say("Session title")]])
     try:
         session.save_setting("api_base", srv.url)
         work = tmp_path / "work"
         work.mkdir()
         directory = session.create(work, interactive=True)
-        drv = Driver(directory, work)
-        try:
-            drv.send("!printf TUI_SHELL_OUTPUT\r")
-            wait_until(lambda: "TUI_SHELL_OUTPUT" in drv.out, what="the shell output")
-            drv.turn("first TUI question")
-            wait_until(lambda: session.info(directory).get("title") == "TUI title", what="the TUI title")
+        with closing(control.Controller(directory, work)) as controller:
+            assert "SHELL_OUTPUT" in controller.shell("printf SHELL_OUTPUT")["output"]
+            controller.send("first question")
+            wait_until(lambda: not controller.busy, what="the first exchange")
             wait_title_threads()
-        finally:
-            drv.quit()
+            assert session.info(directory).get("title") == "Session title"
     finally:
         srv.close()
     assert len(srv.requests) == 2
     title = srv.requests[1]
     assert title["instructions"] == session.TITLE_PROMPT
     content = json.dumps(title["input"])
-    assert "first TUI question" in content and "TUI_SHELL_OUTPUT" not in content
+    assert "first question" in content and "SHELL_OUTPUT" not in content

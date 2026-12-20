@@ -11,7 +11,7 @@ from urllib.parse import quote
 import pytest
 
 from freehand import server, session
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import Client
 from test_web_math import markdown
 import test_web_e2e as e2e

@@ -24,6 +24,7 @@ from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filel
                               providers, shellenv, subagent, todotool)
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
                                     base_model, user_origins)
+from freehand.textutil import edit_note, viewed_note
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -35,8 +36,7 @@ SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeo
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
                          "allow_delegation")
 TRASHED_AT = ".trashed-at"
-# Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
-# terminal interface and headless runs keep prompt.md as the paper gives it.
+# * Web and Desktop render Markdown images. Headless sessions keep the base prompt.
 DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "In the web and desktop interfaces, show a local image in your reply with "
                 "`![description](path/to/image.png)`.\n"
@@ -1071,8 +1071,8 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
-    are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
-    # * The terminal holds its Agent's lease before reading items, including when it owns a live job.
+    are the files in the folder: both sessions work on them."""
+    # * A caller holding its Agent's lease can read items without acquiring the same lock twice.
     with exclusive_lock(d) if acquire_lock else contextlib.nullcontext():
         return _fork_locked(d, items, messages, rewind_users)
 
@@ -1284,11 +1284,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "transcript_edit" and ev.get("viewed"):
-            from freehand.ui import viewed_note
             out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
         elif kind == "transcript_edit":
             who = "You edited" if ev.get("when") == "between turns" else "The model edited"
-            from freehand.ui import edit_note
             note = edit_note({**ev, "before": ev.get("items_before"), "after": ev.get("items_after")})
             out += [f"> ↺ {who} the context: {note}", ""]
         elif kind == "interrupt":
@@ -1567,11 +1565,10 @@ def _model_invocation(value: str | None) -> bool:
     return (value or "").strip().lower() not in ("true", "yes", "1")
 
 
-def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, command_shell: str = "bash",
-                  mcp_names: list[str] | None = None, model: str | None = None) -> str:
+def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, model: str | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
-    own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
-    folder the person does not trust, whose AGENTS.md and skills are then left out.
+    own AGENTS.md, the project's and where the skills are. *project* is False in a folder the person does not trust,
+    whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
     parts = [f"<environment>\n{environment(cwd, model=model)}\n</environment>"]
     mine = user_file()
@@ -1586,28 +1583,4 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, comma
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nAvailable skills. Explicit invocations include the full instructions "
                      f"in the request.\n{rows}\n</skills>")
-    from freehand import mcp
-    names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
-    if names:
-        parts.append(mcp.note(names, own_command(command_shell) + " mcp", command_shell))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
-
-
-def own_command(command_shell: str = "bash") -> str:
-    """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
-    bundled CLI is the program itself, not a Python that takes `-m`."""
-    import shlex
-    import shutil
-    import sys
-    found = shutil.which("freehand")
-    if found and Path(found).resolve().parent == Path(sys.executable).parent:
-        return "freehand"
-    module = "" if getattr(sys, "frozen", False) else " -m freehand"
-    if command_shell in {"pwsh", "powershell"}:
-        from freehand.runtime.winshell import quote_powershell
-
-        return f"& {quote_powershell(sys.executable)}{module}"
-    if command_shell == "cmd":
-        return f'"{sys.executable}"{module}'
-    return f"{shlex.quote(sys.executable)}{module}"

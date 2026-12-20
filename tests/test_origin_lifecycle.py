@@ -11,7 +11,7 @@ from fakes import FakeResponses, make_session, say
 from freehand import session
 from freehand.runtime import compaction, providers
 from freehand.runtime.agent import Agent
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import project as project_fixture
 
 project = project_fixture

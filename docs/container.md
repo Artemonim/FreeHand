@@ -45,18 +45,18 @@ docker build -t freehand .
 **With an API key** (the simplest): pass it from your environment.
 
 ```bash
-docker run --rm -it -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand
+docker run --rm -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand -p "Summarize the project"
 ```
 
 For Kimi Coding, build with `FREEHAND_SPEC` pointing to this fork. Pass `-e KIMI_CODE_API_KEY` instead and
-append the [Kimi CLI flags](usage.md#providers) after the image name.
+insert the [Kimi CLI flags](usage.md#providers) between the image name and `-p`.
 
 **With ChatGPT:** the sign-in returns to a port on 127.0.0.1, which the browser on your machine cannot reach inside a
 container. Sign in on your machine into a Freehand home kept only for the container, and mount that:
 
 ```bash
 FREEHAND_HOME=~/.freehand-container freehand login
-docker run --rm -it -v "$PWD":/work -v ~/.freehand-container:/freehand-home freehand
+docker run --rm -v "$PWD":/work -v ~/.freehand-container:/freehand-home freehand -p "Summarize the project"
 ```
 
 Keep that folder for the container only: do not point an ordinary `freehand` session on your machine at it, since
@@ -64,15 +64,16 @@ the container can write to its settings (hooks among them).
 
 ## Using it
 
-Everything after the image name goes to `freehand`:
+Everything after the image name goes to `freehand`. Use `-p TASK` to start a session and `-c -p TASK` to continue
+the latest session in the working directory. To continue a specific session, replace `-c` with `--resume ID`.
 
 ```bash
-docker run --rm -it -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand          # a session
-docker run --rm -it -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand -c       # continue it
 docker run --rm -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand -p "fix the failing test"
+docker run --rm -v "$PWD":/work -v freehand-home:/freehand-home -e OPENAI_API_KEY freehand -c -p "explain the fix"
 ```
 
-The sessions, the folder's trust answer and `/undo` snapshots stay in the `freehand-home` volume between runs.
+The `freehand-home` volume keeps sessions and the folder's trust answer between runs. Headless runs in this fork
+create no snapshots for Undo or code rewind.
 
 - **File ownership (Linux).** The container runs as root, so files it creates in the project belong to root. Add
   `--user "$(id -u):$(id -g)" -e HOME=/tmp` to run as you, and use it on every run with that volume: a volume first
@@ -86,4 +87,4 @@ The sessions, the folder's trust answer and `/undo` snapshots stay in the `freeh
 - **Do not mount** your home directory, `~/.ssh`, `/var/run/docker.sock` or an SSH agent socket into the container:
   each of them hands back what the container takes away.
 - **`freehand web`** in a container listens on the container's own 127.0.0.1, which your browser cannot reach; use
-  the terminal interface there.
+  `-p TASK` to run tasks in the container.

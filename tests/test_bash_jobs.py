@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
-import io
 import json
 import os
 import re
@@ -21,14 +19,12 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 import pytest
-from prompt_toolkit.output import DummyOutput
-from rich.console import Console
 
 from fake_providers import FakeChat
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, expected_prompt, make_session, say,
                    transcript)
-from repl_driver import Driver, wait_until
-from freehand import cli, control, session, ui
+from waiting import wait_until
+from freehand import cli, control, session
 from freehand.runtime import bash_jobs, providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, tool_specs
 from freehand.runtime.winshell import quote_powershell
@@ -2065,7 +2061,7 @@ def test_disabled_bash_jobs_foreground_turn_does_not_block_revert_files(web):
         srv_b.close()
 
 
-# * ---- headless, interrupt, TUI, identity, multi-client races, delivery budget ------------------------------ #
+# * Headless runs, interrupt, identity, multi-client races and delivery budget
 def test_headless_run_and_resume_cancel_jobs_and_deliver_once(tmp_path, monkeypatch):
     """Headless -p/--resume cancel remaining jobs and leave no live processes; resume delivers saved results once."""
     shell = host_shell()
@@ -2242,97 +2238,6 @@ def test_web_interrupt_and_close_reap_live_jobs(web):
     finally:
         if events is not None and controller is not None:
             events.close(controller)
-        srv.close()
-
-
-def test_tui_session_switch_keeps_live_job_until_next_turn(tmp_path):
-    """Switching TUI sessions keeps the background job's agent and result pending until the next turn."""
-    shell = host_shell()
-    tool = tool_for(shell)
-    work = tmp_path / "tui-work"
-    work.mkdir()
-    write_worker(work)
-    hold = py_cmd(shell, "worker.py", "hold", "ready.txt", "release.txt", "tui-marker")
-    srv = FakeResponses([[call(tool, 1, command=hold, background=True, description="TUI job")],
-                         [say("started")], [say("after switch")]])
-    app = None
-    try:
-        session.write_settings({"api_base": srv.url, "model": "fake", "auth": "none", "status_line": False,
-                                "bash_jobs": {"enabled": True}, "command_shell": shell,
-                                "bash_timeout_s": 20})
-        session.set_trust(work, True)
-        d1 = session.create(work, interactive=True, overrides={"status_line": False})
-        d2 = session.create(work, interactive=True, overrides={"status_line": False})
-        output = io.StringIO()
-        app = ui.Interactive(d1, work, console=Console(file=output, width=160, force_terminal=False,
-                                                       highlight=False), pt_output=DummyOutput())
-        app.agent.log_to_stderr = False
-        assert app.agent.cfg["bash_jobs"]["enabled"] is True
-        assert app.agent.submit("launch") == ("replied", "started")
-        job_id = json.loads(request_output(app.agent, f"call_{tool}_1"))["job_id"]
-        wait_ready(work)
-        first_agent = app.agent
-        app.open(d2)
-        assert app.dir == d2 and app.background_sessions.get(d1) is first_agent
-        assert app.agent is not first_agent and first_agent.has_background_jobs()
-        app.open(d1)
-        assert app.dir == d1 and app.resumed is True and app.agent is first_agent
-        assert d1 not in app.background_sessions
-        release_job(work)
-        wait_terminal(first_agent, job_id)
-        assert len(srv.requests) == 2, "switching sessions must not trigger a model call"
-        assert job_id in pending_index(first_agent)["pending"]
-        assert first_agent.submit("next") == ("replied", "after switch")
-        rows = [row for row in request_notes(srv.requests[2]) if row["job_id"] == job_id]
-        assert len(rows) == 1 and rows[0]["status"] == "ok" and "tui-marker" in rows[0]["tail"]
-        assert pending_index(first_agent)["pending"] == {}
-    finally:
-        if app is not None:
-            app.agent.cancel()
-            for agent in list(app.background_sessions.values()):
-                agent.cancel()
-        srv.close()
-
-
-def test_tui_new_session_and_quit_cancel_background_sessions(tmp_path, monkeypatch):
-    """Starting a new TUI session keeps the old background job; quitting cancels its process tree."""
-    import prompt_toolkit.patch_stdout as patch_stdout_module
-
-    monkeypatch.setattr(patch_stdout_module, "patch_stdout", lambda **kwargs: contextlib.nullcontext())
-    shell = host_shell()
-    tool = tool_for(shell)
-    work = tmp_path / "tui-quit-work"
-    work.mkdir()
-    write_worker(work)
-    hold = py_cmd(shell, "worker.py", "hold", "ready.txt", "release.txt", "tui-quit")
-    srv = FakeResponses([[call(tool, 1, command=hold, background=True, description="Quit job")],
-                         [say("started")]])
-    try:
-        session.write_settings({"api_base": srv.url, "model": "fake", "auth": "none", "status_line": False,
-                                "bash_jobs": {"enabled": True}, "command_shell": shell,
-                                "bash_timeout_s": 20})
-        session.set_trust(work, True)
-        directory = session.create(work, interactive=True, overrides={"status_line": False})
-        drv = Driver(directory, work)
-        try:
-            drv.turn("launch background job")
-            pids = wait_ready(work)
-            job_id = next(job["job_id"] for job in drv.app.agent.bash_jobs.snapshot())
-            drv.send("/new\r")
-            wait_until(lambda: drv.app.dir != directory, 10.0, "the TUI to open a new session")
-            wait_until(lambda: directory in drv.app.background_sessions, 10.0,
-                       "the previous TUI session in background")
-            assert all(pid_alive(pid) for pid in pids)
-            drv.quit()
-            wait_until(lambda: not any(pid_alive(pid) for pid in pids), 5.0,
-                       "TUI background job processes to exit")
-            record = json.loads((directory / "bash_jobs" / job_id / "meta.json").read_text(encoding="utf-8"))
-            assert record["state"] == "terminal" and record["status"] == "cancelled"
-            assert len(srv.requests) == 2
-        finally:
-            if drv.thread.is_alive():
-                drv.inp.close()
-    finally:
         srv.close()
 
 

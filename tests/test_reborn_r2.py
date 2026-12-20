@@ -17,7 +17,7 @@ from fake_providers import FakeChat
 from fakes import FakeResponses, say, send_json
 from freehand import cli, connections, session
 from freehand.runtime import auth, prompt_cache, providers
-from repl_driver import wait_until
+from waiting import wait_until
 from test_provider_http import route_https_to_loopback
 from test_server import Client
 import browser_ui as browser
@@ -852,8 +852,7 @@ def test_gateway_legacy_continuation_uses_selected_endpoint_without_reasoning(tm
         srv.close()
 
 
-def test_continuation_survives_restart_and_interactive_cli_selects_a_connection(
-        tmp_path, isolated_home):
+def test_continuation_survives_restart_and_cli_refuses_interactive_resume(tmp_path, isolated_home):
     items = [{"role": "user", "content": [{"type": "text", "text": "restart question"}]},
              {"role": "assistant", "content": [{"type": "text", "text": "restart answer"}]}]
     source, _ = make_legacy(tmp_path, "20260101-000011-555555", "anthropic", items)
@@ -887,38 +886,15 @@ def test_continuation_survives_restart_and_interactive_cli_selects_a_connection(
         assert [e["text"] for e in view["history"] if e["type"] == "user"] == ["restart question"]
     finally:
         restarted.close()
-    before_interactive = session_dirs()
+    before_resume = session_dirs()
     work = Path(json.loads((source / "session.json").read_text(encoding="utf-8"))["cwd"])
-    if sys.platform == "win32":
-        # * Native Windows has no chooser without a console: the public CLI refuses instead of copying.
-        env = {key: value for key, value in os.environ.items() if not key.endswith("_API_KEY")}
-        env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), FREEHAND_HOME=str(isolated_home),
-                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
-        result = subprocess.run([sys.executable, "-m", "freehand", "--resume", source.name], cwd=work,
-                                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-        assert result.returncode == 2, result.stderr
-        assert session_dirs() == before_interactive
-    else:
-        from pty_driver import Pty, environment
-        term = Pty(["--resume", source.name], work, environment(tmp_path, isolated_home))
-        try:
-            term.wait_for("Local Chat")
-            term.send("1\n")
-            wait_until(lambda: len(session_dirs()) == len(before_interactive) + 1,
-                       what="the interactive choice to create a session")
-            created = next(name for name in session_dirs() if name not in before_interactive)
-            header = json.loads((session.sessions_dir() / created / "session.json")
-                                .read_text(encoding="utf-8"))
-            assert header["continued_from"] == source.name
-            cfg = json.loads((session.sessions_dir() / created / "config.json").read_text(encoding="utf-8"))
-            assert cfg["provider"] == "openai-chat" and cfg["model"] == "local"
-            assert cfg["api_base"] == LOCAL_CONFIG["api_base"]
-            wait_until(lambda: term.mode(1049) is True and term.mode(2004) is True,
-                       what="the interactive prompt to accept input")
-            term.send("\x04")
-            assert term.wait_exit() == 0
-        finally:
-            term.close()
+    env = {key: value for key, value in os.environ.items() if not key.endswith("_API_KEY")}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), FREEHAND_HOME=str(isolated_home),
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run([sys.executable, "-m", "freehand", "--resume", source.name], cwd=work,
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    assert result.returncode == 2, result.stderr
+    assert session_dirs() == before_resume
     assert session.settings_path().read_bytes() == before_settings
     assert content_state(source) == source_snapshot
 

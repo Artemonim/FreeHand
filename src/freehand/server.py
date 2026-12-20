@@ -1,7 +1,7 @@
 """`freehand web`: the sessions of this machine in a browser window, and what the desktop app shows.
 
 A small HTTP server on the loopback interface, standard library only. It serves the page in web/ and a JSON API over
-the same sessions the terminal interface uses (control.py runs them), with one stream of events per session
+the same sessions the CLI uses (control.py runs them), with one stream of events per session
 (server-sent events).
 
 Whoever can call this API can run commands as you, so three things keep it to the person who started it:
@@ -34,8 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
-from freehand import cache_service, titles
+from freehand import (__version__, cache_service, connections, export, model_catalog, modelicons, session,
+                      titles, ui_state, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, bash_jobs, providers, shellenv, subagent
@@ -64,13 +64,13 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
-IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one image
+IMAGE_MAX = 4_000_000
 FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
-PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
+PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy",
                  "skills", "login", "settings", "help", "pin", "archive")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
@@ -541,11 +541,11 @@ class Hub:
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
-                "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
+                "models_scope": model_catalog.models_scope(fresh), "service": model_catalog.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
                 "projects": projects, "projects_total": total, "pinned": pinned,
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
-                "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),
+                "efforts": session.model_efforts(fresh), "default_efforts": list(model_catalog.EFFORTS),
                 "theme": settings.get("web_theme") or "dark",
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way
@@ -595,7 +595,7 @@ class Hub:
         return session.service_of(name, base)
 
     def settings(self, cwd: Path | None, *, signin_service: str | None = None) -> dict[str, Any]:
-        """What the settings panel shows: credentials, the defaults of new sessions, MCP servers, skills."""
+        """What the settings panel shows: credentials, the defaults of new sessions, and skills."""
         s = session.load_settings()
         profile = session.legacy.active_profile(s)
         profiles, cid = s.get("connections"), s.get("active_connection")
@@ -627,9 +627,8 @@ class Hub:
                 "file_tools": session.filetools.settings(s.get("file_tools", {})),
                 "todo_tool": session.todotool.settings(s.get("todo_tool", {})),
                 "subagent": session.subagent_settings(s.get("subagent")),
-                "subagent_options": {"providers": subagent.PROVIDERS, "efforts": ui.EFFORTS, "modes": subagent.MODES},
-                "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
-                        for n, spec in mcp.servers(s).items()],
+                "subagent_options": {"providers": subagent.PROVIDERS, "efforts": model_catalog.EFFORTS,
+                                      "modes": subagent.MODES},
                 "skills": skills,
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
@@ -787,9 +786,8 @@ class Hub:
         return found
 
     def create(self, cwd: Path | None, worktree: Any = None) -> Controller:
-        """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
-        skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
-        (code "needs_trust")."""
+        """Start a session in *cwd*. Loading project instructions and skills requires a trust decision.
+        An undecided folder returns "needs_trust" first."""
         with self.lock:
             if self.closed:
                 raise ApiError(503, "The server is shutting down.")
@@ -822,6 +820,12 @@ def unexpected(exc: Exception) -> dict[str, Any]:
     return {"error": "Something went wrong in Freehand's local service. Try again; if it happens again, Service "
                      "health in Settings has diagnostics to copy.",
             "detail": f"{exc.__class__.__name__}: {exc}"[:2000], "code": "error"}
+
+
+def _api_parts(path: str) -> list[str]:
+    """Route both UI state URLs through the same validation and revision handling."""
+    parts = [p for p in path.split("/") if p]
+    return ["api", "workbench", "state"] if parts == ["api", "ui-state"] else parts
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -948,7 +952,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path: str, query: dict[str, str]) -> None:
         hub = self.hub
-        parts = [p for p in path.split("/") if p]
+        parts = _api_parts(path)
         if parts == ["api", "ticket"]:
             scope = str(query.get("scope") or "")
             if not (scope == "/api/workbench/bootstrap.js"
@@ -956,7 +960,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "That scope cannot receive a ticket.")
             self.json({"ticket": hub.issue_ticket(scope, str(query.get("held") or "")), "expires_in": TICKET_TTL_S})
         elif parts == ["api", "workbench", "bootstrap.js"]:
-            values = json.dumps(workbench.workbench_state.read(), ensure_ascii=True).replace("<", "\\u003c")
+            values = json.dumps(ui_state.read(), ensure_ascii=True).replace("<", "\\u003c")
             self.reply(200, ("window.freehandSavedState=" + values + ";").encode(), "text/javascript; charset=utf-8")
         elif len(parts) == 3 and parts[:2] == ["api", "workbench"]:
             self.json(hub.workbench.get(parts[2], query))
@@ -987,12 +991,12 @@ class Handler(BaseHTTPRequestHandler):
             cid = query.get("connection")
             if cid:                                   # another saved connection's models, grouped in the picker
                 cfg = connections.picker_config(cid, hub.location(query) or hub.cwd)
-                if "models_scope" in query and query["models_scope"] != ui.models_scope(cfg):
+                if "models_scope" in query and query["models_scope"] != model_catalog.models_scope(cfg):
                     raise ApiError(409, "The connection changed. Reopen Settings to choose it again.")
             else:
                 cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
             try:
-                self.json(ui.models_reply(cfg))
+                self.json(model_catalog.models_reply(cfg))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
@@ -1015,17 +1019,6 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["api", "files"]:
             cwd = hub.location(query)
             self.json({"files": hub.files(cwd, query.get("q", "")) if cwd else []})
-        elif len(parts) == 4 and parts[:2] == ["api", "mcp"] and parts[3] == "tools":
-            spec = mcp.servers(session.load_settings()).get(parts[2])
-            if spec is None:
-                raise ApiError(404, "No such MCP server.")
-            try:
-                with mcp.open_client(parts[2], spec, timeout=30) as client:
-                    tools = client.tools()
-            except mcp.McpError as exc:
-                raise ApiError(502, f"{parts[2]}: {exc}") from None
-            self.json({"tools": [{"name": t["name"], "description": str(t.get("description") or "").strip()[:400]}
-                                 for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
             with c.lock:
@@ -1130,7 +1123,7 @@ class Handler(BaseHTTPRequestHandler):
             c = hub.controller(parts[2])
             try:
                 cfg = c.agent.cfg.copy()
-                self.json(ui.models_reply(cfg))
+                self.json(model_catalog.models_reply(cfg))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
@@ -1225,7 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
             return
         try:
-            self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
+            self.json(self.post(_api_parts(urllib.parse.urlsplit(self.path).path), self.body()))
         except ApiError as exc:
             if exc.status in (400, 413):              # perhaps refused before the body was read: as above
                 self.close_connection = True
@@ -1330,27 +1323,6 @@ class Handler(BaseHTTPRequestHandler):
             return hub.settings(hub.location(data))
         if parts == ["api", "logout"]:
             hub.sign_out(str(data.get("service")))
-            return hub.settings(hub.location(data))
-        if parts == ["api", "mcp"]:
-            name, raw = str(data.get("name") or ""), session.read_settings().get("mcp_servers")
-            raw = raw if isinstance(raw, dict) else {}
-            if data.get("remove"):
-                session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != name})
-                return hub.settings(hub.location(data))
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
-                raise ApiError(400, "A server's name is letters, digits, `_`, `.` and `-`.")
-            if "command_line" in data or "pairs_line" in data:
-                argv, pairs = workbench.parse_mcp(str(data.get("command_line") or ""),
-                                                   str(data.get("pairs_line") or ""))
-                data = {**data, "argv": argv, "pairs": pairs}
-            pairs = {k: v for k, v in (data.get("pairs") or {}).items() if isinstance(k, str) and isinstance(v, str)}
-            if str(data.get("url") or "").startswith(("http://", "https://")):
-                spec: dict[str, Any] = {"url": str(data["url"]), **({"headers": pairs} if pairs else {})}
-            elif isinstance(data.get("argv"), list) and data["argv"] and all(isinstance(a, str) for a in data["argv"]):
-                spec = {"command": data["argv"][0], "args": data["argv"][1:], **({"env": pairs} if pairs else {})}
-            else:
-                raise ApiError(400, "Give the command that starts the server, or its http(s) address.")
-            session.save_setting("mcp_servers", {**raw, name: spec})
             return hub.settings(hub.location(data))
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "cancel-bash-job":
             job_id = data.get("job_id")

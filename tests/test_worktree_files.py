@@ -10,7 +10,7 @@ import pytest
 
 from freehand import control, server, session, workbench
 from browser_ui import click, review_screenshots
-from repl_driver import wait_until
+from waiting import wait_until
 from test_gitflow import repo
 from test_server import Client
 import test_web_e2e as e2e

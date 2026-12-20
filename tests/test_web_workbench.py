@@ -9,7 +9,7 @@ from test_server import Client
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_workbench import create, git
-from repl_driver import wait_until
+from waiting import wait_until
 
 chrome_page = e2e.chrome_page
 client = wb.client

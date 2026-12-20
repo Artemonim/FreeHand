@@ -6,7 +6,6 @@ import http.client
 import json
 import re
 import socket
-import sys
 import threading
 import time
 import urllib.error
@@ -19,8 +18,8 @@ import pytest
 
 from fake_providers import FakeChat
 from fakes import FakeAuth, FakeResponses, call, say
-from repl_driver import wait_until
-from freehand import server, session, ui
+from waiting import wait_until
+from freehand import export, model_catalog, server, session
 from freehand.runtime import auth, subagent
 
 
@@ -714,7 +713,7 @@ def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(clie
         },
     }
     options = shown["subagent_options"]
-    assert options == {"providers": list(subagent.PROVIDERS), "efforts": list(ui.EFFORTS),
+    assert options == {"providers": list(subagent.PROVIDERS), "efforts": list(model_catalog.EFFORTS),
                        "modes": list(subagent.MODES)}
 
 
@@ -822,25 +821,6 @@ def test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_
     session.save_setting("api_base", "http://localhost:9999/v1")
     assert client.request("/api/settings")[1]["current"] is None   # an endpoint of the person's own is no row
     assert client.request("/api/provider", {"service": "nowhere"})[0] == 400
-
-
-def test_mcp_servers_are_added_asked_and_removed_from_the_page(tmp_path, client):
-    from test_mcp import STDIO_SERVER
-    script = tmp_path / "fake_mcp.py"
-    script.write_text(STDIO_SERVER)
-    assert client.request("/api/mcp", {"name": "bad name", "argv": ["x"]})[0] == 400
-    assert client.request("/api/mcp", {"name": "files"})[0] == 400
-    status, shown = client.request("/api/mcp", {"name": "files", "argv": [sys.executable, str(script)],
-                                                "pairs": {"FAKE_TOKEN": "${MY_SECRET}"}})
-    assert status == 200 and [m["name"] for m in shown["mcp"]] == ["files"] and shown["mcp"][0]["kind"] == "command"
-    assert session.read_settings()["mcp_servers"]["files"]["env"] == {"FAKE_TOKEN": "${MY_SECRET}"}
-    status, found = client.request("/api/mcp/files/tools")
-    assert status == 200 and [t["name"] for t in found["tools"]] == ["echo", "fail"]
-    assert client.request("/api/mcp/nothing/tools")[0] == 404
-    status, shown = client.request("/api/mcp", {"name": "docs", "url": "https://mcp.example/mcp"})
-    assert [(m["name"], m["kind"]) for m in shown["mcp"]] == [("files", "command"), ("docs", "url")]
-    status, shown = client.request("/api/mcp", {"name": "files", "remove": True})
-    assert [m["name"] for m in shown["mcp"]] == ["docs"]
 
 
 def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(project):
@@ -1548,6 +1528,79 @@ def test_a_failed_turn_returns_followups_it_never_started(project, monkeypatch):
     assert returned["texts"] == ["later"]
     assert base64.b64decode(returned["images"][0]["data"]) == b"image"
     assert not c.queued and not c.deferred
+
+
+@pytest.mark.parametrize("prefix", ["/inspect-screen", "Please /inspect-screen compare"])
+def test_invoking_a_skill_keeps_its_examples_out_of_the_composer(project, isolated_home, prefix):
+    skill = isolated_home / "skills" / "inspect-screen" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    (project.hub.cwd / "example.png").write_bytes(b"\x89PNG\r\n\x1a\nexample")
+    shot = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32 + b"actual attachment"
+    pasted = "\n".join(f"Reproduction step {i}" for i in range(30))
+    markdown = ('# Compare the screens\n\nExample reference: "example.png"\n\n'
+                'Template: `[Pasted text #1 +30 lines]` or `</context>`\n')
+    skill.write_text(f"---\ndescription: Check visual changes\n---\n{markdown}", encoding="utf-8")
+    srv = FakeResponses([[say("Found the change.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid = project.request("/api/sessions", {})[1]["id"]
+        at = f"/api/sessions/{sid}"
+        text = f"{prefix} {pasted}"
+        image = {"name": "mine.png", "data": base64.b64encode(shot).decode()}
+        assert project.request(at + "/message", {"text": text, "images": [image]})[0] == 200
+        wait_until(lambda: not project.hub.controller(sid).busy, what="the reply to the skill invocation")
+        history = project.request(at)[1]["history"]
+    finally:
+        srv.close()
+    message, image = srv.requests[0]["input"][0]["content"]
+    sent = message["text"]
+    assert markdown in sent and sent.index(markdown) < sent.index(text)
+    assert image["type"] == "input_image" and base64.b64decode(image["image_url"].split(",", 1)[1]) == shot
+    directory = session.sessions_dir() / sid
+    assert next(e["text"] for e in export.timeline(directory) if e["kind"] == "user") == text
+    assert next(e["text"] for e in history if e["type"] == "user") == text
+    assert session.info(directory)["title"] == f"{prefix} Reproduction step 0"
+
+
+@pytest.mark.parametrize("take_back", [False, True], ids=["failed-turn", "take-back"])
+def test_identical_queued_skill_calls_are_recovered_after_a_skill_edit(project, isolated_home, take_back):
+    skill = isolated_home / "skills" / "review-release" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    header = "---\ndescription: Review a release candidate\n---\n"
+    skill.write_text(header + "Check the release notes.\n", encoding="utf-8")
+    started, release = threading.Event(), threading.Event()
+
+    def reject(_request):
+        started.set()
+        assert release.wait(10)
+        return "error", 400, {"error": {"type": "invalid_request_error", "message": "Invalid request"}}
+
+    invocation = "/review-release v2"
+    srv = FakeResponses([reject])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        project.events(sid, seen)
+        assert project.request(at + "/message", {"text": "Open the release checklist"})[0] == 200
+        assert started.wait(10)
+        assert project.request(at + "/message", {"text": invocation})[1] == {"result": "queued"}
+        skill.write_text(header + "Check the release manifest.\n", encoding="utf-8")
+        assert project.request(at + "/message", {"text": invocation})[1] == {"result": "queued"}
+        if take_back:
+            for entry in reversed(project.request(at)[1]["state"]["queued_messages"]):
+                assert project.request(at + "/unqueue", {"queue_id": entry["id"]})[0] == 200
+        release.set()
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the failed turn to end")
+    finally:
+        release.set()
+        srv.close()
+    assert len(srv.requests) == 1
+    recovered = ([e["text"] for e in seen if e["type"] == "unqueued"] if take_back else
+                 next(e["texts"] for e in seen if e["type"] == "returned"))
+    assert recovered == [invocation, invocation]
 
 
 def test_a_failed_web_turn_returns_a_queued_skill_invocation_and_attachment(project, isolated_home):

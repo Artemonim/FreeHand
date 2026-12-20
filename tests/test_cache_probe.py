@@ -15,7 +15,7 @@ from fake_providers import FakeChat
 from freehand import cache_service, session
 from freehand.runtime import cache_probe, keepalive, prompt_cache, providers
 import test_workbench as wb
-from repl_driver import wait_until
+from waiting import wait_until
 from test_connections import add
 
 client = wb.client

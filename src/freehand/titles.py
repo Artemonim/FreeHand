@@ -7,7 +7,7 @@ import re
 import tempfile
 from typing import Any
 
-from freehand import connections, export, session, ui
+from freehand import connections, export, model_catalog, session
 from freehand.runtime import auth, legacy, providers
 from freehand.runtime.agent import Agent
 from freehand.workbench import require
@@ -76,7 +76,7 @@ def _snapshot(settings: dict) -> dict:
     try:
         cid, model = _selection(settings["title_model"])
         result.update(connection_id=cid, model=model)
-        result["models_scope"] = ui.models_scope(_profile(settings, cid))
+        result["models_scope"] = model_catalog.models_scope(_profile(settings, cid))
     except (OSError, ValueError, TypeError, RecursionError):
         # * A deleted profile has no picker identity. Never expose malformed profile data.
         pass
@@ -90,8 +90,8 @@ def settings_view(settings: dict) -> dict:
     for cid in profiles if isinstance(profiles, dict) else ():
         try:
             cfg = _profile(settings, cid)
-            choices.append({"id": cid, "name": profiles[cid]["name"], "service": ui.service_text(cfg),
-                            "models_scope": ui.models_scope(cfg)})
+            choices.append({"id": cid, "name": profiles[cid]["name"], "service": model_catalog.service_text(cfg),
+                            "models_scope": model_catalog.models_scope(cfg)})
         except (OSError, ValueError, TypeError, RecursionError):
             continue
     result = _snapshot(settings)
@@ -138,7 +138,7 @@ def save_settings(request: dict) -> dict:
                 cfg = _fixed(settings, value, session.settings_path().parent)
             except (OSError, ValueError, TypeError, RecursionError):
                 raise session.SettingsError("Title connection unavailable.") from None
-            require(request.get("models_scope") == ui.models_scope(cfg),
+            require(request.get("models_scope") == model_catalog.models_scope(cfg),
                     "The connection changed. Reopen Settings to choose it again.", 409)
             if settings.get("title_model") != value:
                 settings["title_model"] = value

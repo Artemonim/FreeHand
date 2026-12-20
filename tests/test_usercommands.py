@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 import re
-from rich.console import Console
+import threading
 
-from freehand import export, hooks, session, ui, usercommands
+from fakes import FakeResponses, say
+from freehand import cli, export, headless, hooks, session, user_shell, usercommands
 from freehand.runtime import agent as rt, auth
+from waiting import wait_until
 
 
 def test_commands_come_from_files_skills_and_freehand_and_expand_with_their_arguments(tmp_path, isolated_home):
@@ -50,7 +52,7 @@ def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_p
         "submit",
         lambda self, text, images=None, **_: (seen.setdefault("submitted", text), ("replied", "ok"))[1],
     )
-    rc, summary = ui.run_headless(session_dir, console=Console(file=io.StringIO()), message="/greet world")
+    rc, summary = headless.run_headless(session_dir, stderr=io.StringIO(), message="/greet world")
     assert rc == 0 and summary == "ok"
     assert seen["hook_cwd"] == project
     assert seen["submitted"] == "Say hello to world"
@@ -208,3 +210,79 @@ def test_without_skills_removes_generated_blocks_from_inline_and_transformed_req
 
     quoted = "Example only:\n\n" + transformed
     assert export.without_skills(quoted) == quoted
+
+
+def test_your_own_command_streams_output_before_exit(tmp_path):
+    chunks: list[bytes] = []
+    box = []
+    t = threading.Thread(target=lambda: box.append(user_shell.run_shell(
+        "echo first; sleep 1; echo second", tmp_path, output=chunks)), daemon=True)
+    t.start()
+    wait_until(lambda: b"first" in b"".join(chunks), what="the first line, before the end")
+    assert box == []
+    t.join(10)
+    assert box[0][0] == 0 and b"".join(chunks).split() == [b"first", b"second"]
+
+
+def test_case_variant_leading_skill_and_builtin_commands_still_work(tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    srv = FakeResponses([[say("deployed")], [say("initialized")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=False)
+        for message in ("/Deploy", "/INIT"):
+            assert cli.main(["--resume", d.name, "-p", message]) == 0
+    finally:
+        srv.close()
+
+    deployed = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert str(skill) in deployed and "Deploy instructions." in deployed and deployed.endswith("/Deploy")
+    initialized = srv.requests[1]["input"][-1]["content"][0]["text"]
+    assert "AGENTS.md" in initialized and "<invoked_skill" not in initialized
+    shown = [event["text"] for event in export.timeline(d) if event["kind"] == "user"]
+    assert shown == ["/Deploy", "/INIT"]
+
+
+def test_a_long_paste_with_an_inline_skill_invokes_it_once_and_keeps_the_pasted_text(tmp_path, isolated_home):
+    skill = _write_skill(isolated_home / "skills", "deploy", "ship the release",
+                         "# Deploy\n\nDeploy instructions.\n")
+    body = "Use /deploy for staging\n" + "\n".join(f"paste line {i:02d} " + "x" * 50 for i in range(30))
+    srv = FakeResponses([[say("ok")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=False)
+        assert cli.main(["--resume", d.name, "-p", body]) == 0
+    finally:
+        srv.close()
+    sent = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert str(skill) in sent and "Deploy instructions." in sent
+    assert sent.endswith(body)
+    shown = next(event["text"] for event in export.timeline(d) if event["kind"] == "user")
+    assert shown == body and "<invoked_skill" not in shown
+
+
+def test_a_fenced_template_with_a_skill_call_keeps_the_raw_display_in_history_and_markdown(
+        tmp_path, isolated_home):
+    _write_skill(isolated_home / "skills", "deploy", "ship the release", "Deploy instructions.\n")
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    (commands / "guide.md").write_text(
+        "---\ndescription: show a snippet\n---\nHere is a snippet:\n\n```sh\n$ARGUMENTS\n```\n", encoding="utf-8")
+    srv = FakeResponses([[say("done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=False)
+        assert cli.main(["--resume", d.name, "-p", "/guide /deploy"]) == 0
+    finally:
+        srv.close()
+
+    sent = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.count('<invoked_skill name="deploy"') == 1
+    assert "Here is a snippet:" in sent and "```sh\n/deploy\n```" in sent
+    user = next(event for event in export.timeline(d) if event["kind"] == "user")
+    assert user["text"] == "/guide /deploy" and "<invoked_skill" not in user["text"]
+    markdown = session.export_markdown(d)
+    assert "/guide /deploy" in markdown and "<invoked_skill" not in markdown
+    assert "Here is a snippet:" not in markdown
+    assert session.info(d)["title"] == "/guide /deploy"

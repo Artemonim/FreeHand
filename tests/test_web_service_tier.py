@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from freehand import modelmetadata, session, ui
+from freehand import model_catalog, modelmetadata, session
 from test_web_model_settings import choose, click, edit, fill, loaded, open_models, save
 from test_web_workbench import start
 import test_web_e2e as e2e
@@ -18,7 +18,7 @@ TIER = '[data-section=models] select[aria-label="Processing tier"]'
 
 @pytest.fixture(autouse=True)
 def offline_models(monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["custom", "other"])
+    monkeypatch.setattr(model_catalog, "_fetch_models", lambda cfg: ["custom", "other"])
 
 
 def selected(page):

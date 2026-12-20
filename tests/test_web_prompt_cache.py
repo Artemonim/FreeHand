@@ -5,7 +5,7 @@ import json
 
 from freehand import session
 from freehand.runtime import prompt_cache, providers
-from repl_driver import wait_until
+from waiting import wait_until
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_cache_probe import CacheTransport, VirtualClock, connection, install_transport, routes

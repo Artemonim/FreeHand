@@ -8,7 +8,7 @@ import json
 import threading
 import time
 
-from freehand import ui
+from freehand import model_catalog
 import test_connections as connections
 import test_web_e2e as e2e
 import test_web_model_picker as mp
@@ -39,7 +39,7 @@ def services(client, monkeypatch):
     a, b = mp.services(client, monkeypatch)
     c = connections.add(client, "C", {"provider": "openai-chat", "api_base": C_BASE, "model": GEMINI[0],
                                       "auth": "none"})
-    monkeypatch.setattr(ui, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared"],
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared"],
                                                        B_BASE: [*DEEPSEEK, "shared"],
                                                        C_BASE: [*GEMINI, "shared"]}[cfg["api_base"]])
     return a, b, c
@@ -48,15 +48,15 @@ def services(client, monkeypatch):
 def gate_models(monkeypatch, slow_base):
     """Discovery of *slow_base* waits on the returned Event; the others answer at once."""
     gate = threading.Event()
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         if cfg.get("api_base") == slow_base:
             gate.wait(30)
         return list(lists(cfg))
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     return gate
 
 
@@ -311,15 +311,15 @@ def test_a_late_group_answer_is_not_drawn_into_a_reopened_panel(client, chrome_p
 def test_a_failing_connection_shows_its_error_inline_and_the_rest_still_work(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         if cfg.get("api_base") == C_BASE:
             raise LookupError("No discovery on this fixture")
         return list(lists(cfg))
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     start(page, client, wb.create(client))
     new_page(page)
     open_picker(page, 3)
@@ -341,13 +341,13 @@ def test_a_connection_without_a_default_model_saves_the_pick_and_activates(clien
     a, b, c = services(client, monkeypatch)
     d = connections.add(client, "D", {"provider": "openai-chat", "api_base": "https://d.example/v1",
                                       "auth": "none"})
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         return list(lists(cfg)) if cfg["api_base"] != "https://d.example/v1" else ["d-one", "d-two"]
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     assert connections.post(client, operation="activate", id=d)[0] == 400     # no default model yet
     start(page, client, wb.create(client))
     new_page(page)
@@ -416,7 +416,7 @@ def test_enter_right_after_opening_cannot_switch_from_a_namesake_group_row(clien
     page = chrome_page
     a, b, c = services(client, monkeypatch)
     # the default connection does not list its current model (typed earlier); B's group lists the same id
-    monkeypatch.setattr(ui, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared"],
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared"],
                                                        B_BASE: [*DEEPSEEK, "shared", "custom-x"],
                                                        C_BASE: [*GEMINI, "shared"]}[cfg["api_base"]])
     start(page, client, wb.create(client))
@@ -469,13 +469,13 @@ def test_the_grouped_panel_in_chinese_shows_no_untranslated_chrome(client, chrom
     a, b, c = services(client, monkeypatch)
     d = connections.add(client, "D", {"provider": "openai-chat", "api_base": "https://d.example/v1",
                                       "auth": "none"})
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         return list(lists(cfg)) if cfg["api_base"] != "https://d.example/v1" else ["d-one", "d-two"]
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     start(page, client, wb.create(client))
     new_page(page)
     open_picker(page, 4)
@@ -513,13 +513,13 @@ def test_picking_after_an_edit_elsewhere_does_not_overwrite_it(client, chrome_pa
     a, b, c = services(client, monkeypatch)
     d = connections.add(client, "D", {"provider": "openai-chat", "api_base": "https://d.example/v1",
                                       "auth": "none"})
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         return ["d-one", "d-two"] if cfg["api_base"] == "https://d.example/v1" else list(lists(cfg))
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     start(page, client, wb.create(client))
     new_page(page)
     open_picker(page, 4)
@@ -649,9 +649,10 @@ def test_short_windows_keep_the_panel_off_the_chip(client, chrome_page, monkeypa
     page = chrome_page
     a, b, c = services(client, monkeypatch)
     monkeypatch.setenv(f"FREEHAND_CONNECTION_{a.upper()}_API_KEY", "fake-env")
-    lists = ui.models_now
+    lists = model_catalog.models_now
     many = [f"a-model-{k}" for k in range(40)]
-    monkeypatch.setattr(ui, "models_now", lambda cfg: many if cfg["api_base"] == A_BASE else list(lists(cfg)))
+    monkeypatch.setattr(model_catalog, "models_now",
+                        lambda cfg: many if cfg["api_base"] == A_BASE else list(lists(cfg)))
     start(page, client, wb.create(client))
     new_page(page)
     geo = ("(() => { const r = (n) => n && n.getBoundingClientRect();"
@@ -728,8 +729,8 @@ def test_an_exact_id_another_connection_lists_is_highlighted_there(client, chrom
 def test_group_rows_are_styled_like_default_rows(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
-    lists = ui.models_now
-    monkeypatch.setattr(ui, "models_now", lambda cfg: ["acme/gemini-pro", *GEMINI]
+    lists = model_catalog.models_now
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: ["acme/gemini-pro", *GEMINI]
                         if cfg["api_base"] == C_BASE else list(lists(cfg)))
     start(page, client, wb.create(client))
     new_page(page)
@@ -761,13 +762,13 @@ def test_a_keyless_openai_chat_connection_lists_models_in_its_group(client, chro
     a, b, c = services(client, monkeypatch)
     e = connections.add(client, "Local vLLM", {"provider": "openai-chat", "api_base": "http://localhost:8000/v1",
                                                 "auth": "api_key"})
-    lists = ui.models_now
+    lists = model_catalog.models_now
 
     def models(cfg, *args, **kwargs):
         return list(lists(cfg)) if cfg["api_base"] != "http://localhost:8000/v1" else ["qwen-local", "qwen-big"]
 
-    monkeypatch.setattr(ui, "models_now", models)
-    monkeypatch.setattr(ui, "list_models", models)
+    monkeypatch.setattr(model_catalog, "models_now", models)
+    monkeypatch.setattr(model_catalog, "list_models", models)
     start(page, client, wb.create(client))
     new_page(page)
     open_picker(page, 4)
@@ -808,7 +809,7 @@ def test_typing_an_exact_id_of_a_group_wins_over_a_prefix_match_of_the_default_l
     # exact group row, not the default list's prefix match, so Enter switches to that connection
     page = chrome_page
     a, b, c = services(client, monkeypatch)
-    monkeypatch.setattr(ui, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared", "d-twox"],
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: {A_BASE: [CLAUDE, "shared", "d-twox"],
                                                        B_BASE: [*DEEPSEEK, "d-two"],
                                                        C_BASE: [*GEMINI, "shared"]}[cfg["api_base"]])
     start(page, client, wb.create(client))

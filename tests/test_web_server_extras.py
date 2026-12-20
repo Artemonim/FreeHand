@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fakes import FakeResponses, say, send_sse, stream_events
-from repl_driver import wait_until
+from waiting import wait_until
 from test_server import Client
 from freehand import server, session
 from freehand.runtime.agent import Agent
@@ -235,14 +235,15 @@ def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are
         sid = client.request("/api/sessions", {})[1]["id"]
         account = client.request(f"/api/sessions/{sid}")[1]["state"]["account"]
         assert account == f"Using {srv.url}" and "signed in" not in account
-        monkeypatch.setattr("freehand.ui.list_models", lambda cfg: ["fake-a", "fake-b"] if cfg.get("api_base") else [])
-        from freehand import ui
+        from freehand import model_catalog
+        monkeypatch.setattr(model_catalog, "list_models",
+                            lambda cfg: ["fake-a", "fake-b"] if cfg.get("api_base") else [])
         cfg = session.new_config(client.hub.cwd, interactive=True)
         assert client.request("/api/models") == (200, {"models": ["fake-a", "fake-b"],
                                                        "current": cfg["model"],
-                                                       "models_scope": ui.models_scope(cfg),
-                                                       "efforts": {"fake-a": list(ui.EFFORTS),
-                                                                   "fake-b": list(ui.EFFORTS)}})
+                                                       "models_scope": model_catalog.models_scope(cfg),
+                                                       "efforts": {"fake-a": list(model_catalog.EFFORTS),
+                                                                   "fake-b": list(model_catalog.EFFORTS)}})
     finally:
         client.close()
         srv.close()

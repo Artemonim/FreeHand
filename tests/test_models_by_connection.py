@@ -1,7 +1,7 @@
 """GET /api/models?connection= answers a saved connection's list and the scope a new session there would get."""
 from __future__ import annotations
 
-from freehand import session, ui
+from freehand import model_catalog, session
 import test_connections as connections
 import test_workbench as wb
 
@@ -21,7 +21,7 @@ def two_connections(client):
 def test_models_for_a_saved_connection_equal_a_new_session_after_activation(client, monkeypatch):
     a, b = two_connections(client)
     seen = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: seen.append(cfg.copy()) or
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: seen.append(cfg.copy()) or
                         (["claude", "shared"] if cfg["api_base"] == A_BASE else ["deepseek", "shared"]))
     status, got = client.request(f"/api/models?connection={b}")
     assert status == 200, got
@@ -29,7 +29,7 @@ def test_models_for_a_saved_connection_equal_a_new_session_after_activation(clie
     # the config answered with is exactly what a new session on that connection gets
     cfg = seen[-1]
     assert cfg["connection_id"] == b and cfg.get("gateway") is None
-    assert got["models_scope"] == ui.models_scope(cfg)
+    assert got["models_scope"] == model_catalog.models_scope(cfg)
     assert connections.post(client, operation="activate", id=b)[0] == 200
     sid = wb.create(client)
     live = client.hub.controller(sid).agent.cfg
@@ -55,7 +55,7 @@ def test_the_active_connections_gateway_and_defaults_do_not_leak(client, monkeyp
     cid = connections.add(client, "Local", {"provider": "openai-chat", "api_base": "http://localhost:9000/v1",
                                             "auth": "none", "model": "local"})
     seen = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: seen.append(cfg) or ["local", "other"])
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: seen.append(cfg) or ["local", "other"])
     status, got = client.request(f"/api/models?connection={cid}")
     assert status == 200 and got["models"] == ["local", "other"]
     cfg = seen[-1]
@@ -67,11 +67,11 @@ def test_the_active_connections_gateway_and_defaults_do_not_leak(client, monkeyp
 
 def test_without_connection_the_route_is_unchanged(client, monkeypatch):
     a, b = two_connections(client)
-    monkeypatch.setattr(ui, "models_now", lambda cfg: ["claude", "shared"] if cfg["api_base"] == A_BASE else
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: ["claude", "shared"] if cfg["api_base"] == A_BASE else
                         ["deepseek", "shared"])
     cfg = session.new_config(client.hub.cwd, interactive=True)
     got = client.request("/api/models")[1]
-    assert got["models"] == ["claude", "shared"] and got == ui.models_reply(cfg)
+    assert got["models"] == ["claude", "shared"] and got == model_catalog.models_reply(cfg)
     # asking for the active connection by id answers exactly the same
     assert client.request(f"/api/models?connection={a}")[1] == client.request("/api/models")[1]
 
@@ -116,7 +116,7 @@ def test_activating_the_active_connection_with_a_model_keeps_the_model(client):
 def test_current_is_the_providers_default_model_when_the_profile_has_none(client, monkeypatch):
     # a session on such a connection uses the provider's default model; the route's current must say the same
     a, b = two_connections(client)
-    monkeypatch.setattr(ui, "models_now", lambda cfg: [])
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: [])
     for config in ({"provider": "openai-responses", "auth": "chatgpt"},
                    {"provider": "openai-responses", "api_base": "https://api.openai.com/v1"}):
         cid = connections.add(client, "P", config)
@@ -135,7 +135,7 @@ def test_a_keyless_openai_chat_connection_lists_but_is_not_ready(client, monkeyp
     a, b = two_connections(client)
     cid = connections.add(client, "Local vLLM", {"provider": "openai-chat", "api_base": "http://localhost:8000/v1",
                                                   "auth": "api_key", "model": "qwen-local"})
-    monkeypatch.setattr(ui, "models_now", lambda cfg: ["qwen-local", "qwen-big"]
+    monkeypatch.setattr(model_catalog, "models_now", lambda cfg: ["qwen-local", "qwen-big"]
                         if cfg["api_base"] == "http://localhost:8000/v1" else [])
     item = next(i for i in connections.state(client)["items"] if i["id"] == cid)
     assert item["credential"]["ready"] is False

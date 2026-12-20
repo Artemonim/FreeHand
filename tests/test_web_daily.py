@@ -6,7 +6,7 @@ import json
 import pytest
 
 from browser_ui import click, key, review_screenshots
-from freehand import inputs
+from freehand import user_shell
 from freehand.control import ControlError
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -278,8 +278,8 @@ def test_shell_escape_during_process_start_is_not_lost(client, monkeypatch):
         stopped.append(proc)
         proc.returncode = -15
 
-    monkeypatch.setattr(inputs, "run_shell", run)
-    monkeypatch.setattr(inputs, "stop_shell", stop)
+    monkeypatch.setattr(user_shell, "run_shell", run)
+    monkeypatch.setattr(user_shell, "stop_shell", stop)
     result = controller.shell("sleep 30", share=False)
     assert stopped == [process]
     assert "[stopped]" in result["output"]

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from freehand import modelmetadata, session, ui
+from freehand import model_catalog, modelmetadata, session
 from freehand.runtime import auth
 import test_workbench as wb
 from test_connections import add
@@ -121,7 +121,7 @@ def test_metadata_endpoint_is_local_read_only_and_discovery_keeps_its_id_list(cl
     assert wb.get(client, "model-metadata", model="x" * 501)[0] == 400
     assert session.read_settings() == before
     cid = add(client)
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["coder", "unknown"])
+    monkeypatch.setattr(model_catalog, "list_models", lambda cfg: ["coder", "unknown"])
     result = wb.post(client, "connection-models", id=cid)[1]
     assert result["models"] == ["coder", "unknown"]
     assert result["metadata"] == {"coder": {"context_window": 96000}, "unknown": {}}

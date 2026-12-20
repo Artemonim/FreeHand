@@ -3,14 +3,19 @@ service's JSON; a failing service reported after minutes, not half an hour; and 
 connection not shown twice when it is tried again."""
 from __future__ import annotations
 
+import io
 import json
+import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 
 import pytest
 
-from fakes import load_runtime, make_session, meta, say, send_json, send_sse, stream_events
-from freehand import cli, session
+from fakes import FakeResponses, load_runtime, make_session, meta, say, send_json, send_sse, stream_events
+from freehand import cli, control, headless, session
+from freehand.runtime import agent as runtime
 from test_runtime import serve
+from waiting import wait_until
 
 
 def failing(status, payload, hits, headers=None):
@@ -119,11 +124,9 @@ def test_headless_errors_go_to_stderr_and_json_still_ends_with_a_result(tmp_path
     assert out.out == "" and "did not accept the API key (HTTP 401): bad key. Check" in out.err
 
 
-def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):
-    # The first stream breaks after part of the reply; the second brings the whole reply. The full screen takes
-    # the first part back, so the person reads the reply once.
-    from rich.console import Console
-    from freehand import tui, ui
+def test_a_reply_cut_off_and_retried_appears_in_the_conversation_once(tmp_path, monkeypatch):
+    # * The failed stream contains a full paragraph before the service repeats the answer.
+    monkeypatch.setattr(runtime, "RETRY_DELAY_S", 0.01)
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -140,28 +143,108 @@ def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):
             send_sse(self, events[:-2] if len(hits) == 1 else events)
 
     server, url = serve(Handler)
-    log = tui.ScreenLog()
-    console = Console(file=log, force_terminal=True, width=80, highlight=False)
-    logc = tui.LogConsole(console, log)
-    renderer = ui.Renderer(console, live=True, draw_spinner=False)
-    renderer.logc = logc
     try:
-        h = make_session(tmp_path, url)
-        mod = load_runtime(h)
-        mod.RETRY_DELAY_S = 0.01
-        agent = mod.Agent(h)
-        agent.observer = renderer
-        assert agent.run() == 0
-        renderer.close_line()
+        session.save_setting("api_base", url)
+        with closing(control.Controller(session.create(tmp_path, interactive=True), tmp_path)) as controller:
+            controller.send("reply")
+            wait_until(lambda: not controller.busy, what="the retried reply")
+            view = controller.conversation()
     finally:
         server.shutdown()
         server.server_close()
-    shown = "\n".join(log.lines)
+    shown = "\n".join(e["text"] for e in view["history"] if e["type"] == "assistant")
     assert len(hits) == 2 and shown.count("Hello there") == 1
-    assert renderer.retrying is None
+    assert view["state"]["retry"] is None
 
 
 def test_a_message_that_ends_with_a_link_gets_no_full_stop_after_it(tmp_path):
     body = {"error": {"message": "Add credits at https://example.com/credits"}}
     rc, summary = run_against(tmp_path, failing(402, body, []))
     assert summary.endswith("https://example.com/credits")
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_failed_request_returns_all_pending_messages_and_clears_the_inbox(tmp_path, status):
+    entered, release = threading.Event(), threading.Event()
+
+    def reject(_request):
+        entered.set()
+        assert release.wait(10)
+        return "error", status, {"error": {"message": "test failure"}}
+
+    with closing(FakeResponses([reject, [say("recovered")]])) as srv:
+        session.save_setting("api_base", srv.url)
+        overrides = {"request_max_retries": 0, "stream_max_retries": 0}
+        d = session.create(tmp_path, interactive=True, overrides=overrides)
+        with closing(control.Controller(d, tmp_path)) as c:
+            seen = []
+            c.listeners.append(seen.append)
+            c.send("INITIAL")
+            try:
+                assert entered.wait(10)
+                assert c.send("first followup") == "queued"
+                assert c.send("second followup") == "queued"
+            finally:
+                release.set()
+            wait_until(lambda: any(e["type"] == "idle" for e in seen), what="returning the queued messages")
+            returned = next(e for e in seen if e["type"] == "returned")
+            assert returned["texts"] == ["first followup", "second followup"]
+            assert not c.state()["queued_messages"] and not c.agent.take_inbox()
+            c.send("RECOVER")
+            wait_until(lambda: not c.busy, what="the recovery turn")
+    assert len(srv.requests) == 2 and "followup" not in json.dumps(srv.requests[-1]["input"])
+
+
+def test_retry_reports_the_delay_and_service_error():
+    output = io.StringIO()
+    render = headless.PlainEvents(output)
+    render("model_call", {"turn": 1})
+    render("retry", {"reason": "HTTP 429", "status": 429, "wait_s": 8, "attempt": 1,
+                     "detail": "Rate limit reached for requests"})
+    text = output.getvalue()
+    assert "HTTP 429" in text and "Rate limit reached for requests" in text and "8.0s" in text
+
+
+def test_transport_fallback_is_shown_once_without_a_retry_count():
+    output = io.StringIO()
+    r = headless.PlainEvents(output)
+    r("model_call", {"turn": 1})
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "unfinished output"}})
+    r("transport_fallback", {"message": "Falling back from WebSockets to HTTPS transport.",
+                             "detail": "The connection closed."})
+    r.finish()
+    shown = output.getvalue()
+    assert shown.count("Falling back") == 1 and "The connection closed." in shown
+    assert "attempt" not in shown and "retrying in" not in shown
+    assert "unfinished output" not in shown
+
+
+def test_a_refused_connection_to_this_machine_is_said_soon_with_what_to_start(tmp_path, monkeypatch):
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    d = session.create(tmp_path, interactive=True, overrides={
+        "provider": "openai-chat", "api_base": f"http://127.0.0.1:{port}/v1", "model": "m", "api_key_env": None})
+    a = runtime.Agent(d)
+    a.log_to_stderr = False
+    a.start()
+    waits = []
+    a._sleep = lambda s: waits.append(s)
+    with pytest.raises(runtime.ModelError) as got:
+        a.call_model()
+    assert len(waits) == runtime.LOCAL_REFUSED_TRIES - 1
+    text = a.failure_text(got.value)
+    assert f"nothing is listening at 127.0.0.1:{port}" in text and "start the server" in text
+    assert runtime.refused_here(ConnectionRefusedError(), "http://localhost:1")
+    assert not runtime.refused_here(ConnectionRefusedError(), "https://api.openai.com/v1")
+
+
+def test_a_refused_key_is_fixed_with_login_in_the_terminal(tmp_path):
+    a = runtime.Agent(session.create(tmp_path, interactive=True))
+    a.start()
+    err = runtime.ModelError(401, json.dumps({"error": {"message": "bad key"}}))
+    assert "`freehand login`" in a.failure_text(err)
+    a.login_hint = "/login"
+    assert "/login" in a.failure_text(err) and "freehand login" not in a.failure_text(err)

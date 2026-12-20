@@ -14,7 +14,7 @@ from markdown_it import MarkdownIt
 
 from browser_ui import click, key, review_screenshots
 from fakes import FakeResponses, call, say
-from repl_driver import wait_until
+from waiting import wait_until
 from freehand import session
 from freehand.runtime import filelock
 import test_subagent as delegation
@@ -177,7 +177,7 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     assert chrome_page.eval(f"{form}.elements.namedItem('audit').value") == "invalid"
     fill_section(chrome_page, "audit", "git")
 
-    settings_tab(chrome_page, "mcp")
+    settings_tab(chrome_page, "skills")
     settings_tab(chrome_page, "subagents")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default route\"]').value") == "zeta"
     assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"

@@ -238,7 +238,7 @@ jobs:
           uv run --no-sync python -c "import os, sys; from freehand.runtime.shellenv import resolve_windows_bash;
           assert sys.platform == 'win32'; print(resolve_windows_bash(os.environ))"
       - run: uv run --no-sync pytest -q tests/test_windows_headless.py tests/test_windows_locks.py tests/test_daemon.py
-      - run: uv run --no-sync pytest -q tests/test_mcp.py tests/test_auth.py
+      - run: uv run --no-sync pytest -q tests/test_auth.py
       - run: uv run --no-sync pytest -q tests/test_windows_command_shells.py
       - name: Exercise the headless harness and its real Windows executables
         run: |

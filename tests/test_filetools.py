@@ -15,11 +15,10 @@ from threading import Event
 
 from markdown_it import MarkdownIt
 import pytest
-from rich.console import Console
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, expected_prompt, make_session, say, transcript
-from freehand import export, session, ui
+from freehand import export, headless, session
 from freehand.runtime import providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, tool_specs
 from test_providers import cutoff_server
@@ -258,9 +257,8 @@ def test_file_tools_render_compact_terminal_cards_and_safe_exports(tmp_path, off
     target = tmp_path / "work" / release_name
     target.write_bytes(b"unreleased\n")
     output = io.StringIO()
-    console = Console(file=output, force_terminal=False, width=120, highlight=False)
 
-    code, _ = ui.run_headless(root, console=console, message="Prepare the release notes")
+    code, _ = headless.run_headless(root, stderr=output, message="Prepare the release notes")
 
     assert code == 0
     assert (target.parent / draft_name).read_bytes() == draft_body.encode("utf-8")

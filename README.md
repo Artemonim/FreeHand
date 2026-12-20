@@ -73,8 +73,8 @@ TypeScript, React and Vite. The `freehand` command, `~/.freehand` data directory
 
 ## Install
 
-macOS and Linux support the CLI and web interface, including Linux under WSL2. This fork supports the interactive
-CLI, `freehand -p`, and `freehand web` on native Windows with Git Bash. See the
+The headless CLI (`freehand -p`) and browser interface (`freehand web`) run on macOS, Linux (including WSL2)
+and native Windows with Git Bash. See the
 [Windows setup instructions](docs/usage.md#native-windows) and the
 [Windows x64 desktop installation guide](desktop/README.md#install-on-windows-x64). Desktop builds also target macOS
 (Apple Silicon and Intel) and Linux (x64).
@@ -106,13 +106,12 @@ freehand login            # ChatGPT (OAuth)
 # freehand login openrouter
 # freehand login kimi-coding
 cd your/project
-freehand                  # interactive session in this directory
-freehand -c               # continue the last session here
+freehand web              # interactive session in a browser
 freehand -p "fix the failing test"   # headless: activity on stderr, the final summary on stdout
-freehand web              # the same sessions in a browser window
+freehand -c -p "run the tests"       # continue the latest session in this directory
 ```
 
-Every command, key, slash command and setting is in [docs/usage.md](docs/usage.md) and
+See the command and settings guides in [docs/usage.md](docs/usage.md) and
 [docs/config.md](docs/config.md).
 
 ### Desktop app (beta)
@@ -124,7 +123,7 @@ Every command, key, slash command and setting is in [docs/usage.md](docs/usage.m
 </p>
 
 The desktop app is optional. It puts files, changes, Git and a terminal next to the conversation, and shares its
-sessions and settings with the terminal, so a session started in one continues in the other.
+sessions and settings with the CLI. Use `freehand --resume ID -p TASK` to continue a session from a script.
 
 On Windows x64, install [Git for Windows](https://gitforwindows.org/), then download and run the unsigned
 [Windows x64 preview installer][windows-x64-installer].
@@ -184,10 +183,9 @@ Its implementation is adapted from [pi](https://github.com/badlogic/pi-mono).
 After every turn the model sees its own meter with the previous request's context size, cumulative tokens
 (with the cached share), cost and elapsed time.
 
-The model-facing side stays this small on purpose. The human-facing side is complete: the desktop app (beta), a
-browser interface (`freehand web`) and a terminal interface, with streaming Markdown, interrupt, sessions and resume,
-per-turn undo, model switching, cost and context display, and HTML export.
-[`freehand acp`](docs/acp.md) also exposes the same agent over ACP v1 for editors and other local clients.
+The desktop app (beta) and browser interface (`freehand web`) support streaming Markdown, interrupt, session
+resume, per-turn undo, model switching, cost and context display, and HTML export. The headless CLI
+(`freehand -p TASK`) shares the same sessions.
 
 ## Results
 
@@ -226,9 +224,9 @@ run the benchmarks with Freehand.
 | OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
 | OpenRouter | `freehand login openrouter` |
 | Kimi Coding (`k3.1-pro`) | `freehand login kimi-coding` |
-| Local Chat Completions | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model` |
+| Local Chat Completions | `freehand --provider openai-chat --api-base http://localhost:8000/v1 --model ID -p TASK` |
 
-Use `/model` to choose a model for the current session.
+Use `/model` in Web or Desktop to choose a model for the current session.
 
 ## Security
 
@@ -238,9 +236,8 @@ boundary around Freehand, and inside it every decision is the model's.
 - Commands run as you, with your files, network, credentials and environment variables.
 - For code you do not trust, use a container or VM: [docs/container.md](docs/container.md).
 - Repository content is untrusted input. `AGENTS.md` and project skills load only in folders you have trusted.
-- No telemetry. Freehand talks only to the model service and MCP servers you configure (in the web and desktop
-  interfaces, public web links in replies also load site favicons from Google's favicon service; see
-  [docs/security.md](docs/security.md)).
+- No telemetry. In Web and Desktop, public web links in replies load site favicons from Google's favicon service.
+  See [docs/security.md](docs/security.md) for details.
 
 The full model, including undo, local files and the browser interface, is in [docs/security.md](docs/security.md). To
 report a vulnerability, see [SECURITY.md](SECURITY.md).

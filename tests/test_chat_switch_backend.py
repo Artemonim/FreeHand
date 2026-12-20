@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from freehand import control, export, server, session
-from repl_driver import wait_until
+from waiting import wait_until
 
 _RealEvent = threading.Event
 

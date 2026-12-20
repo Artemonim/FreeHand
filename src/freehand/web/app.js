@@ -5619,7 +5619,6 @@ const COMMANDS = [
   ["/archive", "archive this session (search still finds it)",
    () => (view.session ? flagSession(view.session, "archived", !view.state.archived)
      : toast("there is no session yet"))],
-  ["/mcp", "MCP servers", () => openSettings("mcp")],
   ["/skills", "the skills a session here is told about", () => openSettings("skills")],
   ["/login", "sign in, or add an API key", () => openSettings("account")],
   ["/settings", "theme, notifications and the rest", () => openSettings("defaults")],
@@ -6841,10 +6840,9 @@ const showContext = guard(async () => {
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
               ["account", "Models"], ["cache", "Prompt Cache"], ["context", "Context"],
-              ["mcp", "MCP servers"], ["subagents", "Subagents"],
-              ["skills", "Skills"],
+              ["subagents", "Subagents"], ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
-const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
+const SETTINGS_GROUPS = { subagents: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
 const SETTINGS_HEADS = {
   defaults: ["General", "How conversations behave, and when Freehand asks for your attention."],
@@ -6853,7 +6851,6 @@ const SETTINGS_HEADS = {
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   cache: ["Prompt Cache", "Measure how long model routes keep a cached prompt and set per-route TTL overrides."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
-  mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   subagents: ["Subagents", "Routes the model can delegate to. Changes apply on the next turn you start."],
   skills: ["Skills", "Type / followed by a skill name to include its instructions in your message."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
@@ -7765,14 +7762,12 @@ async function openSettings(tab = null, adding = null) {
   let data = null, loadError = null;
   const settingsUrl = withCwd("/api/settings"), settingsLocation = locationBody();
   let poll = 0;
-  // a question asked in place (a dialog cannot open over this one): what would be removed or replaced
-  let confirming = null, notifyNote = "";
+  let notifyNote = "";
   const savingTools = new Set();
   window.freehandWorkbench?.resetModels(adding);
   const progressSession = view.session;
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
     next_question: progressSession ? "current" : "defaults"};
-  const mcpDraft = { name: "", target: "", pairs: "" };
   await openDialog((box, done) => {
     const alive = () => dialog.open && dialogResolve === done;
     const close = el("button", "icon settings-close");
@@ -7810,22 +7805,6 @@ async function openSettings(tab = null, adding = null) {
       }
     };
     const set = (key, value) => post("/api/settings", { key, value });
-    // "Remove" asks first, in place: the button becomes the question
-    const ask = (key, question, action, run) => {
-      if (confirming !== key) {
-        const button = el("button", "btn danger", action);
-        button.type = "button";
-        button.addEventListener("click", () => { confirming = key; draw(); });
-        return [button];
-      }
-      const q = el("span", "ask", question);
-      const yes = el("button", "btn danger", action), no = el("button", "btn", "Cancel");
-      yes.type = no.type = "button";
-      yes.addEventListener("click", () => { confirming = null; run(); });
-      no.addEventListener("click", () => { confirming = null; draw(); });
-      setTimeout(() => no.focus());
-      return [q, no, yes];
-    };
     let modelConnection = null, refreshGeneral = false;
     const panes = {
       cache() { renderPromptCache(pane, () => alive() && tab === "cache"); },
@@ -8034,81 +8013,6 @@ async function openSettings(tab = null, adding = null) {
         pane.append(limits);
         window.freehandWorkbench?.render("limits", limits);
       },
-      mcp() {
-        pane.append(el("h3", "", "Servers"));
-        for (const server of data.mcp) {
-          const tools = el("div", "tools");
-          const check = el("button", "btn", "Check");
-          check.type = "button";
-          check.title = "Ask the server which tools it offers";
-          check.addEventListener("click", async () => {
-            tools.textContent = "Asking…";
-            try {
-              const found = await api(`/api/mcp/${encodeURIComponent(server.name)}/tools`);
-              const lines = found.tools.map((t) => `${t.name}: ${(t.description || "").split("\n")[0]}`);
-              tools.textContent = lines.length ? lines.join("\n") : "It answers, and offers no tools.";
-            } catch (err) {
-              tools.textContent = err.message;
-            }
-          });
-          const remove = ask(`mcp:${server.name}`, `Remove ${server.name}?`, "Remove", async () => {
-            if (await post("/api/mcp", { name: server.name, remove: true })) toast(`${server.name} removed`);
-          });
-          const row = card(server.name, server.target, ...(confirming === `mcp:${server.name}` ? [] : [check]),
-                           ...remove);
-          row.querySelector(".what span")?.classList.add("mono");
-          pane.append(row, tools);
-        }
-        if (!data.mcp.length) pane.append(el("div", "card empty", "No MCP servers yet."));
-        pane.append(el("h3", "", "Add a server"));
-        const form = el("form");
-        const field = (label, detail, placeholder, key) => {
-          const wrap = el("label", "wb-field"), node = el("input"), name = el("span", "", label);
-          if (detail) name.append(el("small", "", detail));
-          node.type = "text";
-          node.placeholder = placeholder;
-          node.spellcheck = false;
-          node.value = mcpDraft[key];                 // kept while the pane is drawn again (a question, an error)
-          node.addEventListener("input", () => { mcpDraft[key] = node.value; });
-          wrap.append(name, node);
-          form.append(wrap);
-          return node;
-        };
-        field("Name", "How the model refers to it", "files", "name");
-        field("Command or address", "What starts it, or its http(s) address", "npx -y some-mcp-server ~/notes",
-              "target");
-        field("Environment", "NAME=VALUE pairs (headers, for an address)", "TOKEN=${MY_TOKEN}", "pairs");
-        const add = async () => {
-          const value = mcpDraft.target.trim(), named = mcpDraft.name.trim();
-          const ok = await post("/api/mcp", { name: named, pairs_line: mcpDraft.pairs,
-            ...(/^https?:\/\//.test(value) ? { url: value } : { command_line: value }) });
-          if (ok) {
-            Object.assign(mcpDraft, { name: "", target: "", pairs: "" });
-            draw();
-            toast(`${named} added`);
-          }
-        };
-        const row = el("div", "row settings-actions");
-        const taken = data.mcp.some((m) => m.name === mcpDraft.name.trim());
-        if (confirming === "mcp-replace" && taken) {
-          row.append(el("span", "ask note", `There is a server named ${mcpDraft.name.trim()} already. Replace it?`));
-          const no = el("button", "btn", "Cancel"), yes = el("button", "btn danger", "Replace");
-          no.type = yes.type = "button";
-          no.addEventListener("click", () => { confirming = null; draw(); });
-          yes.addEventListener("click", () => { confirming = null; add(); });
-          row.append(no, yes);
-          setTimeout(() => no.focus());
-        } else {
-          row.append(el("button", "btn ink", "Add server"));
-        }
-        form.append(row);
-        form.addEventListener("submit", (event) => {
-          event.preventDefault();
-          if (data.mcp.some((m) => m.name === mcpDraft.name.trim())) { confirming = "mcp-replace"; draw(); return; }
-          add();
-        });
-        pane.append(form);
-      },
       skills() {
         // * Older servers only distinguish workbench skills and project skills by path.
         const mine = `${data.home.replaceAll("\\", "/")}/skills/`;
@@ -8148,8 +8052,8 @@ async function openSettings(tab = null, adding = null) {
           row.querySelector(".what span")?.classList.add("mono");
           pane.append(row);
         }
-        pane.append(el("p", "lede", "The terminal has the same conversations: freehand -c continues the latest one "
-          + "here, freehand --resume picks one."));
+        pane.append(el("p", "lede", "In the project directory, run freehand -c -p TASK to continue the latest "
+          + "session, or freehand --resume ID -p TASK to continue a specific session."));
       },
     };
 
@@ -8192,13 +8096,13 @@ async function openSettings(tab = null, adding = null) {
       const button = el("button", "", label);
       button.type = "button";
       button.dataset.tab = id;
-      button.addEventListener("click", () => { tab = id; confirming = null; page.scrollTop = 0; draw(); });
+      button.addEventListener("click", () => { tab = id; page.scrollTop = 0; draw(); });
       nav.append(button);
       const option = el("option", "", label);
       option.value = id;
       select.append(option);
     }
-    select.addEventListener("change", () => { tab = select.value; confirming = null; page.scrollTop = 0; draw(); });
+    select.addEventListener("change", () => { tab = select.value; page.scrollTop = 0; draw(); });
     shell.append(nav, page);
     box.append(select, shell, close);
     draw();

@@ -12,7 +12,7 @@ from fake_providers import FakeChat
 from fakes import FakeResponses, TEST_PRICING, call, say
 from freehand import session
 from freehand.runtime import auth, prompt_cache, providers
-from repl_driver import wait_until
+from waiting import wait_until
 from test_cache_probe import OPENROUTER, VirtualClock
 from test_keepalive import CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical
 from test_provider_http import route_https_to_loopback

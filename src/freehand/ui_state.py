@@ -54,7 +54,7 @@ def patch(changes: dict[str, Any], client: str = "", seq: int = 0) -> dict[str, 
             if not isinstance(key, str) or len(key) > 200 or not (key.startswith("freehand.") or key in KEYS):
                 raise ValueError("Unknown UI state key.")
             if isinstance(value, dict):
-                # Patch individual drafts, not the whole dictionary: two tabs can save different sessions safely.
+                # * Patching individual drafts lets two tabs save different sessions safely.
                 old = db.execute("SELECT value FROM ui WHERE key = ?", (key,)).fetchone()
                 try:
                     merged = json.loads(old[0]) if old else {}
