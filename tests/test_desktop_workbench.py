@@ -27,6 +27,8 @@ def test_desktop_service_recovery(script):
     result = subprocess.run([node, str(Path(__file__).with_name(script))], capture_output=True,
       text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+    if script == "desktop_service.js":
+        assert result.stdout == "ok\n", "the service scenario must reach its final assertion"
 
 
 def test_packaging_includes_cli_and_signed_release_configuration():

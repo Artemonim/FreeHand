@@ -1,9 +1,82 @@
 import argparse
+import functools
 import hashlib
+import inspect
 import os
+from pathlib import Path
+import subprocess
+import sys
 import warnings
+import webbrowser
 
 import pytest
+
+
+_WINDOW_GUARD = pytest.StashKey()
+
+
+def _deny_external_launch(*args, **kwargs):
+    # ! Never include URLs, filenames or authentication parameters in failure output.
+    pytest.fail("Real browser and file launches are forbidden during tests", pytrace=False)
+
+
+def _hidden_process_init(initialize):
+    signature = inspect.signature(initialize)
+
+    @functools.wraps(initialize)
+    def hidden(*args, **kwargs):
+        # * Bind positional arguments too. Keep a real, private console for signal and terminal tests.
+        bound = signature.bind(*args, **kwargs)
+        options = bound.arguments
+        flags = options.get("creationflags", 0)
+        if not flags & (subprocess.CREATE_NEW_CONSOLE | subprocess.DETACHED_PROCESS):
+            options["creationflags"] = flags | subprocess.CREATE_NO_WINDOW
+        startup = options.get("startupinfo")
+        startup = startup.copy() if startup is not None else subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        options["startupinfo"] = startup
+        return initialize(*bound.args, **bound.kwargs)
+
+    return hidden
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    # * Cover collection, module fixtures and subprocess.run, including callers with no attached console.
+    patch = pytest.MonkeyPatch()
+    config.add_cleanup(patch.undo)
+    patch.setattr(webbrowser, "open", _deny_external_launch)
+    if hasattr(os, "startfile"):
+        patch.setattr(os, "startfile", _deny_external_launch)
+    if os.name == "nt":
+        with pytest.MonkeyPatch.context() as imports:
+            imports.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools" / "ci"))
+            from windows_headless import Win32Desktop, WindowGuard
+
+        patch.setattr(subprocess.Popen, "__init__", _hidden_process_init(subprocess.Popen.__init__))
+        guard = WindowGuard(Win32Desktop())
+        guard.start()
+        config.stash[_WINDOW_GUARD] = guard
+        config.add_cleanup(guard.stop)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    guard = session.config.stash.get(_WINDOW_GUARD, None)
+    if guard is None:
+        return
+    from windows_headless import HeadlessError
+
+    try:
+        guard.finish()
+    except HeadlessError as exc:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        reporter = session.config.pluginmanager.getplugin("terminalreporter")
+        if reporter:
+            reporter.write_sep("!", str(exc), red=True)
+        else:
+            print(exc, file=sys.stderr)
 
 
 def shard(value):

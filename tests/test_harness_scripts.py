@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -287,7 +288,7 @@ def test_update_launches_desktop_outside_the_callers_job_object(tmp_path):
     env = _harness_env(tmp_path)
     task_prefix = env["FREEHAND_HARNESS_TASK"]
     ping = {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
-    _write_unpacked(tmp_path, marker="new", app_exe=_long_lived_stub_exe(tmp_path))
+    _write_unpacked(tmp_path, marker="new", app_exe=_stub_exe(tmp_path, wait=True))
     _write_install(tmp_path, marker="old")
     app_exe = tmp_path / "install" / "Freehand.exe"
     shutil.copy2(_ping_exe(), app_exe)
@@ -344,6 +345,7 @@ def test_update_launches_desktop_outside_the_callers_job_object(tmp_path):
         assert parsed["LAUNCH_MODE"] == "scheduled_task"
         started_pid = parsed["STARTED_PID"]
         assert started_pid.isdigit()
+        _require_hidden_stub(app_exe, wait=True, pid=int(started_pid))
         assert int(started_pid) != stub.pid
         assert parsed["APP_PID"] == started_pid
         assert _task_names(task_prefix) == []
@@ -390,7 +392,7 @@ def test_failed_launch_removes_launch_task_and_keeps_autostart(tmp_path):
     env = _harness_env(tmp_path)
     task_name = env["FREEHAND_HARNESS_TASK"]
     ping = {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
-    # * where.exe exits immediately with no arguments, so the launched app never appears.
+    # * The windowless stub exits as soon as it records how Task Scheduler launched it.
     _write_unpacked(tmp_path, marker="new")
     _write_install(tmp_path, marker="old")
     app_exe = tmp_path / "install" / "Freehand.exe"
@@ -425,6 +427,7 @@ def test_failed_launch_removes_launch_task_and_keeps_autostart(tmp_path):
         assert update.returncode != 0, stdout + stderr
         assert parsed["STATUS"] == "failed"
         assert parsed["REASON"].strip() != ""
+        _require_hidden_stub(app_exe, wait=False)
         remaining = _task_names(task_name)
         assert [name for name in remaining if name != task_name] == []
         assert task_name in remaining
@@ -479,14 +482,6 @@ def _run(*args: str, env: dict[str, str], timeout: int = 60) -> subprocess.Compl
     )
 
 
-def _stub_exe() -> Path:
-    # * where.exe exits immediately without arguments and never loads cmd.exe AutoRun commands.
-    candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "where.exe"
-    if not candidate.is_file():
-        raise FileNotFoundError("where.exe is required as the inert short-lived test stub")
-    return candidate
-
-
 def _ping_exe() -> Path:
     path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
     if not path.is_file():
@@ -494,29 +489,87 @@ def _ping_exe() -> Path:
     return path
 
 
-def _long_lived_stub_exe(tmp_path: Path) -> Path:
-    # * Compile an inert stub so the scheduled task never launches cmd.exe and runs user AutoRun commands.
-    stub_dir = tmp_path / "stub"
+_STUB_SOURCE = """using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class Program {
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+
+    public static int Main() {
+        try {
+            IntPtr console = GetConsoleWindow();
+            bool visible = console != IntPtr.Zero && IsWindowVisible(console);
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "console.receipt");
+            string record = GetCurrentProcessId() + " MODE " + (visible ? "visible" : "hidden");
+            File.WriteAllText(path + ".tmp", record, System.Text.Encoding.ASCII);
+            File.Move(path + ".tmp", path);
+            WAIT_STATEMENT
+            return 0;
+        } catch (Exception) {
+            // ! An unhandled exception in a GUI executable can raise an interactive error dialog.
+            return 1;
+        }
+    }
+}
+"""
+
+
+def _require_gui_subsystem(exe: Path) -> None:
+    # * The subsystem field has the same offset in PE32 and PE32+ optional headers.
+    data = exe.read_bytes()
+    pe = int.from_bytes(data[60:64], "little")
+    optional = pe + 24
+    if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 4] != b"PE\0\0"
+            or int.from_bytes(data[pe + 20:pe + 22], "little") < 70
+            or int.from_bytes(data[optional:optional + 2], "little") not in (0x10B, 0x20B)
+            or data[optional + 68:optional + 70] != b"\x02\x00"):
+        raise RuntimeError("Desktop stub requires a Windows GUI executable (PE subsystem 2)")
+
+
+def _require_hidden_stub(exe: Path, *, wait: bool, pid: int | None = None) -> None:
+    # * Scheduled actions are outside the pytest process tree, including the one that exits before discovery.
+    _require_gui_subsystem(exe)
+    receipt = exe.parent / "console.receipt"
+    if wait:
+        # * A running process can be discovered before the CLR enters Main and publishes the receipt.
+        deadline = time.monotonic() + 5
+        while not receipt.is_file() and time.monotonic() < deadline:
+            time.sleep(0.025)
+    try:
+        record = receipt.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        raise RuntimeError("Cannot read the desktop stub's console receipt") from None
+    mode = "wait" if wait else "exit"
+    match = re.fullmatch(rf"([1-9][0-9]*) {mode} hidden", record)
+    if not match or (pid is not None and int(match[1]) != pid):
+        raise RuntimeError("Missing or invalid hidden-console receipt from the desktop stub")
+
+
+def _stub_exe(tmp_path: Path, *, wait: bool = False) -> Path:
+    # * Interactive scheduled actions cannot inherit the caller's CREATE_NO_WINDOW flag.
+    mode = "wait" if wait else "exit"
+    stub_dir = tmp_path / "stub" / mode
     stub_dir.mkdir(parents=True, exist_ok=True)
     source = stub_dir / "FreehandStub.cs"
     exe = stub_dir / "FreehandStub.exe"
-    source.write_text(
-        "public static class Program {\n"
-        "    public static void Main() {\n"
-        "        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);\n"
-        "    }\n"
-        "}\n",
-        encoding="ascii",
-    )
+    if exe.is_file():
+        _require_gui_subsystem(exe)
+        return exe
+    pause = "System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);" if wait else ""
+    source.write_text(_STUB_SOURCE.replace("MODE", mode).replace("WAIT_STATEMENT", pause), encoding="ascii")
     result = subprocess.run(
         [
-            str(_csharp_compiler()), "/nologo", "/target:exe",
+            str(_csharp_compiler()), "/nologo", "/target:winexe",
             "/out:FreehandStub.exe", "FreehandStub.cs",
         ],
         cwd=str(stub_dir), capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert exe.is_file()
+    _require_gui_subsystem(exe)
     return exe
 
 
@@ -531,7 +584,7 @@ def _csharp_compiler() -> Path:
 
 def _write_layout(root: Path, marker: str, app_exe: Path | None = None) -> None:
     root.mkdir(parents=True, exist_ok=True)
-    stub = _stub_exe()
+    stub = _stub_exe(root.parent)
     shutil.copy2(app_exe or stub, root / "Freehand.exe")
     daemon_dir = root / "resources" / "freehand"
     daemon_dir.mkdir(parents=True, exist_ok=True)
@@ -1029,12 +1082,13 @@ def test_update_lease_force_unknown_and_forced_shutdown(tmp_path):
     env_c = _harness_env(case_c)
     _write_unpacked(case_c, marker="new")
     _write_install(case_c, marker="old")
-    long_stub = _long_lived_stub_exe(case_c)
+    long_stub = _stub_exe(case_c, wait=True)
     daemon_exe = case_c / "install" / "resources" / "freehand" / "freehand.exe"
     shutil.copy2(long_stub, daemon_exe)
     daemon = subprocess.Popen([str(daemon_exe), "web", "--daemon"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        _require_hidden_stub(daemon_exe, wait=True, pid=daemon.pid)
         with hold_lease(env_c), _FakeService(ping=ping, post_status=409) as svc:
             _write_web_json(case_c, svc.url)
             result = _run("update", "-SkipBuild", "-Force", env=env_c)
@@ -1056,10 +1110,11 @@ def test_update_lease_force_unknown_and_forced_shutdown(tmp_path):
         case_d.mkdir()
         env_d = _harness_env(case_d)
         _write_unpacked(case_d, marker="new")
-        _write_install(case_d, marker="old", app_exe=_long_lived_stub_exe(case_d))
+        _write_install(case_d, marker="old", app_exe=_stub_exe(case_d, wait=True))
         app = subprocess.Popen([str(case_d / "install" / "Freehand.exe")],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
+            _require_hidden_stub(case_d / "install" / "Freehand.exe", wait=True, pid=app.pid)
             if label == "bad-web":
                 _write_web_json(case_d, "http://127.0.0.1:1")
                 (Path(env_d["FREEHAND_HOME"]) / "web.json").write_text("{not json", encoding="utf-8")

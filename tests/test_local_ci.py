@@ -138,6 +138,14 @@ import subprocess
 import sys
 
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def run_tool(argv):
+    # * A windowless Windows child needs explicit handles for the caller's protocol streams.
+    return subprocess.run(argv, stdout=sys.stdout, stderr=sys.stderr, creationflags=NO_WINDOW).returncode
+
+
 def log(argv):
     path = os.environ.get("FAKE_UV_LOG")
     if path:
@@ -275,7 +283,8 @@ def main():
     if hang and stage == hang:
         seconds = os.environ.get("FAKE_UV_HANG_SEC", "120")
         child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(" + seconds + ")"]
+            [sys.executable, "-c", "import time; time.sleep(" + seconds + ")"],
+            creationflags=NO_WINDOW,
         )
         pidfile = os.environ.get("FAKE_UV_PIDFILE")
         if pidfile:
@@ -298,7 +307,7 @@ def main():
         real_uv = os.environ.get("FAKE_REAL_UV")
         if not real_uv:
             raise SystemExit("fake uv: FAKE_REAL_UV is not set")
-        return subprocess.run([real_uv, *argv]).returncode
+        return run_tool([real_uv, *argv])
     if argv[:1] == ["build"]:
         mode = os.environ.get("FAKE_UV_BUILD_MODE", "ok")
         out_dir = None
@@ -338,20 +347,20 @@ def main():
     if argv[:3] == ["run", "--no-sync", "python"]:
         rest = argv[3:]
         if rest[:2] == ["-u", "tools/ci/build.py"]:
-            return subprocess.run([sys.executable, "-u", *rest[1:]]).returncode
+            return run_tool([sys.executable, "-u", *rest[1:]])
         if rest[:2] in (["-m", "py_compile"], ["-m", "compileall"]):
-            return subprocess.run([sys.executable, *rest]).returncode
+            return run_tool([sys.executable, *rest])
         if rest[:1] in (
             ["../.github/scripts/npm_audit.py"],
             [".github/scripts/ci.py"],
             ["-c"],
         ):
-            return subprocess.run([sys.executable, *rest]).returncode
+            return run_tool([sys.executable, *rest])
         raise SystemExit("fake uv: unsupported python run " + json.dumps(rest))
     if argv[:3] == ["run", "--no-sync", "pyflakes"]:
-        return subprocess.run([tool("pyflakes"), *argv[3:]]).returncode
+        return run_tool([tool("pyflakes"), *argv[3:]])
     if argv[:3] == ["run", "--no-sync", "ruff"]:
-        return subprocess.run([tool("ruff"), *argv[3:]]).returncode
+        return run_tool([tool("ruff"), *argv[3:]])
     if argv[:3] == ["run", "--no-sync", "pytest"]:
         return run_pytest(argv[3:])
     if argv[:3] == ["run", "--no-sync", "coverage"]:
@@ -561,8 +570,15 @@ public static class FakeUvLauncher
         }
         info.Arguments = builder.ToString();
         info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardOutput = true;
+        info.RedirectStandardError = true;
         using (Process process = Process.Start(info))
         {
+            // * Drain both pipes concurrently without decoding or mixing protocol bytes.
+            var output = process.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
+            var error = process.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+            System.Threading.Tasks.Task.WaitAll(output, error);
             process.WaitForExit();
             return process.ExitCode;
         }
@@ -707,6 +723,7 @@ def _make_fixture(
         "tools/ci/build.ps1",
         "tools/ci/build.py",
         "tools/ci/inputs.py",
+        "tools/ci/windows_headless.py",
         "tools/ci/self_check.ps1",
         ".vscode/settings.json",
         ".github/scripts/ci.py",

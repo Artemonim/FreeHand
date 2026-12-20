@@ -62,7 +62,7 @@ for (const [consumer, load] of [["desktop", desktopRequire], ["app-builder-lib",
 }
 const spawn = desktopRequire("cross-spawn");
 const child = spawn.sync(process.execPath, ["-e", "process.stdout.write(process.argv[1])", "literal a & b"],
-  { encoding: "utf8" });
+  { encoding: "utf8", windowsHide: true });
 assert.equal(child.status, 0, child.stderr);
 assert.equal(child.stdout, "literal a & b");
 async function validateLinuxPackageMetadata() {

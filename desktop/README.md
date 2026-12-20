@@ -67,6 +67,9 @@ sessions and credentials in `~/.freehand`.
 ## Run from source
 
 Needs Node 22.12 or later and `freehand` installed (`freehand --version` works in a terminal).
+On Windows, `npm run smoke`, `npm run test:build-deps` and `npm run test:updates` also use `uv` to run the
+window monitor. Run `uv sync --locked --extra dev` in the repository root first. This is a test prerequisite,
+not a requirement for the installed app.
 
 ```bash
 cd desktop
@@ -80,7 +83,9 @@ and still running an older build. Reopen or reload the window after UI edits. Au
 go to the shared service, so running turns and terminals keep working. Packaged apps use their bundled UI snapshot;
 Python/backend edits take effect when the service can restart after its running work finishes.
 
-`FREEHAND_DESKTOP_SHOT=/path/to/window.png npm run smoke` also saves a picture of the window.
+`npm run smoke` uses a temporary profile and isolated local service. Startup errors exit nonzero instead of
+opening a recovery dialog. `FREEHAND_DESKTOP_SHOT=/path/to/window.png npm run smoke` also saves a picture of
+the hidden window.
 
 ## Build the app
 

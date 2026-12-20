@@ -16,6 +16,7 @@ import pytest
 
 from freehand.runtime import shellenv
 from fakes import FakeResponses, call, say
+from test_ci import _FakeDesktop, _windows_headless
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires native Windows")
 
@@ -903,11 +904,147 @@ finally:
     try:
         cli_settings(cli_env, api_base=model.url, model="fake", auth="none", command_shell=kind)
         startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)
-        run = subprocess.run([sys.executable, "console.py"], cwd=tmp_path, env=cli_env, capture_output=True,
-                             startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=25)
+        supervisor = Path(__file__).with_name("windows_console_child.py")
+        run = subprocess.run([sys.executable, str(supervisor), "--ctrl-c"], cwd=tmp_path, env=cli_env,
+                             capture_output=True, startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                             timeout=25)
         assert run.returncode == 0, (run.stdout, run.stderr)
         assert b"Ctrl+C: exit 130; process tree stopped" in run.stdout
         following = cli_run(tmp_path, cli_env, "-p", "next task")
         assert following.returncode == 0 and following.stdout.strip() == b"next succeeded"
     finally:
         model.close()
+
+
+def test_window_guard_short_run_checks_final_sample(monkeypatch):
+    wh = _windows_headless()
+    root = os.getpid()
+    desktop = _FakeDesktop(root)
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: desktop)
+    with pytest.raises(wh.HeadlessError) as error:
+        with wh.monitor():
+            desktop.replace(windows={(40, root)})
+    assert str(root) in str(error.value)
+    clean = _FakeDesktop(root)
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: clean)
+    with wh.monitor():
+        pass
+
+
+def test_window_guard_final_sample_win32_failure_fails_closed(monkeypatch):
+    wh = _windows_headless()
+    root = os.getpid()
+    desktop = _FakeDesktop(root)
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: desktop)
+    with pytest.raises((OSError, wh.HeadlessError)):
+        with wh.monitor():
+            desktop.replace(error=OSError(5, "denied"))
+
+
+def test_window_guard_cli_preserves_clean_exit_code(monkeypatch, capsys):
+    wh = _windows_headless()
+    root = os.getpid()
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: _FakeDesktop(root))
+    monkeypatch.setattr(sys, "argv", ["windows_headless.py", "--", sys.executable, "-c",
+                                      "raise SystemExit(7)"])
+    assert wh.main() == 7
+    assert capsys.readouterr().err == ""
+
+
+def test_window_guard_cli_rejects_visible_window_without_leaking_argv(monkeypatch, capsys):
+    wh = _windows_headless()
+    root = os.getpid()
+    desktop = _FakeDesktop(root, reveal_after=1)
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: desktop)
+    secret = "TOKEN_SENTINEL_9f3a"
+    monkeypatch.setattr(sys, "argv", ["windows_headless.py", "--", sys.executable, "-c",
+                                      "pass", f"--secret={secret}"])
+    assert wh.main() == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out and secret not in captured.err
+    assert str(root) in captured.err
+
+
+def test_window_guard_cli_hides_command_and_os_error_details(monkeypatch, capsys):
+    wh = _windows_headless()
+    root = os.getpid()
+    secret = "TOKEN_SENTINEL_9f3a"
+    errno = 5
+    desktop = _FakeDesktop(root, error=OSError(errno, f"C:\\private\\{secret}"))
+    monkeypatch.setattr(wh, "Win32Desktop", lambda: desktop)
+    monkeypatch.setattr(sys, "argv", ["windows_headless.py", "--", sys.executable, "-c",
+                                      "pass", secret])
+    assert wh.main() == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out and secret not in captured.err
+    # * The error code is a fact; the surrounding wording is not part of the contract.
+    assert str(errno) in captured.err
+
+
+def _fake_windows_headless(real_path):
+    return """
+import importlib.util
+import os
+
+_spec = importlib.util.spec_from_file_location("_real_windows_headless", {real!r})
+_real = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_real)
+HeadlessError = _real.HeadlessError
+WindowGuard = _real.WindowGuard
+monitor = _real.monitor
+main = _real.main
+
+
+class Win32Desktop:
+    def parents(self):
+        root = os.getpid()
+        return 10**12, {{root: os.getppid()}}
+
+    def created(self, pid):
+        return 100 if pid == os.getpid() else None
+
+    def visible_windows(self):
+        windows = {{(1, 999)}}
+        if os.path.exists(os.environ["FAKE_WINDOW_SIGNAL"]):
+            windows.add((4242, os.getpid()))
+        return windows
+""".format(real=real_path)
+
+
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_window_guard_nested_pytest_exit_code_for_visible_windows(tmp_path, forbidden):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "conftest.py").write_text(Path(__file__).with_name("conftest.py").read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+    real = (Path(__file__).resolve().parents[1] / "tools" / "ci" / "windows_headless.py").as_posix()
+    (project / "windows_headless.py").write_text(_fake_windows_headless(real), encoding="utf-8")
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    signal = project / "visible-window"
+    pid_file = project / "pid.txt"
+    lines = [
+        "import os",
+        "from pathlib import Path",
+        "def test_nested():",
+        "    Path('ran').write_text('1', encoding='utf-8')",
+        "    Path(os.environ['NESTED_PID']).write_text(str(os.getpid()), encoding='utf-8')",
+    ]
+    if forbidden:
+        lines.extend([
+            "    Path(os.environ['FAKE_WINDOW_SIGNAL']).write_text('visible', encoding='utf-8')",
+        ])
+    (project / "test_nested.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    env = {**os.environ, "FAKE_WINDOW_SIGNAL": str(signal), "NESTED_PID": str(pid_file),
+           "PYTHONPATH": str(project)}
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                             str(project / "test_nested.py")],
+                            cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    output = result.stdout + result.stderr
+    assert (project / "ran").is_file(), output
+    assert pid_file.is_file(), output
+    if forbidden:
+        assert result.returncode == 1, output
+        assert pid_file.read_text(encoding="utf-8") in output
+    else:
+        assert result.returncode == 0, output

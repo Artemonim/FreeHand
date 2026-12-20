@@ -71,7 +71,7 @@ function harness(first) {
         BrowserWindow: FakeWindow, ipcMain: { on() {}, handle() {} },
       };
       if (name === "node:fs") return { readFileSync(file) {
-        assert.equal(file, "/unused/state.json");
+        assert.equal(file, path.join("/unused", "state.json"));
         return JSON.stringify({ session: "#session/s1" });
       } };
       if (name === "node:os") return { homedir: () => "/home" };
@@ -93,13 +93,20 @@ function harness(first) {
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
         queueMicrotask(() => {
+          let code = 0;
           if (answer instanceof Error) {
             child.stderr.emit("data", answer.message);
-            child.emit("exit", 1);
+            code = 1;
           } else {
             child.stdout.emit("data", JSON.stringify(answer) + "\n");
-            child.emit("exit", 0);
           }
+          child.stdout.emit("end");
+          child.stderr.emit("end");
+          child.stdout.emit("close");
+          child.stderr.emit("close");
+          // * Node reports exit first, then close once stdout and stderr are finished.
+          child.emit("exit", code, null);
+          child.emit("close", code, null);
         });
         return child;
       } };
@@ -219,4 +226,18 @@ async function check() {
     assert.equal(h.pings, 1, "closing the window leaves running tasks alone");
   }
 }
-check().then(() => console.log("ok")).catch((error) => { console.error(error); process.exitCode = 1; });
+let completed = false;
+process.on("beforeExit", () => {
+  if (!completed) {
+    console.error("desktop_service scenario ended before completing");
+    process.exitCode = 1;
+  }
+});
+check().then(() => {
+  completed = true;
+  console.log("ok");
+}, (error) => {
+  completed = true;
+  console.error(error);
+  process.exitCode = 1;
+});

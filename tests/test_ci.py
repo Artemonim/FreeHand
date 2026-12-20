@@ -1,12 +1,15 @@
 """Routing may save work, but it must never omit a test or turn an incomplete release green."""
 import argparse
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -192,6 +195,7 @@ def test_browser_factories_use_the_shared_binary_dependency():
 
 def test_aliased_and_nested_browser_fixtures_are_selected_without_starting_chrome(tmp_path):
     (tmp_path / 'conftest.py').write_text((ROOT / 'tests/conftest.py').read_text())
+    (tmp_path / 'windows_headless.py').write_bytes((ROOT / 'tools/ci/windows_headless.py').read_bytes())
     (tmp_path / 'pytest.ini').write_text('[pytest]\nmarkers = browser: needs Chrome\n')
     (tmp_path / 'helpers.py').write_text(
         'import pytest\n'
@@ -293,6 +297,152 @@ def test_core_job_uses_in_runner_parallel_shards():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     section = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
     assert 'ci.py parallel --shards 3 --' in section
+
+
+def test_desktop_smoke_contract_uses_external_doubles():
+    node = shutil.which('node')
+    assert node, 'Node is required for the desktop smoke contract'
+    result = subprocess.run([node, str(ROOT / 'tests' / 'desktop_smoke.js')],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == 'ok\n'
+
+
+class _FakeDesktop:
+    """Scripted external Win32 boundary for WindowGuard tests."""
+
+    def __init__(self, root, **state):
+        self.root = root
+        self.lock = threading.Lock()
+        self.visible_calls = 0
+        self.changed = threading.Event()
+        self.state = {
+            'cutoff': 1000,
+            'parents': {root: root - 1},
+            'created': {root: 100},
+            'windows': set(),
+            'reveal_after': None,
+        }
+        self.state.update(state)
+
+    def replace(self, **values):
+        with self.lock:
+            self.state.update(values)
+
+    def _error(self):
+        error = self.state.get('error')
+        if error is not None:
+            self.changed.set()
+            raise error
+
+    def parents(self):
+        with self.lock:
+            self._error()
+            return self.state['cutoff'], dict(self.state['parents'])
+
+    def created(self, pid):
+        with self.lock:
+            self._error()
+            return self.state['created'].get(pid)
+
+    def visible_windows(self):
+        with self.lock:
+            self.visible_calls += 1
+            self._error()
+            windows = set(self.state['windows'])
+            reveal = self.state['reveal_after']
+            if reveal is not None and self.visible_calls > reveal:
+                windows.add((777, self.root))
+            return windows
+
+
+def _windows_headless():
+    spec = importlib.util.spec_from_file_location(
+        '_windows_headless_under_test', ROOT / 'tools' / 'ci' / 'windows_headless.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_window_guard_accepts_baseline_and_foreign_windows():
+    wh = _windows_headless()
+    root = os.getpid()
+    foreign, other = root + 10_000, root + 10_001
+    desktop = _FakeDesktop(root, windows={(1, root), (2, foreign)})
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(windows={(1, root), (2, foreign), (3, other)})
+    guard.finish()
+
+
+def test_window_guard_reports_new_descendant_window_pid():
+    wh = _windows_headless()
+    root = os.getpid()
+    mid, deep = root + 10_000, root + 10_001
+    desktop = _FakeDesktop(root)
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(parents={root: root - 1, mid: root, deep: mid},
+                    created={root: 100, mid: 200, deep: 300}, windows={(10, deep)})
+    with pytest.raises(wh.HeadlessError) as error:
+        guard.finish()
+    assert str(deep) in str(error.value)
+
+
+def test_window_guard_tracks_grandchild_after_launcher_exit():
+    wh = _windows_headless()
+    root = os.getpid()
+    mid, deep = root + 10_000, root + 10_001
+    desktop = _FakeDesktop(root, parents={root: root - 1, mid: root, deep: mid},
+                           created={root: 100, mid: 200, deep: 300})
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(parents={root: root - 1, deep: mid}, created={root: 100, deep: 300},
+                    windows={(20, deep)})
+    with pytest.raises(wh.HeadlessError) as error:
+        guard.finish()
+    assert str(deep) in str(error.value)
+
+
+def test_window_guard_ignores_reused_pid_after_creation_time_changes():
+    wh = _windows_headless()
+    root = os.getpid()
+    child, stranger = root + 10_000, root + 10_001
+    desktop = _FakeDesktop(root, parents={root: root - 1, child: root},
+                           created={root: 100, child: 300})
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(parents={root: root - 1, child: stranger, stranger: 0},
+                    created={root: 100, child: 400}, windows={(30, child)})
+    guard.finish()
+
+
+def test_window_guard_fails_closed_without_root_identity():
+    wh = _windows_headless()
+    root = os.getpid()
+    with pytest.raises(wh.HeadlessError):
+        wh.WindowGuard(_FakeDesktop(root, parents={})).start()
+    with pytest.raises(wh.HeadlessError):
+        wh.WindowGuard(_FakeDesktop(root, created={})).start()
+    desktop = _FakeDesktop(root)
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(created={root: 101})
+    with pytest.raises(wh.HeadlessError):
+        guard.finish()
+
+
+def test_window_guard_fails_closed_on_win32_failure():
+    wh = _windows_headless()
+    root = os.getpid()
+    desktop = _FakeDesktop(root)
+    guard = wh.WindowGuard(desktop)
+    guard.start()
+    desktop.replace(error=OSError(5, 'C:\\private\\token=SECRET'))
+    assert desktop.changed.wait(5), 'the monitor did not sample the desktop'
+    with pytest.raises(wh.HeadlessError) as error:
+        guard.finish()
+    assert 'SECRET' not in str(error.value)
 
 
 @pytest.mark.parametrize('failed', [False, True])

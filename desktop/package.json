@@ -9,12 +9,12 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "smoke": "FREEHAND_DESKTOP_SMOKE=1 electron .",
+    "smoke": "node scripts/test.js smoke",
     "app": "npm run bundle:cli && node scripts/dev-app.js",
     "dist": "npm run bundle:cli && electron-builder",
     "bundle:cli": "node scripts/bundle-cli.js",
-    "test:build-deps": "node ../tests/desktop_build_dependencies.js",
-    "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js"
+    "test:build-deps": "node scripts/test.js build-deps",
+    "test:updates": "node scripts/test.js updates"
   },
   "devDependencies": {
     "electron": "^45.0.0",

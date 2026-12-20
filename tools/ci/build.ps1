@@ -295,7 +295,8 @@ function Stop-CiProcess {
     if ($Process.HasExited -or -not $PSCmdlet.ShouldProcess($Process.Id, 'Stop CI process tree')) { return }
     if ($IsWindows) {
         $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
-        & $taskkill /PID $Process.Id /T /F | Out-Null
+        $arguments = @('/PID', [string]$Process.Id, '/T', '/F')
+        Start-Process -FilePath $taskkill -ArgumentList $arguments -WindowStyle Hidden -Wait
     }
     # * Kill(true) also covers POSIX descendants and Windows if taskkill could not finish the tree.
     if (-not $Process.HasExited) { $Process.Kill($true) }

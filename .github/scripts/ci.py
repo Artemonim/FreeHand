@@ -59,7 +59,8 @@ def failures(needs):
 def changed_files(base):
     # No rename detection: moving source code into docs is still a source-code deletion, not a docs-only change.
     output = subprocess.check_output(
-        ['git', 'diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--'], stderr=subprocess.DEVNULL)
+        ['git', 'diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--'], stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return [os.fsdecode(path) for path in output.split(b'\0') if path]
 
 
@@ -88,7 +89,8 @@ def run_parallel(shards, command):
             if arg.startswith('--junitxml='):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
         cmd.append(f'--shard={index}/{shards}')
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return index, proc.returncode, proc.stdout
 
     with ThreadPoolExecutor(max_workers=shards) as pool:
@@ -118,7 +120,10 @@ def parse_parallel_args(argv):
 def main():
     if sys.argv[1:2] == ['parallel']:
         shards, command = parse_parallel_args(sys.argv[2:])
-        return run_parallel(shards, command)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools' / 'ci'))
+        from windows_headless import monitor
+        with monitor():
+            return run_parallel(shards, command)
     if sys.argv[1:] == ['chrome']:
         binary = prepare_chrome(os.environ['CHROME_BINARY'], os.environ['RUNNER_OS'], os.environ['RUNNER_TEMP'])
         with open(os.environ['GITHUB_ENV'], 'a') as output:

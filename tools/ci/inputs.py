@@ -22,6 +22,7 @@ CONFIG = ROOT / ".ci/config.json"
 BASELINE = ROOT / ".ci/line_limits_baseline.json"
 LOCAL_TEST = "tests/test_local_ci.py"
 WINDOWS = os.name == "nt"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def read_json(path: Path) -> dict:
@@ -85,6 +86,7 @@ def files() -> list[str]:
     paths = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=ROOT,
+        creationflags=NO_WINDOW,
     )
     selected = []
     for raw in sorted(set(paths.split(b"\0")) - {b""}):
@@ -228,7 +230,7 @@ def tools() -> dict:
     result = {"python": platform.python_version(), "platform": platform.platform()}
     for name in ("uv", "node", "npm", "git"):
         result[name] = subprocess.check_output(
-            [executable(name), "--version"], text=True
+            [executable(name), "--version"], text=True, creationflags=NO_WINDOW
         ).strip()
         if not result[name]:
             raise ValueError(f"No version returned by {name}")
@@ -273,13 +275,18 @@ def inventory() -> dict:
             "dev",
             "--group",
             "ci",
-        ]
+        ],
+        creationflags=NO_WINDOW,
     )
     head = subprocess.run(
-        ["git", "rev-parse", "--verify", "HEAD"], capture_output=True, text=True
+        ["git", "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        creationflags=NO_WINDOW,
     )
     changes = subprocess.check_output(
-        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"]
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"],
+        creationflags=NO_WINDOW,
     )
     chrome = find_chrome()
     return {

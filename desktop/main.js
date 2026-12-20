@@ -18,6 +18,23 @@ const ICON = path.join(__dirname, "build", "icon.png");
 const DOCK_ICON = path.join(__dirname, "build", "icon-mac.png");
 const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehandDevelopment);
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
+const ownSmokeService = SMOKE && !process.env.FREEHAND_DESKTOP_SMOKE_HOME;
+let smokeFinished = false;
+
+function finishSmoke(failure) {
+  if (smokeFinished) return;
+  smokeFinished = true;
+  // ! Service errors and navigation URLs can contain credentials. Only report a fixed failure stage.
+  if (failure) console.error(`Desktop smoke failed during ${failure}.`);
+  app.exit(failure ? 1 : 0);
+}
+
+if (SMOKE) {
+  // * Electron's default uncaught-exception handler opens an error box.
+  process.on("uncaughtException", () => finishSmoke("main process execution"));
+  process.on("unhandledRejection", () => finishSmoke("asynchronous startup"));
+}
+
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
 const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
@@ -95,7 +112,7 @@ function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
     const run = spawn(bin, ["web", "--background"], {
-      cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+      cwd: SMOKE ? app.getPath("userData") : lastFolder(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
@@ -104,6 +121,7 @@ function startServer(bin) {
     run.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4000); });
     run.on("close", (code) => {
       clearTimeout(timer);
+      if (SMOKE && code !== 0) return reject(new Error("Service launcher failed"));
       try {
         const server = JSON.parse(out.split("\n")[0]);
         const url = new URL(server.url);
@@ -160,6 +178,7 @@ function showServiceUpdate() {
 const tell = (name, value) => { if (win) win.webContents.send("command", name, value); };
 
 async function pickFolder() {
+  if (SMOKE) return null;
   const picked = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
   if (picked.canceled || !picked.filePaths.length) return null;
   rememberFolder(picked.filePaths[0]);
@@ -167,6 +186,7 @@ async function pickFolder() {
 }
 
 function buildMenu() {
+  if (SMOKE) return;
   const mac = process.platform === "darwin";
   const shortcuts = readState().shortcuts || {};
   const accelerator = (name, fallback) => (shortcuts[name] || fallback).replace("Mod", "CmdOrCtrl");
@@ -224,7 +244,7 @@ function createWindow(url) {
     // on macOS the page draws its own top edge and the window's buttons sit in the sidebar
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
-                      sandbox: true },
+                      sandbox: true, ...(SMOKE ? { disableDialogs: true } : {}) },
   });
   if (!app.isPackaged) {
     require("./development").install(win.webContents.session,
@@ -240,7 +260,7 @@ function createWindow(url) {
   });
   // The window shows Freehand's own page and nothing else: links the model writes open in the browser.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
-    if (/^https?:\/\//.test(target)) shell.openExternal(target);
+    if (!SMOKE && /^https?:\/\//.test(target)) shell.openExternal(target);
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event, target) => {
@@ -248,27 +268,15 @@ function createWindow(url) {
     try { targetOrigin = new URL(target).origin; } catch { targetOrigin = ""; }
     if (targetOrigin !== allowedOrigin) {
       event.preventDefault();
-      if (/^https?:\/\//.test(target)) shell.openExternal(target);
+      if (!SMOKE && /^https?:\/\//.test(target)) shell.openExternal(target);
     }
   });
   if (SMOKE) {
-    win.webContents.once("did-finish-load", async () => {
-      await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
-        "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
-        "? resolve() : setTimeout(check, 100); check();})");
-      const report = await win.webContents.executeJavaScript(
-        "({title: document.title, page: Boolean(document.getElementById('app')), " +
-        "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
-        "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
-        "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
-        "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
-        "signedIn: !location.search.includes('token=')})");
-      if (process.env.FREEHAND_DESKTOP_SHOT) {        // a picture of the window, for looking at a build
-        fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
-      }
-      console.log(JSON.stringify(report));
-      app.exit(report.page && report.ready && report.bridge === "function" ? 0 : 1);
+    win.webContents.on("did-fail-load", (_event, _code, _description, _url, mainFrame) => {
+      if (mainFrame) finishSmoke("page load");
     });
+    win.webContents.once("render-process-gone", () => finishSmoke("renderer startup"));
+    win.webContents.once("did-finish-load", () => reportSmoke().catch(() => finishSmoke("renderer inspection")));
   }
   if (!SMOKE) {
     let shown = false;
@@ -283,7 +291,8 @@ function createWindow(url) {
     win.webContents.once("did-fail-load", reveal);
   }
   win.webContents.on("did-finish-load", showServiceUpdate);
-  win.loadURL(url);
+  const loading = win.loadURL(url);
+  if (SMOKE) loading.catch(() => finishSmoke("page load"));
   win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
     if (isMainFrame) {
       const url = new URL(target);
@@ -293,8 +302,28 @@ function createWindow(url) {
   win.on("closed", () => { win = null; notices.close(); });
 }
 
+async function reportSmoke() {
+  await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
+    "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
+    "? resolve() : setTimeout(check, 100); check();})");
+  const report = await win.webContents.executeJavaScript(
+    "({title: document.title, page: Boolean(document.getElementById('app')), " +
+    "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
+    "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
+    "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
+    "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
+    "signedIn: !location.search.includes('token=')})");
+  if (process.env.FREEHAND_DESKTOP_SHOT) {
+    fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
+  }
+  console.log(JSON.stringify(report));
+  if (ownSmokeService) await callService("/api/shutdown", {});
+  const valid = report.page && report.ready && report.signedIn && report.bridge === "function";
+  finishSmoke(valid ? null : "renderer validation");
+}
+
 function showWindow() {
-  if (!win) return;
+  if (SMOKE || !win) return;
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -318,21 +347,21 @@ ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFold
 ipcMain.handle("last-folder", (event) => { assertTrusted(event); return selectedFolder(); });
 ipcMain.on("folder", (event, folder) => { if (trusted(event)) rememberFolder(folder); });
 ipcMain.on("focus", (event) => {                     // a notification of the page was clicked
-  if (!trusted(event) || !win) return;
+  if (SMOKE || !trusted(event) || !win) return;
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
 });
 // A turn ended out of sight, with notifications on: Freehand's own card (notice.js), which needs no signature.
 const notices = createNotices({ BrowserWindow, screen, platform: process.platform, onOpen(id) {
-  if (!win) return;
+  if (SMOKE || !win) return;
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
   if (id) tell("session", id);
 } });
 ipcMain.on("notify", (event, title, body, id, look) => {
-  if (!trusted(event) || !win || win.isFocused()) return;
+  if (SMOKE || !trusted(event) || !win || win.isFocused()) return;
   look = look && typeof look === "object" ? look : {};
   void notices.show({ title: String(title || "Freehand").slice(0, 200), body: String(body || "").slice(0, 500),
                       id: String(id || ""), ok: Boolean(look.ok), dark: Boolean(look.dark),
@@ -342,22 +371,35 @@ ipcMain.on("notice-resize", (event, height) => notices.resized(event.sender, hei
 ipcMain.on("notice-open", (event, id) => notices.clicked(event.sender, id));
 ipcMain.on("notice-pointer", (event, over) => notices.pointer(event.sender, over));
 ipcMain.on("attention", (event) => {                 // a turn ended while the person was looking elsewhere
-  if (!trusted(event) || !win || win.isFocused()) return;
+  if (SMOKE || !trusted(event) || !win || win.isFocused()) return;
   unseenTurns += 1;
   if (app.dock) app.dock.setBadge(String(unseenTurns)); else win.flashFrame(true);
 });
 
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
-if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+if (SMOKE) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
+  app.setPath("userData", profile);
+  // * Only the installed-app test opts into reuse across launches. Never inherit the operator's service.
+  process.env.FREEHAND_HOME = process.env.FREEHAND_DESKTOP_SMOKE_HOME || path.join(profile, "home");
+  for (const name of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"]) {
+    delete process.env[name];
+  }
+  if (ownSmokeService) {
+    // * Bound the life of the isolated service even if the renderer fails before the shutdown request.
+    process.env.FREEHAND_WEB_IDLE_S = "30";
+  }
+}
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  if (SMOKE) finishSmoke("instance startup");
+  else app.quit();
 } else {
   app.on("second-instance", showWindow);                  // the window may be hidden in the notification area
   app.on("before-quit", () => { app.isQuitting = true; });   // the server and its running turns carry on
-  app.on("window-all-closed", () => app.quit());
+  app.on("window-all-closed", () => SMOKE ? finishSmoke("unexpected window closure") : app.quit());
   app.whenReady().then(async () => {
-    if (app.dock && !app.isPackaged) app.dock.setIcon(DOCK_ICON);   // run from source, the Dock would show Electron's
+    if (app.dock && !app.isPackaged && !SMOKE) app.dock.setIcon(DOCK_ICON);
     buildMenu();
     await launchWithRecovery();
     createTray();
@@ -426,11 +468,12 @@ async function launchWithRecovery() {
         serviceStale = server.stale;
         await replayRecovery();
         createWindow(address + (readState().session || ""));
-        keepServer(serviceBin);
+        if (!SMOKE) keepServer(serviceBin);
         if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
+    if (SMOKE) return finishSmoke(serviceBin ? "local service startup" : "CLI lookup");
     const answer = await dialog.showMessageBox({ type: "error", title: "Freehand recovery",
       message: "The local service could not start",
       detail: error + "\n\nConversations and credentials were not removed.",
@@ -447,6 +490,7 @@ async function launchWithRecovery() {
 }
 ipcMain.handle("file-thumbnail", async (event, file) => {
   if (!trusted(event)) throw new Error("Untrusted window");
+  if (SMOKE) return "";
   // Ask the OS for a thumbnail, never launch the file or a document application. Unsupported types stay as icons.
   if (!["darwin", "win32"].includes(process.platform) || typeof file !== "string" || file.includes("\0")
     || !path.isAbsolute(file) || /^(?:\\\\|\/\/)/.test(file)
@@ -460,6 +504,7 @@ ipcMain.handle("file-thumbnail", async (event, file) => {
 });
 ipcMain.handle("save-as", async (event, name) => {
   if (!trusted(event)) throw new Error("Untrusted window");
+  if (SMOKE) return null;
   const result = await dialog.showSaveDialog(win, { defaultPath: path.basename(String(name || "artifact")) });
   return result.canceled ? null : result.filePath;
 });
@@ -478,6 +523,7 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 });
 let installedUpdates = null;
 async function checkUpdates() {
+  if (SMOKE) return { message: "Updates are unavailable during smoke checks." };
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
   if (!installedUpdates) {
     const metadata = require("./package.json");

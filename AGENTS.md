@@ -7,7 +7,7 @@ do the same.
 
 ```bash
 uv sync --extra dev                                # set up
-uv run pyflakes src tests .github/scripts          # lint; must print nothing
+uv run pyflakes src tests .github/scripts tools/ci  # lint; must print nothing
 uv run pytest -q tests/test_runtime.py -k <name>   # targeted test (fast: run this while iterating)
 uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
 # Broad local core check (3 parallel shards, ~1.5-2 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
@@ -81,6 +81,13 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   `G:\GitHub\.worktrees\FreeHand\`) so intermediate edits cannot break live subagents.
 - **Isolated test state:** tests and local UI smoke servers must always use a temporary `FREEHAND_HOME` (`tmp_path`)
   and a non-conflicting port—never touch the operator's live `~/.freehand`.
+- **Headless test contract:** direct pytest, agent runs, Desktop smoke and local/GitHub CI run without visible
+  windows, browser launches, external file handlers or interactive recovery dialogs, even on failure. A browser
+  test uses headless Chromium. Windows console signal tests keep a real hidden console; scheduled test tasks use
+  windowless executables and verify their own console visibility. Smoke failures report errors and exit nonzero.
+  Windows CI and pytest fail on new visible windows attributable to the test run. Check identity and baseline;
+  never read window titles, log private data or hide/close other windows. Exercise regressions with a simulated
+  window boundary, not a visible test window. Detection complements prevention: a transient window can evade sampling.
 - **Operator-only live update:** merging finished worktree branches into `dev` and running `.\run.ps1 update` (note:
   `.\run.ps1` with no arguments defaults to `update`—always pass `.\run.ps1 status` for read-only checks) or
   rebuilding/restarting Desktop are operator actions performed when FreeHand is idle; agents never run

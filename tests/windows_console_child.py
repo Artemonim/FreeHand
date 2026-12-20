@@ -5,9 +5,22 @@ import json
 import msvcrt
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import time
+
+
+def require_hidden_console():
+    # * The console host can be outside the test tree. Check it from the attached supervisor itself.
+    console = ct.WinDLL("kernel32").GetConsoleWindow
+    console.restype = wt.HWND
+    visible = ct.WinDLL("user32").IsWindowVisible
+    visible.argtypes = (wt.HWND,)
+    visible.restype = wt.BOOL
+    handle = console()
+    if not handle or visible(handle):
+        raise RuntimeError("The native console test needs its own hidden console")
 
 
 class KeyEvent(ct.Structure):
@@ -73,4 +86,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    require_hidden_console()
+    if sys.argv[1:] == ["--ctrl-c"]:
+        runpy.run_path("console.py", run_name="__main__")
+    else:
+        main()

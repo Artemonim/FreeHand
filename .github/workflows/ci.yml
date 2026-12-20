@@ -41,9 +41,9 @@ jobs:
           node-version: "22"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --extra dev --python 3.12
-      - run: uv run --no-sync pyflakes src tests .github/scripts
+      - run: uv run --no-sync pyflakes src tests .github/scripts tools/ci
       - name: Check JS syntax
-        run: for file in desktop/*.js src/freehand/web/*.js; do node --check "$file"; done
+        run: for file in desktop/*.js desktop/scripts/*.js src/freehand/web/*.js; do node --check "$file"; done
       - name: Validate workflow syntax and expressions
         working-directory: ${{ runner.temp }}
         run: |
@@ -198,6 +198,13 @@ jobs:
       - run: uv sync --locked --extra dev --python 3.12
       - run: npm ci
         working-directory: desktop
+      - run: npm run test:build-deps
+        working-directory: desktop
+      - run: npm run test:updates
+        working-directory: desktop
+      - name: Check the hidden Electron window with an isolated service
+        run: npm run smoke
+        working-directory: desktop
       - run: npm run bundle:cli
         working-directory: desktop
       - name: Build the Windows x64 installer
@@ -233,6 +240,17 @@ jobs:
       - run: uv run --no-sync pytest -q tests/test_windows_headless.py tests/test_windows_locks.py tests/test_daemon.py
       - run: uv run --no-sync pytest -q tests/test_mcp.py tests/test_auth.py
       - run: uv run --no-sync pytest -q tests/test_windows_command_shells.py
+      - name: Exercise the headless harness and its real Windows executables
+        run: |
+          $targets = @(
+            'tests/test_harness_scripts.py::test_update_refuses_when_ping_fails_and_the_app_is_running'
+            'tests/test_harness_scripts.py::test_update_lease_force_unknown_and_forced_shutdown'
+          )
+          # * InteractiveToken needs a logged-on user. Service runners still check ping, PE and console receipts.
+          if ([Environment]::UserInteractive -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0) {
+            $targets = @('tests/test_harness_scripts.py')
+          }
+          uv run --no-sync pytest -q @targets
       - uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
         id: chrome
         with:

@@ -31,6 +31,7 @@ from inputs import (
     tools,
     write_baseline,
 )
+from windows_headless import monitor
 
 
 UV = ["uv", "run", "--no-sync"]
@@ -74,6 +75,7 @@ def run(command, *, cwd=ROOT, env=None, capture=False, silent=False) -> str:
         args,
         cwd=cwd,
         env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdout=subprocess.PIPE if capture or silent else None,
         stderr=subprocess.PIPE if capture or silent else subprocess.STDOUT,
     )
@@ -610,7 +612,8 @@ def main() -> int:
     temp = CACHE / "temp"
     temp.mkdir(parents=True, exist_ok=True)
     if args.inventory:
-        result = inventory()
+        with monitor():
+            result = inventory()
     else:
         try:
             if args.stage in {"test", "coverage", "browser", "launch"}:
@@ -632,7 +635,8 @@ def main() -> int:
                 home = scratch / "home"
                 home.mkdir()
                 os.environ["FREEHAND_HOME"] = str(home)
-                result = execute(args.stage, args.test_workers, scratch)
+                with monitor():
+                    result = execute(args.stage, args.test_workers, scratch)
         except Exception as exc:
             # * The protocol needs a structured failure as well as the diagnostic traceback.
             traceback.print_exc()

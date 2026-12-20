@@ -57,7 +57,8 @@ def test_installed_windows_desktop_runs_and_reuses_its_service(tmp_path):
     home.mkdir()
     env = {key: value for key, value in os.environ.items() if key.upper() not in
            {"FREEHAND_BIN", "FREEHAND_DESKTOP_SHOT", "OPENAI_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}}
-    env.update(FREEHAND_HOME=str(home), FREEHAND_DESKTOP_SMOKE="1", NO_PROXY="127.0.0.1")
+    env.update(FREEHAND_HOME=str(home), FREEHAND_DESKTOP_SMOKE_HOME=str(home),
+               FREEHAND_DESKTOP_SMOKE="1", NO_PROXY="127.0.0.1")
     state_file = home / "web.json"
     mcp_script = tmp_path / "stdio server.py"
     mcp_script.write_text(STDIO_SERVER, encoding="utf-8")
