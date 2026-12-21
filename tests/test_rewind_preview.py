@@ -16,7 +16,7 @@ def conversation(client):
 def message(c, text):
     commit = c.snaps.checkpoint(text)
     c.save_messages([*c.messages(), {'text': text, 'commit': commit, 'items': len(c.agent.items)}])
-    c.agent.items.append(c.agent.provider.user([{'type': 'input_text', 'text': text}]))
+    c.agent.items.append(c.agent._human_message(text))
     c.agent.journal('user', text=text)
     c.agent.save_transcript()
     c.mine()  # Fixture setup is not an external edit that should redraw the page during a click.

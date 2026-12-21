@@ -78,7 +78,8 @@ AUDITED = ("read_only", "no_tools")
 ENV_ENVELOPE = "FREEHAND_SUBAGENT_ENVELOPE"
 ENV_RELAY = "FREEHAND_AGENTRELAY_SCRIPT"
 ENV_SHELL = "FREEHAND_AGENTRELAY_SHELL"
-_FREEHAND_NEW_ONLY = {"--command-shell", "--provider", "--api-base", "--api-key-env"}
+_FREEHAND_SELECTORS = {"--connection", "--auth"}
+_FREEHAND_NEW_ONLY = {"--command-shell", "--provider", "--api-base", "--api-key-env", *_FREEHAND_SELECTORS}
 _FREEHAND_BLOCKED = ("--no-subagent", "--no-tools")
 _FLAG_REJECTION = "Invoke-Agent: Unsupported or relay-managed Freehand argument: "
 # * Exact stderr lines from AgentRelay Exit-Usage. A prefix or a blank line is not a rejection.
@@ -343,6 +344,12 @@ def validate_config(value: Any) -> None:
         if entry.get("provider") not in PROVIDERS:
             names = ", ".join(PROVIDERS)
             raise ValueError(f"subagent.models.{alias}.provider must be one of {names}")
+        if entry.get("connection") is not None:
+            label = f"subagent.models.{alias}.connection"
+            if entry["provider"] != "Freehand":
+                raise ValueError(f"{label} only applies to Freehand routes")
+            if _plain(entry["connection"], label, 1024).startswith("-"):
+                raise ValueError(f"{label} must be a connection ID or name without a leading dash")
         _plain(entry.get("model"), f"subagent.models.{alias}.model", 512)
         if "reasoning" in entry and entry["reasoning"] is not None:
             _plain(entry["reasoning"], f"subagent.models.{alias}.reasoning", 32)
@@ -1541,28 +1548,47 @@ def _resolve_cwd(value: str | None, fallback: str) -> str:
 
 
 def _route_args(entry: dict[str, Any], mode: str) -> list[str]:
-    return (entry.get("provider_args") or []) + ((entry.get("mode_args") or {}).get(mode) or [])
-
+    args = (entry.get("provider_args") or []) + ((entry.get("mode_args") or {}).get(mode) or [])
+    if entry.get("connection") is not None:
+        args.extend(("--connection", entry["connection"]))
+    return args
 
 
 def _freehand_args(args: list[str], *, resume: bool, drop_blocked: bool) -> list[str]:
     out: list[str] = []
+    seen = set()
     index = 0
-    blocked = set(_FREEHAND_BLOCKED)
     while index < len(args):
         flag = args[index]
-        if drop_blocked and flag in blocked:
+        if drop_blocked and flag in _FREEHAND_BLOCKED:
             index += 1
             continue
-        if resume and flag in _FREEHAND_NEW_ONLY:
-            # * Relay takes one non-flag value. Drop that pair, and do not treat the next flag as the value.
+        if "=" in flag and flag.partition("=")[0] in _FREEHAND_SELECTORS:
+            raise ValueError("Freehand --connection and --auth require separate values.")
+        if flag in _FREEHAND_SELECTORS or (resume and flag in _FREEHAND_NEW_ONLY):
+            # * A missing value must never consume the next flag when stripping pairs on resume.
             if index + 1 >= len(args) or args[index + 1].strip() == "" or args[index + 1].startswith("-"):
                 raise ValueError(f"Freehand option {flag} requires a separate value.")
+            if not resume:
+                if flag in seen:
+                    raise ValueError(f"Specify Freehand {flag} only once across the route and its arguments.")
+                seen.add(flag)
+                value = args[index + 1]
+                if flag == "--auth" and value not in ("auto", "chatgpt", "api_key"):
+                    raise ValueError("Freehand --auth must be auto, chatgpt or api_key.")
+                out.extend((flag, value))
             index += 2
             continue
         out.append(flag)
         index += 1
     return out
+
+
+def check_route_arguments(entry: dict[str, Any]) -> None:
+    """Reject conflicts in an edited route without invalidating resumable calls in older settings."""
+    if entry["provider"] == "Freehand":
+        for mode in MODES:
+            _freehand_args(_route_args(entry, mode), resume=False, drop_blocked=False)
 
 
 def _delegation_blocked(state: _Call) -> bool:
@@ -2991,10 +3017,10 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
         state.role_parts = _role_parts(requested, entry)
     else:
         state.resumed_role = saved.get("has_role", False)
-    state.relay_script = _resolve_relay(cfg)
-    state.shell = _resolve_shell(cfg)
     state.provider_args = _route_args(entry, state.mode)
     _argument_plan(state)
+    state.relay_script = _resolve_relay(cfg)
+    state.shell = _resolve_shell(cfg)
 
 
 def prepare(agent: Any, args: dict[str, Any]) -> list[_Call]:

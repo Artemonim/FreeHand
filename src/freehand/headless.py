@@ -12,13 +12,14 @@ from typing import Any, TextIO
 
 from freehand import __version__, export, hooks, session, usercommands
 from freehand.runtime import filetools
-from freehand.runtime.agent import COMMAND_TOOLS, Agent, SessionBusy, SessionConfigError
+from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError
 from freehand.textutil import clean, compaction_note, duration, edit_note, kfmt, past_tense, status_text, viewed_note
 
 JSON_SCHEMA = 1
 BRANCH = " ├─ "
 INDENT = " │    "
 STOPPED = "[stopped]"
+INTERRUPTED_SUMMARY = "interrupted by the user"
 
 
 class JsonEvents:
@@ -413,36 +414,39 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
-    agent.load_config()
-    if os.name == "nt" and agent.cfg["bash_jobs"]["enabled"] and threading.current_thread() is threading.main_thread():
-        from freehand.runtime import winprocess
-        winprocess.enable_cli_interrupt()
-    workdir = Path(agent.cfg.get("workdir") or Path.cwd())
-    hooks.attach(agent, session_dir, workdir)
     renderer = JsonEvents(json_out) if json_out is not None else PlainEvents(stderr)
     agent.observer = renderer
-    if isinstance(renderer, JsonEvents):
-        renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
-                       "version": __version__, "resumed": message is not None})
-    tidied = False
+    progress_finished = False
 
     def stopped() -> None:
-        # * Save the stop while submit() holds the session lock so a later turn cannot be overwritten.
-        nonlocal tidied
-        tidied = True
+        # * Only run() and submit() know when this turn owns the current transcript and the lease.
+        nonlocal progress_finished
         if isinstance(renderer, PlainEvents):
             renderer.finish(interrupted=True)
+            progress_finished = True
         agent.interrupted()
-        agent.finish("interrupted", "interrupted by the user")
+        agent.finish("interrupted", INTERRUPTED_SUMMARY)
 
     try:
+        if isinstance(renderer, JsonEvents):
+            renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
+                           "version": __version__, "resumed": message is not None})
+        agent.load_config(require_snapshot=True)
+        if (os.name == "nt" and agent.cfg["bash_jobs"]["enabled"]
+                and threading.current_thread() is threading.main_thread()):
+            from freehand.runtime import winprocess
+            winprocess.enable_cli_interrupt()
+        workdir = Path(agent.cfg.get("workdir") or Path.cwd())
+        hooks.attach(agent, session_dir, workdir)
         if message is None:
-            rc = agent.run()
+            rc = agent.run(on_cancel=stopped)
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
-            agent.start()
-            agent.cfg.update(overrides or {})
-            with agent.submission():
+            with agent.submission(cold_start=True):
+                # * Synchronization under the lease can reload the saved route. Overrides last only for this run.
+                if overrides:
+                    agent.cfg.update(overrides)
+                    session.apply_chat_overrides(agent.cfg, overrides)
                 if problem := session.credentials_problem(agent.cfg):
                     raise SessionConfigError(problem)
                 trusted = agent.cfg.get("project_instructions", True) is not False
@@ -458,19 +462,13 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
         if isinstance(renderer, JsonEvents):
             renderer.emit({"type": "result", "status": "error", "summary": str(exc), "session": str(session_dir)})
         return 2, ""
-    except KeyboardInterrupt:
-        if not tidied:
-            try:
-                with agent._session_lock():
-                    stopped()
-            except (SessionBusy, FileNotFoundError):
-                # * Another process may already own or have removed this session.
-                if isinstance(renderer, PlainEvents):
-                    renderer.finish(interrupted=True)
-        if not tidied or json_out is None:
+    except (Cancelled, KeyboardInterrupt):
+        if isinstance(renderer, PlainEvents):
+            if not progress_finished:
+                renderer.finish(interrupted=True)
             return 130, ""
-        # * The relay maps provider exit codes to a generic failure, so the stream identifies this turn's stop.
-        rc, status, summary = 130, "interrupted", agent.meta.get("finish_summary")
+        # * On startup the metadata can still describe another turn. The relay needs this invocation's result.
+        rc, status, summary = 130, "interrupted", INTERRUPTED_SUMMARY
     meta = agent.meta
     if isinstance(renderer, JsonEvents):
         renderer.emit({"type": "result", "status": status, "summary": summary,

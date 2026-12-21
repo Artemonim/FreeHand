@@ -39,9 +39,10 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
     def call(items: list[dict[str, Any]]) -> dict[str, Any]:
         body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
                 "reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"], "input": items}
+        headers = {"Content-Type": "application/json", "User-Agent": runtime.Agent.user_agent}
         req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                                              "User-Agent": runtime.Agent.user_agent})
+                                     headers=headers)
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req, timeout=300) as resp:
             return runtime.read_stream(resp)
 
@@ -87,21 +88,22 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     person, and whether another provider/service is still the default."""
     store = auth.Store()
     others = store.has_login() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
-    store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
     if provider is None:
+        store.set_api_key(name, key)
         return said + [f'Name it in the settings that use it: "api_key_env": "{name}".'], False
     extra = session.service_settings(service or "")
-    settings = session.load_settings()
-    current = settings.get("provider") or providers.RESPONSES
-    same_service = (not session.legacy.unsupported(settings) and current == provider
-                    and all(settings.get(k) == v for k, v in extra.items() if k != "model"))
+    profile = session.active_profile()
+    current = profile.get("provider") or providers.RESPONSES
+    same_service = (not session.legacy.unsupported(profile) and current == provider
+                    and all(profile.get(k) == v for k, v in extra.items() if k != "model"))
     if default or (not same_service and not others):                # the only credential there is: use it
-        dropped = session.set_default_provider(provider, extra)
-        said.append(f"New sessions use {label}" + (f" (removed the previous provider's {', '.join(dropped)} from "
-                                                   f"{session.settings_path()})." if dropped else "."))
+        dropped = session.set_default_provider(provider, extra, credential=(name, key))
+        said.append(f"New sessions use {label}" + (f" (kept {', '.join(dropped)} in the previous profile)."
+                                                   if dropped else "."))
         return said, False
+    store.set_api_key(name, key)
     return said, not same_service
 
 
@@ -206,8 +208,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"API key {name}: {where}")
     if not found:
         print("No API keys. Use freehand login with openai, openrouter or kimi-coding.")
-    settings = session.load_settings()
-    print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}")
+    print(f"Provider of new sessions: {session.active_profile().get('provider') or providers.RESPONSES}")
     print(f"Credentials: {store.path}")
     return 0 if signed_in or found else 1
 
@@ -239,7 +240,7 @@ def cmd_models(args: argparse.Namespace) -> int:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
     try:
-        if base.rstrip("/") == prov.api_base.rstrip("/") and runtime.plan_signs(cfg):
+        if runtime.plan_signs(cfg):
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
             # leaves a retired token behind and the next refresh signs the person out.
             token = auth.Store().access_token()
@@ -299,15 +300,15 @@ def cmd_check(args: argparse.Namespace) -> int:
         matches = base == session._normalized_api_base(own)
         if base and matches:
             cfg["api_key_env"] = overrides["api_key_env"] = preset["api_key_env"]
+    if "api_key_env" in overrides:
+        cfg["auth"] = "api_key"
     if session.legacy.unsupported(cfg):
         print(session.legacy.WARNING, file=sys.stderr)
         return 1
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
     store = auth.Store()
     acct = store.active()
-    use_chatgpt = (prov_name == providers.RESPONSES
-                   and str(cfg.get("api_base") or "").rstrip("/") == runtime.DEFAULT_CONFIG["api_base"].rstrip("/")
-                   and bool(acct and acct.get("refresh_token")) and not overrides.get("api_key_env"))
+    use_chatgpt = runtime.plan_signs(cfg) and bool(acct and acct.get("refresh_token"))
     if use_chatgpt:
         assert acct is not None
         print(f"Freehand {__version__} check: Sign in with ChatGPT as {acct.get('email') or acct['subject']}")
@@ -332,7 +333,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         base = str(cfg.get("api_base") or "")
         env = str(cfg.get("api_key_env") or "")
-        key = providers.api_key(env)
+        key = providers.api_key(env) if cfg.get("auth") != "none" else None
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
@@ -400,7 +401,7 @@ def _headless_error(message: str, *, as_json: bool) -> int:
 def _windows_auth_hint(cfg: dict[str, Any], problem: str) -> str:
     provider = str(cfg.get("provider") or providers.RESPONSES)
     alternative = " For a compatible endpoint, use --provider openai-chat with --api-base and --model."
-    if session.legacy.unsupported(cfg) or providers.kimi_coding(cfg):
+    if session.legacy.unsupported(cfg) or providers.kimi_coding(cfg) or cfg.get("auth") == "chatgpt":
         return problem
     key = cfg.get("api_key_env") or providers.get(provider).api_key_env
     return f"Set {key} in the environment for this provider." + alternative
@@ -430,15 +431,18 @@ def _command_shell_problem(kind: str) -> str | None:
 
 def _saved_command_shell(path: Path) -> str:
     agent = runtime.Agent(path)
-    agent.load_config()
+    agent.load_config(require_snapshot=True)
     return agent.command_shell
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
+              resume: str | None = None, settings: dict[str, Any] | None = None, prepared: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
-    from freehand import headless, usercommands
+    from freehand import connections, headless, usercommands
+    if (cont or resume is not None) and {"connection", "connection_id", "auth"}.intersection(overrides):
+        return _headless_error("--connection and --auth are only for new sessions. "
+                               "Omit them with --resume or --continue.", as_json=as_json)
     if task.strip() == "-":
         if sys.platform == "win32":
             _windows_utf8(sys.stdin)
@@ -470,8 +474,17 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
                                        as_json=as_json)
         except (OSError, ValueError) as exc:
             return _headless_error(f"Cannot read the saved session. {exc}", as_json=as_json)
-    kind = (_saved_command_shell(d) if d is not None else
-            overrides.get("command_shell") or session.load_settings().get("command_shell", "bash"))
+    if d is None:
+        if settings is None:
+            settings = session.read_settings()
+        if not prepared:
+            try:
+                settings, overrides = _prepare_new_print(cwd, settings, overrides)
+            except connections.WorkbenchError as exc:
+                return _headless_error(str(exc), as_json=as_json)
+        kind = overrides.get("command_shell") or settings.get("command_shell", "bash")
+    else:
+        kind = _saved_command_shell(d)
     # * Tools are off for --no-tools and for an inherited no-tools child, so shell discovery is not required.
     if os.environ.get(shellenv.ENV_DISABLE_TOOLS) != "1":
         if problem := _command_shell_problem(kind):
@@ -490,9 +503,9 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
+        d = session.create(cwd, interactive=False, overrides=overrides, settings=settings)
         agent = runtime.Agent(d)
-        agent.load_config()
+        agent.load_config(require_snapshot=True)
         problem = session.credentials_problem(agent.cfg)
         if problem:                                  # before any request: the service would only answer 401
             from freehand.runtime import calltrace
@@ -633,6 +646,11 @@ def cmd_web(args: argparse.Namespace) -> int:
     if args.daemon:
         return daemon.serve(Path.cwd())
     if args.background:
+        # * A desktop launch can reuse a running daemon without constructing another Web server.
+        try:
+            session.migrate_settings()
+        except session.SettingsError as exc:
+            print(str(exc), file=sys.stderr)
         try:
             print(json.dumps(daemon.ensure(Path.cwd())), flush=True)
         except RuntimeError as exc:
@@ -925,6 +943,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
                         help="with -p, resume by ID (prefix) or use the latest session in this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--connection", action="append", metavar="ID_OR_NAME",
+                        help="use a saved connection for a new -p session (exact ID, then unique name)")
+    parser.add_argument("--auth", action="append", choices=("auto", "chatgpt", "api_key"),
+                        help="authentication for a new -p session (ChatGPT requires official OpenAI Responses)")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1010,9 +1032,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
     args = parser.parse_args(raw)
+    for name in ("connection", "auth"):
+        values = getattr(args, name)
+        if values is None:
+            continue
+        if len(values) != 1:
+            return _headless_error(f"Supply --{name} only once.", as_json=args.json and args.task is not None)
+        if args.command is not None:
+            return _headless_error(f"--{name} is only for new sessions with -p. {USAGE_HINT}", as_json=False)
+        setattr(args, name, values[0])
     if args.command is None:
         if args.task is None:
             return _headless_error(USAGE_HINT, as_json=False)
+        if args.session_model is not None and not args.session_model.strip():
+            return _headless_error("Supply a model name with --model.", as_json=args.json)
     elif args.task is not None or args.cont or args.resume is not None or args.fork:
         return _headless_error(USAGE_HINT, as_json=False)
     flags = []
@@ -1026,6 +1059,13 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.update(dict.fromkeys(flags, "1"))
     try:
         return _run_cli(args, windows)
+    except KeyboardInterrupt:
+        # * Headless preflight and stdin can be interrupted before a session stream exists.
+        if args.task is None:
+            raise
+        return 130
+    except (session.SettingsError, runtime.SessionConfigError) as exc:
+        return _headless_error(str(exc), as_json=windows and args.task is not None and args.json)
     finally:
         for key, value in previous.items():
             if value is None:
@@ -1041,40 +1081,55 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
                                    "`freehand -p TASK` and `freehand web`.", as_json=False)
         if args.task is not None and args.fork:
             return _headless_error("Run a headless Windows session without --fork.", as_json=args.json)
-    try:
-        # The browser's recovery panel must open even with a broken config.
-        if args.command != "web":
-            settings = session.read_settings()
-            if session.legacy.unsupported(settings) or any(
-                    session.legacy.unsupported(p["config"]) for p in
-                    session._mapping(settings.get("connections")).values()
-                    if isinstance(p, dict) and isinstance(p.get("config"), dict)):
-                print(session.legacy.WARNING, file=sys.stderr)
-    except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
-        return _headless_error(str(exc), as_json=windows and args.task is not None and args.json)
-    if windows and args.command == "web":
-        if problem := _command_shell_problem("bash"):
+    # * Web owns startup migration so its recovery panel can open even with a broken config.
+    if args.command == "web":
+        if windows and (problem := _command_shell_problem("bash")):
             return _headless_error(problem, as_json=args.json)
+        return int(args.func(args))
+    settings = session.migrate_settings()
+    if any(session.legacy.unsupported(p["config"]) for p in settings["connections"].values()):
+        print(session.legacy.WARNING, file=sys.stderr)
     if args.command:
         return int(args.func(args))
+    from freehand import connections
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env), ("command_shell", args.command_shell)) if v}
-    if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example "
-              "--api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
-              file=sys.stderr)
-        return 2
-    if args.session_effort and not (args.cont or args.resume is not None):
-        probe = session.new_config(cwd, interactive=False,
-                                   overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
+                                    ("api_key_env", args.api_key_env), ("command_shell", args.command_shell),
+                                    ("auth", args.auth), ("connection", args.connection)) if v is not None}
+    if args.cont or args.resume is not None:
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, settings=settings)
+    try:
+        settings, overrides = _prepare_new_print(cwd, settings, overrides)
+    except connections.WorkbenchError as exc:
+        return _headless_error(str(exc), as_json=args.json)
+    return run_print(args.task, cwd, overrides, args.json, settings=settings, prepared=True)
+
+
+def _prepare_new_print(cwd: Path, settings: dict, overrides: dict) -> tuple[dict, dict]:
+    """Validate the new route for both ordinary launches and continuations without history."""
+    from freehand import connections
+    overrides = overrides.copy()
+    if "connection" in overrides:
+        settings = connections.select_for_session(settings, overrides.pop("connection"))
+        # * An explicit selection excludes model preferences inferred from a different saved profile.
+        overrides["connection_id"] = settings["active_connection"]
+    if "api_key_env" in overrides:
+        if not overrides["api_key_env"].strip():
+            raise connections.WorkbenchError("Supply a variable name with --api-key-env.")
+        overrides.setdefault("auth", "api_key")
+    elif "connection_id" in overrides:
+        # * A new address must not silently enable sign-in or downgrade a selected plan to an unsigned call.
+        overrides.setdefault("auth", session.active_profile(settings).get("auth") or "auto")
+    probe = session.new_config(cwd, interactive=False, settings=settings, overrides=overrides)
+    connections.check_session_route(probe, session.active_profile(settings), overrides)
+    if effort := overrides.get("reasoning_effort"):
         offered = session.model_efforts(probe)
-        if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
-    return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        if effort not in offered:
+            message = (f"{probe['model']} takes the reasoning effort {', '.join(offered)}." if offered else
+                       f"The reasoning effort of {probe['model']} cannot be set.")
+            raise connections.WorkbenchError(message)
+    return settings, overrides
 
 
 if __name__ == "__main__":

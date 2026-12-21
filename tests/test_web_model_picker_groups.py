@@ -86,16 +86,17 @@ def clean(page):
     assert not page.console_errors, page.console_errors
 
 
-def test_groups_appear_only_on_the_new_session_page_with_two_or_more_connections(client, chrome_page, monkeypatch):
+def test_groups_appear_in_open_and_new_chats_with_two_or_more_connections(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
     sid = wb.create(client)
     start(page, client, sid)
     assert mp.picker(page) == [CLAUDE, "shared"]
-    # a conversation: no groups box at all — the rows, their order and how a pick works are as they always were
-    assert page.eval("document.querySelector('.pop.models .model-groups') === null")
-    assert page.eval("document.getElementById('model-groups') === null")
-    assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == "model-list"
+    # * Both lists belong to the same accessible picker in an open conversation.
+    page.wait_for("document.querySelectorAll('.pop.models .model-groups button').length === 6")
+    assert page.eval("document.getElementById('model-groups') === document.querySelector('.pop.models .model-groups')")
+    assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == \
+        "model-list model-groups"
     new_page(page)
     open_picker(page, 3)
     page.wait_for("document.querySelectorAll('.model-groups button').length === 6")

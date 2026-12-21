@@ -26,12 +26,8 @@ Use model IDs available on your provider.
       "gemini-review": {
         "provider": "Freehand",
         "model": "google/gemini-4-neon",
-        "description": "Review changes and report findings.",
-        "provider_args": [
-          "--provider", "openai-chat",
-          "--api-base", "https://openrouter.ai/api/v1",
-          "--api-key-env", "OPENROUTER_API_KEY"
-        ]
+        "connection": "YOUR_OPENROUTER_CONNECTION_ID",
+        "description": "Review changes and report findings."
       },
       "deepseek-fast": {
         "provider": "Dsh", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
@@ -50,6 +46,18 @@ Use model IDs available on your provider.
   }
 }
 ```
+
+For a **Freehand** route, replace `YOUR_OPENROUTER_CONNECTION_ID` with the ID or unique name of a saved
+OpenRouter connection. The **Connection** field offers saved IDs with their display names. Leave it blank to use
+the new-session default or the connection specified in the advanced arguments. The route's model and reasoning
+level override the profile. The child uses its own [connection snapshot](usage.md#choosing-a-connection).
+
+Existing `provider_args` and per-mode `mode_args` still work. For example, `["--connection", "Review server",
+"--auth", "api_key"]` supplies two separate option/value pairs. Use each option once across the effective
+arguments, including the **Connection** field. Supply variable names with `--api-key-env` and keep keys out of
+arguments. A new call requires an AgentRelay version that supports the options you use.
+On `resume_id`, Freehand removes `--connection`, `--auth`, `--provider`, `--api-base`, `--api-key-env` and
+`--command-shell` together with their values so the child retains its saved route and shell.
 
 A Dsh id is the advertised `provider/model` pair. `deepseek-official/...` calls the official DeepSeek API.
 Routes saved in the DSH desktop profile are not visible to `dsh --profile acp` until they are also in

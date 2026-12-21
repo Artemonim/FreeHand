@@ -234,7 +234,9 @@ def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are
     try:
         sid = client.request("/api/sessions", {})[1]["id"]
         account = client.request(f"/api/sessions/{sid}")[1]["state"]["account"]
-        assert account == f"Using {srv.url}" and "signed in" not in account
+        assert {"using", "service"} <= set(account.casefold().split())
+        assert "signed in" not in account.casefold() and "signed out" not in account.casefold()
+        assert srv.url not in account and "127.0.0.1" not in account
         from freehand import model_catalog
         monkeypatch.setattr(model_catalog, "list_models",
                             lambda cfg: ["fake-a", "fake-b"] if cfg.get("api_base") else [])

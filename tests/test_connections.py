@@ -31,15 +31,17 @@ def add(client, name="Work", config=None, **extra):
 
 
 def test_read_only_migration_and_legacy_settings_are_preserved(client):
-    session.write_settings({"provider": "openai-chat", "model": "legacy", "auth": "none",
-                            "api_base": "http://localhost:9000/v1", "bash_timeout_s": 39, "unknown": "keep"})
+    flat = {"provider": "openai-chat", "model": "legacy", "auth": "none",
+            "api_base": "http://localhost:9000/v1", "bash_timeout_s": 39, "unknown": "keep"}
+    session.settings_path().write_text(json.dumps(flat), encoding="utf-8")
     before = session.settings_path().read_bytes()
     profiles = state(client)
     assert len(profiles["items"]) == 1 and profiles["active"] == "current"
     assert session.settings_path().read_bytes() == before
     cid = add(client)
     settings = session.read_settings()
-    assert settings["model"] == "legacy" and settings["unknown"] == "keep" and settings["bash_timeout_s"] == 39
+    assert session.active_profile(settings)["model"] == "legacy"
+    assert settings["unknown"] == "keep" and settings["bash_timeout_s"] == 39
     assert settings["connections"]["current"]["config"]["model"] == "legacy"
     assert post(client, id=cid, operation="activate")[0] == 200
     assert session.new_config(client.hub.cwd, interactive=True)["model"] == "custom"
@@ -69,8 +71,8 @@ def test_profile_save_and_advanced_and_cli_default_writes_stay_in_sync(client):
     session.save_setting("model", "cli")
     assert post(client, operation="activate", id="current")[0] == 200
     assert post(client, operation="activate", id=cid)[0] == 200
-    assert session.read_settings()["model"] == "cli"
-    assert session.read_settings()["reasoning_effort"] == "low"
+    assert session.active_profile()["model"] == "cli"
+    assert session.active_profile()["reasoning_effort"] == "low"
 
 
 def test_builtin_default_switch_restores_previously_saved_connection(client):
@@ -78,10 +80,10 @@ def test_builtin_default_switch_restores_previously_saved_connection(client):
     session.save_setting("model", "my-deepseek")
     session.save_setting("request_extra", {"temperature": 0.4})
     client.hub.use_service("openai")
-    assert not session.read_settings().get("request_extra")
+    assert not session.active_profile().get("request_extra")
     client.hub.use_service("openrouter")
-    assert session.read_settings()["model"] == "my-deepseek"
-    assert session.read_settings()["request_extra"] == {"temperature": 0.4}
+    assert session.active_profile()["model"] == "my-deepseek"
+    assert session.active_profile()["request_extra"] == {"temperature": 0.4}
 
 
 def test_delete_requires_nondefault_and_keeps_shared_keys_and_sessions(client):
@@ -121,7 +123,7 @@ def test_explicit_discovery_uses_selected_saved_connection_not_active_gateway(cl
     assert wb.post(client, "connection-models", id=cid)[1]["models"] == ["local", "other"]
     assert len(calls) == 1 and calls[0]["api_base"] == cfg["api_base"]
     assert calls[0].get("gateway") is None and calls[0]["auth"] == "none"
-    assert session.read_settings()["gateway"]["api_key_env"] == "GW_KEY"
+    assert session.active_profile()["gateway"]["api_key_env"] == "GW_KEY"
 
 
 def test_discovery_errors_do_not_echo_secret_response_content(client, monkeypatch):
@@ -210,15 +212,15 @@ def test_current_snapshot_does_not_update_default_after_same_profile_endpoint_ch
     c = client.hub.controller(sid)
     c.configure("model", "old-only")
     assert c.agent.cfg["api_base"] == "http://localhost:9001/v1"
-    assert session.read_settings()["model"] == "new"
+    assert session.active_profile()["model"] == "new"
 
 
 def test_legacy_profile_activation_sets_explicit_provider(client):
     session.write_settings({"model": "custom-gpt"})
     client.hub.use_service("openrouter")
     client.hub.use_service("chatgpt")
-    assert session.read_settings()["provider"] == "openai-responses"
-    assert session.read_settings()["model"] == "custom-gpt"
+    assert session.active_profile()["provider"] == "openai-responses"
+    assert session.active_profile()["model"] == "custom-gpt"
 
 
 def test_builtin_account_action_reuses_ui_saved_api_key_profile(client):
@@ -227,7 +229,7 @@ def test_builtin_account_action_reuses_ui_saved_api_key_profile(client):
     cid = add(client, "Saved OpenRouter", spec)
     client.hub.use_service("openrouter")
     assert session.read_settings()["active_connection"] == cid
-    assert session.read_settings()["model"] == "custom-deepseek"
+    assert session.active_profile()["model"] == "custom-deepseek"
 
 
 def test_key_failure_prevents_config_mutation_and_config_failure_is_explicit(client, monkeypatch):
@@ -239,7 +241,7 @@ def test_key_failure_prevents_config_mutation_and_config_failure_is_explicit(cli
         status, _ = post(client, name="Fail", config={"model": "should-not-save"}, key="fake-key")
         assert status == 500 and session.read_settings() == before
     with monkeypatch.context() as m:
-        m.setattr(session, "write_settings", fail)
+        m.setattr(session, "_atomic_write_json", fail)
         status, result = post(client, name="Fail", config={"model": "should-not-save"}, key="fake-key")
         assert status == 500 and "may already be saved" in result["error"]
         assert session.read_settings() == before

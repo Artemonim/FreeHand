@@ -41,7 +41,9 @@ def test_settings_must_be_a_json_object(isolated_home, capsys):
 def test_a_setting_is_saved_next_to_the_others(isolated_home):
     session.save_setting("model", "gpt-6-astra")
     session.save_setting("theme", "light")
-    assert json.loads((isolated_home / "config.json").read_text()) == {"model": "gpt-6-astra", "theme": "light"}
+    saved = json.loads((isolated_home / "config.json").read_text())
+    assert saved["theme"] == "light" and "model" not in saved
+    assert saved["connections"][saved["active_connection"]]["config"] == {"model": "gpt-6-astra"}
     names = sorted(p.name for p in isolated_home.iterdir())
     assert "config.json" in names and not any(n.endswith(".tmp") for n in names)   # no temporary file is left
 
@@ -132,17 +134,18 @@ def test_the_only_credential_decides_the_provider_of_new_sessions(tmp_path, monk
     assert cli.main(["login", "kimi-coding"]) == 0
     assert "Kimi Coding" in capsys.readouterr().out
     settings = session.load_settings()
-    assert settings["provider"] == "openai-chat" and settings["model"] == "k3.1-pro"
+    profile = session.active_profile(settings)
+    assert profile["provider"] == "openai-chat" and profile["model"] == "k3.1-pro"
     assert settings["connections"]["current"]["config"]["model"] == "gpt-6-astra"
     cfg = json.loads((session.create(tmp_path, interactive=True) / "config.json").read_text())
     assert cfg["provider"] == "openai-chat" and cfg["model"] == "k3.1-pro"
 
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-openai\n"))             # a second one changes nothing by itself
     assert cli.main(["login", "openai"]) == 0
-    assert session.load_settings()["provider"] == "openai-chat" and "--default" in capsys.readouterr().out
+    assert session.active_profile()["provider"] == "openai-chat" and "--default" in capsys.readouterr().out
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-openai\n"))
     assert cli.main(["login", "openai", "--default"]) == 0
-    assert session.load_settings()["provider"] == "openai-responses"
+    assert session.active_profile()["provider"] == "openai-responses"
 
 
 def test_a_key_for_another_service_is_saved_under_the_name_config_json_uses(monkeypatch, capsys):

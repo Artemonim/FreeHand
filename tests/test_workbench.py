@@ -246,7 +246,9 @@ def test_health_invalid_config_backup_and_no_model_calls(client):
     assert client.request("/api/sessions", {"project": None})[0] == 409
     status, done = post(client, "repair-config", confirm=True)
     assert status == 200 and Path(done["backup"]).read_text() == "{broken"
-    assert session.read_settings() == {} and get(client, "health")[1]["config_ok"]
+    reset = session.read_settings()
+    assert set(reset) == {"connections_version", "active_connection", "connections"}
+    assert session.active_profile(reset) == {} and get(client, "health")[1]["config_ok"]
     assert get(client, "usage")[1]["items"] == []
     assert get(client, "tasks")[1]["items"] == []
     assert get(client, "not-a-route")[0] == 409

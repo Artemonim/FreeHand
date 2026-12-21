@@ -65,13 +65,18 @@ class NeedLogin(AuthError):
 _PRIVATE_HOMES: set[str] = set()
 
 
+def home_path() -> Path:
+    """Resolve the data directory without creating it or modifying permissions."""
+    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+
+
 def home() -> Path:
     """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
 
     Everything under it (sessions, transcripts, traces, snapshots, logs) is written with the default umask, so the
     directory itself is what keeps other local accounts out. A home created or left wider by an older version is
     tightened the first time this process uses it."""
-    path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+    path = home_path()
     key = str(path)
     if key not in _PRIVATE_HOMES:
         _PRIVATE_HOMES.add(key)
@@ -129,10 +134,10 @@ def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str
 
 
 def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
-    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
     if token:
-        headers["Authorization"] = f"Bearer {token}"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
         return json.loads(resp.read())
 
 

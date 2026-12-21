@@ -87,7 +87,7 @@ def test_the_list_survives_every_save_path_and_never_leaks_into_sessions(client)
     session.save_setting("web_theme", "dark")
     assert saved(client, cid) == ["m1", "m2"]
     sid = wb.create(client)
-    session.save_session_setting(client.hub.controller(sid).agent.cfg, "model", "m2")
+    client.hub.controller(sid).configure("model", "m2")
     assert saved(client, cid) == ["m1", "m2"]
     # sessions never carry the list; new configs never carry it either
     stored = json.loads((session.sessions_dir() / sid / "config.json").read_text())

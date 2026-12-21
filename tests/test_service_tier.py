@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from http.server import BaseHTTPRequestHandler
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from freehand import session
 from freehand.runtime import providers
 from test_connections import add, post, state
 from test_provider_conformance import _dummy_agent
+from test_provider_http import route_https_to_loopback
 from test_runtime import serve
 import test_workbench as wb
 
@@ -50,7 +52,11 @@ def test_tier_reaches_the_wire_with_either_credential(tmp_path, monkeypatch, aut
     else:
         srv = FakeResponsesWS([[say("ok")]], refuse=404 if transport == "fallback" else None)
     try:
-        h = make_session(tmp_path, srv.url, auth=auth, service_tier=tier, reasoning_effort="high",
+        base = srv.url
+        if auth == "chatgpt":
+            route_https_to_loopback(srv, monkeypatch, "api.openai.com")
+            base = "https://api.openai.com/v1"
+        h = make_session(tmp_path, base, auth=auth, service_tier=tier, reasoning_effort="high",
                          stream=False, mid_turn_steering=transport != "http", max_output_tokens=123,
                          api_key_env="OPENAI_API_KEY")
         mod = load_runtime(h)
@@ -93,6 +99,9 @@ def test_rejected_tier_does_not_retry_downgrade_or_switch_credentials(tmp_path, 
 
     srv, url = serve(Handler)
     try:
+        if auth == "chatgpt":
+            route_https_to_loopback(SimpleNamespace(httpd=srv), monkeypatch, "api.openai.com")
+            url = "https://api.openai.com/v1"
         h = make_session(tmp_path, url, auth=auth, service_tier="priority", api_key_env="OPENAI_API_KEY")
         mod = load_runtime(h)
         monkeypatch.setenv("OPENAI_API_KEY", "fixture-api-key")
@@ -132,7 +141,7 @@ def test_tier_profiles_and_advanced_clear_do_not_change_existing_session(client)
         assert session.new_config(client.hub.cwd, interactive=True).get("service_tier") == tier
     assert wb.get(client, "advanced")[1]["values"]["service_tier"] == "priority"
     assert wb.post(client, "advanced", values={"service_tier": None})[0] == 200
-    assert "service_tier" not in session.read_settings()
+    assert "service_tier" not in session.active_profile()
     assert "service_tier" not in next(p for p in state(client)["items"] if p["id"] == a)["config"]
     assert c.agent.cfg == before
     session.save_setting("service_tier", "priority")

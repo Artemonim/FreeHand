@@ -293,8 +293,8 @@ def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(
             ".some(c => c.textContent.includes('Kimi Coding') && c.textContent.includes('Ready'))"
         )
         # The added connection is the default; point back to FakeResponses for step 3.
-        assert session.load_settings().get("provider") == providers.CHAT
-        assert session.load_settings()["api_base"] == "https://api.kimi.ai/coding/v1"
+        assert session.active_profile().get("provider") == providers.CHAT
+        assert session.active_profile()["api_base"] == "https://api.kimi.ai/coding/v1"
         session.set_default_provider(providers.RESPONSES)
         session.save_setting("api_base", srv.url)
 

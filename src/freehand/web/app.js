@@ -2085,6 +2085,9 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (!view.replaying && ev.state && Number.isSafeInteger(ev.seq)) {
+    view.lastStateEvent = { id: ev.state.id, seq: ev.seq };
+  }
   if (ev.type === "bash_job") {
     // * Replayed progress must not replace a newer terminal revision from hello.
     if (!view.state || view.replaying) return;
@@ -2225,6 +2228,12 @@ function showEvent(ev) {
     }
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
+      break;
+    case "configured":
+      if (!view.replaying) {
+        setState(ev.state);
+        if (ev.converted) notice("Conversation converted. Earlier provider-specific reasoning was discarded.");
+      }
       break;
     case "unqueued":
       if (ev.state) setState(ev.state); else removeWaiting(ev);
@@ -3219,9 +3228,11 @@ function setStopping(on) {
   drawKeepAlive();
 }
 function setState(state) {
+  const previous = view.state;
   view.state = state;
   for (const job of state?.background_jobs || []) updateJob(job);
-  if (syncModels() && state && !state.legacy) prefetchModels();
+  // * Switching an open conversation must not start a request to its new service.
+  if (syncModels() && state && !state.legacy && previous?.id !== state.id) prefetchModels();
   $("legacy-session").hidden = !state?.legacy;
   $("composer").hidden = Boolean(state?.legacy);
   if (state?.legacy) $("legacy-session").querySelector("span").textContent = state.legacy;
@@ -3240,7 +3251,7 @@ function setState(state) {
   $("composer").classList.toggle("busy", busy);
   $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
   $("crumb").title = state?.cwd || "";
-  drawModel();
+  drawModel(state && previous && state.id === previous.id && state.models_scope !== previous.models_scope);
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) setChanges(null);
@@ -3340,7 +3351,7 @@ function modelName(name, text) {
 
 // The service beside Settings. Where it reports what is left of a plan (/api/workbench/limits), a ring shows its
 // shortest limit and hovering lists them all; a service that reports nothing is a name only.
-const serviceLimits = { name: null, item: null, at: 0, asking: false, drawn: "" };
+const serviceLimits = { name: null, item: null, items: [], at: 0, asking: false, drawn: "" };
 function limitName(w) {
   return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
     : w.minutes ? `${Math.round(w.minutes / 60)}h limit` : "Limit";
@@ -3380,23 +3391,28 @@ function paintService() {
     if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
   }
 }
-async function drawService(name, fresh = false) {
+async function drawService(name, fresh = false, cachedOnly = false) {
   const changed = name !== serviceLimits.name;
-  if (changed) Object.assign(serviceLimits, { name, item: null, at: 0 });
+  if (changed) {
+    const item = serviceLimits.items.find((entry) => entry.service === name) || null;
+    Object.assign(serviceLimits, { name, item, at: 0 });
+  }
   paintService();
-  // asked when the service changes and again when looked at, at most once a minute (the server keeps it that long)
+  // * A route pick uses the last quota report. Hover or focus can refresh it independently.
+  if (cachedOnly) return;
   if (!name || serviceLimits.asking || !(changed || (fresh && Date.now() - serviceLimits.at > 60000))) return;
   serviceLimits.asking = true;
   try {
     const found = await api("/api/workbench/limits");
     if (name !== serviceLimits.name) return;
-    serviceLimits.item = (found.items || []).find((item) => item.service === name) || null;
+    serviceLimits.items = found.items || [];
+    serviceLimits.item = serviceLimits.items.find((item) => item.service === name) || null;
     serviceLimits.at = Date.now();
     paintService();
   } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
 }
 
-function drawModel() {
+function drawModel(switched = false) {
   const from = view.state || (view.overview && view.overview.ready ? view.overview : {});
   const chip = $("model");
   // what was chosen while the model works shows as what the next message gets
@@ -3407,10 +3423,10 @@ function drawModel() {
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
   chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
-  view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
+  view.state?.account || ""].filter(Boolean).join("\n");
   chip.append(icon("down"));
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
-  drawService(from.service || "");
+  drawService(from.service || "", false, switched);
   chip.hidden = !from.model;
 }
 
@@ -4792,6 +4808,19 @@ async function openSession(id, carry = false, owner = null) {
     || document.activeElement === document.body) $("input").focus();
   const project = data.state.project === undefined ? data.state.cwd : data.state.project;
   loadCommands(project);
+  // * The composer is already visible during the project lookup. A quick reply or conversion notice can
+  // * otherwise fall between the history snapshot and the first event subscription.
+  let signalReady;
+  const subscribed = new Promise((resolve) => { signalReady = resolve; });
+  const ready = () => {
+    if (sessionReady === ready) {
+      sessionReady = null;
+      view.streamReady = null;
+    }
+    signalReady();
+  };
+  sessionReady = ready;
+  view.streamReady = subscribed;
   // a session whose folder is gone still opens: the sidebar then stays where it was
   if (project !== view.cwd) {
     await loadOverview(project, current, signal).catch(() => { if (current()) drawSessions(); });
@@ -4800,15 +4829,10 @@ async function openSession(id, carry = false, owner = null) {
   if (!current()) return false;
   if (typeof refreshChangedSoon === "function") refreshChangedSoon();
   else refreshChanged();
-  await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
+  {
     const cursor = Number.isSafeInteger(data.job_seq) ? `?jobs_after=${data.job_seq}` : "";
     const stream = new EventSource(authURL(`/api/sessions/${id}/events${cursor}`));
     view.stream = stream;
-    const ready = () => {
-      if (sessionReady === ready) sessionReady = null;
-      resolve();
-    };
-    sessionReady = ready;
     let greeted = false, pending = null;
     stream.onmessage = async (message) => {
       if (!current() || view.session !== id || view.stream !== stream) {
@@ -4913,7 +4937,8 @@ async function openSession(id, carry = false, owner = null) {
       }
       ready();
     };
-  });
+  }
+  await subscribed;
   if (!current()) return false;
   return true;
 }
@@ -4974,7 +4999,10 @@ async function createSession(expected = sessionLoad) {
 
 async function ensureSession(owner = { load: sessionLoad }) {
   if (view.loadingSession) return false;
-  if (view.session) return true;
+  if (view.session) {
+    if (view.streamReady) await view.streamReady;
+    return owner.load === sessionLoad && Boolean(view.session);
+  }
   if (view.opening && !(await view.opening)) return false;
   if (view.openingCwd !== undefined) return false;
   if (sessionLoad !== owner.load || view.loadingSession || view.session) throw navigationCancelled();
@@ -5802,7 +5830,8 @@ const chooseNext = (key, value, scope) => {
 const fetchModels = () => (view.session ? api(at("models"))
   : api(withCwd("/api/models")).then((got) => ({ ...got, current: nextModel().model })));
 
-const modelsScope = () => (view.session ? view.state : view.overview)?.models_scope;
+const modelsScope = () => (view.session ? view.state?.pending_models_scope || view.state?.models_scope
+  : view.overview?.models_scope);
 const modelsContext = () => JSON.stringify([view.session, modelsScope()]);
 
 function syncModels() {
@@ -5810,6 +5839,7 @@ function syncModels() {
   if (view.modelsContext === context) return false;
   view.modelsContext = context;
   view.models = null;
+  view.modelEfforts = null;
   view.modelsError = null;
   view.modelsLoading = null;
   if (document.querySelector(".pop.models")) closeMenus();
@@ -5847,7 +5877,8 @@ const modelNow = () => (view.state ? view.state.pending?.model || view.state.mod
 // written, so nothing starred disappears; from then on each connection's lists are its own.
 const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
                       favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
-const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const pickerConnection = () => (view.state ? view.state.pending?.connection_id || view.state.connection
+  : view.overview?.connection) || "current";
 const modelLists = (kind) => {
   const all = recall(MODEL_LISTS[kind][0], {});
   return all && typeof all === "object" && !Array.isArray(all) ? all : {};
@@ -5866,6 +5897,18 @@ const rememberModel = (picked, connection = pickerConnection()) => {
   keepModelList("recent", connection, [picked, ...recent].slice(0, 8));
 };
 
+async function savePickerChoice(key, value, scope = modelsScope()) {
+  const load = sessionLoad;
+  if (view.streamReady) await view.streamReady;
+  if (load !== sessionLoad || !view.session) return false;
+  const result = await api(at("config"), { key, value, models_scope: scope });
+  if (load !== sessionLoad || result.state.id !== view.session) return false;
+  // * The stream can already have reported a failed or completed handoff while this request was in flight.
+  if (view.lastStateEvent?.id === view.session && view.lastStateEvent.seq > result.seq) return false;
+  setState(result.state);
+  return true;
+}
+
 const chooseModel = guard(async (picked) => {
   closeMenus();
   input.focus();                                      // back to writing the message the model was picked for
@@ -5876,7 +5919,7 @@ const chooseModel = guard(async (picked) => {
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
   } else if (picked !== modelNow() || view.state.pending?.model) {
-    setState((await api(at("config"), { key: "model", value: picked })).state);
+    if (!await savePickerChoice("model", picked)) return;
     toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
       + (view.state.busy ? "" : effortChange(before, picked)));
   }
@@ -5888,6 +5931,16 @@ const chooseModel = guard(async (picked) => {
 // model (the server's own rule: its saved model, or the provider's default) is activated with the picked model in
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
 const chooseConnectionModel = guard(async (connection, model) => {
+  if (view.session) {
+    const route = { connection_id: connection.id, model };
+    if (!await savePickerChoice("route", route, connection.models_scope)) return;
+    closeMenus();
+    rememberModel(model, connection.id);
+    toast(view.state.busy ? `Next message in this conversation: ${connection.name} · ${model}`
+      : `This conversation: ${connection.name} · ${model}`);
+    input.focus();
+    return;
+  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -5902,7 +5955,7 @@ const chooseConnectionModel = guard(async (connection, model) => {
 
 const setEffort = guard(async (effort) => {
   if (!view.session) chooseNext("reasoning_effort", effort);
-  else setState((await api(at("config"), { key: "reasoning_effort", value: effort })).state);
+  else if (!await savePickerChoice("reasoning_effort", effort)) return;
   input.focus();
 });
 const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || view.state.reasoning_effort
@@ -5939,8 +5992,7 @@ function pickModelAndEffort() {
   search.placeholder = "Search models";
   search.setAttribute("aria-label", "Search models");
   search.autocomplete = "off";
-  // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
-  // switches the default connection, so the active row is named for assistive technology.
+  // * The active row names its service so keyboard users can distinguish models with the same ID.
   search.setAttribute("role", "combobox");
   search.setAttribute("aria-expanded", "true");
   search.setAttribute("aria-autocomplete", "list");
@@ -6038,10 +6090,13 @@ function pickModelAndEffort() {
     // With other connections' groups below, this list is one more group: named for its connection and ordered
     // like the others, as Favorites/Recent/All models headings would read as every connection's.
     const grouped = groupOrder.length > 0;
-    if (grouped) {
+    if (grouped && !view.session) {
       const heading = el("h3", "model-heading");
       heading.append(mainName, " · ", el("span", "", "Default"));
       list.append(heading);
+    } else if (grouped) {
+      list.setAttribute("aria-label", mainName);
+      list.append(el("h3", "current-connection", mainName));
     }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
     shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
@@ -6051,7 +6106,10 @@ function pickModelAndEffort() {
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
       const group = listed && favorites.has(name) ? "Favorites" : recent.includes(name) ? "Recent" : "All models";
-      if (!grouped && group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
+      if ((!grouped || view.session) && group !== section) {
+        list.append(el("h3", "model-heading", group));
+        section = group;
+      }
       list.append(modelRow(name, listed, null, i));
     });
     if (view.models && !view.models.length && !typed) {
@@ -6075,6 +6133,10 @@ function pickModelAndEffort() {
         group.append(el("p", "empty", "Add a key or sign in under Settings → Models."));
       } else if (data.state === "error") {
         group.append(el("p", "empty", data.message));   // the server's message, not a silent disappearance
+        if (view.session && connection.current && matches(connection.current)) {
+          group.append(modelRow(connection.current, true, connection, shown.length));
+          shown.push({ name: connection.current, connection });
+        }
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
@@ -6177,7 +6239,7 @@ function pickModelAndEffort() {
   search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
-  if (!view.session) {
+  {
     // The other saved connections' models, one request per connection so a slow one does not hold the others
     // back — the default list's own request included. Only this panel's latest answers are drawn (guarded like
     // prefetchModels is), so an answer arriving after the panel was closed or reopened, or after the context
@@ -6193,7 +6255,7 @@ function pickModelAndEffort() {
       };
       let overview;
       try {
-        overview = await api("/api/workbench/connections");
+        overview = await api(view.session ? `/api/sessions/${view.session}/connections` : "/api/workbench/connections");
       } catch (err) {
         if (current()) {
           appendGroups();
@@ -6203,16 +6265,21 @@ function pickModelAndEffort() {
         return;
       }
       if (!current()) return;
-      // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
-      // "current" profile included); only the active one is already the default list above.
-      const others = (overview.items || []).filter((item) => item.id !== overview.active && !item.warning);
+      // * An edited profile can share the session's ID while pointing to a different endpoint.
+      const main = (overview.items || []).find((item) => view.session
+        ? item.models_scope === modelsScope() : item.id === overview.active);
+      const others = (overview.items || []).filter((item) => item !== main && !item.warning);
       if (!others.length) return;                     // one connection: the panel is exactly as before
-      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
+      mainName = main?.name || view.state?.service || "Current connection";
       groupOrder = others;
+      if (view.session) {
+        efforts.append(el("span", "sub", "Your next message shares this conversation with the selected service."));
+      }
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
         // without a key (the same rule ui._fetch_models uses; its route error, if any, shows inline).
-        const canList = connection.credential?.ready || connection.config.provider === "openai-chat";
+        const canList = connection.can_list ?? (connection.credential?.ready
+          || connection.config.provider === "openai-chat");
         groupData.set(connection.id, canList ? { state: "loading" } : { state: "setup", seq: seq++ });
       });
       appendGroups();
@@ -6221,7 +6288,7 @@ function pickModelAndEffort() {
       others.forEach((connection) => {
         if (groupData.get(connection.id).state !== "loading") return;
         const own = () => current() && groupData.get(connection.id)?.state === "loading";
-        fetchConnectionModels(connection.id).then((got) => {
+        fetchConnectionModels(connection.id, connection.models_scope).then((got) => {
           if (!own()) return;
           groupData.set(connection.id, { state: "ready", models: got.models || [], current: got.current,
                                          seq: seq++ });
@@ -7222,6 +7289,31 @@ function renderSubagentSettings(pane, config, options, save) {
     const provider = field(form, "Provider / Harness", select(options.providers.map((name) => [name, name, "raw"])));
     provider.name = "provider";
     if (current.provider) provider.value = current.provider;
+    const connection = input(form, "Connection (ID or unique name)", "connection", current.connection, length);
+    connection.placeholder = current.provider_args?.includes("--connection") ? "Set in Advanced" : "Use default";
+    const profiles = el("datalist");
+    profiles.id = "subagent-connections";
+    connection.setAttribute("list", profiles.id);
+    form.append(profiles);
+    const showConnection = () => {
+      connection.parentElement.hidden = provider.value !== "Freehand";
+    };
+    provider.addEventListener("change", showConnection);
+    showConnection();
+    connection.addEventListener("focus", async () => {
+      if (profiles.children.length) return;
+      try {
+        const saved = await api("/api/workbench/connections");
+        profiles.replaceChildren(...saved.items.filter((item) => !item.warning).map((item) => {
+          const option = el("option");
+          option.value = item.id;
+          option.label = item.name;
+          return option;
+        }));
+      } catch (err) {
+        if (form.isConnected) toast(err.message);
+      }
+    });
     const model = input(form, "Model", "model", current.model, { required: true, maxLength: 512 });
     const effort = input(form, "Reasoning / Effort", "reasoning", current.reasoning, { maxLength: 32 });
     const hints = el("datalist");
@@ -7265,7 +7357,7 @@ function renderSubagentSettings(pane, config, options, save) {
     const args = argsField("Provider arguments", "provider_args", current.provider_args);
     const modes = options.modes.map((mode) => argsField(mode, mode, current.mode_args?.[mode]));
     details.append(el("p", "lede", "Enter arguments as a JSON array of strings. Leave blank to clear."));
-    const routeChanges = changes([provider, model, effort, description, timeout, idle, roleFile, inline]);
+    const routeChanges = changes([provider, connection, model, effort, description, timeout, idle, roleFile, inline]);
     const arrayChanges = changes([roleFiles, args, ...modes]);
     const invalid = (name, message) => {
       toast(message);
@@ -7278,6 +7370,10 @@ function renderSubagentSettings(pane, config, options, save) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const route = routeChanges();
+      if (provider.value !== "Freehand") {
+        if (current.connection != null) route.connection = null;
+        else delete route.connection;
+      }
       if (route.prompt_file != null && !validPath(route.prompt_file)) {
         return invalid("prompt_file", "Enter a non-blank path of up to 1024 characters without NUL.");
       }
@@ -7335,7 +7431,7 @@ function renderSubagentSettings(pane, config, options, save) {
         cancel.focus();
       }, "btn danger");
       controls.append(edit, remove);
-      const row = card(alias, `${route.provider} · ${route.model}`, controls);
+      const row = card(alias, [route.provider, route.connection, route.model].filter(Boolean).join(" · "), controls);
       row.querySelector(".what").classList.add("raw");
       list.append(row);
     }

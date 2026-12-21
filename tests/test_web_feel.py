@@ -177,7 +177,7 @@ def test_making_a_connection_the_default_moves_its_badge_and_says_so(page, monke
     page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('will use DeepSeek'))")
     assert page.eval(f"Boolean({deepseek}.querySelector('.svc-default'))")
     assert page.eval(f"{openrouter}.querySelector('button').textContent") == "Make default"
-    assert "deepseek" in sessions.read_settings()["api_base"]
+    assert "deepseek" in sessions.active_profile()["api_base"]
 
 
 def test_chinese_covers_the_settings_pages_and_the_pickers(page):

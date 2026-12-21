@@ -16,12 +16,51 @@ from `~/.agents/skills/` even when `$FREEHAND_HOME` is set.
 
 ## `config.json`
 
-One JSON object. Every key is optional. Web and Desktop save settings and folder trust decisions here.
+Freehand stores settings and folder trust decisions in one JSON object. The default for new sessions is the
+profile named by `active_connection`. Each ID in `connections` has a display `name`, a `config` object and an optional
+saved list of `models`. Up to 100 profiles can be saved. For example, a local configuration can look like this.
 
-A file that is not valid JSON stops Freehand at startup with the line and column of the mistake. It is never
-replaced by defaults and never written over.
+```json
+{
+  "connections_version": 1,
+  "active_connection": "local",
+  "connections": {
+    "local": {
+      "name": "Local",
+      "config": {
+        "provider": "openai-chat",
+        "api_base": "http://localhost:11434/v1",
+        "auth": "none",
+        "model": "YOUR_LOCAL_MODEL_ID"
+      }
+    }
+  },
+  "bash_timeout_s": 120
+}
+```
+
+Replace `YOUR_LOCAL_MODEL_ID` with an ID served by the local endpoint. Keep API keys in the credential store or
+environment. The only key reference in a profile is its variable name.
+
+The CLI and Web server upgrade existing files on startup. Settings writes also check the file under the same
+lock. Reading settings or listing profiles alone leaves the file untouched. Before publishing an upgrade, Freehand
+saves the original bytes in `config.json.pre-reborn.bak` beside the file. An existing backup stays intact.
+
+If a flat setup differs from a saved profile, the profile keeps its ID, settings, model list and title references.
+The flat setup becomes the default through an exact match or a separate profile. If a nested legacy profile was
+already in effect, it stays active with a warning and the supported flat setup (complete or partial) remains
+separate and inactive. A file with just the nested profiles keeps its selected default.
+Global settings such as `prompt_cache`, `session_titles` and `title_model`
+stay at the top level. Cache profiles retain their model and route keys and their existing fallback rules.
+
+Invalid JSON, duplicate keys, an unsupported schema version, an ambiguous default or insufficient space for a
+profile stop the upgrade. Freehand reports the problem and leaves the original in place. Fix the file and restart,
+or open **Service health** in Web to back up and reset an invalid configuration. For a failed backup or write,
+check permissions and disk space before retrying.
 
 ### Model and provider
+
+These keys belong in `connections[ID].config`. Change the default by setting `active_connection` to an existing ID.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
@@ -33,6 +72,14 @@ replaced by defaults and never written over.
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in if available, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
+| `context_window` | tokens | automatic | model context size |
+| `max_output_tokens` | tokens | automatic | output limit |
+| `model_options` | an object keyed by model ID | none | per-model limits, effort, tier and request parameters |
+
+The following settings stay at the top level.
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | [Steering](usage.md#steering-a-running-response) |
 | `bash_timeout_s` | seconds | `120` | foreground limit when the model omits the command timeout |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
@@ -45,11 +92,14 @@ See [Providers](usage.md#providers) for login commands and local server examples
 `openai-chat` at `https://api.kimi.ai/coding/v1` with `KIMI_CODE_API_KEY`. The `k3.1-pro` model requires
 thinking and accepts `low`, `high` or `max`. Other effort values fall back to `high`.
 
-`--provider` overrides the API for one session. In Responses WebSocket mode, steering sends a message typed
+`--connection ID_OR_NAME` selects a saved profile for one new headless session. `--provider` overrides the API.
+`--auth auto|chatgpt|api_key` overrides the authentication mode. Only the official OpenAI Responses endpoint
+accepts ChatGPT sign-in. See [choosing a connection](usage.md#choosing-a-connection).
+In Responses WebSocket mode, steering sends a message typed
 during a response into that response. `auto` enables it for interactive GPT-6 sessions at `api.openai.com`.
 
-`model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
-file; a session started with another `--provider` does not take them.
+An explicit provider or address change clears inherited credentials from the previous service. Name a key
+variable specifically for the destination if it needs one.
 
 ### Comparing tool configurations
 
@@ -281,10 +331,17 @@ can update it with `uv run python scripts/model-metadata.py`, or generate it off
 `uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
-Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
-including model overrides. Picking a model in an older, different connection does not replace
-the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
-connection retain the existing CLI behavior of also updating new-session defaults.
+Editing a profile in Settings leaves existing conversations on their saved connection snapshots.
+In an **open conversation**, the composer lists models by connection. Selecting a connection, model or effort
+changes only that conversation, even when it uses the default connection. A selection during a turn takes
+effect before the next queued message. Another connection pick replaces the entire pending selection.
+Subsequent model and effort picks use that selection, even if the saved profile changes or disappears.
+
+Switching between Responses and Chat Completions converts the conversation and its rollback history.
+Freehand keeps messages, images and tool results and reports that provider-specific reasoning was discarded.
+During conversion, temporary copies in the session's `.state` directory protect the original files.
+If conversion is interrupted, the next holder of the session lock restores the originals before proceeding.
+The next message shares the conversation history with the selected service.
 
 Credentials are stored in `auth.json`, not profile configuration. Custom connections without an explicit key
 variable receive a separate generated variable. Environment variables take precedence over saved keys; the UI
@@ -293,10 +350,8 @@ shows which source is used but never returns the key. An empty key field preserv
 existing conversations sharing that variable will be affected. Credential and configuration files are separate
 writes; a configuration-write failure after a credential change is reported explicitly, not treated as an atomic save.
 
-Existing flat configuration is shown as a current connection without changing the file. The first explicit
-connection save or switch preserves it as a profile. `connections` and `active_connection` retain saved profiles;
-the active profile's fields remain at the top level for existing CLI/config workflows. **Advanced** edits that
-active connection alongside retry and shell limits. Opening Settings does not trigger discovery or inference.
+**Advanced** edits the selected profile. Retry and shell limits remain shared. Opening Settings does not trigger
+discovery or inference. When changing the endpoint, explicitly choose the key variable for the new service.
 
 Freehand preserves unsupported profiles, including `gateway` settings, and displays a warning. Select a supported
 connection for new sessions. See [Continuing a legacy conversation](usage.md#continuing-a-legacy-conversation)
@@ -311,8 +366,8 @@ choosing **Standard (default)**. A per-model tier overrides the connection's tie
 or `null` model option) restores inheritance. Switching models restores that model's override or the connection default.
 Saving affects new conversations only; existing conversations retain their connection snapshot.
 
-For CLI/headless use, set this in `~/.freehand/config.json` for new sessions, or in a session's `config.json` before
-resuming it:
+For CLI/headless use, set these fields inside the connection's `config` object for new sessions. To change
+one existing session, set them in that session's own `config.json` before resuming it.
 
 ```json
 {
@@ -370,7 +425,8 @@ details. The **Try again** button resends the last user message after rewinding 
 Except for Kimi Coding's required thinking mode, Freehand passes the selected effort through for models with
 an effort field. Unsupported levels can return a provider error. Models with only a thinking switch do not
 have a named effort control. For Chat Completions, `request_extra` can override request fields, but cannot
-disable thinking for Kimi Coding's `k3.1-pro`.
+disable thinking for Kimi Coding's `k3.1-pro`. With `--connection`, explicit `--model` and `--effort` take precedence
+over the profile's model and provider-specific effort fields in `request_extra`.
 
 ### Status line
 
@@ -601,8 +657,10 @@ Choose `off` to disable turn notifications.
 
 ## A session's own `config.json`
 
-Each session directory has a `config.json` with the settings it runs with, copied from the above when it is
-created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
+Each session directory has a `config.json` with a resolved snapshot of the chosen route and its `connection_id`.
+The session uses its own provider, endpoint, key variable, model, defaults and overrides on resume. Editing or
+deleting the profile leaves this snapshot intact. Shared tool and prompt cache settings still apply as documented.
+The runtime keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 ([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
 `pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
 one session only.

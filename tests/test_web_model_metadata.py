@@ -23,8 +23,9 @@ def catalog(monkeypatch):
     monkeypatch.setattr(modelmetadata, "bundled", lambda: models)
     monkeypatch.setattr(model_catalog, "list_models", lambda cfg: [*models, "private-model"])
     monkeypatch.setattr(model_catalog, "models_now", model_catalog.list_models)
-    session.write_settings({**session.read_settings(), "provider": "openai-chat",
-                            "api_base": "https://custom.example/v1", "auth": "none", "model": "private-model"})
+    with session.edit_settings() as data:
+        session.active_profile(data).update(provider="openai-chat", api_base="https://custom.example/v1",
+                                            auth="none", model="private-model")
     return models
 
 
@@ -64,7 +65,7 @@ def test_selecting_and_typing_fill_limits_and_unknown_models_clear_only_automati
     settings.edit(chrome_page, "Output token limit", "")
     settings.edit(chrome_page, "Default model", "catalog-two")
     limits(chrome_page, 32000, "")
-    assert session.read_settings()["model"] == "private-model"
+    assert session.active_profile()["model"] == "private-model"
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
     assert not chrome_page.exceptions
 
@@ -79,7 +80,7 @@ def test_automatic_limits_save_per_model_and_existing_sessions_stay_unchanged(cl
     # Save immediately, before the debounced lookup has finished.
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    saved = session.read_settings()
+    saved = session.active_profile()
     assert not saved.get("context_window") and not saved.get("max_output_tokens")
     assert saved["model_options"] == {"catalog-one": catalog["catalog-one"]}
     cfg = session.new_config(client.hub.cwd, interactive=True)
@@ -91,7 +92,7 @@ def test_automatic_limits_save_per_model_and_existing_sessions_stay_unchanged(cl
     limits(chrome_page, 48000, 6000)
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    assert session.read_settings()["model_options"] == catalog
+    assert session.active_profile()["model_options"] == catalog
     assert controller.agent.meta["model_calls"] == 0
 
 
@@ -107,20 +108,20 @@ def test_editing_and_clearing_saved_suggestions_updates_the_same_model(client, c
     settings.loaded(chrome_page)
     cfg = session.new_config(client.hub.cwd, interactive=True)
     assert cfg["context_window"] == 32000 and cfg["max_output_tokens"] == 4000
-    assert session.read_settings()["model_options"] == {
+    assert session.active_profile()["model_options"] == {
         "catalog-one": {"context_window": 32000, "max_output_tokens": 4000}}
-    assert not session.read_settings().get("context_window")
+    assert not session.active_profile().get("context_window")
     limits(chrome_page, 32000, 4000)
     settings.edit(chrome_page, "Output token limit", "")
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    assert session.read_settings()["model_options"] == {"catalog-one": {"context_window": 32000}}
+    assert session.active_profile()["model_options"] == {"catalog-one": {"context_window": 32000}}
     assert session.new_config(client.hub.cwd, interactive=True)["max_output_tokens"] is None
     limits(chrome_page, 32000, "")
     settings.edit(chrome_page, "Override context_window", "")
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    assert session.read_settings()["model_options"] == {"catalog-one": {}}
+    assert session.active_profile()["model_options"] == {"catalog-one": {}}
     limits(chrome_page, "", "")
     chrome_page.wait_for("document.querySelector('.model-limit-note').textContent.includes('inherits')")
 
@@ -157,7 +158,7 @@ def test_existing_manual_connection_limits_are_not_replaced(client, chrome_page,
     settings.loaded(chrome_page)
     cfg = session.new_config(client.hub.cwd, interactive=True)
     assert cfg["context_window"] == 20000 and cfg["max_output_tokens"] == 1000
-    assert not session.read_settings().get("model_options")
+    assert not session.active_profile().get("model_options")
 
 
 def test_removing_known_model_override_does_not_restore_it_from_catalog(client, chrome_page, catalog):
@@ -170,7 +171,7 @@ def test_removing_known_model_override_does_not_restore_it_from_catalog(client, 
     limits(chrome_page, "", "")
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    assert not session.read_settings().get("model_options")
+    assert not session.active_profile().get("model_options")
 
 
 def test_late_metadata_cannot_overwrite_a_newer_model_or_manual_edit(client, chrome_page, catalog):
@@ -200,8 +201,8 @@ def test_lookup_failure_keeps_custom_model_usable(client, chrome_page, catalog):
     settings.edit(chrome_page, "Output token limit", "2000")
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    assert session.read_settings()["model"] == "another-private-model"
-    assert session.read_settings()["max_output_tokens"] == 2000
+    assert session.active_profile()["model"] == "another-private-model"
+    assert session.active_profile()["max_output_tokens"] == 2000
 
 
 def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page, monkeypatch):

@@ -38,7 +38,7 @@ def test_check_runs_once_after_save_without_locking_and_can_be_retried(client, e
     save_address(editor)
     editor.wait_for("checks.length === 1")
     editor.wait_for(STATUS + ".includes('Checking connection')")
-    assert session.read_settings()["api_base"] == "http://localhost:9001/v1"
+    assert session.active_profile()["api_base"] == "http://localhost:9001/v1"
     assert not editor.eval("document.querySelector('[aria-label=Endpoint]').disabled")
     assert not editor.eval("document.querySelector('[aria-label=\"Default model\"]').disabled")
     editor.eval("checks[0].resolve({models:['fixture-one', 'fixture-two']})")
@@ -57,7 +57,7 @@ def test_check_runs_once_after_save_without_locking_and_can_be_retried(client, e
     editor.wait_for("checks.length === 2")
     editor.eval("checks[1].resolve({models:[]})")
     editor.wait_for(STATUS + ".includes('No models listed')")
-    assert session.read_settings()["model"] == "custom-model"
+    assert session.active_profile()["model"] == "custom-model"
 
 
 def test_late_check_cannot_replace_new_check_or_unsaved_draft(editor):
@@ -102,7 +102,7 @@ def test_timeout_is_nonblocking_and_late_success_does_not_clear_it(client, edito
     save_address(editor)
     editor.wait_for("checks.length === 1")
     editor.wait_for(STATUS + ".includes('timed out')", timeout=8)
-    assert session.read_settings()["api_base"] == "http://localhost:9001/v1"
+    assert session.active_profile()["api_base"] == "http://localhost:9001/v1"
     assert not editor.eval("document.querySelector('[aria-label=Endpoint]').disabled")
     editor.eval("checks[0].resolve({models:['late']})")
     editor.eval("new Promise(resolve => setTimeout(resolve, 50))")
@@ -122,7 +122,7 @@ def test_failed_check_is_inline_translated_and_does_not_undo_save(client, editor
                 "{code:'discovery_unauthorized'}))")
     editor.wait_for(STATUS + ".includes('认证失败')")
     assert "已保存" in editor.eval(STATUS)
-    assert session.read_settings()["api_base"] == "http://localhost:9001/v1"
+    assert session.active_profile()["api_base"] == "http://localhost:9001/v1"
 
 
 def test_simple_add_and_key_replacement_share_checks_without_duplicate_discovery(editor):

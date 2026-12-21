@@ -511,6 +511,19 @@
     box.append(figure, legend);
     return box;
   }
+  function normalizeApiBase(raw) {
+    if (typeof raw !== "string") return null;
+    const text = raw.trim();
+    if (!text) return "";
+    const match = /^(https?):\/\/([^/?#]*)/i.exec(text);
+    if (!match || /[\\\s]/.test(match[2])) return null;
+    try {
+      const url = new URL(text);
+      if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
+      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+    } catch { return null; }
+  }
+
   const panels = {
     async files(body, sid) {
       // where the list was, per conversation: back from a file, or the tab opened again, it is there still
@@ -1326,10 +1339,16 @@
       const ordered = [...data.presets.filter((p) => p.id === "chatgpt"),
         ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
-      const serviceOf = (p) => p.warning ? null : data.presets.find((x) => x.name === p.name)
-        || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
-          && x.config.provider === p.config.provider
-          && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+      const address = (cfg) => normalizeApiBase(cfg.api_base
+        || (cfg.provider === "openai-chat" ? "" : "https://api.openai.com/v1"));
+      const matchesService = (p, cfg) => {
+        if (p.warning || (p.config.provider || "openai-responses") !== cfg.provider) return false;
+        const base = address(cfg);
+        const mode = p.config.auth || "auto";
+        return base && base === address(p.config) && (mode === cfg.auth
+          || mode === "auto" && cfg.auth === (p.credential?.source === "sign-in" ? "chatgpt" : "api_key"));
+      };
+      const serviceOf = (p) => data.presets.find((x) => x.id !== "custom" && matchesService(p, x.config));
       const mark = (p) => {
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
         if (p.warning) return brandTile([], initial);
@@ -1787,13 +1806,14 @@
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
-          const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
-            && !p.credential?.ready);
+          const unfinished = preset.id !== "custom" && data.items.find((p) => !p.credential?.ready
+            && matchesService(p, config) && (!p.config.api_key_env || p.config.api_key_env === config.api_key_env));
           // a local server or a custom endpoint has no model anyone could name in advance: it is saved first, and
           // made the default once a model is chosen from what it lists
           const later = asDefault && !config.model && ["ollama", "lmstudio", "custom"].includes(preset.id);
           const result = await post("connection", unfinished
-            ? { id: unfinished.id, name: unfinished.name, config: { ...unfinished.config, ...config },
+            ? { id: unfinished.id, name: unfinished.name,
+              config: { ...unfinished.config, api_base: null, api_key_env: null, ...config },
               key: key.value.trim() || null, default: asDefault && !later }
             : { name: unique(named.value.trim() || name || "Custom"), config, key: key.value.trim() || null,
               default: asDefault && !later });
@@ -2294,18 +2314,8 @@
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
         fields.api_key_env.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
-      function normalizeApiBase(raw) {
-        if (typeof raw !== "string") return null;
-        const text = raw.trim();
-        if (!text) return "";
-        const match = /^(https?):\/\/([^/?#]*)/i.exec(text);
-        if (!match || /[\\\s]/.test(match[2])) return null;
-        try {
-          const url = new URL(text);
-          if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
-          return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
-        } catch { return null; }
-      }
+      let keyVariableEdited = false;
+      fields.api_key_env.addEventListener("input", () => { keyVariableEdited = true; });
       function matchesConnectionEndpoint(endpoint) {
         const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
         if (!plain(endpoint) || endpoint.provider !== provider.value) return false;
@@ -2417,6 +2427,11 @@
           } else next[name] = !typed ? null : numbers.has(name) ? Number(typed) : typed;
         }
         next.model_options = Object.keys(overrides).length ? overrides : null;
+        // * A variable displayed for the saved endpoint is not consent to send its key to another service.
+        if (!keyVariableEdited && next.api_key_env === values.api_key_env && (
+          next.provider !== (values.provider || "openai-responses")
+          || normalizeApiBase(next.api_base || "") !== normalizeApiBase(values.api_base || "")
+        )) next.api_key_env = null;
         const name = next.api_key_env || "OPENAI_API_KEY";
         if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
@@ -2646,7 +2661,7 @@
         async () => { const result = await desktop.checkUpdates(); toast(result.message); })));
       const config = card(tr("Configuration", "配置"), data.config_ok ? "" : data.config_error,
         value(data.config_ok ? tr("Valid", "有效") : tr("Invalid", "无效")));
-      if (!data.config_ok) config.append(button(tr("Back up and reset…", "备份并重置…"), async () => {
+      if (data.config_repairable) config.append(button(tr("Back up and reset…", "备份并重置…"), async () => {
         if (await danger("Reset invalid configuration?", "The original file is backed up, never discarded.",
           "Back up & reset")) {
           const done = await post("repair-config", { confirm: true }); toast(`Backup: ${done.backup}`); open("health");

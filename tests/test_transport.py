@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import uuid
 from http.server import BaseHTTPRequestHandler
+from types import SimpleNamespace
 
 import pytest
 
 from fakes import (FakeAuth, FakeResponses, call, say, load_runtime, make_session, meta, send_json, send_sse,
                    signed_in_store, stream_events)
+from test_provider_http import route_https_to_loopback
 from test_runtime import serve
 
 
@@ -129,9 +131,9 @@ def test_chatgpt_sign_in_forces_streaming_and_drops_rejected_fields(tmp_path, is
     monkeypatch.setenv("OPENAI_API_KEY", "should-not-be-used")
     srv = FakeResponses([[say("ok")]])
     try:
-        # auth "chatgpt": in "auto" only OpenAI's own address gets the sign-in, and this fake is not it
-        h = make_session(tmp_path, srv.url, auth="chatgpt", api_key_env="OPENAI_API_KEY", stream=False,
-                         max_output_tokens=500)
+        route_https_to_loopback(srv, monkeypatch, "api.openai.com")
+        h = make_session(tmp_path, "https://api.openai.com/v1", auth="chatgpt", api_key_env="OPENAI_API_KEY",
+                         stream=False, max_output_tokens=500)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
@@ -171,9 +173,10 @@ def test_401_refreshes_the_sign_in_once_and_retries(tmp_path, isolated_home, mon
             else:
                 send_sse(self, stream_events(finish_response()))
 
-    server, url = serve(Handler)
+    server, _ = serve(Handler)
     try:
-        h = make_session(tmp_path, url, auth="chatgpt")
+        route_https_to_loopback(SimpleNamespace(httpd=server), monkeypatch, "api.openai.com")
+        h = make_session(tmp_path, "https://api.openai.com/v1", auth="chatgpt")
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         server.shutdown()
@@ -183,10 +186,11 @@ def test_401_refreshes_the_sign_in_once_and_retries(tmp_path, isolated_home, mon
     assert fake_auth.forms[0]["grant_type"] == "refresh_token"
 
 
-def test_signed_out_run_stops_with_a_login_hint(tmp_path, isolated_home):
+def test_signed_out_run_stops_with_a_login_hint(tmp_path, isolated_home, monkeypatch):
     srv = FakeResponses([[say("ok")]])
     try:
-        h = make_session(tmp_path, srv.url, auth="chatgpt")
+        route_https_to_loopback(srv, monkeypatch, "api.openai.com")
+        h = make_session(tmp_path, "https://api.openai.com/v1", auth="chatgpt")
         assert load_runtime(h).Agent(h).run() == 1
     finally:
         srv.close()

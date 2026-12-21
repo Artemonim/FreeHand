@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
+from collections import Counter, defaultdict
 from typing import Any
 
 from freehand.runtime import providers, subagent_usage
-from freehand.runtime.agent import Agent
+from freehand.runtime.agent import IMAGE_TYPES, Agent, user_digest
 
 ESCAPES = re.compile(r"\x1b\[[0-9;:?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]"
                      r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -186,29 +187,147 @@ def _is_harness_note(item: Any) -> bool:
     return isinstance(content, str) and content.startswith("[harness]")
 
 
-def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, text: str, nth: int) -> int | None:
+def _rewind_image_text(raw: str, event: dict[str, Any]) -> str | None:
+    """Verify the original text against the suffix left by rejected attachments, split or merged."""
+    original, images = event.get("text"), event.get("images")
+    if not isinstance(original, str) or not raw.startswith(original):
+        return None
+    # * Literal markers belong to the original prefix. Each attachment can account for one extra marker.
+    suffix = raw[len(original):]
+    if not suffix.strip():
+        return original
+    marker = providers.IMAGE_REMOVED
+    if type(images) is int and images > 0 and suffix.count(marker) == images and not suffix.replace(marker, "").strip():
+        return original
+    return None
+
+
+def _unpaired_image_text(content: Any, users: list[dict[str, Any]]) -> str | None:
+    """Recover a unique journal spelling when a deletion breaks positional pairing."""
+    # * Display joins insert spaces. Provider conversion preserves the exact concatenation, even for merged markers.
+    raw = providers._plain(content)
+    blocks = content if isinstance(content, list) else ()
+    kept = sum(isinstance(part, dict) and part.get("type") in IMAGE_TYPES for part in blocks)
+    marker = providers.IMAGE_REMOVED
+    originals = set()
+    for event in users:
+        text, images = event.get("text"), event.get("images", 0)
+        if not isinstance(text, str) or type(images) is not int or images < kept:
+            continue
+        removed = images - kept
+        if len(raw) == len(text) + removed * len(marker) and raw == text + marker * removed:
+            originals.add(text)
+    return originals.pop() if len(originals) == 1 else None
+
+
+def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, text: str, nth: int, *,
+                     origins: dict[str, Any] | None = None, provider: str | None = None,
+                     users: list[dict[str, Any]] | None = None) -> int | None:
+    # * Export imports the shared formatting helpers from this module.
+    from freehand.export import user_text
+
     text = text.strip()
     snippet = text[:200]
-    if not snippet:
+    if not snippet or nth < 0:
         return None
 
-    def human_match(item: dict[str, Any]) -> bool:
-        return snippet in user_item_text(item) and not is_view_image_item(item)
+    # * Chat represents notes as user messages. Compare the registry against all retained copies before
+    # * using a prefix either to skip a match or to move the cut back over flushed notes.
+    tracked = Counter((origins or {}).get("digests", ()))
+    complete = (origins or {}).get("complete") is True
+    copies: dict[str, list[int]] = defaultdict(list)
+    notes, matches, captions = set(), set(), set()
+    marker_hits = {}
+    projected = {}
+    for i, item in enumerate(items):
+        if _is_harness_note(item):
+            notes.add(i)
+        raw = user_item_text(item)
+        if not raw:
+            continue
+        if tracked and (digest := user_digest(item, provider)) in tracked:
+            copies[digest].append(i)
+        if is_view_image_item(item):
+            # * A user attachment can have the same caption as a tool image. Both remain barriers to note skipping.
+            captions.add(i)
+        # * The journal omits generated project and skill instructions.
+        visible = user_text(raw)
+        if snippet in visible:
+            matches.add(i)
+            projected[i] = visible
+            if origins is not None and raw.rstrip().endswith(providers.IMAGE_REMOVED):
+                marker_hits[i] = raw
+
+    conflicts = []
+    for digest, indices in copies.items():
+        count = tracked[digest]
+        if not complete and count != len(indices):
+            # * Untracked legacy copies can be either human messages or notes.
+            continue
+        notes.difference_update(indices[:count])
+        captions.difference_update(indices[:count])
+        if count < len(indices):
+            # * A mixed group contributes its known multiplicity to later ordinals, but no individual copy
+            # * can be identified as human. Neither a target nor a checkpoint may split that group.
+            conflicts.append((indices[0], indices[-1]))
+            matches.difference_update(indices[count:])
+        elif count > len(indices) and matches.intersection(indices):
+            # * A missing matching copy can shift even a later, otherwise unambiguous ordinal.
+            conflicts.append((indices[0], len(items) - 1))
+
+    matches.difference_update(notes, captions)
+    if marker_hits:
+        # * Only unambiguous human positions can be paired with the journal, including mid-turn deliveries.
+        confirmed = sorted(i for digest, indices in copies.items() if len(indices) == tracked[digest] for i in indices)
+        evidence = dict(zip(confirmed, users)) if users is not None and len(confirmed) == len(users) else {}
+        for i in matches.intersection(marker_hits):
+            raw = marker_hits[i]
+            original = _rewind_image_text(raw, evidence.get(i, {}))
+            if complete and users and not evidence and i in confirmed:
+                original = _unpaired_image_text(items[i]["content"], users)
+                if original is None:
+                    # * An ambiguous spelling cannot prove a matching journal occurrence survived.
+                    projected[i] = None
+            if original is None:
+                # * An uncertain suffix cannot shift the ordinal if the prefix already matches.
+                prefix = raw.rstrip()
+                while prefix.endswith(providers.IMAGE_REMOVED):
+                    prefix = prefix.removesuffix(providers.IMAGE_REMOVED).rstrip()
+                if snippet not in user_text(prefix):
+                    conflicts.append((i, len(items) - 1))
+            elif snippet not in user_text(original):
+                matches.remove(i)
+            else:
+                projected[i] = user_text(original)
+
+    if complete and users is not None:
+        # * Compaction can retire a digest entirely. Check only matching journal messages, including
+        # * deliveries, and count each retained human copy at most once. A later identical copy cannot
+        # * prove which occurrence survived if the group spans the requested ordinal.
+        retained = Counter(projected[i] for digest, indices in copies.items()
+                           for i in indices[:tracked[digest]] if i in matches)
+        expected = [visible for event in users if snippet in (visible := user_text(str(event.get("text", ""))))]
+        missing = Counter(expected) - retained
+        if any(visible in missing for visible in expected[:nth + 1]):
+            return None
 
     at = int(record.get("items") or 0) if record is not None else -1
-    if 0 <= at < len(items):
-        for i in range(at, min(at + 3, len(items))):
-            if human_match(items[i]):
-                # * A checkpoint precedes flushed notes, but conversion can move it into the previous reply.
-                return at if all(_is_harness_note(item) for item in items[at:i]) else i
-    # * Provider conversion can shift the recorded index. The journal counts repeated requests without image captions.
-    found = [i for i, item in enumerate(items) if human_match(item)]
-    if found:
-        return found[min(nth, len(found) - 1)]
-    # * Only a full text match at the recorded index identifies a literal copy of an image caption.
-    if 0 <= at < len(items) and user_item_text(items[at]).strip() == text:
-        return at
-    return None
+    found = sorted(matches)
+    if nth < len(found):
+        target = found[nth]
+    elif found and origins is None:
+        # * Legacy callers without an origin registry use the last surviving match after a context edit.
+        return found[-1]
+    elif not complete and not found and nth == 0 and 0 <= at < len(items) and user_item_text(items[at]).strip() == text:
+        # * Only a full text match at the recorded index identifies a literal copy of an image caption.
+        target = at
+    else:
+        return None
+    # * Conversion can shift a checkpoint into a previous reply or onto a later copy of the request.
+    cut = at if 0 <= at <= target < at + 3 and all(i in notes for i in range(at, target)) else target
+    if any(first <= target <= last or first <= cut <= last for first, last in conflicts):
+        return None
+    return cut
 
 
 def rewind_match(shown: list[dict[str, Any]], n: int) -> tuple[str, int]:

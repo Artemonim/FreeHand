@@ -46,8 +46,15 @@ except ImportError:                    # run as a script (container mode)
 
 
 RESPONSES, CHAT = "openai-responses", "openai-chat"
+CHATGPT_ENDPOINT_ERROR = "ChatGPT sign-in requires the official OpenAI Responses endpoint."
 KIMI_BASE = "https://api.kimi.ai/coding/v1"
 KIMI_ENV = "KIMI_CODE_API_KEY"
+
+
+def official_responses(cfg: dict[str, Any]) -> bool:
+    """Only the Responses provider at its own base URL can receive ChatGPT credentials."""
+    return ((cfg.get("provider") or RESPONSES) == RESPONSES
+            and str(cfg.get("api_base") or Responses.api_base).rstrip("/") == Responses.api_base)
 
 
 def kimi_coding(cfg: dict[str, Any]) -> bool:
@@ -401,6 +408,8 @@ class Responses:
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         cfg = agent.cfg
+        if kind == "chatgpt" and not official_responses(cfg):
+            raise HTTPStatusError(400, CHATGPT_ENDPOINT_ERROR)
         body = self.body(agent, kind == "chatgpt")
         headers = {"Content-Type": "application/json"}
         if token:
@@ -757,7 +766,10 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
 
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
-    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST")
+    # * A service redirect cannot authorize another endpoint to receive the original credential.
+    for name, value in headers.items():
+        req.add_unredirected_header(name, value)
     if not req.has_header("User-agent"):
         req.add_header("User-Agent", agent.user_agent)
     try:
@@ -832,6 +844,11 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
 
 def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     """Use the provider's field names without changing effort levels. `request_extra` overrides these fields."""
+    return chat_effort_mapping(effort, host, slug) or {}
+
+
+def chat_effort_mapping(effort: Any, host: str, slug: str) -> dict[str, Any] | None:
+    """Return None for an unmapped service and an empty dict for an intentional omission."""
     if not effort:
         return {}
     eff = str(effort)
@@ -897,7 +914,7 @@ def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
         if off and "generativelanguage.googleapis.com" in host:
             return {}
         return {"reasoning_effort": eff}
-    return {}
+    return None
 
 
 def _mistral_id(raw: Any, mapping: dict[str, str]) -> str:
@@ -1488,6 +1505,8 @@ class Chat:
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        if kind == "chatgpt":
+            raise HTTPStatusError(400, CHATGPT_ENDPOINT_ERROR)
         if not agent.cfg.get("api_base"):
             raise HTTPStatusError(400, json.dumps({"error": {"message": "openai-chat needs api_base, e.g. "
                                                              "https://openrouter.ai/api/v1"}}))
@@ -1821,7 +1840,7 @@ def api_key(env_name: str | None) -> str | None:
     if os.environ.get(env_name):
         return os.environ[env_name]
     try:
-        return _auth.Store().api_keys().get(env_name)
+        return _auth.Store(_auth.home_path()).api_keys().get(env_name)
     except Exception:  # noqa: BLE001  (a task container without a home directory: there is nothing saved to find)
         return None
 

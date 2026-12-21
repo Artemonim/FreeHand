@@ -638,7 +638,7 @@ def test_switch_api_moves_a_live_session_from_responses_to_chat_and_back(tmp_pat
     assert any(i.get("type") == "function_call" and i["call_id"] == "call_bash_1" for i in back["input"])
     assert "Chat here." in json.dumps(back["input"]) and "OpenAI Responses" in json.dumps(back["input"])
     assert json.loads((h / "config.json").read_text())["provider"] == "openai-responses"
-    assert session.load_settings()["model"] == "gpt-6-astra"
+    assert session.active_profile()["model"] == "gpt-6-astra"
 
 
 @pytest.mark.parametrize("provider", [providers.CHAT, providers.RESPONSES])

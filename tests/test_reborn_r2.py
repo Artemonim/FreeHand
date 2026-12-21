@@ -474,10 +474,11 @@ def test_old_profiles_are_visible_with_warning_and_activation_keeps_flat_gateway
             "work": {"name": "Work", "config": supported},
         },
     }
-    session.write_settings(settings)
-    before = session.settings_path().read_bytes()
+    session.settings_path().parent.mkdir(parents=True, exist_ok=True)
+    session.settings_path().write_text(json.dumps(settings), encoding="utf-8")
     client = Client(tmp_path / "server")
     try:
+        before = session.settings_path().read_bytes()
         status, shown = client.request("/api/settings")
         assert status == 200 and shown["warning"] and shown["provider"] == "openai-responses"
         assert session.settings_path().read_bytes() == before
@@ -499,7 +500,8 @@ def test_old_profiles_are_visible_with_warning_and_activation_keeps_flat_gateway
         assert json.dumps(old_gateway, sort_keys=True) in preserved
         assert json.dumps(flat_gateway, sort_keys=True) in preserved
         assert after["active_connection"] != "old"
-        assert after["provider"] == "openai-chat" and after["api_base"] == "https://work.example/v1"
+        active = session.active_profile(after)
+        assert active["provider"] == "openai-chat" and active["api_base"] == "https://work.example/v1"
 
         # ! With no free slot, a mismatched flat legacy snapshot is refused instead of overwritten.
         full = {"provider": "openai-responses", "model": "gpt-old", "gateway": flat_gateway,
@@ -507,7 +509,7 @@ def test_old_profiles_are_visible_with_warning_and_activation_keeps_flat_gateway
                 "connections": {"old": {"name": "Old", "config": {
                     "provider": "openai-responses", "model": "gpt-old", "gateway": old_gateway}},
                     **{f"slot-{i}": {"name": f"Slot {i}", "config": dict(LOCAL_CONFIG)} for i in range(99)}}}
-        session.write_settings(full)
+        session.settings_path().write_text(json.dumps(full), encoding="utf-8")
         full_bytes = session.settings_path().read_bytes()
         status, refusal = wb.post(client, "connection", id="slot-0", operation="activate")
         assert status == 400 and refusal.get("error"), refusal

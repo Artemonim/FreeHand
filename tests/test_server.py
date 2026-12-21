@@ -397,13 +397,15 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
             proc.kill()
 
 
-def test_picking_a_model_preserves_the_endpoint_and_history_before_or_after_the_first_turn(tmp_path, client):
+def test_picking_a_model_preserves_the_endpoint_and_history_before_or_after_the_first_turn(project):
+    # * The two sessions share a workdir. Their checkpoints must not recursively snapshot FREEHAND_HOME.
+    client = project
     chat = FakeChat([{"content": "GPT here."}, {"content": "Claude here."}, {"content": "Fresh session."}])
     try:
         session.save_setting("provider", "openai-chat")
         session.save_setting("api_base", chat.url)
         session.save_setting("model", "gpt-6-astra")
-        session.set_trust(tmp_path, True)
+        session.set_trust(client.hub.cwd, True)
         sid, seen = client.request("/api/sessions", {})[1]["id"], []
         client.events(sid, seen)
         client.request(f"/api/sessions/{sid}/message", {"text": "hello"})
@@ -815,9 +817,9 @@ def test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_
     # the key and the sign-in share one provider: making the key the default must take it from the sign-in
     assert client.request("/api/provider", {"service": "openai"})[1]["current"] == "openai"
     assert client.request("/api/provider", {"service": "kimi-coding"})[1]["current"] == "kimi-coding"
-    assert session.read_settings()["model"] == "k3.1-pro"
+    assert session.active_profile()["model"] == "k3.1-pro"
     assert client.request("/api/provider", {"service": "chatgpt"})[1]["current"] == "chatgpt"
-    assert "api_base" not in session.read_settings() and "model" not in session.read_settings()
+    assert "api_base" not in session.active_profile() and "model" not in session.active_profile()
     session.save_setting("api_base", "http://localhost:9999/v1")
     assert client.request("/api/settings")[1]["current"] is None   # an endpoint of the person's own is no row
     assert client.request("/api/provider", {"service": "nowhere"})[0] == 400
@@ -1240,12 +1242,13 @@ def test_a_stopped_turn_read_back_ends_when_it_was_stopped(tmp_path):
     assert events[-2]["status"] == "stopped"             # stopped by the person, not "no result"
 
 
-def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(tmp_path, client):
+def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(project):
+    client = project
     gpt = FakeResponses([[call("bash", 1, command="sleep 2; echo step1")], [say("GPT done.")], [say("Next.")]])
     try:
         session.save_setting("api_base", gpt.url)
         session.save_setting("model", "gpt-6-astra")
-        session.set_trust(tmp_path, True)
+        session.set_trust(client.hub.cwd, True)
         sid, seen = client.request("/api/sessions", {})[1]["id"], []
         at = f"/api/sessions/{sid}"
         client.events(sid, seen)
@@ -1341,7 +1344,7 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
     monkeypatch.setattr(session, "credentials_problem", lambda _cfg: None)
 
     def submit(text, images, clear_cancel, on_cancel, *, follow_up=False):
-        c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
+        c.agent.items.append(c.agent._human_message(text))
         c.agent.journal("user", text=text)
         c.agent.save_transcript()
         assert c._last_snap.wait(5)
@@ -1372,7 +1375,7 @@ def test_rewind_explains_other_busy_conversation_but_allows_conversation_only(cl
     sid = client.request("/api/sessions", {})[1]["id"]
     c = client.hub.controller(sid)
     text = "Take this message back"
-    c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
+    c.agent.items.append(c.agent._human_message(text))
     c.agent.journal("user", text=text)
     c.agent.save_transcript()
     other = client.hub.controller(client.request("/api/sessions", {})[1]["id"])

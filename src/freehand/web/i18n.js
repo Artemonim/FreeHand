@@ -360,6 +360,9 @@
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
     "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
     "Other connections' models": "其他连接的模型",
+    "Your next message shares this conversation with the selected service.": "下一条消息会将本会话的历史发送到所选服务。",
+    "Conversation converted. Earlier provider-specific reasoning was discarded.":
+      "已转换会话格式。之前服务商专用的推理内容已丢弃。",
     "This connection lists no models.": "该连接没有提供模型列表。",
     "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
@@ -642,6 +645,8 @@
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
     // a picker group pick, with the connection's name and the model both captured
     [/^New conversations will use (.+) with (.+)$/, "新会话将使用 $1 的 $2"],
+    [/^Next message in this conversation: (.+)$/, "本会话的下一条消息将使用 $1"],
+    [/^This conversation: (.+)$/, "本会话使用 $1"],
     [/^Saved (.+) as (.+)'s default; new conversations will use (.+)$/,
       "$1 已保存为 $2 的默认模型；新会话将使用 $3"],
     [/^New conversations will use (.+)$/, "新会话将使用 $1"], [/^Paste ([A-Z][A-Z0-9_]*)…$/, "粘贴 $1…"],

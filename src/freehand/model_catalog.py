@@ -176,12 +176,13 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         raise connections.DiscoveryGuidance(session.legacy.WARNING)
     if providers.kimi_coding(cfg) and (problem := session.credentials_problem(cfg)):
         raise connections.DiscoveryGuidance(problem)
-    official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
-    if provider == "openai-responses" and official and plan_signs(cfg):
+    if cfg.get("auth") == "chatgpt" and not providers.official_responses(cfg):
+        raise connections.DiscoveryGuidance(providers.CHATGPT_ENDPOINT_ERROR)
+    if plan_signs(cfg):
         # * Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
         # * retired token behind and the next refresh signs the person out.
         token = auth.Store().access_token()
-        models = session.refresh_models(token, cfg["api_base"], timeout=5)
+        models = session.refresh_models(token, cfg.get("api_base") or providers.Responses.api_base, timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
     env = providers.key_env(cfg, providers.get(provider))
     key = None if cfg.get("auth") == "none" else providers.api_key(env)

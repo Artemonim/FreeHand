@@ -62,6 +62,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import prompt_cache as _prompt_cache
     from . import legacy as _legacy
     from . import providers as _providers
+    from . import routes as _routes
     from . import compaction as _compaction
     from . import progress as _progress
     from . import shellenv as _shellenv
@@ -85,6 +86,7 @@ except ImportError:                    # run as a script (container mode): its o
     import prompt_cache as _prompt_cache  # noqa: E402
     import legacy as _legacy
     import providers as _providers  # noqa: E402
+    import routes as _routes
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -1059,21 +1061,32 @@ class SessionConfigError(ValueError):
 
 # ----------------------------------------------------------------------------------------------------------------- #
 def plan_signs(cfg: dict[str, Any]) -> bool:
-    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
-    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
-    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if _legacy.unsupported(cfg) or str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
+    """Explicit sign-in and automatic sign-in have the same provider and address restrictions."""
+    if _legacy.unsupported(cfg) or not _providers.official_responses(cfg):
         return False
     mode = str(cfg.get("auth") or "auto")
     if mode != "auto":
         return mode == "chatgpt"
-    default = _providers.get(_providers.RESPONSES)
-    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
-        return False
     env = cfg.get("api_key_env")
-    if env and env != default.api_key_env and _providers.api_key(str(env)):
+    if env and env != _providers.Responses.api_key_env and _providers.api_key(str(env)):
         return False
-    return _auth.Store().has_login()
+    return _auth.Store(_auth.home_path()).has_login()
+
+
+def validate_session_config(data: dict[str, Any]) -> None:
+    """Validate shared settings before migration and when loading a session snapshot."""
+    _compaction.validate(data.get("compaction"))
+    if data.get("command_shell", "bash") not in ("bash", *_winshell.WINDOWS_COMMAND_SHELLS):
+        raise ValueError("unknown command_shell")
+    if "progress_updates" in data and type(data["progress_updates"]) is not bool:
+        raise ValueError("progress_updates must be true or false")
+
+
+def _session_flags(data: dict[str, Any]) -> dict[str, Any]:
+    """Track only settings that another controller can commit between turns."""
+    return {"next_question": data.get("next_question") is True,
+            "progress_updates": data.get("progress_updates", DEFAULT_CONFIG["progress_updates"]),
+            "compaction": data.get("compaction", DEFAULT_CONFIG["compaction"])}
 
 
 class Agent:
@@ -1097,8 +1110,10 @@ class Agent:
                                     "todo_tool": dict(_todotool.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
         apply_vanilla(self.cfg)
-        self._stored_model: str | None = None
-        self._subagent_loaded = False
+        self._stored_route = ""
+        self._stored_flags = _session_flags(DEFAULT_CONFIG)
+        self._config_stamp: tuple[int, int, int] | None = None
+        self._config_loaded = False
         self._base_prompt = ""
         self._prompt_prefix = ""
         self.prompt: str = ""
@@ -1445,12 +1460,16 @@ class Agent:
                 self.log(f"cannot save subagent usage: {type(exc).__name__}")
         return offset
 
-    def load_config(self) -> None:
+    def load_config(self, *, require_snapshot: bool = False) -> None:
         p = self.h / "config.json"
+        stamp = self._config_version()
         try:
             try:
                 raw = p.read_bytes()
             except FileNotFoundError:
+                # * Only standalone runtimes can bootstrap without a saved session route.
+                if require_snapshot or self._config_loaded or (self.h / "session.json").is_file():
+                    raise
                 if not _shellenv.vanilla_enabled():
                     write_json(p, DEFAULT_CONFIG)
                 data = copy.deepcopy(DEFAULT_CONFIG)
@@ -1458,30 +1477,37 @@ class Agent:
                 data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
-            _compaction.validate(data.get("compaction"))
-            if data.get("command_shell", "bash") not in ("bash", *_winshell.WINDOWS_COMMAND_SHELLS):
-                raise ValueError("unknown command_shell")
-            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
-                raise ValueError("progress_updates must be true or false")
+            validate_session_config(data)
         except (OSError, UnicodeError, RecursionError):
+            if not self._config_loaded:
+                raise SessionConfigError("Cannot read session config.json. Check the file and permissions.") from None
             self.notes.append("[harness] config.json could not be read; the previous settings stay in effect.")
             return
         except ValueError as exc:
+            if not self._config_loaded:
+                raise SessionConfigError(f"Invalid session config.json ({exc}).") from None
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
         try:
             local = _subagent.merge_config(data.get("subagent"))
         except ValueError:
+            if not self._config_loaded:
+                raise SessionConfigError("Invalid subagent settings in the session config.json.") from None
             self._subagent_config_note("session")
             return
         effective = self._effective_subagent(data, local)
+        self._stored_route = _routes.signature(data)
+        self._stored_flags = copy.deepcopy(_session_flags(data))
+        # * Older Chat snapshots can omit the address. Never inherit the Responses destination.
+        if data.get("provider") == _providers.CHAT:
+            data.setdefault("api_base", _providers.Chat.api_base)
         self.cfg = {**DEFAULT_CONFIG, **data, "subagent": effective, "api_key_env": data.get("api_key_env"),
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
                     "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
                     "todo_tool": self._optional_settings(data, "todo_tool", _todotool.settings),
                     "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
-        self._stored_model = self.cfg["model"]
-        self._subagent_loaded = True
+        self._config_stamp = stamp if stamp is not None else self._config_version()
+        self._config_loaded = True
 
     def _optional_settings(self, session: dict[str, Any], name: str,
                            validate: Callable[[Any], dict[str, bool]]) -> dict[str, bool]:
@@ -1505,7 +1531,7 @@ class Agent:
             resolved = self._resolve_subagent(session, local)
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("home")
-            resolved = self.cfg["subagent"] if self._subagent_loaded else local
+            resolved = self.cfg["subagent"] if self._config_loaded else local
         if _shellenv.vanilla_enabled():
             return {**resolved, "auto_background": False}
         return resolved
@@ -1616,8 +1642,54 @@ class Agent:
         if publish:
             self.observe("todos", **state)
 
+    def _config_version(self) -> tuple[int, int, int] | None:
+        try:
+            stat = (self.h / "config.json").stat()
+            return stat.st_ino, stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+
+    def route_changed(self) -> bool:
+        """A configuration-only change need not append a journal row or change the transcript hash."""
+        return not self.read_only and (self._config_stamp != self._config_version() or _routes.pending(self.h))
+
+    def _prepare_route(self, disk: dict[str, Any], *, replace_route: bool = True) -> Agent:
+        # * Check the target adapter and the format-dependent prompt before publishing any file or live state.
+        target = copy.copy(self)
+        target.cfg = self.cfg.copy()
+        if replace_route:
+            target._stored_route = _routes.signature(disk)
+            target.provider = _providers.get(disk.get("provider"))
+            route = {**_routes.snapshot(DEFAULT_CONFIG), "api_base": target.provider.api_base,
+                     "api_key_env": None, **_routes.snapshot(disk)}
+            target.cfg = _routes.replace(self.cfg, route)
+        # * Unchanged disk values must not overwrite process-local choices.
+        flags = _session_flags(disk)
+        target._stored_flags = copy.deepcopy(flags)
+        for key, value in flags.items():
+            if value != self._stored_flags[key]:
+                target.cfg[key] = value
+        if target.provider.name != self.provider.name or target.cfg["progress_updates"] != self.cfg["progress_updates"]:
+            target.load_prompt()
+        return target
+
+    def _install_route(self, target: Agent) -> None:
+        route_changed = _routes.signature(target.cfg) != _routes.signature(self.cfg)
+        if (route_changed or target.cfg["progress_updates"] != self.cfg["progress_updates"]
+                or target.cfg.get("compaction") != self.cfg.get("compaction")):
+            self.keepalive.invalidate()
+            self._keepalive_reply = self._keepalive_wire = self._keepalive_policy = None
+            self.request_ends = []
+        if route_changed:
+            self._ws_off = self._no_stream_options = False
+        self._stored_route = target._stored_route
+        self._stored_flags = target._stored_flags
+        self._config_stamp = self._config_version()
+        self.cfg, self.provider = target.cfg, target.provider
+        self._base_prompt, self._prompt_prefix, self.prompt = target._base_prompt, target._prompt_prefix, target.prompt
+
     def _sync_route(self, meta: dict[str, Any]) -> None:
-        """Follow a previous lease holder's conversion, including one already seen by a history watcher."""
+        """Follow the entire saved route, even when both services offer the same model and dialect."""
         try:
             disk = read_json(self.h / "config.json", None)
         except (OSError, ValueError, RecursionError):
@@ -1629,14 +1701,15 @@ class Agent:
         model = disk.get("model", DEFAULT_CONFIG["model"]) if isinstance(disk, dict) else None
         if (not isinstance(provider, str) or provider not in _providers.PROVIDERS
                 or not isinstance(model, str) or not model.strip()):
-            # * Ordinary config errors keep the previous settings unless another writer changed the item format.
             if meta.get("transcript_provider", current) != current:
                 raise SessionConfigError("Cannot load the saved API settings for this session.")
             return
         if meta.get("transcript_provider", provider) != provider:
             raise SessionConfigError("The saved API and transcript format disagree. Check the session settings.")
-        # * A CLI model override applies to this process until the stored selection actually changes.
-        if provider == current and model == self._stored_model:
+        # * Compare with the last disk snapshot so a process-only CLI override survives the lease handoff.
+        same_route = provider == current and _routes.signature(disk) == self._stored_route
+        if same_route and _session_flags(disk) == self._stored_flags:
+            self._config_stamp = self._config_version()
             return
         saved = meta.get("transcript_sha")
         if provider != current and (self.items or saved):
@@ -1644,71 +1717,104 @@ class Agent:
             if (not saved or saved == self.transcript_sha and "transcript_provider" not in meta
                     or sha((self.h / "transcript.json").read_bytes()) != saved):
                 raise SessionConfigError("Cannot verify the converted conversation. Review it before continuing.")
-        replacement = _providers.get(provider) if provider != current else None
-        self.keepalive.invalidate()
-        self.load_config()
-        if (self.cfg.get("provider") or _providers.RESPONSES) != provider:
-            raise SessionConfigError("Could not load the saved model settings. Check the session configuration.")
-        if replacement is not None:
-            if hasattr(self.provider, "close"):
-                self.provider.close()
-            self.provider = replacement
-            self.request_ends = []
-        self.load_prompt()
+        validate_session_config(disk)
+        self._install_route(self._prepare_route(disk, replace_route=not same_route))
 
     @contextlib.contextmanager
     def configuring(self) -> Iterator[None]:
         """Keep route selection, transcript conversion and the configuration write under one lease."""
         with self._session_lock():
             self.sync()
-            previous = self.cfg["model"]
             yield
-            if self.cfg["model"] != previous:
-                self._stored_model = self.cfg["model"]
 
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
         with self.configuring():
-            self._switch_api_locked(model, provider, **settings)
-            path = self.h / "config.json"
-            write_json(path, {**read_json(path, {}), "model": model, "provider": provider, **settings})
+            changes = {"model": model, "provider": provider, **settings}
+            if _routes.same_destination(self.cfg, changes):
+                route = {**_routes.snapshot(self.cfg), **changes}
+                _routes.apply_chat_overrides(route, changes)
+            else:
+                if not changes.get("api_base"):
+                    raise SessionConfigError("Specify api_base when changing the connection, provider or auth mode.")
+                route = changes
+            self._switch_api_locked(**route)
 
-    def _switch_api_locked(self, model: str, provider: str, **settings: Any) -> None:
-        """Convert the saved conversation between Chat Completions and Responses under the session lease."""
-        if self._foreground_owner != threading.get_ident():
-            raise SessionBusy("API conversion requires the session lease")
-        self.keepalive.invalidate()
-        self.load_transcript_if_edited(when="between turns")
-        self.bash_jobs.confirm_before_conversion()
+    def _converted_history(self, provider: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        path = self.h / "transcript.json"
+        if path.is_file():
+            data = read_json(path, None)
+            saved = data.get("items") if isinstance(data, dict) else data
+            if not isinstance(saved, list) or not all(isinstance(item, dict) for item in saved):
+                raise SessionConfigError("Cannot convert an invalid transcript. Check the edited file.")
+            del saved, data
+            self.load_transcript_if_edited(when="between turns")
+        elif self.transcript_sha:
+            raise SessionConfigError("Cannot convert a missing transcript.")
         old = self.provider.name
         items = _providers.convert(self.items, old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
-        # * Switching formats cannot validate an edit. Keep the rollback transcript in the same format as the draft.
-        rollback = self._pending_rollback()
-        if rollback is not None:
-            rollback["items"] = _providers.convert(rollback["items"], old, provider)
-        before, previous = len(self.items), self.cfg.get("model")
-        self.items = items
-        self.cfg.update(model=model, provider=provider, **settings)
-        if hasattr(self.provider, "close"):
-            self.provider.close()
-        self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
-        self.request_ends = []
+        # * Converting a draft cannot promote it to the last accepted history or discard job receipts.
+        rollback = read_json(self._last_good, None)
+        if rollback is None and not self.edited_pending:
+            return items, {"items": items}
+        if (not isinstance(rollback, dict) or not isinstance(rollback.get("items"), list)
+                or not all(isinstance(item, dict) for item in rollback["items"])):
+            raise SessionConfigError("Cannot convert the saved rollback transcript.")
+        converted = items if rollback["items"] == self.items else _providers.convert(rollback["items"], old, provider)
+        if converted is None:
+            raise SessionConfigError("Cannot convert the saved rollback transcript.")
+        return items, {**rollback, "items": converted}
+
+    def _switch_api_locked(self, model: str, provider: str, **settings: Any) -> bool:
+        """Replace a resolved session route. Return whether history changed dialect."""
+        if self._foreground_owner != threading.get_ident():
+            raise SessionBusy("API conversion requires the session lease")
+        path = self.h / "config.json"
+        disk = read_json(path, None)
+        if not isinstance(disk, dict) or _routes.signature(disk) != self._stored_route:
+            raise SessionConfigError("The saved route changed. Reload this conversation before switching.")
+        route = _routes.snapshot({"model": model, "provider": provider, **settings})
+        config = _routes.replace(disk, route)
+        target = self._prepare_route(config)
+        old, previous = self.provider.name, self.cfg.get("model")
+        if provider == old:
+            write_json(path, config)
+            self._install_route(target)
+            return False
+
+        items, rollback = self._converted_history(provider)
+        before = len(self.items)
+        self.bash_jobs.confirm_before_conversion()
+        if self.transcript_sha or before or self.edited_pending or "transcript_provider" in self.meta:
+            # * Background usage can patch meta.json while this Agent retains the lease for a child.
+            with self._meta_lock:
+                with _routes.conversion(self.h):
+                    raw = write_json(self.h / "transcript.json", {"items": items})
+                    write_json(self._last_good, rollback)
+                    meta = {**self.meta, "transcript_sha": sha(raw), "transcript_provider": provider,
+                            "transcript_edit_pending": self.edited_pending}
+                    self._write_meta_locked(meta)
+                    write_json(path, config)
+                self.meta.update(meta)
+                self._saved_origins = copy.deepcopy(meta["user_origins"])
+            self.items = items
+            self.saved_bytes, self.saved_len, self.transcript_sha = len(raw), len(items), meta["transcript_sha"]
+        else:
+            write_json(path, config)
+        self._install_route(target)
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
                               f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
                               f"not be carried over.")
-            self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
-                         items_after=len(items))
-        if before or self.edited_pending or "transcript_provider" in self.meta:
-            if rollback is not None:
-                write_json(self._last_good, rollback)
-            # * A failed configuration write must leave an identifiable format for the next owner.
-            self.meta["transcript_provider"] = provider
-            self.save_transcript()
-            self.save_meta()
+            try:
+                self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
+                             items_after=len(items))
+            except OSError:
+                # * The committed format and snapshot are authoritative even if the activity log is unavailable.
+                self.observe("log", message="Could not record the completed API switch in the journal.")
+        return bool(before)
 
     def append_note(self, text: str) -> None:
         """Add a developer message for Responses or a user message for Chat Completions."""
@@ -1932,7 +2038,8 @@ class Agent:
         if isinstance(disk, dict) and "todos_preserved" in disk:
             # * A files-only rewind keeps the same transcript hash.
             self.meta["todos_preserved"] = disk["todos_preserved"] is True
-        if (self._foreground_owner != threading.get_ident() and isinstance(disk, dict)
+        if self._foreground_owner != threading.get_ident() and (
+                self.route_changed() or isinstance(disk, dict)
                 and disk.get("transcript_provider", self.provider.name) != self.provider.name):
             # * A history watcher can observe the conversion before its configuration write completes.
             try:
@@ -1974,17 +2081,19 @@ class Agent:
                     self._saved_origins = copy.deepcopy(self.meta["user_origins"])
             return totals
 
+    def _write_meta_locked(self, meta: dict[str, Any]) -> None:
+        path = self.state_dir / "meta.json"
+        disk = read_json(path, None)
+        if isinstance(disk, dict) and disk.get("user_origins") not in (self._saved_origins, meta["user_origins"]):
+            raise SessionConfigError("Another client changed the conversation. Reload it before saving.")
+        meta["session_id"] = self._saved_session_id(disk)
+        meta["elapsed_s"] = round(now() - meta["t0"], 1)
+        meta.update(self._delegations.snapshot())
+        write_json(path, meta)
+
     def save_meta(self) -> None:
         with self._meta_lock:
-            path = self.state_dir / "meta.json"
-            disk = read_json(path, None)
-            if (isinstance(disk, dict)
-                    and disk.get("user_origins") not in (self._saved_origins, self.meta["user_origins"])):
-                raise SessionConfigError("Another client changed the conversation. Reload it before saving.")
-            self.meta["session_id"] = self._saved_session_id(disk)
-            self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-            self.meta.update(self._delegations.snapshot())
-            write_json(path, self.meta)
+            self._write_meta_locked(self.meta)
             self._saved_origins = copy.deepcopy(self.meta["user_origins"])
 
     def load_state(self) -> bool:
@@ -2038,6 +2147,8 @@ class Agent:
         mode = str(self.cfg.get("auth") or "auto")
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
+        if mode == "chatgpt":
+            raise _auth.NeedLogin(_providers.CHATGPT_ENDPOINT_ERROR)
         if mode in ("auto", "api_key"):
             key = _providers.api_key(_providers.key_env(self.cfg, self.provider))
             if key:
@@ -2790,6 +2901,12 @@ class Agent:
             self._retain_session()
             try:
                 self._foreground_owner = threading.get_ident()
+                try:
+                    with self._meta_lock:
+                        _routes.recover(self.h)
+                except (OSError, ValueError, RecursionError) as exc:
+                    raise SessionConfigError("Cannot recover the interrupted API switch. "
+                                             "Check the session files and retry.") from exc
                 yield
             finally:
                 self._foreground_owner = None
@@ -2798,9 +2915,14 @@ class Agent:
             self._foreground.release()
 
     @contextlib.contextmanager
-    def submission(self) -> Iterator[None]:
+    def submission(self, *, cold_start: bool = False) -> Iterator[None]:
         """Keep message preparation, submit and checkpoint finalization under one foreground lease."""
         with self._session_lock():
+            if cold_start:
+                # * Loading between another writer's transcript and metadata saves can journal a false edit.
+                self.start()
+                if self.read_only:
+                    raise SessionConfigError(_legacy.CONTINUE)
             # * Reject a stale or unusable route before the interface persists attachments or a checkpoint.
             self.sync()
             self._prepared_submit = threading.get_ident()
@@ -2844,6 +2966,9 @@ class Agent:
 
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
+        if self._foreground_owner != threading.get_ident() and _routes.pending(self.h):
+            with self._session_lock():
+                return self.start()
         self.load_config()
         meta = read_json(self.state_dir / "meta.json", {}) or {}
         name = meta.get("transcript_provider") or self.cfg.get("provider") or _providers.RESPONSES
@@ -2867,8 +2992,8 @@ class Agent:
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         return resumed
 
-    def run(self) -> int:
-        """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
+    def run(self, on_cancel: Callable[[], None] | None = None) -> int:
+        """Run task.md. An optional cancellation handler owns cleanup of the active turn under its lease."""
         with self._session_lock():
             resumed = self.start()
             if self.read_only:
@@ -2885,7 +3010,13 @@ class Agent:
             else:
                 self.repair_tool_pairs()
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            # * Only the initialized turn belongs to this caller. Never retry a partially completed finish.
+            try:
+                status, summary = self.run_turn(interactive=False)
+            except (Cancelled, KeyboardInterrupt):
+                if on_cancel is not None:
+                    on_cancel()
+                raise
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -2912,6 +3043,7 @@ class Agent:
         with self._session_lock(submitting=True):
             if not prepared:
                 self.sync()
+            turn_started = False
             try:
                 if not follow_up:
                     self.meta["run_cost_usd"] = 0.0
@@ -2923,6 +3055,7 @@ class Agent:
                 self.repair_tool_pairs()
                 self.flush_notes()
                 self.items.append(self._human_message(text, images))
+                turn_started = True
                 self.journal("user", text=text, images=len(images or []), **message_origin(display, source))
                 self.meta["status"] = "running"
                 self.save_transcript()
@@ -2930,9 +3063,11 @@ class Agent:
                 status, summary = self.run_turn(interactive=interactive)
             except (Cancelled, KeyboardInterrupt):
                 self.drain_background_jobs(cancel=True)
-                # Saved while the lock is still held: once it is free another process may start a turn, and a save
-                # from here after that would put this process's older transcript over that turn's.
-                (on_cancel or self.interrupted)()
+                # * A UI may already own a checkpoint. Headless must not finalize the previous turn during setup.
+                if on_cancel is None:
+                    self.interrupted()
+                elif interactive or turn_started:
+                    on_cancel()
                 raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary

@@ -505,11 +505,11 @@ class Hub:
         path = str(self.folder(raw)) if listed else str(raw or "")
         if not path:
             raise ApiError(400, "Which folder?")
-        saved = session.load_settings().get("web_projects") or {}
-        added = [p for p in saved.get("added") or [] if p != path]
-        hidden = [p for p in saved.get("hidden") or [] if p != path]
-        session.save_setting("web_projects", {"added": added + [path] if listed else added,
-                                              "hidden": hidden if listed else hidden + [path]})
+        with session.edit_settings() as settings:
+            saved = settings.setdefault("web_projects", {})
+            added = [p for p in saved.get("added") or [] if p != path]
+            hidden = [p for p in saved.get("hidden") or [] if p != path]
+            saved.update(added=added + [path] if listed else added, hidden=hidden if listed else hidden + [path])
         return path
 
     def found_projects(self, q: str, cwd: Path | None) -> list[dict[str, Any]]:
@@ -536,7 +536,7 @@ class Hub:
         total, projects = len(projects), projects[:max(limit, 1)]
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
-        fresh = session.new_config(cwd or self.cwd, interactive=True)
+        fresh = session.new_config(cwd or self.cwd, interactive=True, settings=settings or connections.materialize({}))
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
@@ -553,15 +553,13 @@ class Hub:
                 "ready": self.ready(settings), "git": bool(cwd and session.git_root(cwd) is not None)}
 
     def ready(self, settings: dict[str, Any]) -> bool:
-        """Whether a new session would have something to sign its requests with."""
-        cfg = {k: settings.get(k) for k in ("provider", "api_base", "api_key_env", "auth")}
-        settings = session.legacy.active_profile(settings)
-        if session.legacy.unsupported(settings):
+        """A compatible server can accept unsigned requests when no credential was selected."""
+        if not settings:
             return False
-        if settings.get("active_connection"):
-            from freehand import connections
-            return connections.credential(settings)["ready"]
-        return session.credentials_problem({k: v for k, v in cfg.items() if v is not None}) is None
+        profile = session.active_profile(settings)
+        if profile.get("api_base") and not profile.get("api_key_env") and profile.get("auth") in (None, "auto"):
+            return session.credentials_problem(profile) is None
+        return connections.credential(profile)["ready"]
 
     def credentials(self) -> list[dict[str, Any]]:
         """Every credential Freehand could use; never the credentials themselves."""
@@ -596,10 +594,9 @@ class Hub:
 
     def settings(self, cwd: Path | None, *, signin_service: str | None = None) -> dict[str, Any]:
         """What the settings panel shows: credentials, the defaults of new sessions, and skills."""
-        s = session.load_settings()
-        profile = session.legacy.active_profile(s)
-        profiles, cid = s.get("connections"), s.get("active_connection")
-        active = profiles.get(cid) if isinstance(profiles, dict) and isinstance(cid, str) else None
+        s = session.load_settings() or connections.materialize({})
+        profile = session.active_profile(s)
+        active = s["connections"][s["active_connection"]]
         user = session.user_file()
         skills = session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True)
         shared, managed = session.skill_dirs(cwd or auth.home(), project=False)
@@ -616,11 +613,11 @@ class Hub:
         return {"credentials": self.credentials(),
                 "signin": {k: signin.get(k) for k in ("url", "error", "done", "code", "service")},
                 "provider": profile.get("provider") or providers.RESPONSES,
-                "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
+                "model": session.new_config(cwd or self.cwd, interactive=True, settings=s).get("model"),
                 "current": self.current_service(profile),
                 "warning": session.legacy.WARNING if session.legacy.unsupported(profile) else None,
                 "api_base": profile.get("api_base"),
-                "connection_name": active.get("name") if isinstance(active, dict) else None,
+                "connection_name": active["name"],
                 "connection_credential": connections.credential(profile),
                 "values": {k: s.get(k) for k in SETTINGS},
                 "title_model": titles.settings_view(s),
@@ -642,9 +639,10 @@ class Hub:
         store = auth.Store()
         others = store.has_login() or any(providers.api_key(v[2]) for v in KEYS.values())
         preset = self.preset(service) if make_default or not others else None
-        store.set_api_key(env, key.strip())
         if preset is not None:
-            session.set_default_provider(provider, preset)
+            session.set_default_provider(provider, preset, credential=(env, key.strip()))
+        else:
+            store.set_api_key(env, key.strip())
 
     def use_service(self, service: str) -> None:
         """Make an already-configured built-in service (or chatgpt) the default for new sessions."""
@@ -791,9 +789,10 @@ class Hub:
         with self.lock:
             if self.closed:
                 raise ApiError(503, "The server is shutting down.")
-        if self.workbench.config_problem():
+        if self.workbench.migration_error and self.workbench.config_status()[0]:
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
-        if session.legacy.unsupported(session.legacy.active_profile(session.read_settings())):
+        settings = session.read_settings()
+        if session.legacy.unsupported(session.active_profile(settings)):
             raise ApiError(409, session.legacy.WARNING)
         if cwd is not None and session.trust(cwd) is None:
             raise ApiError(409, "Do you trust the files in this folder?", "needs_trust",
@@ -805,9 +804,9 @@ class Hub:
             base = str(worktree.get("base") or "")
             target = gitflow.new_worktree(cwd, worktree.get("branch"), base)
             d = session.create(target, interactive=True, worktree={"project": cwd, "branch": worktree["branch"],
-                                                                   "base": base}, web=True)
+                                                                   "base": base}, web=True, settings=settings)
         else:
-            d = session.create(cwd, interactive=True, web=True)
+            d = session.create(cwd, interactive=True, web=True, settings=settings)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         # * The sidebar can discover the new session as soon as session.json exists.
@@ -1119,10 +1118,13 @@ class Handler(BaseHTTPRequestHandler):
                        {"Content-Disposition": f'attachment; filename="freehand-{plain}.{ext}"; '
                                                f"filename*=UTF-8''{wide}",
                         "Content-Security-Policy": "sandbox"})
+        elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "connections":
+            c = hub.controller(parts[2])
+            self.json(connections.session_picker(c.cwd))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "models":
             c = hub.controller(parts[2])
             try:
-                cfg = c.agent.cfg.copy()
+                cfg = c.picker_config()
                 self.json(model_catalog.models_reply(cfg))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
@@ -1264,15 +1266,13 @@ class Handler(BaseHTTPRequestHandler):
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
             if value is None or key == "session_titles":
-                with session._settings_lock():
-                    kept = session.read_settings()
+                with session.edit_settings() as kept:
                     if key == "session_titles" and value != "off":
                         titles.check_destination(kept, data.get("expected"), enabling=True)
                     if value is None:
                         kept.pop(key, None)
                     else:
                         kept[key] = value
-                    session.write_settings(kept)
             else:
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
@@ -1445,8 +1445,12 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ApiError(409, "Keep-Alive is unavailable for this turn.", code=f"keepalive_{exc}") from None
             if action == "config":
-                c.configure(str(data.get("key")), data.get("value"))
-                return {"state": c.state()}
+                if data.keys() - {"key", "value", "models_scope"} or (
+                        "models_scope" in data and not isinstance(data["models_scope"], str)):
+                    raise ApiError(400, "Invalid session setting.")
+                with c.lock:
+                    c.configure(str(data.get("key")), data.get("value"), scope=data.get("models_scope"))
+                    return {"state": c.state(), "seq": c.seq}
             if action == "title":
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
                 with c.lock:

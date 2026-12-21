@@ -71,8 +71,8 @@ def test_models_edits_defaults_without_changing_existing_session_or_other_settin
     fill(chrome_page, "Reasoning effort", "max")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["model"] == "my-private-model"
-    assert session.read_settings()["reasoning_effort"] == "max"
+    assert session.active_profile()["model"] == "my-private-model"
+    assert session.active_profile()["reasoning_effort"] == "max"
     assert session.read_settings()["bash_timeout_s"] == 43
     assert session.read_settings()["shell_environment_policy"] == {"inherit": "none"}
     assert c.agent.cfg == before
@@ -113,8 +113,8 @@ def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(clie
     fill(chrome_page, "Protocol", "openai-chat")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["model"] == "not-in-catalog"
-    assert session.read_settings()["auth"] == "none"
+    assert session.active_profile()["model"] == "not-in-catalog"
+    assert session.active_profile()["auth"] == "none"
 
 
 def test_custom_connection_key_and_extra_parameters_round_trip(client, chrome_page):
@@ -132,9 +132,10 @@ def test_custom_connection_key_and_extra_parameters_round_trip(client, chrome_pa
     save(chrome_page)
     loaded(chrome_page)
     saved = session.read_settings()
-    assert saved["api_base"] == "http://localhost:9000/v1"
-    assert saved["api_key_env"] == "MY_MODEL_KEY" and saved["auth"] == "api_key"
-    assert saved["request_extra"] == {"temperature": 0.4, "top_p": 0.9}
+    profile = session.active_profile(saved)
+    assert profile["api_base"] == "http://localhost:9000/v1"
+    assert profile["api_key_env"] == "MY_MODEL_KEY" and profile["auth"] == "api_key"
+    assert profile["request_extra"] == {"temperature": 0.4, "top_p": 0.9}
     assert "fixture-only-key" not in json.dumps(saved)
     assert auth.Store().api_keys()["MY_MODEL_KEY"] == "fixture-only-key"
     assert "fixture-only-key" not in json.dumps(client.request("/api/workbench/advanced")[1])
@@ -176,7 +177,7 @@ def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client,
                      ".click()")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Saved'))")
     settings = session.read_settings()
-    assert settings["bash_timeout_s"] == 77 and settings["model"] == "kept-model"
+    assert settings["bash_timeout_s"] == 77 and session.active_profile(settings)["model"] == "kept-model"
     # there is no Advanced page any more: the model and connection parts are each connection's Advanced settings
     assert not chrome_page.eval("Boolean(document.querySelector('#dialog nav button[data-tab=connections]'))")
 
@@ -200,7 +201,7 @@ def test_empty_model_and_effort_restore_defaults_and_custom_chatgpt_auth_is_reje
     fill(chrome_page, "Reasoning effort", "")
     save(chrome_page)
     loaded(chrome_page)
-    assert "model" not in session.read_settings() and "reasoning_effort" not in session.read_settings()
+    assert "model" not in session.active_profile() and "reasoning_effort" not in session.active_profile()
     assert client.request("/api/settings")[1]["model"] == session.DEFAULT_MODELS["openai-responses"]
     chrome_page.eval("document.querySelector('[data-section=models] details').open=true")
     before = session.read_settings()
@@ -275,7 +276,7 @@ def test_key_save_failure_is_explicit_and_unlocks_form_without_losing_key(client
                      "return originalApi(path, body); }")
     save(chrome_page)
     chrome_page.wait_for("$('notice').textContent.includes('fixture write failed')")
-    assert session.read_settings().get("model") != "saved-model" and not auth.Store().api_keys()
+    assert session.active_profile().get("model") != "saved-model" and not auth.Store().api_keys()
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == "unsaved-fixture-key"
     assert not chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').disabled")
     assert "unsaved-fixture-key" not in chrome_page.eval("$('notice').textContent")
@@ -331,7 +332,7 @@ def test_save_locks_the_submitted_form_until_defaults_are_written(client, chrome
     assert chrome_page.eval("[...document.querySelectorAll('[data-section=models] button')].every(b=>b.disabled)")
     chrome_page.eval("void window.finishDefaults()")
     loaded(chrome_page)
-    assert session.read_settings()["model"] == "submitted-model"
+    assert session.active_profile()["model"] == "submitted-model"
     assert not chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').disabled")
 
 
@@ -407,13 +408,13 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     chrome_page.wait_for("!document.querySelector('[aria-label=\"Available models\"]')")
     click(chrome_page, "Make default", "[data-section=models] .connection-row.selected")
     chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Ollama (local)')")
-    assert session.read_settings()["model"] == "local-b"
+    assert session.active_profile()["model"] == "local-b"
     pick(chrome_page, work)
     wait_editor(chrome_page, "Work OpenRouter")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "work-model"
     click(chrome_page, "Make default", "[data-section=models] .connection-row.selected")
     chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Work OpenRouter')")
-    assert session.read_settings()["model"] == "work-model"
+    assert session.active_profile()["model"] == "work-model"
     assert client.hub.controller(sid).agent.cfg == before
     assert not chrome_page.exceptions
 
@@ -449,7 +450,7 @@ def test_model_override_editor_roundtrips_and_removal_restores_connection_limits
     loaded(chrome_page)
     assert not chrome_page.eval("Boolean(document.querySelector('[aria-label=\"Override model ID\"]'))")
     assert session.new_config(client.hub.cwd, interactive=True)["max_output_tokens"] == 800
-    assert not session.read_settings().get("model_options")
+    assert not session.active_profile().get("model_options")
 
 
 def test_dirty_switch_can_be_cancelled_without_losing_key_or_draft(client, chrome_page):

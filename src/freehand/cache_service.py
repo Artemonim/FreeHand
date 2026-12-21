@@ -347,7 +347,7 @@ class CacheService:
                                   and len(name) <= 400))
 
     def catalog(self, discover: str | None = None) -> dict:
-        settings = connections.materialize(session.read_settings())
+        settings = session.read_settings()
         if discover is not None:
             if discover not in settings["connections"]:
                 raise ValueError("Connection not found.")
@@ -360,7 +360,7 @@ class CacheService:
                 raise Conflict(f"Model discovery failed ({code}).") from None
             with self.lock:
                 self.discovered[discover] = (scope, names)
-            settings = connections.materialize(session.read_settings())
+            settings = session.read_settings()
         cache = session.models_cache()
         metadata = cache.get("models") or {}
         effort_tables = [modelmetadata.clean_efforts(cache.get("efforts")), modelmetadata.bundled_efforts()]
@@ -390,7 +390,7 @@ class CacheService:
         if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_MODELS
                 or any(not isinstance(key, str) or len(key) != 64 for key in ids) or len(set(ids)) != len(ids)):
             raise ValueError(f"Choose 1 to {MAX_MODELS} distinct model routes.")
-        settings = connections.materialize(session.read_settings())
+        settings = session.read_settings()
         cache = session.models_cache()
         effort_tables = [modelmetadata.clean_efforts(cache.get("efforts")), modelmetadata.bundled_efforts()]
         routes = []

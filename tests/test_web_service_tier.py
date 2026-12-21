@@ -38,18 +38,18 @@ def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, ch
     save(chrome_page)
     loaded(chrome_page)
     assert selected(chrome_page) == "priority"
-    assert session.read_settings()["service_tier"] == "priority"
+    assert session.active_profile()["service_tier"] == "priority"
     assert session.new_config(client.hub.cwd, interactive=True)["service_tier"] == "priority"
-    assert session.read_settings()["model"] == "custom" and session.read_settings()["reasoning_effort"] == "high"
+    assert session.active_profile()["model"] == "custom" and session.active_profile()["reasoning_effort"] == "high"
     assert agent.cfg == before and agent.meta["model_calls"] == 0
     choose(chrome_page, "Processing tier", "default")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["service_tier"] == "default"
+    assert session.active_profile()["service_tier"] == "default"
     choose(chrome_page, "Processing tier", "")
     save(chrome_page)
     loaded(chrome_page)
-    assert "service_tier" not in session.read_settings() and selected(chrome_page) == ""
+    assert "service_tier" not in session.active_profile() and selected(chrome_page) == ""
     assert agent.cfg == before and not chrome_page.exceptions
 
 
@@ -63,11 +63,11 @@ def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(clie
     choose(chrome_page, "Override service_tier", "")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["model_options"] == {"custom": {}}
+    assert session.active_profile()["model_options"] == {"custom": {}}
     choose(chrome_page, "Override service_tier", "default")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["model_options"]["custom"]["service_tier"] == "default"
+    assert session.active_profile()["model_options"]["custom"]["service_tier"] == "default"
     choose(chrome_page, "Protocol", "openai-chat")
     assert chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').hidden")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Override service_tier\"]')"
@@ -77,8 +77,8 @@ def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(clie
     fill(chrome_page, "Default model", "custom")
     save(chrome_page)
     loaded(chrome_page)
-    assert "service_tier" not in session.read_settings()
-    assert session.read_settings()["model_options"] == {"custom": {}}
+    assert "service_tier" not in session.active_profile()
+    assert session.active_profile()["model_options"] == {"custom": {}}
     assert not chrome_page.exceptions
 
 
@@ -90,14 +90,14 @@ def test_unknown_saved_tier_and_failed_save_preserve_draft(client, chrome_page):
     fill(chrome_page, "Reasoning effort", "high")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["service_tier"] == "future-tier"
+    assert session.active_profile()["service_tier"] == "future-tier"
     chrome_page.eval("window.originalApi = api; api = async (path, body) => { "
                      "if (path === '/api/workbench/connection') throw new Error('fixture write failed'); "
                      "return originalApi(path, body); }")
     choose(chrome_page, "Processing tier", "priority")
     save(chrome_page)
     chrome_page.wait_for("$('notice').textContent.includes('fixture write failed')")
-    assert selected(chrome_page) == "priority" and session.read_settings()["service_tier"] == "future-tier"
+    assert selected(chrome_page) == "priority" and session.active_profile()["service_tier"] == "future-tier"
     assert not chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).disabled")
 
 
@@ -108,7 +108,7 @@ def test_chatgpt_hint_and_mobile_layout(client, chrome_page):
     choose(chrome_page, "Processing tier", "priority")
     save(chrome_page)
     loaded(chrome_page)
-    assert session.read_settings()["auth"] == "chatgpt" and selected(chrome_page) == "priority"
+    assert session.active_profile()["auth"] == "chatgpt" and selected(chrome_page) == "priority"
     hint = chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').textContent")
     assert "ChatGPT plan support is not confirmed" in hint and "new conversations only" in hint
     chrome_page.set_viewport(390, 844)
@@ -130,7 +130,7 @@ def test_tier_control_is_translated_and_can_save_in_chinese(client, chrome_page)
                      "node.value='priority'; node.dispatchEvent(new Event('change', {bubbles:true}));})()")
     click(chrome_page, "保存")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(n => n.textContent.includes('已保存'))")
-    assert session.read_settings()["service_tier"] == "priority" and not chrome_page.exceptions
+    assert session.active_profile()["service_tier"] == "priority" and not chrome_page.exceptions
 
 
 def test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier(client, chrome_page, monkeypatch):
@@ -148,9 +148,9 @@ def test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier(clien
         edit(chrome_page, "Default model", model)
         save(chrome_page)
         loaded(chrome_page)
-        saved = session.read_settings()
+        saved = session.active_profile()
         assert saved["service_tier"] == "priority" and selected(chrome_page) == "priority"
         assert saved["model_options"][model] == catalog[model]
         cfg = session.new_config(client.hub.cwd, interactive=True)
         assert cfg["service_tier"] == "priority" and cfg["context_window"] == catalog[model]["context_window"]
-    assert session.read_settings()["model_options"] == catalog and not chrome_page.exceptions
+    assert session.active_profile()["model_options"] == catalog and not chrome_page.exceptions

@@ -60,8 +60,8 @@ def _fixed(settings: dict, selection: Any, cwd: Path) -> dict:
     cid, model = _selection(selection)
     cfg = _profile(settings, cid)
     # * Only this profile supplies defaults and model_options. No settings from the active route enter the copy.
-    private = {"connections": {cid: {"config": connections.config_of(cfg)}}}
-    connections.activate(private, cid)
+    private = {"active_connection": cid, "connections": {
+        cid: {"name": settings["connections"][cid]["name"], "config": connections.config_of(cfg)}}}
     resolved = session.new_config(cwd, interactive=False, overrides={"model": model}, settings=private)
     require(not session.credentials_problem(resolved), "Check the title model and its connection.")
     return resolved
@@ -122,14 +122,11 @@ def check_destination(settings: dict, expected: Any, *, enabling: bool = False) 
 
 def save_settings(request: dict) -> dict:
     """Save only a reference. A picker opened before a connection edit must be refreshed."""
-    with session._settings_lock():
-        settings = session.read_settings()
+    with session.edit_settings() as settings:
         request = request.copy()
         check_destination(settings, request.pop("expected", None))
         if request == {"mode": "current"}:
-            if "title_model" in settings:
-                del settings["title_model"]
-                session.write_settings(settings)
+            settings.pop("title_model", None)
         else:
             require(request.get("mode") == "fixed", "Choose the current model or a fixed title model.")
             value = {k: v for k, v in request.items() if k not in ("mode", "models_scope")}
@@ -140,9 +137,7 @@ def save_settings(request: dict) -> dict:
                 raise session.SettingsError("Title connection unavailable.") from None
             require(request.get("models_scope") == model_catalog.models_scope(cfg),
                     "The connection changed. Reopen Settings to choose it again.", 409)
-            if settings.get("title_model") != value:
-                settings["title_model"] = value
-                session.write_settings(settings)
+            settings["title_model"] = value
     return settings_view(settings)
 
 

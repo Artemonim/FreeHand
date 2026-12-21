@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import time
 import urllib.parse
@@ -21,9 +22,9 @@ from typing import Any, Iterator
 
 from freehand import modelmetadata
 from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, legacy, prompt_cache,
-                              providers, shellenv, subagent, todotool)
+                              providers, routes, shellenv, subagent, todotool)
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
-                                    base_model, user_origins)
+                                    base_model, user_origins, validate_session_config)
 from freehand.textutil import edit_note, viewed_note
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -32,7 +33,7 @@ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.CHAT: None}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
                      "max_output_chars", "max_parallel", "audit", "auto_background")
-SUBAGENT_ROUTE_FIELDS = ("provider", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
+SUBAGENT_ROUTE_FIELDS = ("provider", "connection", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
                          "allow_delegation")
 TRASHED_AT = ".trashed-at"
@@ -47,15 +48,14 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
-USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
-                 "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
+USER_SETTINGS = ("bash_timeout_s", "shell_environment_policy", "retry_budget_s",
+                 "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier", "subagent", "file_tools",
-                 "bash_jobs", "checkpoint_tool", "todo_tool")
+                 "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool")
 RETRY_BUDGET_S = None
-PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
-                     "max_output_tokens", "model_options", "service_tier")
+PROVIDER_SETTINGS = routes.PROVIDER_SETTINGS
+CONNECTION_SETTINGS = routes.CONNECTION_SETTINGS
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # * The CLI and Settings share one set of built-in routes and credential names.
 SERVICES: dict[str, dict[str, Any]] = {
@@ -103,30 +103,59 @@ class SettingsError(ValueError):
 
 
 def settings_path() -> Path:
-    return auth.home() / "config.json"
+    return auth.home_path() / "config.json"
 
 
-def read_settings() -> dict[str, Any]:
-    """The person's settings; {} when there is no file. A file that is not a JSON object raises SettingsError, so
-    that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
+def _settings_bytes(*, locked: bool = False) -> bytes | None:
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeDecodeError) as exc:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if os.name != "nt" or locked:
+                raise
+            # * On Windows a concurrent replace can briefly deny new opens. Wait for that writer only.
+            with filelock.hold(path.parent / "config.lock", shared=True, existing_only=True):
+                return path.read_bytes()
+    except OSError as exc:
         raise SettingsError(f"{path} cannot be read ({exc}).") from None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise SettingsError("Duplicate JSON keys in config.json. Resolve them before saving settings.")
+    return obj
+
+
+def _parse_settings(raw: bytes | None) -> tuple[dict, bool]:
+    path = settings_path()
     try:
-        data = json.loads(text)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys) if raw is not None else {}
     except json.JSONDecodeError as exc:
         raise SettingsError(f"{path} is not valid JSON (line {exc.lineno}, column {exc.colno}: {exc.msg}). Fix it, or "
                             "move the file away to start from the defaults.") from None
+    except SettingsError:
+        raise
+    except (ValueError, RecursionError):
+        raise SettingsError(f"{path} cannot be decoded as UTF-8 JSON.") from None
+    normalized = _normalize_settings(data)
+    return normalized, raw is not None and normalized != data
+
+
+def _normalize_settings(data: dict) -> dict:
+    from freehand import connections
+
+    path = settings_path()
     if not isinstance(data, dict):
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
-    from freehand.runtime.compaction import validate
     try:
-        validate(data.get("compaction"))
+        # * Reject non-finite numbers and unpaired surrogates before a backup or a partial rewrite is possible.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        validate_session_config(data)
         # * Check types only. Unknown nested keys stay in the file for later writers.
         if "subagent" in data:
             subagent.validate_config(data["subagent"])
@@ -140,14 +169,20 @@ def read_settings() -> dict[str, Any]:
             bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:
             prompt_cache.profiles(data["prompt_cache"])
+        return connections.materialize(data)
+    except (RecursionError, UnicodeError):
+        raise SettingsError(f"{path} cannot be saved as UTF-8 JSON.") from None
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
-    return data
+
+
+def read_settings() -> dict[str, Any]:
+    """Read a private, normalized snapshot without migrating the file or creating a home directory."""
+    return _parse_settings(_settings_bytes())[0]
 
 
 def load_settings() -> dict[str, Any]:
-    """The settings, or {} when the file cannot be used: the command line refuses to start with such a file
-    (cli.main), so this only happens when it breaks while a session is open."""
+    """Best-effort display preferences, including while the Web recovery panel is open."""
     try:
         return read_settings()
     except SettingsError:
@@ -158,7 +193,7 @@ def load_settings() -> dict[str, Any]:
 def _settings_lock() -> Iterator[None]:
     """Serialize config.json / models.json read-modify-write across concurrent CLI and Web processes."""
     home = auth.home()
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
     with filelock.hold(home / "config.lock"):
         yield
 
@@ -173,15 +208,74 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         staged.unlink(missing_ok=True)
 
 
+def _backup_settings(path: Path, raw: bytes) -> None:
+    # * All writers hold config.lock. Publish only complete backups so a retry can trust an existing file.
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        atomicfile.write_bytes(path, raw)
+    else:
+        if not stat.S_ISREG(mode):
+            raise SettingsError(f"{path} is not a regular backup file.")
+
+
+@contextlib.contextmanager
+def edit_settings() -> Iterator[dict[str, Any]]:
+    """Hold one cross-process lock from reading the source through publishing a single complete update."""
+    with _settings_lock():
+        raw = _settings_bytes(locked=True)
+        data, migration = _parse_settings(raw)
+        original = json.dumps(data)
+        yield data
+        if json.dumps(data) != original:
+            data = _normalize_settings(data)
+        elif not migration:
+            return
+        path = settings_path()
+        if migration and raw is not None:
+            _backup_settings(path.with_name("config.json.pre-reborn.bak"), raw)
+        _atomic_write_json(path, data)
+
+
+def migrate_settings() -> dict:
+    """Upgrade an existing config at the CLI or Web entry point. A fresh install stays file-free."""
+    try:
+        try:
+            settings_path().stat()
+        except FileNotFoundError:
+            return _normalize_settings({})
+        with edit_settings() as data:
+            return data
+    except OSError as exc:
+        raise SettingsError(f"Could not migrate {settings_path()}. Check disk space and permissions ({exc}).") from None
+
+
 def write_settings(data: dict[str, Any]) -> None:
-    """Through a temporary file, so that an interrupted write leaves the old settings."""
-    _atomic_write_json(settings_path(), data)
+    """Replace the whole document only after safely reading any existing source."""
+    with edit_settings() as current:
+        current.clear()
+        current.update(data)
+
+
+def repair_settings() -> Path:
+    """Recheck invalid input under the writer lock and retain its exact bytes before resetting."""
+    with _settings_lock():
+        raw = _settings_bytes(locked=True)
+        if raw is not None:
+            try:
+                _parse_settings(raw)
+            except SettingsError:
+                path = settings_path()
+                backup = path.with_name(f"config.recovery-{uuid.uuid4().hex}.json")
+                _backup_settings(backup, raw)
+                _atomic_write_json(path, _normalize_settings({}))
+                return backup
+        raise SettingsError("Only an invalid config can be reset here.")
 
 
 def save_prompt_cache_profiles(changes: dict[str, dict[str, Any]], *, existing_only: bool = False) -> dict:
     """Merge fields into the latest profiles, including any manually edited TTL."""
-    with _settings_lock():
-        settings = read_settings()
+    with edit_settings() as settings:
         block = settings.setdefault("prompt_cache", {})
         profiles = block.setdefault("profiles", {})
         if existing_only and changes.keys() - profiles.keys():
@@ -190,20 +284,17 @@ def save_prompt_cache_profiles(changes: dict[str, dict[str, Any]], *, existing_o
         prompt_cache.profiles({"profiles": updated})
         if updated != profiles:
             block["profiles"] = updated
-            write_settings(settings)
         return updated
 
 
 def save_keepalive_options(changes: Any) -> dict[str, Any]:
     prompt_cache.KeepAliveOptions.parse(changes)
-    with _settings_lock():
-        settings = read_settings()
+    with edit_settings() as settings:
         block = settings.setdefault("prompt_cache", {})
         updated = {**block.get("keepalive", {}), **changes}
         options = prompt_cache.KeepAliveOptions.parse(updated)
         if updated != block.get("keepalive", {}):
             block["keepalive"] = updated
-            write_settings(settings)
         return options.public()
 
 
@@ -211,12 +302,10 @@ def _save_tool_enabled(name: str, changes: Any) -> dict[str, bool]:
     """Update the shared flag without overwriting other settings or future keys."""
     if not isinstance(changes, dict) or changes.keys() != {"enabled"} or type(changes["enabled"]) is not bool:
         raise SettingsError(f"Supply a boolean {name}.enabled setting.")
-    with _settings_lock():
-        settings = read_settings()
+    with edit_settings() as settings:
         block = settings.get(name, {})
         if block.get("enabled") != changes["enabled"]:
             settings[name] = {**block, **changes}
-            write_settings(settings)
         return {"enabled": changes["enabled"]}
 
 
@@ -239,8 +328,7 @@ def subagent_settings(raw: Any) -> dict[str, Any]:
 def save_subagent_settings(request: dict[str, Any]) -> dict[str, Any]:
     """Apply one settings or route edit to the latest file under the settings lock."""
     action = request.get("action")
-    with _settings_lock():
-        settings = read_settings()
+    with edit_settings() as settings:
         raw = settings.get("subagent")
         config = dict(raw or {})
         previous = subagent.merge_config(raw)
@@ -254,12 +342,13 @@ def save_subagent_settings(request: dict[str, Any]) -> dict[str, Any]:
         else:
             raise SettingsError("The subagent action must be update, add, edit, or delete.")
         merged = subagent.merge_config(config)
+        if action in ("add", "edit"):
+            subagent.check_route_arguments(merged["models"][request["alias"]])
         if merged != previous:
             # * Reserve the initial baseline even if there is no stored object for a legacy copy to match.
             if subagent.LEGACY_SNAPSHOT not in settings:
                 settings[subagent.LEGACY_SNAPSHOT] = subagent.snapshot_digest(raw) if isinstance(raw, dict) else None
             settings["subagent"] = config
-            write_settings(settings)
         return subagent_settings(merged)
 
 
@@ -287,16 +376,11 @@ def _edit_subagent_routes(config: dict[str, Any], action: str, request: dict[str
     config["models"] = models
 
 
-CONNECTION_SETTINGS = ("provider", "reasoning_effort", *PROVIDER_SETTINGS)
-
-
-def sync_connection(data: dict[str, Any]) -> None:
-    """Keep the active profile in step with older CLI and Advanced settings writers."""
-    cid = data.get("active_connection")
-    profiles = data.get("connections", {})
-    if cid and isinstance(profiles, dict) and isinstance(profiles.get(cid), dict):
-        if not legacy.unsupported(data) and not legacy.unsupported(profiles[cid].get("config") or {}):
-            profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
+def active_profile(settings: dict | None = None) -> dict:
+    """The default connection in a settings snapshot. Edits affect only that snapshot."""
+    if settings is None:
+        settings = read_settings()
+    return settings["connections"][settings["active_connection"]]["config"]
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -331,7 +415,8 @@ def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] 
     else:
         changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
-        changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
+        # * Per-model options cannot replace a connection's service, credential or session identity.
+        changed.update({k: v for k, v in (options.get(model) or {}).items() if k in changed and v is not None})
     if not changed.get("context_window"):
         changed["context_window"] = context_window(model, cache=models, provider=config.get("provider"),
                                                    api_base=config.get("api_base"))
@@ -342,27 +427,25 @@ def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] 
     return changed
 
 
+def update_settings(data: dict, values: dict, *, clear_nulls: bool = False) -> None:
+    """Apply a partial edit to its owners. An address change never implicitly reassigns a named key."""
+    profile = active_profile(data)
+    previous = profile.copy()
+    for key, value in values.items():
+        target = profile if key in CONNECTION_SETTINGS or key in legacy.PROFILE_FIELDS else data
+        if clear_nulls and value is None:
+            target.pop(key, None)
+        else:
+            target[key] = value
+    if ("api_key_env" not in values and ("api_base" in values or "provider" in values)
+            and not same_endpoint(previous, profile)):
+        profile.pop("api_key_env", None)
+
+
 def save_setting(key: str, value: Any) -> None:
     """Set one key. Raises SettingsError rather than replace a file it could not read."""
-    with _settings_lock():
-        data = read_settings()
-        data[key] = value
-        sync_connection(data)
-        write_settings(data)
-
-
-def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
-    """A model selected in an older connection must not overwrite a different new-session default."""
-    with _settings_lock():
-        data = read_settings()
-        if data.get("active_connection") and config.get("connection_id") != data["active_connection"]:
-            return
-        from freehand.connections import identity
-        if legacy.unsupported(data) or identity(config) != identity(data):
-            return
-        data[key] = value
-        sync_connection(data)
-        write_settings(data)
+    with edit_settings() as data:
+        update_settings(data, {key: value})
 
 
 def service_settings(service: str) -> dict[str, Any]:
@@ -380,15 +463,23 @@ def service_of(provider: str, api_base: str) -> str | None:
     return None
 
 
-def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list[str]:
+def set_default_provider(name: str, extra: dict[str, Any] | None = None, *,
+                         credential: tuple[str, str] | None = None) -> list[str]:
     """Make *name* the provider of new sessions (with optional preset keys like api_base / api_key_env / model).
     Prior connections are retained as profiles; removed active keys are returned for the CLI notice."""
     from freehand import connections
-    with _settings_lock():
-        data = read_settings()
-        updated, dropped = connections.switch_provider(data, name, extra or {})
-        write_settings(updated)
-        return dropped
+    try:
+        with edit_settings() as data:
+            updated, dropped = connections.switch_provider(data, name, extra or {})
+            data.update(updated)
+            if credential is not None:
+                auth.Store().set_api_key(*credential)
+            return dropped
+    except connections.WorkbenchError as exc:
+        raise SettingsError(str(exc)) from None
+    except OSError:
+        notice = " A submitted credential change may already be saved." if credential else ""
+        raise SettingsError(f"Could not save the default connection.{notice}") from None
 
 
 def credentials_problem(cfg: dict[str, Any]) -> str | None:
@@ -398,15 +489,17 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
     mode = str(cfg.get("auth") or "auto")
+    if mode == "chatgpt" and not providers.official_responses(cfg):
+        return providers.CHATGPT_ENDPOINT_ERROR
     env = str(providers.key_env(cfg, prov) or "")
     if providers.kimi_coding(cfg):
         return providers.kimi_problem(cfg, providers.api_key(env) if mode in ("auto", "api_key") else None)
     if mode == "none" or name == providers.CHAT:
         return None
-    if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
+    if not providers.official_responses(cfg):
         return None
-    if name == providers.RESPONSES and mode in ("auto", "chatgpt") and auth.Store().has_login():
-        return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
+    if mode in ("auto", "chatgpt") and auth.Store().has_login():
+        return None
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
     if mode == "chatgpt":
@@ -426,23 +519,7 @@ def models_cache() -> dict[str, Any]:
         return {}
 
 
-def _normalized_api_base(api_base: str | None) -> str:
-    """Endpoint identity for model lists and connection matching, without URL credentials or parameters."""
-    if not isinstance(api_base, str) or not api_base:
-        return ""
-    try:
-        parts = urllib.parse.urlsplit(api_base)
-        host, port = parts.hostname, parts.port
-    except ValueError:
-        return ""
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https") or not host or "\\" in parts.netloc or any(c.isspace() for c in host):
-        return ""
-    host = host.lower()
-    authority = f"[{host}]" if ":" in host else host
-    if port is not None and port != (443 if scheme == "https" else 80):
-        authority += f":{port}"
-    return f"{scheme}://{authority}{parts.path.rstrip('/')}"
+_normalized_api_base = routes.normalized_api_base
 
 
 def _model_source_key(provider: str, api_base: str | None) -> str:
@@ -450,6 +527,17 @@ def _model_source_key(provider: str, api_base: str | None) -> str:
         api_base = providers.get(provider).api_base
     base = _normalized_api_base(api_base)
     return f"{provider}|{base}" if provider and base else ""
+
+
+def same_endpoint(left: dict, right: dict) -> bool:
+    """Compare protocol and normalized address, including the provider's implicit endpoint."""
+    provider = left.get("provider") or providers.RESPONSES
+    if provider != (right.get("provider") or providers.RESPONSES):
+        return False
+    if left.get("api_base") == right.get("api_base"):
+        return True
+    source = _model_source_key(provider, left.get("api_base"))
+    return bool(source) and source == _model_source_key(provider, right.get("api_base"))
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -686,13 +774,18 @@ def _connection_model_options(settings: dict[str, Any], provider: str, target: s
     return {"model_options": options, **chat_defaults(matches[0])}
 
 
+apply_chat_overrides = routes.apply_chat_overrides
+
+
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve a new session without reusing credentials or model settings from another route."""
     if settings is None:
-        settings = load_settings()
+        settings = read_settings()
+    elif "connections_version" not in settings:
+        settings = _normalize_settings(settings)
     overrides = overrides or {}
-    profile = legacy.active_profile(settings)
+    profile = copy.deepcopy(active_profile(settings))
     active = profile.get("provider") or providers.RESPONSES
     name = overrides.get("provider") or active
     retired = legacy.unsupported(profile)
@@ -700,22 +793,24 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     if retired and not (overrides.get("provider") or explicit_base):
         # * Settings and discovery can describe an unavailable default without selecting any replacement.
         return {**{k: profile[k] for k in (*CONNECTION_SETTINGS, *legacy.PROFILE_FIELDS) if k in profile},
-                "provider": name, "workdir": str(cwd), "connection_id": settings.get("active_connection") or "current"}
+                "provider": name, "workdir": str(cwd), "connection_id": settings["active_connection"]}
     prov = providers.get(name)
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto",
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
-    if prov.api_base:
-        config["api_base"] = prov.api_base
+    # * The runtime's own default is Responses. An unset Chat endpoint must remain empty on resume.
+    config["api_base"] = prov.api_base
     same = active == name and not retired
-    config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
+    config.update({k: settings[k] for k in USER_SETTINGS if k in settings})
+    config.update({k: profile[k] for k in CONNECTION_SETTINGS if k in profile and k != "provider"
+                   and (same or k not in PROVIDER_SETTINGS)})
     # * Model limits and effort recommendations depend on the destination, even within one provider.
     if "api_base" in overrides:
         config["api_base"] = overrides["api_base"]
     target = _normalized_api_base(overrides.get("api_base", config.get("api_base") or prov.api_base))
     changed_base = "api_base" in overrides and (
-        not target or target != _normalized_api_base(settings.get("api_base") or prov.api_base))
+        not target or target != _normalized_api_base(profile.get("api_base") or prov.api_base))
     switched = not same or changed_base
     if switched:
         for key in ("request_extra", "context_window", "max_output_tokens", "service_tier"):
@@ -729,7 +824,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
-    config["connection_id"] = settings.get("active_connection") or "current"
+    config["connection_id"] = settings["active_connection"]
     config["model_defaults"] = {k: overrides.get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens",
                                  "request_extra", "service_tier")}
@@ -740,6 +835,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config["context_window"] = context_window(str(config["model"]), provider=config.get("provider"),
                                                   api_base=config.get("api_base"))
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    apply_chat_overrides(config, overrides)
     # * A named key or sign-in mode would otherwise be reused unconditionally at the new address.
     if switched and "api_key_env" not in overrides:
         config["api_key_env"] = None
@@ -752,8 +848,9 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
-    return _create(sessions_dir(), cwd, interactive, overrides, project, worktree, web)
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           settings: dict[str, Any] | None = None) -> Path:
+    return _create(sessions_dir(), cwd, interactive, overrides, project, worktree, web, settings)
 
 
 def _create(root: Path, cwd: Path | None, interactive: bool, overrides: dict[str, Any] | None, project: bool,
@@ -763,16 +860,18 @@ def _create(root: Path, cwd: Path | None, interactive: bool, overrides: dict[str
     if interactive or not os.environ.get(shellenv.ENV_SUBAGENT_DEPTH):
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + sid[:6]
     d = root / sid
-    d.mkdir(parents=True)
+    workspace = cwd is None
     if cwd is None:
         project = False
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
+    config = new_config(cwd, interactive=interactive, overrides=overrides, settings=settings)
+    d.mkdir(parents=True)
+    if workspace:
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
-    config = new_config(cwd, interactive=interactive, overrides=overrides, settings=settings)
     # * Process-only controls never replace explicit session settings on disk.
     for name in VANILLA_TOOLS:
         if overrides and name in overrides:
@@ -789,7 +888,7 @@ def _create(root: Path, cwd: Path | None, interactive: bool, overrides: dict[str
     config.setdefault("project_instructions", project and trust(cwd) is True)
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
-    (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(d / "config.json", config)
     info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
     if worktree and project:
@@ -1015,7 +1114,7 @@ def continue_legacy(d: Path, cid: str, *, web: bool = False) -> Path:
         dialect = legacy.source(d)
         if not src or not dialect:
             raise ValueError("Choose a read-only conversation.")
-        selected = connections.materialize(read_settings())
+        selected = read_settings()
         connections.activate(selected, cid)
         config = connections.validate(selected["connections"][cid]["config"])
         provider = providers.get(config["provider"])
@@ -1081,6 +1180,7 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
                  rewind_users: int | None) -> Path:
     import shutil
 
+    routes.recover(d)
     if items is None:
         items = _transcript_items(d)
     src = info(d)
@@ -1458,12 +1558,10 @@ def trust(cwd: Path) -> bool | None:
 
 
 def set_trust(cwd: Path, trusted: bool) -> None:
-    with _settings_lock():
-        data = read_settings()
+    with edit_settings() as data:
         projects = dict(data["projects"]) if isinstance(data.get("projects"), dict) else {}
         projects[project_key(cwd)] = "trusted" if trusted else "untrusted"
         data["projects"] = projects
-        write_settings(data)
 
 
 def project_files(cwd: Path) -> list[Path]:

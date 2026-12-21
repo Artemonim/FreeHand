@@ -18,10 +18,10 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from freehand import export, hooks, model_catalog, session, textutil, user_shell
-from freehand.runtime import filetools, legacy, subagent_usage
+from freehand import connections, export, hooks, model_catalog, session, textutil, user_shell
+from freehand.runtime import filetools, legacy, routes, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
-                                    estimate_from_sizes, image_part, message_origin, plan_signs)
+                                    estimate_from_sizes, image_part, message_origin, plan_signs, sha)
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -29,6 +29,7 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = 8
+_ContextStamp = tuple[str, tuple[tuple[int, int, int], ...]]
 
 
 def _display_text(text: str, origin: dict[str, str] | None) -> str:
@@ -318,7 +319,7 @@ class Controller:
         self.agent = Agent(session_dir)
         self.agent.keepalive_idle = True
         self.agent.keepalive.idle_current = self.keepalive_current
-        self._keepalive_stamp: tuple[tuple[int, int, int], ...] | None = None
+        self._keepalive_stamp: _ContextStamp | None = None
         self._warm_turn: str | None = None
         self._warm_armed = False
         self._warm_repeat: str | None = None
@@ -328,7 +329,10 @@ class Controller:
         hooks.attach(self.agent, session_dir, cwd)
         # * A writer can publish a terminal job and release its lease while start loads the index.
         self.journal_size = self._journal_size()
-        resumed = bool(self.agent.start())
+        try:
+            resumed = bool(self.agent.start())
+        except (SessionBusy, SessionConfigError) as exc:
+            raise ControlError(str(exc)) from None
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
@@ -343,6 +347,10 @@ class Controller:
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
+        self._pending_route: dict[str, Any] | None = None
+        self._pending_source: str | None = None
+        self._pending_effort: str | None = None
+        self._pending_problem: str | None = None
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._snapshot_error: str | None = None
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
@@ -368,8 +376,10 @@ class Controller:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             marker = {}
+        self._suggestion_binding = self._suggestion_route()
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
-                                and marker.get("outcome") in ("replied", "done") else None)
+                                and marker.get("outcome") in ("replied", "done")
+                                and marker.get("route", self._suggestion_binding) == self._suggestion_binding else None)
         with self.lock:
             # * start() may have skipped restoration under a lease released after the last journal append.
             if not self.elsewhere:
@@ -383,10 +393,11 @@ class Controller:
     def emit(self, event: dict[str, Any]) -> None:
         if event.get("type") == "turn_end" and not (event.get("status") == "error" and event.get("not_sent")):
             self.suggestion_turn = uuid.uuid4().hex if event.get("status") in ("replied", "done") else None
+            self._suggestion_binding = self._suggestion_route()
             try:
                 session._atomic_write_json(self.dir / ".state" / "workbench.json",
                                            {"outcome": event.get("status"), "time": time.time(),
-                                            "turn_id": self.suggestion_turn,
+                                            "turn_id": self.suggestion_turn, "route": self._suggestion_binding,
                                             "summary": str(event.get("summary") or "")[:300]})
             except OSError:
                 pass  # An optional inbox marker must not make an otherwise completed turn fail.
@@ -447,6 +458,13 @@ class Controller:
     def conversation(self) -> dict[str, Any]:
         return {"state": self.state(), "history": history(self.dir)}
 
+    def picker_config(self) -> dict[str, Any]:
+        """Use the pending endpoint for discovery and subsequent picks, never for the running turn."""
+        with self.lock:
+            if not self.busy:
+                self._consume_journal()
+            return dict(self._pending_route or self.agent.cfg)
+
     def _snapshot(self) -> dict[str, Any]:
         """Read the current state under the controller lock without consuming more journal records."""
         cfg, m = self.agent.cfg, self.agent.meta
@@ -462,7 +480,9 @@ class Controller:
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
+                "efforts": session.model_efforts(self._pending_route or cfg),
+                "pending_models_scope": (model_catalog.models_scope(self._pending_route)
+                                         if self._pending_route else None),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "keepalive": self.keepalive_state(),
@@ -473,7 +493,7 @@ class Controller:
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": model_catalog.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
-                "account": self.account(), "service": model_catalog.service_text(cfg, str(m.get("auth") or "")),
+                "account": self.account(), "service": model_catalog.service_text(cfg),
                 **self.usage(),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
@@ -523,14 +543,20 @@ class Controller:
             return "active"
         return None
 
-    def _context_stamp(self) -> tuple[tuple[int, int, int], ...] | None:
+    def _context_stamp(self) -> _ContextStamp | None:
         try:
-            names = ["transcript.json", "config.json", "prompt.md"]
+            # * Atomic suggestion preference writes replace config.json without changing the cached request.
+            config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                return None
+            config.pop("next_question", None)
+            digest = sha(json.dumps(config, sort_keys=True, allow_nan=False).encode())
+            names = ["transcript.json", "prompt.md"]
             if self.agent.todo_enabled and (self.dir / "todos.json").is_file():
                 names.append("todos.json")
             files = ((self.dir / name).stat() for name in names)
-            return tuple((stat.st_ino, stat.st_mtime_ns, stat.st_size) for stat in files)
-        except OSError:
+            return digest, tuple((stat.st_ino, stat.st_mtime_ns, stat.st_size) for stat in files)
+        except (OSError, ValueError, RecursionError):
             return None
 
     def keepalive_current(self) -> bool:
@@ -607,6 +633,10 @@ class Controller:
         self.begin_close()
         self.wait_closed()
 
+    def _suggestion_route(self) -> list[Any]:
+        cfg = self.agent.cfg
+        return [model_catalog.models_scope(cfg), cfg.get("model"), cfg.get("reasoning_effort")]
+
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
         self.suggestion_turn = None
@@ -624,6 +654,8 @@ class Controller:
 
     def suggest(self, turn: str, *, cancel: bool = False) -> dict[str, Any]:
         with self.lock:
+            if not self.busy:
+                self._consume_journal()
             if not turn or turn != self.suggestion_turn:
                 return {"turn": turn, "status": "stale", "text": ""}
             if cancel:
@@ -632,11 +664,21 @@ class Controller:
             if (self.agent.read_only or self.closed or self.busy or self.elsewhere
                     or self.agent.cfg.get("next_question") is not True):
                 return {"turn": turn, "status": "disabled", "text": ""}
-            return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
+            try:
+                with self.agent.configuring():
+                    self._consume_journal()
+                    if turn != self.suggestion_turn or self._suggestion_route() != self._suggestion_binding:
+                        return {"turn": turn, "status": "stale", "text": ""}
+                    if self.agent.cfg.get("next_question") is not True:
+                        return {"turn": turn, "status": "disabled", "text": ""}
+                    return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
+            except (SessionBusy, SessionConfigError):
+                return {"turn": turn, "status": "stale", "text": ""}
 
     def publish_suggestion(self, result: dict[str, Any]) -> None:
         with self.lock:
-            if (not self.closed and not self.busy and result["turn"] == self.suggestion_turn
+            if (not self.closed and not self.busy and not self.agent.route_changed()
+                    and result["turn"] == self.suggestion_turn and self._suggestion_route() == self._suggestion_binding
                     and self.agent.cfg.get("next_question") is True):
                 self.emit({"type": "suggestion", **result})
 
@@ -647,11 +689,12 @@ class Controller:
                 return ("Read-only. Showing the last valid transcript because transcript.json is invalid. "
                         "Fix the edit before continuing in a new session with a supported connection.")
             return legacy.CONTINUE
-        text = model_catalog.plan_text(self.agent)
-        if session.credentials_problem(self.agent.cfg) is None and (
-                text.startswith("Not signed in") or text.endswith(("no API key", model_catalog.NAME_A_KEY))):
-            return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
-        return text
+        cfg = self.agent.cfg
+        if session.credentials_problem(cfg):
+            return "Check credentials in Settings → Models."
+        if plan_signs(cfg):
+            return "Using ChatGPT plan"
+        return "Using the configured service"
 
     # ---- another process at work on this session ------------------------------------------------------------------ #
     def _journal_size(self) -> int:
@@ -688,9 +731,9 @@ class Controller:
             self._consume_journal(local=True, rewound=rewound)
             self._journal_jobs = active
 
-    def _journal_since(self, size: int) -> tuple[int, list[dict[str, Any]]] | None:
+    def _journal_since(self, size: int) -> tuple[int, list[dict[str, Any]], bool] | None:
         if size <= self.journal_size:
-            return size, []
+            return size, [], size == self.journal_size
         try:
             with (self.dir / "log" / "journal.jsonl").open("rb") as journal:
                 journal.seek(self.journal_size)
@@ -702,7 +745,8 @@ class Controller:
         except OSError:
             return None
         rows = []
-        for line in data.splitlines():
+        lines = data.splitlines()
+        for line in lines:
             try:
                 row = json.loads(line)
             except ValueError:
@@ -710,17 +754,21 @@ class Controller:
                 continue
             if isinstance(row, dict):
                 rows.append(row)
-        return self.journal_size + len(data), rows
+        end = self.journal_size + len(data)
+        # * A skipped or unfinished row can hide a history change even when all decoded rows are usage records.
+        return end, rows, end == size and len(rows) == len(lines)
 
     def _consume_journal(self, *, local: bool = False, rewound: bool = False, notify: bool = True) -> None:
         """Under the controller lock, consume only the byte range inspected for history changes."""
         size = self._journal_size()
+        journal_changed = size != self.journal_size
         was = self.elsewhere
-        if size == self.journal_size and not was and not rewound:
+        config_changed = not local and self.agent.route_changed()
+        if not journal_changed and not was and not rewound and not config_changed:
             return
         batch = self._journal_since(size)
         # * A partial row must not hold up a lease handoff. Retry it from the same offset on the next pass.
-        size, rows = batch if batch is not None else (self.journal_size, [])
+        size, rows, complete = batch if batch is not None else (self.journal_size, [], False)
         rewind = rewound or any(row.get("kind") == "rewind" for row in rows)
         if local and not was and not rewind:
             # * Another writer can finish a job after submit releases the lease but before the worker goes idle.
@@ -734,16 +782,26 @@ class Controller:
                 return
         # * A local worker can be between leases even while the controller is busy.
         now = self.locked_elsewhere(between_turns=True)
-        if size == self.journal_size and now == was and not rewind:
+        if size == self.journal_size and now == was and not rewind and (now or not config_changed):
             return
         metrics_changed = self.agent.keepalive.sync_ledger(rows)
-        # * Usage accounting can run while idle and does not change conversation history.
-        if not now and not was and rows and not rewind and all(
-                row.get("kind") in ("keepalive", "model_call")
-                or row.get("kind") in ("subagent_job", "bash_job") and row.get("job_id") in self._journal_jobs
-                for row in rows):
-            self._journal_jobs.difference_update(row.get("job_id") for row in rows if row.get("state") == "terminal")
+        # * A preference change can arrive alongside accounting for the same warm prefix.
+        accounting_only = complete and bool(rows) and all(
+            row.get("kind") in ("keepalive", "model_call")
+            or (row.get("kind") in ("subagent_job", "bash_job") and isinstance(row.get("job_id"), str)
+                and row["job_id"] in self._journal_jobs)
+            for row in rows)
+
+        def advance() -> None:
+            # * A retry needs the same job identities until the handoff succeeds.
+            if accounting_only:
+                self._journal_jobs.difference_update(row["job_id"] for row in rows
+                                                     if row.get("state") == "terminal"
+                                                     and row.get("kind") in ("subagent_job", "bash_job"))
             self.journal_size = size
+
+        if not now and not was and not rewind and not config_changed and accounting_only:
+            advance()
             if notify and metrics_changed:
                 self.observe("keepalive", {})
             return
@@ -757,13 +815,15 @@ class Controller:
         if now and any(row.get("kind") == "user" for row in rows):
             self.agent.refresh_todo_tool()
         self.invalidate_suggestion(persist=False)
-        self.agent.keepalive.invalidate()
+        # * For configuration-only handoffs the agent invalidates warming when its inputs change.
+        if was or now or rewind or (journal_changed and not accounting_only):
+            self.agent.keepalive.invalidate()
         self.elsewhere = now
         if rewind:
             self._invalidate_replay()
         asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
         self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-        self.journal_size = size
+        advance()
         if notify and (not rewound or self.listeners):
             self.emit({"type": "external", "state": self._snapshot(), "history": shown,
                        "done": was and not now})
@@ -1072,6 +1132,11 @@ class Controller:
                 with self.lock:
                     if self.closed:
                         break
+                    # * A pick can race the handoff from the completed submission to the next queued message.
+                    if self.pending:
+                        self._pending_problem = self.apply_pending()
+                        if self._pending_problem:
+                            break
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -1101,7 +1166,9 @@ class Controller:
                 self.queued.clear()
                 self.waiting.clear()
                 self.deferred.clear()
-                problem = self.apply_pending()
+                problem, self._pending_problem = self._pending_problem, None
+                late_problem = self.apply_pending()
+                problem = problem or late_problem
                 warm_turn, self._warm_turn = self._warm_turn, None
                 armed, self._warm_armed = self._warm_armed, False
                 if completed and self.suggestion_turn and not stopped_early and not self.closed and not problem:
@@ -1123,16 +1190,28 @@ class Controller:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
 
-    def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
-        pending, self.pending = self.pending, {}
-        for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
-            if key == "reasoning_effort":
-                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
+    def apply_pending(self, *, leased: bool = False) -> str | None:
+        """Commit one resolved route between turns. Never look up the profile again at delivery."""
+        with self.lock:
+            if not self.pending:
+                return None
+            pending, self.pending = self.pending, {}
+            route, self._pending_route = self._pending_route, None
+            source, self._pending_source = self._pending_source, None
+            self._pending_effort = None
             try:
-                self.configure(key, value)
-            except ControlError as exc:
+                with contextlib.nullcontext() if leased else self.agent.configuring():
+                    if route is not None:
+                        if source != routes.signature(self.agent.cfg):
+                            raise ControlError("Another client changed this conversation. Choose the connection again.")
+                        self._configure_idle("route", route)
+                    for key, value in pending.items():
+                        if key not in ("connection_id", "model", "reasoning_effort"):
+                            self._configure_idle(key, value)
+            except (ControlError, SessionBusy, SessionConfigError, session.SettingsError) as exc:
                 return str(exc)
+            except (OSError, ValueError, RecursionError):
+                return "Could not save the selected settings. Check the session files and try again."
         return None
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False,
@@ -1140,7 +1219,10 @@ class Controller:
         asked = display if display is not None else export.without_skills(text)
         try:
             with self.agent.submission():
-                return self._turn_locked(text, images, asked, follow_up, display, source)
+                completed = self._turn_locked(text, images, asked, follow_up, display, source)
+                with self.lock:
+                    self._pending_problem = self.apply_pending(leased=True)
+                    return completed and not self._pending_problem
         except (SessionBusy, SessionConfigError) as exc:
             # * The optimistic send can lose to another process before the worker takes the lease.
             self.elsewhere = isinstance(exc, SessionBusy)
@@ -1405,9 +1487,29 @@ class Controller:
                                         f"“{last['label']}”; these files are back to their earlier state: {files}.")
             return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
-    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
+    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int, *,
+                  users: list[dict[str, Any]] | None = None) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        return textutil.rewind_cut_point(self.agent.items, record, text, nth)
+        origins = getattr(self.agent, "meta", {}).get("user_origins") or {}
+        provider = getattr(self.agent, "provider", None)
+        return textutil.rewind_cut_point(self.agent.items, record, text, nth, origins=origins, users=users,
+                                         provider=provider.name if provider else None)
+
+    def _turn_cut(self, record: dict[str, Any] | None, shown: list[dict[str, Any]], n: int) -> int | None:
+        text, nth = textutil.rewind_match(shown, n)
+        snippet = text.strip()[:200]
+        users = [event for event, _ in export.paired_journal(self.dir) if event.get("kind") == "user"]
+        # * Delivered messages also occupy user items but have no checkpoint. Count their actual expansions.
+        turns = 0
+        for event in users:
+            if event.get("queued") or event.get("context_only"):
+                if snippet in export.user_text(str(event.get("text", ""))):
+                    nth += 1
+            elif turns == n:
+                break
+            else:
+                turns += 1
+        return self.cut_point(record, text, nth, users=users)
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
@@ -1442,14 +1544,11 @@ class Controller:
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them)."""
         self.idle()
-        self.invalidate_suggestion(persist=False)
-        self.agent.keepalive.invalidate()
         with self._history_lock():
             try:
                 session.check_rewind(self.agent)
             except (OSError, ValueError) as exc:
                 raise ControlError(str(exc)) from None
-            self.invalidate_suggestion(persist=True)
             return self._rewind_locked(n, what, force)
 
     def _rewind_locked(self, n: int, what: str, force: bool) -> dict[str, Any]:
@@ -1460,7 +1559,7 @@ class Controller:
         offset = len(shown) - len(records)                 # records line up with the newest messages
         record = records[n - offset] if 0 <= n - offset < len(records) else None
         text = shown[n]["text"]
-        cut = self.cut_point(record, *textutil.rewind_match(shown, n))
+        cut = self._turn_cut(record, shown, n)
         code, talk = what in ("code", "both"), what in ("conversation", "both")
         changes: list[tuple[str, str]] = []
         if code and (self.snaps.disabled or not record or not record.get("commit")):
@@ -1475,6 +1574,8 @@ class Controller:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
+        self.invalidate_suggestion()
+        self.agent.keepalive.invalidate()
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
         overwritten: list[str] = []
@@ -1552,7 +1653,7 @@ class Controller:
         if n + 1 < len(shown):                             # a reply before the last: cut before the next message
             nxt = n + 1
             record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
-            cut = self.cut_point(record, *textutil.rewind_match(shown, nxt))
+            cut = self._turn_cut(record, shown, nxt)
             if cut is None:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
@@ -1619,16 +1720,9 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
-        """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway."""
+    def configure(self, key: str, value: Any, *, scope: str | None = None) -> None:
+        """Resolve session choices under the controller lock. A running turn keeps its original route."""
         self._require_writable()
-        if key == "reasoning_effort":
-            model = self.pending.get("model") or self.agent.cfg.get("model")
-            offered = session.model_efforts(self.agent.cfg, model)
-            if value not in offered:
-                raise ControlError(f"{model} takes the effort {model_catalog.efforts_text(offered)}." if offered
-                                   else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
@@ -1638,34 +1732,64 @@ class Controller:
                 value = validate(value)
             except ValueError as exc:
                 raise ControlError(str(exc)) from None
-        elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
-            raise ControlError(f"{key} cannot be set here.")
+        elif key not in ("route", "model", "reasoning_effort"):
+            raise ControlError("This setting cannot be changed here.")
         with self.lock:
-            if key in ("model", "reasoning_effort", "compaction", "progress_updates"):
-                self.agent.keepalive.invalidate()
-            if self.busy:
-                self.pending[key] = value
-                return
+            if self.closed:
+                raise ControlError("This conversation is closed.")
             try:
-                with self.agent.configuring():
-                    self._consume_journal()
+                with contextlib.nullcontext() if self.busy else self.agent.configuring():
+                    if not self.busy:
+                        self._consume_journal()
+                    if key in ("route", "model", "reasoning_effort"):
+                        route = connections.session_route(self.cwd, self._pending_route or self.agent.cfg,
+                                                          key, value, scope=scope, pending_effort=self._pending_effort)
+                        if self.busy:
+                            self._defer_route(key, value, route)
+                            return
+                        key, value = "route", route
+                    if self.busy:
+                        if key in ("compaction", "progress_updates") and self.agent.cfg.get(key) != value:
+                            self.agent.keepalive.invalidate()
+                        self.pending[key] = value
+                        return
                     self._configure_idle(key, value)
-            except (SessionBusy, OSError, ValueError) as exc:
+            except (SessionBusy, SessionConfigError, session.SettingsError, connections.WorkbenchError) as exc:
                 raise ControlError(str(exc)) from None
+            except (OSError, ValueError, RecursionError):
+                message = "Could not save the selected settings. Check the session files and try again."
+                raise ControlError(message) from None
+
+    def _defer_route(self, key: str, value: Any, route: dict[str, Any]) -> None:
+        # * Only the public selection goes into state, events and replay. The resolved endpoint stays private.
+        if key == "route":
+            self.pending["connection_id"] = route["connection_id"]
+            self._pending_effort = value.get("reasoning_effort")
+        elif key == "reasoning_effort" or self._pending_effort is not None:
+            self._pending_effort = route["reasoning_effort"]
+        if key == "route" or self._pending_route is None:
+            self._pending_source = routes.signature(self.agent.cfg)
+        self._pending_route = route
+        self.pending.update(model=route["model"], reasoning_effort=route["reasoning_effort"])
+        self.agent.keepalive.invalidate()
+        self.emit({"type": "configured", "state": self._snapshot()})
 
     def _configure_idle(self, key: str, value: Any) -> None:
+        if key == "route":
+            try:
+                converted = self.agent._switch_api_locked(**value)
+            except (KeyError, TypeError, IndexError, AttributeError):
+                raise ControlError("Could not convert the saved conversation. Check the transcript.") from None
+            self.invalidate_suggestion()
+            self._keepalive_stamp = self._warm_turn = None
+            self._warm_armed = False
+            self.mine()
+            self.emit({"type": "configured", "state": self._snapshot(), "converted": converted})
+            return
         self.suggestions.cancel()
-        changes: dict[str, Any] = {key: value}
-        if key == "model":
-            changes.update(session.model_changes(self.agent.cfg, value))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
-        cfg.update(changes)
+        cfg[key] = value
         session._atomic_write_json(self.dir / "config.json", cfg)
-        self.agent.cfg.update(changes)
-        if key == "progress_updates":
-            self.agent.load_prompt()
-        self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
+        self.agent.sync()
+        self.mine()
+        session.save_setting(key, value)

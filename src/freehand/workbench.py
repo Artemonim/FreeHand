@@ -216,20 +216,19 @@ def save_scripts(project: str, items: Any) -> list[dict]:
         require(name and command and len(name) <= 60 and len(command) <= 4000 and "\n" not in command,
                 "Each script needs a name (up to 60 characters) and one command line.")
         clean.append({"name": name, "command": command, "setup": bool(item.get("setup"))})
-    saved = session.load_settings().get("project_scripts")
-    saved = dict(saved) if isinstance(saved, dict) else {}
-    if clean:
-        saved[project] = clean
-    else:
-        saved.pop(project, None)
-    session.save_setting("project_scripts", saved)
+    with session.edit_settings() as settings:
+        saved = settings.setdefault("project_scripts", {})
+        require(isinstance(saved, dict), "Invalid project scripts in config.json.")
+        if clean:
+            saved[project] = clean
+        else:
+            saved.pop(project, None)
     return clean
 
 
-ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort",
-            "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
-            "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
-            "context_window", "max_output_tokens", "model_options", "service_tier"}
+ADVANCED = {*session.CONNECTION_SETTINGS, "bash_timeout_s", "retry_budget_s", "shell_environment_policy",
+            "request_max_retries", "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms",
+            "compaction"}
 
 
 def validate_advanced(values: dict) -> None:
@@ -243,7 +242,7 @@ def validate_advanced(values: dict) -> None:
             endpoint(value)
         elif key == "provider":
             from freehand.runtime import providers
-            require(value in providers.PROVIDERS, "Unknown provider.")
+            require(isinstance(value, str) and value in providers.PROVIDERS, "Unknown provider.")
         elif key == "auth":
             require(value in ("auto", "chatgpt", "api_key", "none"), "Unknown authentication method.")
         elif key == "api_key_env":
@@ -286,6 +285,13 @@ class Workbench:
     def __init__(self, hub: Any) -> None:
         self.hub = hub
         auth.home().mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.migration_error: str | None = None
+        try:
+            session.migrate_settings()
+        except session.SettingsError as exc:
+            # * Only a failed write needs a persistent diagnostic. Read and parse errors follow live repairs.
+            if self.config_status()[0] is None:
+                self.migration_error = str(exc)
         self.started = time.time()
         self.terminals: dict[str, Terminal] = {}
         self.lock = threading.RLock()
@@ -351,11 +357,12 @@ class Workbench:
         if action == "state":
             return ui_state.read()
         if action == "health":
+            problem, repairable = self.config_status()
             return {"version": __version__, "pid": os.getpid(), "started": self.started,
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
                     "git": bool(shutil.which("git")), "disk_free": shutil.disk_usage(auth.home()).free,
                     "ui_bytes": ui_state.size(), "terminals": len(self.terminals),
-                    "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
+                    "config_ok": problem is None, "config_error": problem, "config_repairable": repairable}
         if action == "trash":
             return {"items": [{"id": s["id"], "title": s.get("title"), "cwd": s.get("cwd"),
                                "updated": s.get("updated")} for s in all_records(True)]}
@@ -425,8 +432,10 @@ class Workbench:
                 model, provider=provider, api_base=base, include_sourced=False)}
         if action == "advanced":
             settings = session.read_settings()
-            # Arbitrary request bodies may contain credentials. Only the routing/knob allowlist is returned.
-            return {"values": {k: v for k, v in settings.items() if k in ADVANCED},
+            profile = session.active_profile(settings)
+            values = {k: settings[k] for k in ADVANCED - set(session.CONNECTION_SETTINGS) if k in settings}
+            values.update({k: profile[k] for k in session.CONNECTION_SETTINGS if k in profile})
+            return {"values": values,
                     "defaults": {"models": session.DEFAULT_MODELS,
                                  "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"]},
                     "providers": list(session.providers.PROVIDERS)}
@@ -504,13 +513,16 @@ class Workbench:
             return {"rows": rows[:1000], "cut": len(rows) > 1000, "path": str(path)}
         raise WorkbenchError("Not found.", 404)
 
-    @staticmethod
-    def config_problem() -> str | None:
+    def config_status(self) -> tuple[str | None, bool]:
         try:
-            session.read_settings()
+            raw = session._settings_bytes()
         except session.SettingsError as exc:
-            return str(exc)
-        return None
+            return str(exc), False
+        try:
+            _, migration = session._parse_settings(raw)
+        except session.SettingsError as exc:
+            return str(exc), True
+        return self.migration_error if migration else None, False
 
     def post(self, action: str, data: dict) -> dict:
         if action in ("state", "endpoint-key", "advanced", "connection", "connection-models", "limits-install"):
@@ -571,17 +583,11 @@ class Workbench:
             require(isinstance(values, dict) and not (set(values) - ADVANCED), "Unknown advanced setting.")
             require(len(json.dumps(values)) <= 100_000, "Settings are too large.")
             validate_advanced(values)
-            with session._settings_lock():
-                settings = session.read_settings()
-                if session.legacy.unsupported(settings):
+            with session.edit_settings() as settings:
+                profile = session.active_profile(settings)
+                if session.legacy.unsupported(profile):
                     require(not set(values).intersection(session.CONNECTION_SETTINGS), session.legacy.WARNING)
-                for key, value in values.items():
-                    if value is None:
-                        settings.pop(key, None)
-                    else:
-                        settings[key] = value
-                session.sync_connection(settings)
-                session.write_settings(settings)
+                session.update_settings(settings, values, clear_nulls=True)
             return {"ok": True}
         if action == "skill":
             name = data.get("name", "")
@@ -607,12 +613,8 @@ class Workbench:
                 os.replace(temp, target)
             return {"ok": True}
         if action == "repair-config":
-            require(data.get("confirm") is True and self.config_problem(), "Only an invalid config can be reset here.")
-            path = session.settings_path()
-            backup = path.with_name(f"config.recovery-{time.time_ns()}.json")
-            path.rename(backup)
-            session.write_settings({})
-            return {"backup": str(backup)}
+            require(data.get("confirm") is True, "Confirm the configuration reset.")
+            return {"backup": str(session.repair_settings())}
         if action == "scripts":
             _, _, project = self.place(data)
             require(project, "Project scripts belong to a project; this conversation has none.", 409)

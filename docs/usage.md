@@ -119,6 +119,38 @@ for `k3.1-pro`. See [model settings](config.md#model-and-provider) for effort le
 Save custom keys with `freehand login --key-env NAME` and specify the same name with `--api-key-env NAME`.
 [Credential settings](config.md#credentials) explain how environment variables and saved keys interact.
 
+### Choosing a connection
+
+In an open Web or Desktop conversation, click the model in the composer. Choose a model under the
+connection you want, then adjust its reasoning effort if available. This changes only the open conversation.
+While a reply is running, you can change the selection for the next message, including a queued one.
+
+Check the connection name before sending. The next request includes the conversation history.
+Switching between Responses and Chat Completions removes provider-specific reasoning from the converted
+history. Freehand shows a notice when it converts the conversation.
+See [Models settings](config.md#models-settings-web-and-desktop).
+
+For a new headless session, choose a connection saved in **Settings → Models**. Replace the example name or
+ID with your own. The choice leaves the default for other sessions unchanged.
+
+```bash
+freehand --connection "Review server" -p "Check this patch"
+freehand --connection YOUR_CONNECTION_ID --model YOUR_MODEL_ID --effort high --auth api_key -p "Review the tests"
+```
+
+Freehand looks for an exact ID first, then an exact, unique display name. An unknown or ambiguous name stops
+the run. The session saves the selected ID and a snapshot of its route, including the chosen model's context
+window, effort and request options. Editing or deleting the profile later leaves the session usable.
+
+`--model`, `--effort`, `--provider`, `--api-base` and `--auth` override the profile. Changing the endpoint clears
+the previous service's key selection. Use `--api-key-env NAME` to name a variable for the destination.
+If the new service would automatically pick the same variable, you must name it explicitly.
+`--auth auto` uses the available credentials for the service. `--auth api_key` excludes ChatGPT sign-in.
+`--auth chatgpt` requires the official OpenAI Responses endpoint and a sign-in from `freehand login`.
+
+Supply `--connection` and `--auth` at most once each. Both require a new `-p` session.
+Omit them on `--resume` or `--continue`. A positional task without `-p` exits with code 2.
+
 ### Continuing a legacy conversation
 
 Sessions from retired connections such as direct Anthropic, Copilot or a saved gateway open read-only.

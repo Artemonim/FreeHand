@@ -1124,7 +1124,11 @@ a, .file-open { color: var(--link); }
 #thumbs .file-card-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #thumbs .file-card-remove { flex: none; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
 #thumbs .file-card-remove .i { width: 13px; height: 13px; }
-.model-heading { font: 600 11px/1.5 var(--sans); color: var(--muted); margin: 8px 10px 4px; }
+.model-heading, .pop.models .current-connection {
+  font: 600 11px/1.5 var(--sans); color: var(--muted); margin: 8px 10px 4px;
+}
+.pop.models .current-connection { color: var(--ink); overflow-wrap: anywhere; }
+.pop.models .efforts .seg + .sub { margin-top: 6px; padding-bottom: 0; }
 .pop.models .star { display: inline-flex; margin: -4px -6px -4px 2px; padding: 4px; border-radius: 6px; flex: none;
                     color: var(--faint); visibility: hidden; }
 .pop.models .model-list button.on .star, .pop.models .model-groups button.on .star,

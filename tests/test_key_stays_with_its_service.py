@@ -137,8 +137,9 @@ def test_listing_models_at_another_address_does_not_send_the_openai_key(keys, mo
 
 
 def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tmp_path, keys):
-    session.save_setting("connections", {"local": {"name": "Local", "config": {
-        "provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "model": "some-model"}}})
+    with session.edit_settings() as settings:
+        settings["connections"]["local"] = {"name": "Local", "config": {
+            "provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "model": "some-model"}}
     cfg = connections.picker_config("local", tmp_path)
     assert cfg["api_key_env"] is None
     status = connections.credential(cfg)

@@ -27,17 +27,6 @@ def unsupported(config: dict[str, Any]) -> bool:
             or any(config.get(k) for k in PROFILE_FIELDS))
 
 
-def active_profile(settings: dict[str, Any]) -> dict[str, Any]:
-    """A retired active profile can predate the flat settings copy. Never silently fall back to OpenAI."""
-    profiles = settings.get("connections")
-    cid = settings.get("active_connection")
-    profile = profiles.get(cid) if isinstance(cid, str) and isinstance(profiles, dict) else None
-    saved = profile.get("config") if isinstance(profile, dict) else None
-    if not unsupported(settings) and isinstance(saved, dict) and unsupported(saved):
-        return saved
-    return settings
-
-
 class Transcript:
     """Display metadata only. No credentials, network or tool execution methods."""
 
