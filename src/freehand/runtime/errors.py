@@ -1,0 +1,131 @@
+"""Stateless API and connection error classifiers. Standard library only, Python 3.12+.
+
+The module classifies errors by HTTP status, body and exception shape without owning retry state.
+Retry delay timing and the ModelError type stay in the agent facade.
+"""
+from __future__ import annotations
+
+import errno
+import http.client
+import json
+import re
+import socket
+import ssl
+import urllib.error
+from typing import Any
+
+try:
+    from . import providers as _providers
+except ImportError:
+    import providers as _providers
+
+NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
+# * Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
+NON_RETRYABLE_CODES = {
+    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
+    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
+    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
+    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
+    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
+    "model_not_found", "content_policy_violation",
+}
+USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+LOCAL_REFUSED_TRIES = 3          # * attempts at an address on this machine that refuses, before the turn says so
+
+
+def _non_retryable_code(code: object) -> bool:
+    return isinstance(code, str) and code in NON_RETRYABLE_CODES
+
+
+def image_input_error(body: str) -> bool:
+    """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
+    return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
+                          r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
+
+
+def _connection_problem(exc: BaseException | None) -> str:
+    """What went wrong with a connection, in words rather than an exception's repr."""
+    if isinstance(exc, _providers.StreamInterrupted):
+        return "the connection was cut before the reply was finished"
+    if isinstance(exc, _providers.StreamStalled):
+        return f"the service did not answer in time ({exc})"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "the service did not answer in time"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ConnectionRefusedError):
+            return "the connection was refused (is the service running at that address?)"
+        if isinstance(reason, socket.gaierror):
+            return "the service's address could not be found (DNS); check the network or api_base"
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "the service did not answer in time"
+        return f"could not reach the service: {reason}"
+    if isinstance(exc, (ConnectionError, http.client.HTTPException)):
+        return f"the connection failed ({type(exc).__name__}: {exc})" if str(exc) else "the connection failed"
+    return str(exc) if exc else "no answer"
+
+
+def refused_here(exc: BaseException, api_base: Any) -> bool:
+    """A connection refused by an address on this machine (localhost, 127.x, ::1): nothing listens there."""
+    from urllib.parse import urlparse
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    refused = isinstance(reason, ConnectionRefusedError) or "connection refused" in str(exc).lower() \
+        or "errno 61" in str(exc).lower() or "errno 111" in str(exc).lower()
+    host = (urlparse(str(api_base or "")).hostname or "").lower()
+    return refused and (host in ("localhost", "::1", "0.0.0.0") or host.startswith("127."))
+
+
+def error_detail(body: str) -> str:
+    """The message inside a service's error body: {"error": {"message"}} (OpenAI, Anthropic, most gateways), a list
+    of those (Google), {"message"} or {"detail"}; an HTML page by its title; anything else as it came, cut short."""
+    text = (body or "").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, list) and data:
+        data = data[0]
+    if isinstance(data, dict):
+        inner = data.get("error", data)
+        if isinstance(inner, str):
+            return _innermost(inner)
+        if isinstance(inner, dict):
+            for key in ("message", "detail", "error_description"):
+                if isinstance(inner.get(key), str) and inner[key].strip():
+                    return _innermost(inner[key])
+        if isinstance(data.get("detail"), str):
+            return _innermost(data["detail"])
+    title = re.search(r"<title>(.*?)</title>", text, re.I | re.S)
+    if title:
+        return title.group(1).strip()[:200]
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
+    return text[:400] or "no details"
+
+
+def _innermost(message: str) -> str:
+    """A gateway (LiteLLM, say) puts the service's whole error body inside its own message: "litellm.APIError: …
+    {"error": {"message": "You have exceeded your monthly quota"}} … model group failed". The service's message is
+    the one that says what is wrong."""
+    start = message.find("{")
+    if start >= 0:
+        try:
+            inner, _ = json.JSONDecoder().raw_decode(message[start:])
+        except ValueError:
+            inner = None
+        if isinstance(inner, (dict, list)):
+            deeper = error_detail(json.dumps(inner))
+            if deeper != "no details" and not deeper.startswith("{"):
+                return deeper
+    return re.sub(r"\s+", " ", message).strip()[:400]
+
+
+def connection_failure(exc: BaseException) -> bool:
+    cause = getattr(exc, "reason", exc)
+    return isinstance(cause, (ConnectionError, socket.gaierror)) or getattr(cause, "errno", None) in (
+        errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH)
+
+
+def network_error(exc: BaseException) -> bool:
+    return connection_failure(exc) or isinstance(exc, (
+        urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))

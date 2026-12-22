@@ -1,11 +1,14 @@
 // Exercise the builder's actual glob consumers: a security override must not silently change packaged files.
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 const root = path.resolve(__dirname, "..", "desktop");
 const desktopRequire = createRequire(path.join(root, "package.json"));
 const builderRequire = createRequire(desktopRequire.resolve("app-builder-lib"));
+const osxSignRequire = createRequire(desktopRequire.resolve("@electron/osx-sign"));
 const universalRequire = createRequire(builderRequire.resolve("@electron/universal"));
 const { FileMatcher } = builderRequire("./fileMatcher");
 const config = desktopRequire("./package.json");
@@ -85,7 +88,129 @@ async function validateLinuxPackageMetadata() {
     });
   }
 }
-validateLinuxPackageMetadata().then(() => {
+async function validatePlistConsumers() {
+  assert.equal(config.overrides["plist@<5.0.1"], "5.0.1");
+  assert.equal(config.dependencies.plist, undefined, "plist must remain a build-only override");
+  const plistPackages = Object.entries(lock.packages || {})
+    .filter(([location]) => location === "node_modules/plist"
+      || location.endsWith("/node_modules/plist"));
+  assert.ok(plistPackages.length > 0, "Expected plist in the desktop lockfile");
+  assert.ok(lock.packages && lock.packages["node_modules/plist"],
+    "Expected the hoisted plist package in the lockfile");
+  for (const [location, entry] of plistPackages) {
+    assert.ok(semver.gte(String(entry.version), "5.0.1"),
+      `Vulnerable plist ${entry.version} at ${location}; expected >= 5.0.1`);
+  }
+
+  const consumers = [
+    ["desktop", desktopRequire],
+    ["app-builder-lib", builderRequire],
+    ["@electron/osx-sign", osxSignRequire],
+    ["@electron/universal", universalRequire],
+  ];
+  const lockedPlistRoot = path.join(root, "node_modules", "plist");
+  const resolvedPlists = [];
+  for (const [consumer, load] of consumers) {
+    const resolved = load.resolve("plist");
+    const relative = path.relative(lockedPlistRoot, resolved);
+    const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+    assert.ok(relative && !outside, `${consumer} resolves plist outside the lockfile root: ${resolved}`);
+    resolvedPlists.push(fs.realpathSync(resolved));
+    const plist = load("plist");
+    assert.equal(typeof plist.parse, "function", `${consumer} cannot load named plist.parse`);
+    assert.equal(typeof plist.build, "function", `${consumer} cannot load named plist.build`);
+  }
+  assert.equal(new Set(resolvedPlists).size, 1, "Consumers must resolve one patched plist copy");
+
+  assert.equal(typeof desktopRequire("app-builder-lib").build, "function");
+  assert.equal(typeof desktopRequire("@electron/osx-sign").signApp, "function");
+  assert.equal(typeof desktopRequire("@electron/universal").makeUniversalApp, "function");
+
+  const infoPlist = {
+    CFBundleName: "FreeHand & <Reborn> \"quoted\" 'literal'",
+    CFBundleDisplayName: "FreeHand Ω",
+    ElectronAsarIntegrity: {
+      "Resources/app.asar": { algorithm: "SHA256", hash: "0123456789abcdef" },
+      "Resources/helper.asar": { algorithm: "SHA256", hash: "fedcba9876543210" },
+    },
+    NSHighResolutionCapable: true,
+    LSBackgroundOnly: false,
+    CFBundleDocumentTypes: [
+      {
+        CFBundleTypeName: "FreeHand & <Session>",
+        CFBundleTypeExtensions: ["freehand", "json", "a&b"],
+      },
+    ],
+  };
+  const provisioningProfile = {
+    Name: "FreeHand & <Development>",
+    ProvisionedDevices: ["device-1", "device-2"],
+    Entitlements: { "com.apple.security.app-sandbox": true },
+  };
+  const provisioningXml = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Name</key>
+  <string>FreeHand &amp; &lt;Development&gt;</string>
+  <key>ProvisionedDevices</key>
+  <array>
+    <string>device-1</string>
+    <string>device-2</string>
+  </array>
+  <key>Entitlements</key>
+  <dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+  </dict>
+</dict>
+</plist>`;
+
+  const tempRoot = process.env.AGENTRELAY_TEMP || os.tmpdir();
+  const tempDir = await fs.promises.mkdtemp(path.join(tempRoot, "freehand-plist-"));
+  try {
+    const { savePlistFile, parsePlistFile } = builderRequire("./util/plist");
+    const infoPlistPath = path.join(tempDir, "Info.plist");
+    await savePlistFile(infoPlistPath, infoPlist);
+    assert.deepEqual(await parsePlistFile(infoPlistPath), infoPlist);
+
+    for (const [consumer, load, fixture] of [
+      ["@electron/osx-sign", osxSignRequire, provisioningProfile],
+      ["@electron/universal", universalRequire, infoPlist],
+    ]) {
+      const plist = load("plist");
+      assert.deepEqual(plist.parse(plist.build(fixture)), fixture,
+        `${consumer} cannot round-trip its plist data through CommonJS`);
+    }
+
+    const originalExecFile = childProcess.execFile;
+    try {
+      // * Only the macOS security boundary is replaced so the real CommonJS default-import path runs offline.
+      childProcess.execFile = (file, args, options, callback) => {
+        if (file !== "security") {
+          throw new Error(`Unexpected external command during plist test: ${file}`);
+        }
+        callback(null, provisioningXml, "");
+      };
+      const { getProvisioningProfile } = osxSignRequire("./util-provisioning-profiles");
+      const profilePath = path.join(tempDir, "FreeHand.provisionprofile");
+      const profile = await getProvisioningProfile(profilePath);
+      assert.equal(profile.filePath, profilePath);
+      assert.deepEqual(profile.message, provisioningProfile);
+      assert.equal(profile.name, provisioningProfile.Name);
+      assert.equal(profile.type, "development");
+      assert.deepEqual(profile.platforms, ["darwin", "mas"]);
+    } finally {
+      childProcess.execFile = originalExecFile;
+    }
+  } finally {
+    // * The relay owns its temporary directory; other runs remove only their own directory.
+    if (!process.env.AGENTRELAY_TEMP) {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  }
+}
+
+validateLinuxPackageMetadata().then(validatePlistConsumers).then(() => {
   console.log("Desktop build dependency contracts passed.");
 }).catch((error) => {
   console.error(error);

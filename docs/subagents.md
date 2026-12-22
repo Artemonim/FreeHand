@@ -7,8 +7,8 @@ The runtime uses only the standard library and requires Python 3.12 or later.
 
 In Web or Desktop, open **Settings → Subagents** to enable the tool and add, edit, or delete routes. Set a
 default route or require the model to name one on every call. **Advanced** exposes the relay and shell paths,
-depth and output limits, timeouts, the parallel limit, and the workspace audit strategy. Enter provider and
-mode arguments as JSON arrays of strings.
+depth and output limits, timeouts, the parallel limit, the workspace audit strategy and its snapshot timeout.
+Enter provider and mode arguments as JSON arrays of strings.
 
 The tab saves the `subagent` section of `~/.freehand/config.json` (or `$FREEHAND_HOME/config.json`). You can
 edit it by hand. Each key in `models` selects an AgentRelay provider and model. Replace
@@ -69,11 +69,17 @@ for `pwsh` (`FREEHAND_AGENTRELAY_SHELL` can override the default). The default t
 Each route can set `reasoning` (default `high`), `timeout_s`, `idle_timeout_s`, `provider_args`, and arguments
 appended per mode in `mode_args`. The model sees aliases in name order, the default marker and optional `description`
 (a non-empty single line of up to 512 characters). Use environment variables and provider sign-in for credentials.
-The `max_output_chars` setting defaults to `20000` and caps the answer text returned to the model,
-not the status, metadata, or artifact on disk.
+The `max_output_chars` setting defaults to `1,000,000` and applies as a per-result safeguard to each
+subagent's answer text returned to the model, not the status, metadata, or artifact on disk. An explicitly
+saved limit, including a small value, is preserved. When an answer exceeds the limit, the delivered summary
+is marked with `summary_truncated: true` and ends with a visible notice naming the full artifact path;
+`answer_chars` and `max_output_chars` report the full answer length and the applied limit. The artifact
+(`output.txt`) always keeps the complete untouched answer.
 `max_parallel` allows 1–16 concurrent delegations and defaults to `16`. Background jobs, multi-route
 calls and foreground calls share the same slots. Excess jobs queue until a slot is free.
-`audit` defaults to `"auto"`. See the workspace audit modes below.
+`audit` defaults to `"auto"`. See the workspace audit modes below. `audit_timeout_s` sets each snapshot's
+deadline in seconds (1–3600) and defaults to `30`; an explicit value applies to both snapshots and
+background checkpoints.
 
 ### Role instructions
 
@@ -206,6 +212,9 @@ crash or from a live `no_progress` warning. Check for partial changes before res
 
 Freehand records the dispatched prompt, tool result and process logs under `<session>/subagents/<call_id>/`.
 The result includes the status, model and mode, a summary, and paths to the full answer and `meta.json`.
+`summary_truncated`, `answer_chars` and `max_output_chars` describe the per-result safeguard. Foreground,
+parallel, wait, background-notification and reopen delivery pass each child's complete report summary as
+produced under that single per-result safeguard; they do not split a shared budget between children.
 When AgentRelay exposes the raw provider logs, Freehand also copies them here. The terminal, Web/Desktop
 activity, and exports show the call and its result without requiring the raw logs.
 
@@ -215,13 +224,46 @@ flags indicate whether `subagents_cost_usd` and `subagents_tokens` are complete.
 compaction. The [status line](config.md#status-line) omits the suffix at zero jobs and otherwise shows
 `subagents N (Z.Zm, $C)`, using `cost unknown` when any price is missing.
 
+For a Freehand Leader child, its own `subagents_*` totals describe its nested descendants and are folded into
+the parent's `subagents_*` totals together with the child's direct row. Each terminal job contributes its own
+usage and its recursive descendant aggregate exactly once per terminal `job_id`, including at
+`max_depth=2`. The aggregate carries `cost_usd`, `count`, `tokens`, `priced_count` and `unpriced_count`
+alongside the typed token counters and knownness flags. Priced sums are retained when some descendants are
+unpriced, while `subagents_cost_known` stays false. Work with no price stays unknown rather than zero,
+and unknown token flags propagate.
+
+A Freehand child can have both priced and unpriced model calls in one job. The job counts as unpriced,
+but its confirmed subtotal is a lower bound. In this case `subagents_cost_lower_bound: true` marks the
+cumulative snapshot; the nested aggregate in the journal and resume baseline uses `cost_lower_bound: true`.
+Even if there are no fully priced jobs, the parent includes this subtotal once. A raw provider result cannot
+supply that marker. After a trusted baseline, new partially priced work contributes only its confirmed growth.
+If only fully priced jobs were added, their incremental price is exact even though the running total is not.
+
+A Freehand child allowed to delegate whose nested aggregate cannot be verified from
+child metadata reports an explicit unknown descendant aggregate instead of a known-empty one, keeping the
+available JSONL or relay report direct counters intact. An explicit nested aggregate token total survives an
+incomplete typed pair without double-counting lone endpoints; contradictory complete token sources stay
+unknown, and malformed present nested fields, unknown empty flags or contradictory zero-count data are never
+treated as known empty or as a valid cumulative baseline. A catalog
+`usage_baseline` stores the same cumulative shape so a resumed
+child contributes only the counter difference since its previous call, including new descendants. Before a
+baseline is replaced, cumulative direct and nested counters are validated as monotonic against it: a stale or
+regressed snapshot emits an unknown delta for affected fields and retains the last known-good baseline, while
+token or cost knownness loss records an untrusted metric interval whose recovery emits one unknown delta before
+anchoring clean again. An unreadable or unknown recursive baseline stays quarantined and is never interpreted
+as a valid cumulative baseline. A missing
+child `meta.json` falls back to the available JSONL or relay report without re-counting past descendants.
+`subagent_usage.py` owns normalization, delta and the journal ledger; `subagent_catalog.py` owns the locked
+resume catalog and baseline persistence; `subagent.py` keeps the compatible facade.
+
 ### Multiple routes and background jobs
 
 Use `models` to send one prompt to several routes in parallel. The list accepts 1–16 aliases,
 including duplicates for independent runs. Omit `model` and `resume_id` when using `models`.
 More than one target requires `read_only` or `no_tools`. Freehand validates the entire list before
 launching a child. Each child has its own job ID, full output, metadata and eligible continuation.
-The synchronous result lists the children in input order and shares the summary budget among them.
+The synchronous result lists the children in input order. Each child keeps its own full final report within
+the per-result `max_output_chars` safeguard instead of dividing a shared budget among children.
 It includes `count`, `succeeded`, `failed` and the individual `results`. Each result has a zero-based
 `index` and a unique `job_id`. The aggregate status is `partial` when only some children succeed.
 
@@ -259,7 +301,9 @@ jobs for cancel. A status query leaves ready results available for collection.
 Completed results reach the model on its next step unless already collected by a wait.
 A completion never initiates a paid parent request. The session journal stores each child's
 progress and result. An index in `.state/subagent-pending.json` lets a reopened session recover
-uncollected results after a normal shutdown. A crash or disk error between writes can interrupt
+uncollected results after a normal shutdown. Pending notifications and reopen recovery carry each
+child's full summary as produced under its own per-result safeguard without re-clipping it.
+A crash or disk error between writes can interrupt
 delivery. The child's output and metadata remain in its own artifact directory.
 
 ### Working with running jobs
@@ -334,10 +378,27 @@ Removing, renaming or replacing such a directory is observable. Changes inside i
 The working directory itself is always scanned, and a regular `.git` file is checked like any other file.
 A `clean` result means the audit detected no changes within the observed scope.
 
-Stop or the 10-second snapshot deadline returns an incomplete audit without waiting for a stalled filesystem
-operation. The OS may keep that operation alive. It occupies one of four scan slots until it returns, so a
-stalled filesystem cannot cause a growing backlog of scan threads. If every slot is busy, the next audit
-reports `incomplete`. A call cancelled in the queue without launching its child has no audit to complete.
+Stop or the snapshot deadline returns an incomplete audit without waiting for a stalled filesystem
+operation. The deadline defaults to 30 seconds per snapshot and is configurable as
+`subagent.audit_timeout_s` (1–3600). Thirty seconds replaces the former 10-second default: on isolated Git and
+non-Git fixtures the slowest snapshot on a local SSD took about 0.7 seconds, while Git startup, Windows
+attribute probes and hashing are substantially slower on congested, antivirus-scanned or network-backed disks.
+The OS may keep a stalled operation alive. It occupies one of four scan slots until it returns, so a stalled
+filesystem cannot cause a growing backlog of scan threads. If every slot is busy, the next audit reports
+`incomplete`. A call cancelled in the queue without launching its child has no audit to complete.
+
+`integrity.reason_kind` is the machine-readable cause alongside the free-text `integrity.reason`. Values are
+`changed` (confirmed changes: a violation for restricted calls or an observation for writable or overlapping
+calls), `timeout` (snapshot deadline exceeded), `busy` (all four scan slots busy), `read_error` (unreadable
+path, Git read failure or worker failure), `budget` (entry or Git output budget), `stopped` (Stop or
+cancellation interrupted a snapshot), `error` (worker start or Git cleanup failure), `disabled`
+(`audit: "off"`), `unavailable` (`audit: "git"` outside a worktree), or empty for a clean audit. When a
+confirmed change coincides with an incomplete cause, `status` remains `changed`, `reason_kind` reports the
+incomplete cause and `reason` keeps both texts.
+`underlying_status` still reports the child result status before an audit-driven override: a confirmed change yields
+`status: "violation"` with `underlying_status: "ok"` for a successful child, while an incomplete audit for a
+successful restricted call yields `status: "error"` with `underlying_status: "ok"`. Timeout statuses and the
+fail-closed `AUDITED` contract, `resume_id` and retry rules below are unchanged.
 
 Calls in a parallel group that share a `cwd` share snapshots; a change is evidence about the directory, not
 about which child made it. If `read_write` overlaps a restricted call in the same directory, the report marks
@@ -378,3 +439,12 @@ still delegate to this fork. Freehand retries that argument-validation failure o
 flags, retaining the equivalent environment restrictions. Make this fork the Freehand executable resolved
 by AgentRelay (or set `AGENT_FREEHAND_EXE` to its executable). Configuration switches such as
 `--command-shell` apply to a new Freehand session; resumed sessions retain their saved connection and shell.
+
+For a successful Dsh or Kimi ACP report, Freehand takes the final report text from the separate
+`final_answer` field, including an empty string, and falls back to the legacy `answer` field only when
+`final_answer` is absent (older AgentRelay versions and non-ACP providers). A failed, timed-out, interrupted
+or cancelled report is never treated as a successful final answer: it keeps the legacy `answer`,
+diagnostics and partial output. AgentRelay separates progress from the final answer by provider message or
+event boundaries; Freehand does not guess message boundaries by paragraphs. When a provider exposes no
+distinguishable tool events or message ID change, progress text is indistinguishable from adjacent text;
+that limitation is documented and accepted until actual provider signals become available.

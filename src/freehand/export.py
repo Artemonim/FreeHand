@@ -545,7 +545,8 @@ def _number(value: float) -> str:
 
 
 def _empty_integrity() -> dict[str, Any]:
-    return {"status": "", "counts": {}, "paths": {}, "truncated": False, "incomplete": False}
+    return {"status": "", "counts": {}, "paths": {}, "truncated": False, "incomplete": False,
+            "reason_kind": ""}
 
 
 def _integrity(value: Any) -> dict[str, Any]:
@@ -565,12 +566,13 @@ def _integrity(value: Any) -> dict[str, Any]:
         if shown:
             paths[key] = shown
     status = _one_line(raw.get("status"))
+    reason_kind = _one_line(raw.get("reason_kind"))
     details = {key: _one_line(raw.get(key)) for key in ("strategy", "reason") if raw.get(key)}
     details.update({key: True for key in ("head_changed", "concurrent_read_write_in_same_cwd",
                                          "concurrent_parent_activity_in_same_cwd")
                     if raw.get(key) is True})
     return {"status": status, "counts": counts, "paths": paths, "truncated": raw.get("truncated") is True,
-            "incomplete": raw.get("incomplete") is True, **details}
+            "incomplete": raw.get("incomplete") is True, "reason_kind": reason_kind, **details}
 
 
 def _subagent_payload(result: Any) -> tuple[dict[str, Any] | None, str]:
@@ -647,6 +649,9 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False, usage: Any =
     exit_code: int | None = None
     duration: float | None = None
     artifact = metadata = ""
+    summary_truncated = False
+    answer_chars: int | None = None
+    max_output_chars: int | None = None
     integrity = _empty_integrity()
     if payload is not None:
         raw_status = payload.get("status")
@@ -655,6 +660,11 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False, usage: Any =
         if isinstance(raw_underlying, str) and raw_underlying.strip() and raw_underlying.strip() != status:
             underlying = raw_underlying.strip()
         summary = _display(payload.get("summary"))
+        summary_truncated = payload.get("summary_truncated") is True
+        if type(payload.get("answer_chars")) is int:
+            answer_chars = payload["answer_chars"]
+        if type(payload.get("max_output_chars")) is int:
+            max_output_chars = payload["max_output_chars"]
         reason = _display(payload.get("reason"))
         if reason == summary:
             reason = ""
@@ -681,7 +691,9 @@ def subagent_view(args: Any, result: Any, *, stopped: bool = False, usage: Any =
         "mode": mode, "model": actual, "route": route, "provider": provider, "requested_model": requested,
         "badge_model": badge, "badge_pending": badge_pending, "cwd": cwd, "resume_id": resume_id, "status": status,
         "status_line": status_line, "ok": ok, "done": done, "underlying_status": underlying, "exit_code": exit_code,
-        "duration_s": duration, "summary": summary, "reason": reason, "artifact": artifact, "metadata": metadata,
+        "duration_s": duration, "summary": summary, "summary_truncated": summary_truncated,
+        "answer_chars": answer_chars, "max_output_chars": max_output_chars,
+        "reason": reason, "artifact": artifact, "metadata": metadata,
         "integrity": integrity,
     }
     if usage is None:
@@ -762,6 +774,7 @@ def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
     if bits:
         add("integrity", " · ".join(bits))
     add("audit_reason", integrity.get("reason", ""))
+    add("audit_reason_kind", integrity.get("reason_kind", ""))
     if not integrity.get("reason"):
         if integrity.get("concurrent_read_write_in_same_cwd"):
             rows.append("A writable subagent used an overlapping directory.")
@@ -778,6 +791,8 @@ def subagent_meta_lines(view: dict[str, Any]) -> list[str]:
         rows.append("integrity_paths: truncated")
     add("artifact", view["artifact"])
     add("metadata", view["metadata"])
+    if view.get("summary_truncated"):
+        rows.append("summary_truncated: true")
     add("underlying_status", view["underlying_status"])
     if view["reason"]:
         rows.append("reason:")

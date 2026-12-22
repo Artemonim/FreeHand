@@ -20,13 +20,10 @@ Standard library only, Python 3.12+. Harbor copies this runtime into task contai
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import copy
-import errno
 import getpass
 import hashlib
-import http.client
 import json
 import os
 import random
@@ -43,24 +40,25 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
-from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.agent
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import bash_jobs as _bash_jobs
     from . import checkpointtool as _checkpointtool
+    from . import content as _content
+    from . import errors as _errors
     from . import filelock as _filelock
     from . import filetools as _filetools
-    from . import imagetool as _imagetool
     from . import keepalive as _keepalive
     from . import keepalive_request as _keepalive_request
     from . import prompt_cache as _prompt_cache
     from . import legacy as _legacy
+    from . import loop as _loop
+    from . import model_pricing as _model_pricing
     from . import providers as _providers
     from . import routes as _routes
     from . import compaction as _compaction
@@ -72,19 +70,25 @@ try:                                   # imported as freehand.runtime.agent
     from . import subagent_jobs as _subagent_jobs
     from . import subagent_usage as _subagent_usage
     from . import todotool as _todotool
+    from . import tool_dispatch as _tool_dispatch
+    from . import tools_registry as _tools_registry
+    from . import user_origins as _user_origins
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
     import bash_jobs as _bash_jobs
     import checkpointtool as _checkpointtool
+    import content as _content
+    import errors as _errors
     import filelock as _filelock  # noqa: E402
     import filetools as _filetools
-    import imagetool as _imagetool
     import keepalive as _keepalive  # noqa: E402
     import keepalive_request as _keepalive_request  # noqa: E402
     import prompt_cache as _prompt_cache  # noqa: E402
     import legacy as _legacy
+    import loop as _loop
+    import model_pricing as _model_pricing
     import providers as _providers  # noqa: E402
     import routes as _routes
     import compaction as _compaction  # noqa: E402
@@ -96,6 +100,9 @@ except ImportError:                    # run as a script (container mode): its o
     import subagent_jobs as _subagent_jobs
     import subagent_usage as _subagent_usage
     import todotool as _todotool
+    import tool_dispatch as _tool_dispatch
+    import tools_registry as _tools_registry
+    import user_origins as _user_origins
 
 if os.name == "nt":
     if __package__:
@@ -106,136 +113,35 @@ if os.name == "nt":
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
+# Re-exported registry and tool-call types keep the historical agent module surface.
+COMMAND_TOOLS = _tools_registry.COMMAND_TOOLS
+VANILLA_TOOLS = _tools_registry.VANILLA_TOOLS
+apply_vanilla = _tools_registry.apply_vanilla
+tool_specs = _tools_registry.tool_specs
+_tool_specs = _tools_registry._tool_specs
+TOOLS = _tools_registry.TOOLS
+REQUIRED_ARGS = _tools_registry.REQUIRED_ARGS
+NO_RESULT = _tools_registry.NO_RESULT
+UNPAIRED = _tools_registry.UNPAIRED
+invalid_arguments = _tools_registry.invalid_arguments
+_ToolCall = _tool_dispatch._ToolCall
+_Checkpoint = _tool_dispatch._Checkpoint
 
 VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
-NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-# Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
-NON_RETRYABLE_CODES = {
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
-    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
-    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
-    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
-    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation",
-}
-USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
-
-def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
-    return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
-
-
-# USD per token, the prices the model sees in its status line; unknown models show no cost rather than a wrong one.
-# Official standard rates (developers.openai.com/api/docs/pricing, read 2026-10-11): input, cached input, cache write,
-# output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
-# Benchmark runs pin flat gpt-6-astra rates instead (integrations/harbor.py). Prices change: pricing_per_token
-# in a session's config.json overrides this table.
-LONG_CONTEXT_ABOVE = 272_000
-KEEPALIVE_PRICE_HOSTS = {
-    "api.openai.com": ("openai", "gpt-", "o"),
-    "generativelanguage.googleapis.com": ("google", "gemini-"), "api.deepseek.com": ("deepseek", "deepseek-"),
-    "api.moonshot.ai": ("moonshot", "kimi-"), "api.moonshot.cn": ("moonshot", "kimi-"),
-    "dashscope-intl.aliyuncs.com": ("alibaba", "qwen"), "dashscope.aliyuncs.com": ("alibaba", "qwen"),
-    "api.z.ai": ("zai", "glm-"), "open.bigmodel.cn": ("zhipu", "glm-"),
-    "api.minimax.io": ("minimax", "minimax-"), "api.minimaxi.com": ("minimax", "minimax-"),
-    "api.x.ai": ("xai", "grok-"), "api.mistral.ai": ("mistral", "mistral-"),
-}
-PRICING: dict[str, dict[str, Any]] = {
-    "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
-    "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
-    "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
-    "gpt-6.1-terra": {**_per_million(1, 0.05, 1.25, 5), "long": _per_million(2, 0.10, 2.50, 7.50)},
-    "gpt-6-astra": {**_per_million(10, 1, 12.50, 50), "long": _per_million(20, 2, 25, 75)},
-    "gpt-6-sol": {**_per_million(2, 0.20, 2.50, 10), "long": _per_million(4, 0.40, 5, 15)},
-    "gpt-6-luna": {**_per_million(0.10, 0.01, 0.125, 0.50), "long": _per_million(0.20, 0.02, 0.25, 0.75)},
-    "gpt-5.6-sol": {**_per_million(4, 0.40, 5, 20), "long": _per_million(8, 0.80, 10, 30)},   # promotional price
-    "gpt-5.6-terra": {**_per_million(2, 0.20, 2.50, 12), "long": _per_million(4, 0.40, 5, 18)},
-    "gpt-5.6-luna": {**_per_million(0.20, 0.02, 0.25, 1.20), "long": _per_million(0.40, 0.04, 0.50, 1.80)},
-    # Anthropic list prices (read 2026-10-06): input, cache read, 5-minute cache write, output.
-    "claude-fable-5-2": _per_million(8, 0.20, 10, 40),
-    "claude-fable-5-1": _per_million(10, 0.25, 12.50, 50),
-    "claude-fable-5": _per_million(10, 1, 12.50, 50),
-    "claude-opus-5-5": _per_million(4, 0.20, 5, 20),
-    "claude-opus-5": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-8": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-7": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-6": _per_million(5, 0.50, 6.25, 25),
-    "claude-sonnet-4-6": _per_million(3, 0.30, 3.75, 15),
-    "claude-sonnet-5-5": _per_million(2, 0.20, 2.50, 10),
-    "claude-sonnet-5": _per_million(2, 0.20, 2.50, 10),
-    "claude-haiku-5-5": {**_per_million(0.10, 0.01, 0.125, 0.50), "long": _per_million(0.50, 0.05, 0.625, 2.50),
-                         "long_above": 100_000},
-    "claude-haiku-4-5": _per_million(1, 0.10, 1.25, 5),
-    "claude-sonnet-4-5": _per_million(3, 0.30, 3.75, 15),
-    "claude-opus-4-5": _per_million(5, 0.50, 6.25, 25),
-    # Google Gemini, DeepSeek, Moonshot/Kimi, Z.ai/GLM, MiniMax, xAI: input, cache read, cache write, output.
-    "gemini-4-neon": _per_million(3.00, 0.15, 3.00, 15.00),
-    "gemini-4-hydrogen": _per_million(1.50, 0.075, 1.50, 7.50),
-    "gemini-4-carbon": _per_million(2.00, 0.10, 2.00, 10.00),
-    "gemini-4-argon": _per_million(2.00, 0.10, 2.00, 10.00),
-    "gemini-2.5-pro": {**_per_million(1.25, 0.125, 1.25, 10), "long": _per_million(2.50, 0.25, 2.50, 15),
-                       "long_above": 200_000},
-    "gemini-2.5-flash": _per_million(0.30, 0.03, 0.30, 2.50),
-    "gemini-2.5-flash-lite": _per_million(0.10, 0.01, 0.10, 0.40),
-    "deepseek-v4-pro": _per_million(0.66, 0.022, 0.66, 1.98),
-    "deepseek-v4.1-flash": _per_million(0.15, 0.003, 0.15, 0.60),
-    "deepseek-v4-flash": _per_million(0.15, 0.003, 0.15, 0.60),
-    "deepseek-chat": _per_million(0.28, 0.028, 0.28, 0.42),
-    "deepseek-reasoner": _per_million(0.28, 0.028, 0.28, 0.42),
-    "kimi-k3.1-pro": _per_million(2.00, 0.20, 2.00, 10.00),
-    "kimi-k3": _per_million(2.00, 0.20, 3.00, 10.00),
-    "kimi-k2.7-code": _per_million(0.60, 0.10, 0.60, 3.50),
-    "kimi-k2.6": _per_million(0.60, 0.10, 0.60, 3.00),
-    "qwen3.8-max": _per_million(2.00, 0.25, 2.50, 6.00),
-    "qwen3.8-flash": _per_million(0.15, 0.016, 0.20, 0.47),
-    "glm-5.3": _per_million(1.40, 0.26, 1.40, 4.40),
-    "glm-5": _per_million(1.00, 0.20, 1.00, 3.20),
-    "glm-4.7": _per_million(0.60, 0.11, 0.60, 2.20),
-    "minimax-m3": {**_per_million(0.30, 0.06, 0.30, 1.20), "long": _per_million(0.60, 0.12, 0.60, 2.40),
-                   "long_above": 512_000},
-    "minimax-m3.1-flash": _per_million(0.15, 0.015, 0.15, 0.60),
-    "mistral-large-4": _per_million(0.70, 0.07, 0.70, 2.10),
-    "gpt-oss-120b": _per_million(0.15, 0.075, 0.15, 0.60),
-    "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
-                 "long_above": 200_000},
-    "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
-}
-
-
-def cached_pricing(model: str) -> dict[str, Any] | None:
-    """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
-    try:
-        data = json.loads((_auth.home() / "models.json").read_text(encoding="utf-8"))
-        models = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(models, dict):
-            return None
-        bm = base_model(model)
-        for key in (model, bm, bm.lower()):
-            entry = models.get(key)
-            if isinstance(entry, dict) and isinstance(entry.get("pricing"), dict):
-                return entry["pricing"]
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def base_model(model: Any) -> str:
-    """The model's own name without a gateway or provider prefix, for the built-in tables: gw-gpt-6-astra ->
-    gpt-6-astra, deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5."""
-    name = str(model or "").split("@", 1)[0]
-    slug = name.rsplit("/", 1)[-1].split(":", 1)[0]
-    low = slug.lower()
-    if low in PRICING:
-        return low
-    for fam in ("claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"):
-        i = low.find(fam)
-        if i >= 0:
-            return low[i:]
-    return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
+NETWORK_ERRORS = _errors.NETWORK_ERRORS
+NON_RETRYABLE_CODES = _errors.NON_RETRYABLE_CODES
+USAGE_LIMIT_CODE = _errors.USAGE_LIMIT_CODE
+# * Pricing tables and model-name lookup live in model_pricing; names stay on this facade.
+_per_million = _model_pricing._per_million
+LONG_CONTEXT_ABOVE = _model_pricing.LONG_CONTEXT_ABOVE
+KEEPALIVE_PRICE_HOSTS = _model_pricing.KEEPALIVE_PRICE_HOSTS
+PRICING = _model_pricing.PRICING
+cached_pricing = _model_pricing.cached_pricing
+base_model = _model_pricing.base_model
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-6-astra",
@@ -323,97 +229,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-COMMAND_TOOLS = ("bash", "powershell", "cmd")
-VANILLA_TOOLS = {
-    "file_tools": {"enabled": False},
-    "bash_jobs": {"enabled": False, "auto_background": False},
-    "checkpoint_tool": {"enabled": False},
-    "todo_tool": {"enabled": False},
-}
 
-
-def apply_vanilla(config: dict[str, Any]) -> None:
-    """Apply the process policy to an in-memory configuration without changing its source settings."""
-    if _shellenv.vanilla_enabled():
-        config.update({name: dict(settings) for name, settings in VANILLA_TOOLS.items()})
-        if isinstance(config.get("subagent"), dict):
-            config["subagent"] = {**config["subagent"], "auto_background": False}
-
-
-def tool_specs(user: str = "root", command_shell: str = "bash", *,
-               background_capable: bool = False) -> list[dict[str, Any]]:
-    """Describe the session's built-in tools."""
-    specs = _tool_specs(user, background_capable)
-    timeout = "" if background_capable else " The process tree is terminated on timeout_s."
-    if command_shell in _winshell.POWERSHELLS:
-        label = _winshell.POWERSHELLS[command_shell]
-        specs[0].update(name="powershell", description=(
-            f"Run a {label} command as {user} in the session working directory. Use PowerShell syntax, "
-            "including single-quoted literal strings and & to invoke a quoted executable path. Returns combined "
-            "stdout and stderr and the exit code. Use exit $LASTEXITCODE to pass through a native program's status."
-            + timeout
-        ))
-    elif command_shell == "cmd":
-        specs[0].update(name="cmd", description=(
-            f"Run a Windows CMD batch command as {user} in the session working directory. Use CMD batch syntax, "
-            "double quotes around paths with spaces, and double percent signs for FOR variables. Returns combined "
-            "stdout and stderr and the exit code. Use exit /b to set a status." + timeout
-        ))
-    params = specs[0]["parameters"]
-    params["properties"]["description"] = {
-        "type": "string",
-        "description": (
-            "Required: a clear, concise description of what this command does, in active voice and in the "
-            "person's language. Never use words like 'complex' or 'risk'; just describe what it does. "
-            "Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: "
-            "the person often reads this description without seeing the command. "
-            "For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, "
-            "or similarly concise in the person's language): "
-            "ls → 'List files in current directory'; git status → 'Show working tree status'; "
-            "npm install → 'Install package dependencies'. "
-            "For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to "
-            "clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; "
-            "git reset --hard origin/main → 'Discard all local changes and match remote main'; "
-            "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
-        ),
-    }
-    params["required"].append("description")
-    if background_capable:
-        params["properties"]["timeout_s"]["description"] = "Foreground timeout in seconds. Ignored in background."
-        params["properties"]["background"] = {
-            "type": "boolean", "description": "Return immediately with a job ID for bash_jobs. Default false.",
-        }
-    specs.append(_imagetool.tool_spec())
-    return specs
-
-
-def _tool_specs(user: str, background_capable: bool = False) -> list[dict[str, Any]]:
-    timeout = "." if background_capable else (
-        "; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-        "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
-    )
-    return [
-    {
-        "type": "function",
-        "name": "bash",
-        "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined "
-            "stdout+stderr and the exit code" + timeout
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
-            },
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-    },
-    ]
-
-
-TOOLS: list[dict[str, Any]] = tool_specs("root")
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -425,8 +241,7 @@ def monotonic() -> float:
     return time.monotonic()
 
 
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+sha = _content.sha
 
 
 def read_json(path: Path, default: Any) -> Any:
@@ -453,467 +268,40 @@ def src_hash(src: Path) -> str:
     return h.hexdigest()
 
 
-def image_part(data: bytes) -> dict[str, Any] | None:
-    """An input_image part for *data*, or None when it is not a png/jpeg/gif/webp image."""
-    mime = image_mime(data)
-    if not mime:
-        return None
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-            "detail": "auto"}
-
-
-REQUIRED_ARGS = {name: ("command",) for name in COMMAND_TOOLS}
-REQUIRED_ARGS["view_image"] = ("path",)
-REQUIRED_ARGS["subagent"] = ("description", "prompt")
-REQUIRED_ARGS["bash_jobs"] = ("action",)
-REQUIRED_ARGS["write_file"] = ("description", "path", "content")
-REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
-REQUIRED_ARGS["checkpoint"] = ("summary",)
-REQUIRED_ARGS["todo"] = ("action",)
-NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
-# The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
-UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
-                      r"must be followed by tool messages responding to each|number of function response parts|"
-                      r"not the same number of function calls and responses", re.I)
-
-
-def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: bool = True,
-                      background_capable: bool = False) -> str | None:
-    """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
-    if not isinstance(args, dict):
-        return f"{name}: arguments must be a JSON object; nothing was run"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ())
-               if not isinstance(args.get(k), list if k == "edits" else str)]
-    if missing:
-        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint", "todo", *_filetools.NAMES):
-            return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
-        return (f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. "
-                f"Received: {json.dumps(args)[:500]}")
-    if name == "view_image":
-        try:
-            _imagetool.validate_arguments(args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name in _filetools.NAMES:
-        try:
-            _filetools.validate_arguments(name, args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name == "checkpoint":
-        try:
-            _checkpointtool.validate_arguments(args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name == "todo":
-        try:
-            _todotool.validate_arguments(args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name == "subagent":
-        try:
-            _subagent.validate_arguments(args, model_required=subagent_model_required)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name == "subagent_jobs":
-        try:
-            _subagent.validate_jobs(args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if name == "bash_jobs":
-        try:
-            _bash_jobs.validate_arguments(args)
-        except ValueError as exc:
-            return f"{name}: {exc}; nothing was run"
-    if background_capable and name in COMMAND_TOOLS and "background" in args:
-        if type(args["background"]) is not bool:
-            return f"{name}: background must be true or false; nothing was run"
-        if args["background"]:
-            return None
-    t = args.get("timeout_s") if name in COMMAND_TOOLS else None
-    if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
-        return f"{name}: timeout_s must be a number of seconds; nothing was run"
-    return None
-
-
-@dataclass
-class _ToolCall:
-    number: int
-    provider_id: Any
-    name: str | None
-    args: Any
-    error: str | None
-    prepared: list[_subagent._Call] | None = None
-    job: _bash_jobs._Job | None = None
-
-    @property
-    def display_args(self) -> dict[str, Any]:
-        if self.name == "view_image" and self.error:
-            return {}
-        if self.name in _filetools.NAMES:
-            return _filetools.display_args(self.name, self.args)
-        if self.name == "todo":
-            # * Only committed items belong in the display. A proposal can be invalid or fail to save.
-            action = self.args.get("action") if isinstance(self.args, dict) else None
-            return {"action": action} if action in _todotool.ACTIONS else {}
-        if self.name == "checkpoint":
-            # * The full summary belongs only in the native call, outside the journal and display events.
-            keep = self.args.get("keep_recent_turns") if isinstance(self.args, dict) else None
-            return {"keep_recent_turns": keep} if type(keep) is int else {}
-        return self.args if isinstance(self.args, dict) else {}
-
-    @property
-    def call_id(self) -> str:
-        return str(self.provider_id or self.number)
-
-
-@dataclass
-class _Checkpoint:
-    call: _ToolCall
-    prefix: list[dict[str, Any]]
-
-
-IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
-
-
-def text_size(value: Any, provider: str | None = None) -> tuple[int, int]:
-    """(JSON characters without image data, number of images) of transcript items. An image is hundreds of KB of
-    base64 but only a thousand or two tokens, so a context estimate scaled by bytes must leave images out."""
-    if isinstance(value, list) and provider in (_providers.RESPONSES, _providers.CHAT):
-        value = _sendable_items(value, provider)
-    images = {id(block) for block in _image_parts(value, provider)}
-    count = 0
-
-    def strip(v: Any) -> Any:
-        nonlocal count
-        if isinstance(v, dict):
-            if id(v) in images:
-                count += 1
-                return {"type": v.get("type")}
-            return {k: strip(x) for k, x in v.items()}
-        if isinstance(v, list):
-            return [strip(x) for x in v]
-        return v
-
-    return len(json.dumps(strip(value), ensure_ascii=False)), count
-
-
-def estimate_tokens(t0: int, before: list[Any], after: list[Any]) -> tuple[int | None, int, int]:
-    """The context after an edit, from the context before it (*t0* tokens): text scaled by its size, images counted.
-    Returns (estimate, images before, images after)."""
-    return estimate_from_sizes(t0, text_size(before), text_size(after))
-
-
-def estimate_from_sizes(t0: int, before: tuple[int, int], after: tuple[int, int]) -> tuple[int | None, int, int]:
-    (b, bi), (a, ai) = before, after
-    if not t0 or not b:
-        return None, bi, ai
-    text = max(t0 - bi * IMAGE_TOKENS_EST, 0)
-    return round(text * a / b + ai * IMAGE_TOKENS_EST), bi, ai
-
-
-IMAGE_TYPES = ("input_image", "image", "image_url")     # Responses, Messages, Chat Completions
-TEXT_TYPES = (None, "text", "input_text", "output_text")
-VIEW_LABEL_CHARS = 400                 # text a model may add beside the images it views ("[screenshot of ...]")
-
-
-def _image_block(part: dict[str, Any]) -> bool:
-    return part.get("type") in IMAGE_TYPES or isinstance(part.get("inlineData") or part.get("inline_data"), dict)
-
-
-def image_payload(part: dict[str, Any]) -> str:
-    """An image part's data (a data: URL, base64, or a URL), whichever of the three formats it is in."""
-    src = part.get("source") or part.get("inlineData") or part.get("inline_data")
-    if isinstance(src, dict):
-        return str(src.get("data") or src.get("url") or "")
-    url = part.get("image_url")
-    while isinstance(url, dict):
-        if isinstance(url.get("url"), str) and url["url"]:
-            return url["url"]
-        url = url.get("image_url")
-    return str(url or part.get("path") or "")
-
-
-def _image_identity(part: dict[str, Any]) -> tuple[str, bytes]:
-    """Use the bytes across provider conversions. Never resolve a URL or path from an edit."""
-    payload = image_payload(part)
-    src = part.get("source") or part.get("inlineData") or part.get("inline_data")
-    header, _, encoded = payload.partition(",")
-    if not (header.startswith("data:image/") and header.endswith(";base64")):
-        encoded = ""
-    if isinstance(src, dict) and src.get("data") and src.get("type", "base64") == "base64":
-        encoded = payload
-    if encoded:
-        try:
-            data = base64.b64decode(encoded, validate=True)
-            return "bytes:" + sha(data), data
-        except ValueError:
-            pass
-    return "url:" + payload, b""
-
-
-def _classify_image(part: dict[str, Any], provider: str | None) -> tuple[str, bytes, str]:
-    """Use the adapter's input shape for both preservation checks and delivery reports."""
-    if provider == _providers.CHAT:
-        part = _providers.Chat.normalize_parts([{"content": [part]}])[0]["content"][0]
-    if provider in (_providers.CHAT, _legacy.COPILOT):
-        wrapper = part.get("image_url")
-        url = wrapper.get("url") if isinstance(wrapper, dict) else None
-        if part.get("type") != "image_url" or not isinstance(url, str):
-            return "excluded", b"", "excluded"
-        if provider == _legacy.COPILOT and not re.match(r"data:image/[\w.+-]+;base64,", url):
-            return "url:" + url, b"", "unconfirmed"
-        part = {"image_url": url}
-    elif provider == _legacy.ANTHROPIC:
-        if part.get("type") != "image":
-            return "excluded", b"", "excluded"
-        source = part.get("source")
-        if not _providers.valid_image_source(source):
-            path = part.get("path")
-            if isinstance(path, str) and path:
-                return "path:" + path, b"", "unconfirmed"
-            return "excluded", b"", "excluded"
-        part = {"source": source}
-    elif provider == _providers.RESPONSES:
-        if part.get("type") != "input_image" or not isinstance(part.get("image_url"), str):
-            return "excluded", b"", "excluded"
-        part = {"image_url": part["image_url"]}
-    key, data = _image_identity(part)
-    return key, data, "inline" if data else "unconfirmed"
-
-
-def _sendable_items(items: Sequence[Any], provider: str | None) -> list[dict[str, Any]]:
-    """Apply the adapter's exclusions while preserving the block identities used by text_size."""
-    messages = [item for item in items if isinstance(item, dict)]
-    if provider == _providers.RESPONSES:
-        return _providers.Responses.sendable(messages)
-    if provider == _providers.CHAT:
-        return _providers.Chat.sendable(messages)
-    return messages
-
-
-def user_digest(item: dict[str, Any], provider: str | None = None) -> str:
-    """Fingerprint visible content independently of provider envelopes and block boundaries."""
-    content = item.get("content", item.get("parts") if provider is None else None)
-    parts = content if isinstance(content, list) else [content]
-    texts, images = [], []
-    for part in parts:
-        if isinstance(part, str):
-            texts.append(part)
-        elif isinstance(part, dict):
-            if _image_block(part):
-                images.append(_classify_image(part, provider)[0])
-            elif part.get("type") in TEXT_TYPES and isinstance(part.get("text"), str):
-                texts.append(part["text"])
-    return sha(json.dumps(["freehand:user:v1", "".join(texts), images], separators=(",", ":")).encode())
-
-
-def _user_counts(items: list[dict[str, Any]], provider: str | None) -> Counter:
-    return Counter(user_digest(item, provider) for item in _sendable_items(items, provider)
-                   if item.get("role") == "user" and (provider is None or item.get("content") is not None))
-
-
-def user_origins(meta: dict[str, Any], retained: list[dict[str, Any]] | None = None, *,
-                 provider: str | None = None,
-                 before_compaction: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Unknown history stays unverified. Only intentional cuts retire tracked occurrences."""
-    registry = meta.get("user_origins")
-    if (not isinstance(registry, dict) or registry.get("version") != 1
-            or not isinstance(registry.get("digests"), list)):
-        return {"version": 1, "complete": False, "digests": []}
-    digests = [d for d in registry["digests"] if isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)]
-    complete = registry.get("complete") is True and len(digests) == len(registry["digests"])
-    if retained is not None:
-        remaining = _user_counts(retained, provider)
-        if before_compaction is not None:
-            # * An earlier manual deletion cannot be attributed to the summary.
-            remaining.update(Counter(digests) - _user_counts(before_compaction, provider))
-        kept = []
-        for digest in digests:
-            if remaining[digest]:
-                kept.append(digest)
-                remaining[digest] -= 1
-        digests = kept
-    return {"version": 1, "complete": complete, "digests": digests}
-
-
-def _origin_status(registry: dict[str, Any], items: list[dict[str, Any]],
-                   provider: str | None = None) -> tuple[str, dict[str, Any]]:
-    needed = Counter(registry["digests"])
-    count = len(registry["digests"])
-    missing = sum((needed - _user_counts(items, provider)).values())
-    lines = []
-    if not registry["complete"]:
-        lines.append("WARNING: original user messages: unverified (legacy history). "
-                     "Cannot confirm earlier messages remain.")
-    if missing:
-        lines.append(f"WARNING: {missing} of {count} tracked original user messages are missing or changed")
-    elif count or registry["complete"]:
-        lines.append(f"Original user messages: preserved ({count}/{count})")
-    return "\n".join(lines), dict(original_users_tracked=count, original_users_present=count - missing,
-                                 original_users_missing=missing, original_users_complete=registry["complete"])
-
-
-def _image_parts(items: Any, provider: str | None) -> Iterator[dict[str, Any]]:
-    """Only content blocks can carry visual input. Tool arguments are opaque JSON."""
-    def blocks(content: Any) -> Iterator[dict[str, Any]]:
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if _image_block(block):
-                    yield block
-                elif block.get("type") == "tool_result" and provider in (None, _legacy.ANTHROPIC):
-                    yield from blocks(block.get("content"))
-
-    for item in _sendable_items(items if isinstance(items, list) else [items], provider):
-        if item.get("role") == "user":
-            yield from blocks(item.get("content", item.get("parts") if provider is None else None))
-        elif item.get("type") == "function_call_output" and provider in (None, _providers.RESPONSES):
-            yield from blocks(item.get("output"))
-
-
-def _images(items: list[Any], provider: str) -> Iterator[tuple[str, bytes, str]]:
-    for part in _image_parts(items, provider):
-        yield _classify_image(part, provider)
-
-
-def _added_images(before: list[Any], after: list[Any], provider: str) -> tuple[list[dict[str, Any]], list[str]]:
-    remaining = Counter(key for key, _, _ in _images(before, provider))
-    added = []
-    keys = []
-    for key, data, status in _images(after, provider):
-        if remaining[key]:
-            remaining[key] -= 1
-            continue
-        mime = _providers.image_mime(data)
-        keys.append(sha(key.encode("utf-8", "surrogatepass")))
-        added.append({"format": mime.split("/")[-1].upper() if mime else "unknown",
-                      "bytes": len(data) if data else None, "status": status, **_imagetool.dimensions(data)})
-    return added, keys
-
-
-def _image_report(added: list[dict[str, Any]], total: int) -> list[str]:
-    lines = []
-    for info in added[:4]:
-        size = f"{info['w']}x{info['h']}" if info.get("w") and info.get("h") else "unknown dimensions"
-        amount = f"{info['bytes']} bytes" if info["bytes"] is not None else "unknown size"
-        delivery = {"inline": "included in this request as an image input",
-                    "excluded": "not included", "unconfirmed": "unresolved, inclusion unconfirmed"}[info["status"]]
-        lines.append(f"Added image: {info['format']} {size}, {amount}, {delivery}.")
-    if total > 4:
-        lines.append(f"+{total - 4} more; total {total} added images.")
-    return lines
-
-
-def image_size(payload: str) -> dict[str, int]:
-    """{"kb": size, "w": width, "h": height} of a base64 image (width and height when the header gives them)."""
-    b64 = payload.partition("base64,")[2] if payload.startswith("data:") else payload
-    out = {"kb": len(b64) * 3 // 4 // 1024}
-    try:
-        head = base64.b64decode(b64[:87_384] + "=" * (-len(b64[:87_384]) % 4))
-    except ValueError:
-        return out
-    out.update(_imagetool.dimensions(head))
-    return out
-
-
-def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
-    """A transcript flattened for comparing two versions of it: ("t", text), ("i", image data), ("u", a user
-    message's own fields) and ("o", anything else's own fields). A string content and a list of one text block are
-    the same text, so turning one into the other is not a change."""
-    if isinstance(value, str):
-        out.append(("t", value))
-    elif isinstance(value, list):
-        for v in value:
-            _edit_tokens(v, out)
-    elif isinstance(value, dict):
-        if value.get("type") in IMAGE_TYPES:
-            out.append(("i", image_payload(value)))
-        elif value.get("type") in TEXT_TYPES and isinstance(value.get("text"), str) and "content" not in value:
-            out.append(("t", value["text"]))
-        else:
-            own = {k: v for k, v in value.items() if k != "content"}
-            out.append(("u" if own.get("role") == "user" and own.get("type") in (None, "message") else "o",
-                        json.dumps(own, sort_keys=True, ensure_ascii=False)))
-            _edit_tokens(value.get("content"), out)
-    elif value is not None:
-        out.append(("o", json.dumps(value)))
-
-
-def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] | None:
-    """When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
-    images' sizes; None when it changed anything else. Short labels beside the images, a user message holding them,
-    and images taken out at the same time (swapping a screenshot for a newer one) still count as viewing."""
-    a: list[tuple[str, str]] = []
-    b: list[tuple[str, str]] = []
-    _edit_tokens(before, a)
-    _edit_tokens(after, b)
-    had = {d for k, d in a if k == "i"}
-    added = [d for k, d in b if k == "i" and d not in had]
-    if not added:
-        return None
-    a, b = [t for t in a if t[0] != "i"], [t for t in b if t[0] != "i"]
-    i, label = 0, 0
-    for t in b:
-        if i < len(a) and t == a[i]:
-            i += 1
-        elif t[0] == "t":
-            label += len(t[1])
-        elif t[0] != "u":
-            return None
-    if i < len(a) or label > VIEW_LABEL_CHARS:
-        return None
-    return [image_size(d) for d in added]
-
-
-def strip_image_parts(items: list[dict[str, Any]]) -> int:
-    """Replace every input_image part in *items* with a short text stand-in. Returns how many were removed."""
-    removed = 0
-    for it in items:
-        content = it.get("content")
-        if not isinstance(content, list):
-            continue
-        kept: list[dict[str, Any]] = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "input_image":
-                removed += 1
-                kept.append({"type": "input_text", "text": "[harness] an attached image was removed because the API "
-                                                           "rejected it as invalid image data]"})
-            else:
-                kept.append(part)
-        it["content"] = kept
-    return removed
-
-
-def strip_reasoning_items(items: list[dict[str, Any]]) -> int:
-    """Remove every reasoning item from *items* in place. Returns how many were removed."""
-    kept = [it for it in items if it.get("type") != "reasoning"]
-    removed = len(items) - len(kept)
-    items[:] = kept
-    return removed
-
-
-def dev_message(text: str) -> dict[str, Any]:
-    return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
-
-
-def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"type": "message", "role": "user", "content": parts}
-
-
-def message_origin(display: str | None, source: str | None) -> dict[str, str]:
-    """Keep the original message and its editable prompt separate from the provider's expanded text."""
-    return {k: v for k, v in (("display", display), ("source", source)) if v is not None}
-
-
-def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
-    if limit <= 0 or len(text) <= limit:
-        return text
-    head = limit // 2
-    tail = limit - head
-    removed = len(text) - head - tail
-    where = f"; full output: {full_path}" if full_path else ""
-    return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
+# * Image, transcript content and user-origin helpers live in content and user_origins.
+image_part = _content.image_part
+IMAGE_TOKENS_EST = _content.IMAGE_TOKENS_EST
+text_size = _content.text_size
+estimate_tokens = _content.estimate_tokens
+estimate_from_sizes = _content.estimate_from_sizes
+IMAGE_TYPES = _content.IMAGE_TYPES
+TEXT_TYPES = _content.TEXT_TYPES
+VIEW_LABEL_CHARS = _content.VIEW_LABEL_CHARS
+_image_block = _content._image_block
+image_payload = _content.image_payload
+_image_identity = _content._image_identity
+_classify_image = _content._classify_image
+_sendable_items = _content._sendable_items
+user_digest = _user_origins.user_digest
+_user_counts = _user_origins._user_counts
+user_origins = _user_origins.user_origins
+_origin_status = _user_origins._origin_status
+
+
+_image_parts = _content._image_parts
+_images = _content._images
+_added_images = _content._added_images
+_image_report = _content._image_report
+image_size = _content.image_size
+_edit_tokens = _content._edit_tokens
+viewed_images = _content.viewed_images
+strip_image_parts = _content.strip_image_parts
+strip_reasoning_items = _content.strip_reasoning_items
+dev_message = _content.dev_message
+user_message = _content.user_message
+message_origin = _user_origins.message_origin
+truncate_middle = _content.truncate_middle
+_imagetool = _content._imagetool
 
 
 class ModelError(Exception):
@@ -943,108 +331,20 @@ class ModelError(Exception):
                 or bool(UNPAIRED.search(message)))
 
 
-def _non_retryable_code(code: object) -> bool:
-    return isinstance(code, str) and code in NON_RETRYABLE_CODES
-
-
-def image_input_error(body: str) -> bool:
-    """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
-    return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
-                          r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
-
-
-def _connection_problem(exc: BaseException | None) -> str:
-    """What went wrong with a connection, in words rather than an exception's repr."""
-    if isinstance(exc, StreamInterrupted):
-        return "the connection was cut before the reply was finished"
-    if isinstance(exc, _providers.StreamStalled):
-        return f"the service did not answer in time ({exc})"
-    if isinstance(exc, (TimeoutError, socket.timeout)):
-        return "the service did not answer in time"
-    if isinstance(exc, urllib.error.URLError):
-        reason = exc.reason
-        if isinstance(reason, ConnectionRefusedError):
-            return "the connection was refused (is the service running at that address?)"
-        if isinstance(reason, socket.gaierror):
-            return "the service's address could not be found (DNS); check the network or api_base"
-        if isinstance(reason, (TimeoutError, socket.timeout)):
-            return "the service did not answer in time"
-        return f"could not reach the service: {reason}"
-    if isinstance(exc, (ConnectionError, http.client.HTTPException)):
-        return f"the connection failed ({type(exc).__name__}: {exc})" if str(exc) else "the connection failed"
-    return str(exc) if exc else "no answer"
-
-
-LOCAL_REFUSED_TRIES = 3          # attempts at an address on this machine that refuses, before the turn says so
-
-
-def refused_here(exc: BaseException, api_base: Any) -> bool:
-    """A connection refused by an address on this machine (localhost, 127.x, ::1): nothing listens there."""
-    from urllib.parse import urlparse
-    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    refused = isinstance(reason, ConnectionRefusedError) or "connection refused" in str(exc).lower() \
-        or "errno 61" in str(exc).lower() or "errno 111" in str(exc).lower()
-    host = (urlparse(str(api_base or "")).hostname or "").lower()
-    return refused and (host in ("localhost", "::1", "0.0.0.0") or host.startswith("127."))
-
-
-def error_detail(body: str) -> str:
-    """The message inside a service's error body: {"error": {"message"}} (OpenAI, Anthropic, most gateways), a list
-    of those (Google), {"message"} or {"detail"}; an HTML page by its title; anything else as it came, cut short."""
-    text = (body or "").strip()
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
-    if isinstance(data, list) and data:
-        data = data[0]
-    if isinstance(data, dict):
-        inner = data.get("error", data)
-        if isinstance(inner, str):
-            return _innermost(inner)
-        if isinstance(inner, dict):
-            for key in ("message", "detail", "error_description"):
-                if isinstance(inner.get(key), str) and inner[key].strip():
-                    return _innermost(inner[key])
-        if isinstance(data.get("detail"), str):
-            return _innermost(data["detail"])
-    title = re.search(r"<title>(.*?)</title>", text, re.I | re.S)
-    if title:
-        return title.group(1).strip()[:200]
-    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
-    return text[:400] or "no details"
-
-
-def _innermost(message: str) -> str:
-    """A gateway (LiteLLM, say) puts the service's whole error body inside its own message: "litellm.APIError: …
-    {"error": {"message": "You have exceeded your monthly quota"}} … model group failed". The service's message is
-    the one that says what is wrong."""
-    start = message.find("{")
-    if start >= 0:
-        try:
-            inner, _ = json.JSONDecoder().raw_decode(message[start:])
-        except ValueError:
-            inner = None
-        if isinstance(inner, (dict, list)):
-            deeper = error_detail(json.dumps(inner))
-            if deeper != "no details" and not deeper.startswith("{"):
-                return deeper
-    return re.sub(r"\s+", " ", message).strip()[:400]
+# * Stateless error classifiers live in errors; retry delay and ModelError stay on this facade.
+_non_retryable_code = _errors._non_retryable_code
+image_input_error = _errors.image_input_error
+_connection_problem = _errors._connection_problem
+LOCAL_REFUSED_TRIES = _errors.LOCAL_REFUSED_TRIES
+refused_here = _errors.refused_here
+error_detail = _errors.error_detail
+_innermost = _errors._innermost
+connection_failure = _errors.connection_failure
+network_error = _errors.network_error
 
 
 def retry_delay(attempt: int) -> float:
     return RETRY_DELAY_S * 2 ** min(attempt, 32) * random.uniform(0.9, 1.1)
-
-
-def connection_failure(exc: BaseException) -> bool:
-    cause = getattr(exc, "reason", exc)
-    return isinstance(cause, (ConnectionError, socket.gaierror)) or getattr(cause, "errno", None) in (
-        errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH)
-
-
-def network_error(exc: BaseException) -> bool:
-    return connection_failure(exc) or isinstance(exc, (
-        urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))
 
 
 class Cancelled(Exception):
@@ -1207,19 +507,14 @@ class Agent:
         if _subagent.tools_disabled():
             return []
         background = self.cfg["bash_jobs"]["enabled"]
-        specs = tool_specs(self.user, self.command_shell, background_capable=background)
-        if background:
-            specs.append(_bash_jobs.tool_spec())
-        if _subagent.available(self):
-            specs.append(_subagent.tool_spec(self))
-            specs.append(_subagent.jobs_spec())
-        if self.cfg["file_tools"]["enabled"]:
-            specs.extend(_filetools.tool_specs())
-        if self.cfg["checkpoint_tool"]["enabled"]:
-            specs.append(_checkpointtool.tool_spec())
-        if self.todo_enabled:
-            specs.append(_todotool.tool_spec())
-        return specs
+        subagent_specs = ([_subagent.tool_spec(self), _subagent.jobs_spec()]
+                          if _subagent.available(self) else None)
+        return _tools_registry.compose_session_tools(
+            self.user, self.command_shell, background_capable=background, subagent_specs=subagent_specs,
+            file_tools=self.cfg["file_tools"]["enabled"],
+            checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
+            todo_tool=self.todo_enabled,
+        )
 
     @property
     def todo_enabled(self) -> bool:
@@ -3090,588 +2385,95 @@ class Agent:
         self.save_meta()
 
     def _read_tool_call(self, number: int, call: dict[str, Any]) -> _ToolCall:
-        name = call.get("name")
-        try:
-            args = json.loads(call.get("arguments") or "{}",
-                              object_pairs_hook=_todotool.unique_fields if name == "todo" else None)
-        except (ValueError, TypeError, RecursionError) as exc:
-            args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
-        else:
-            needs_model = _subagent.model_required(self) if name == "subagent" else True
-            error = call.get("invalid") or invalid_arguments(name, args, subagent_model_required=needs_model,
-                                                              background_capable=self.cfg["bash_jobs"]["enabled"])
-        parsed = _ToolCall(number, call.get("call_id"), name, args, error)
-        if name == self.command_tool and error is None and not _subagent.tools_disabled():
-            parsed.job = self._plan_bash(args)
-        return parsed
+        return _tool_dispatch.read_tool_call(self, number, call, self._tool_deps())
 
     def _parallel_subagent(self, call: _ToolCall) -> bool:
-        if (call.name != "subagent" or call.error or call.args.get("background")
-                or call.args.get("execution") != "parallel"):
-            return False
-        self._check_cancel()
-        call.prepared = _subagent.prepare(self, call.args)
-        return not call.prepared[0].reason
+        return _tool_dispatch.parallel_subagent(self, call)
 
     def _tool_start(self, call: _ToolCall) -> None:
-        self.meta["tool_calls"] += 1
-        args = call.display_args
-        logged = args if call.name in (*_filetools.NAMES, "view_image", "checkpoint", "todo") else call.args
-        self.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
-        output = None
-        if call.name == self.command_tool and call.error is None:
-            output = str(call.job.log_path if call.job else self.out_path(call.number))
-        self.observe("tool_start", name=call.name, args=args, output=output, call_id=call.call_id)
+        _tool_dispatch.tool_start(self, call)
 
     def _tool_end(self, call: _ToolCall, result: str, *, cancelled: bool = False,
                   append_result: bool = True, **metadata: Any) -> str:
-        if call.name in ("subagent", "subagent_jobs", "bash_jobs"):
-            result, structured = _subagent.pair_result(result)
-            if (call.name == "subagent" and call.prepared and len(call.prepared) == 1
-                    and not call.prepared[0].background):
-                # * Display and replay see usage without adding telemetry to the provider tool result.
-                metadata["usage"] = call.prepared[0].usage
-                structured = dict(structured, usage=metadata["usage"])
-            self.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
-        if append_result:
-            item = self.provider.tool_result(call.provider_id, result)
-            if call.name == "bash_jobs":
-                self.bash_jobs.stage(call.display_args.get("action"), structured, item)
-            self._insert_result(item)
-        self.observe("tool_end", name=call.name, args=call.display_args, result=result, call_id=call.call_id,
-                     cancelled=cancelled, **metadata)
-        return result
+        return _tool_dispatch.tool_end(self, call, result, cancelled=cancelled,
+                                       append_result=append_result, **metadata)
 
     def _insert_result(self, item: dict[str, Any], image: dict[str, Any] | None = None) -> None:
-        # * Keep every result in the call group contiguous, even across mid-turn transcript edits.
-        index = len(self.items)
-        if self._first_image is not None:
-            index = next((i for i in range(index - 1, -1, -1) if self.items[i] is self._first_image), index)
-        if image is None:
-            self.items.insert(index, item)
-        else:
-            if self._first_image is None:
-                self._first_image = image
-            # * A single slice publishes the confirmation and its image together.
-            self.items[index:] = [item, *self.items[index:], image]
+        _tool_dispatch.insert_result(self, item, image)
 
     def _close_interrupted_calls(self) -> None:
-        for call_id in self.provider.open_calls(self.items):
-            self._insert_result(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+        _tool_dispatch.close_interrupted_calls(self)
 
     def _run_image_tool(self, call: _ToolCall) -> None:
-        error = call.error
-        if _subagent.tools_disabled():
-            error = "view_image: tools are disabled for this process; nothing was run"
-        if not error:
-            try:
-                cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
-                path = call.args["path"]
-                limit = int(self.cfg.get("image_max_bytes") or 4_000_000)
-                data, metadata = _imagetool.read(Path(cwd) / path, limit)
-                part = image_part(data)
-                if part is None:
-                    raise ValueError("unsupported image format")
-                image = self.provider.user([{"type": "input_text", "text": f"[harness] view_image {path}"}, part])
-                result = _imagetool.summary(path, metadata)
-            except (OSError, ValueError, TypeError, OverflowError) as exc:
-                error = f"view_image: {exc}"
-        if error:
-            self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
-            self._tool_end(call, error, ok=False)
-            return
-        self._insert_result(self.provider.tool_result(call.provider_id, result), image)
-        self.journal("tool_result", tool=call.name, ok=True, call_id=call.call_id, **metadata)
-        self._tool_end(call, result, append_result=False, ok=True)
+        _tool_dispatch.run_image_tool(self, call, self._tool_deps())
 
     def _run_file_tool(self, call: _ToolCall) -> BaseException | None:
-        stop = None
-        error = call.error
-        if _subagent.tools_disabled():
-            error = f"{call.name}: tools are disabled for this process; nothing was run"
-        elif not self.cfg["file_tools"]["enabled"]:
-            error = f"{call.name}: file tools are disabled; nothing was run"
-        if not error:
-            try:
-                limit = int(self.cfg.get("tool_output_max_chars") or 40000)
-                gate = self.tools_gate
-                while gate is not None and not gate.wait(0.2):
-                    self._check_cancel()
-                self._check_cancel()
-                cwd = self.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
-                with self.subagent_activity(Path(cwd) / call.args["path"]):
-                    details = _filetools.run(call.name, call.args, Path(cwd), self._check_cancel)
-            except (Cancelled, KeyboardInterrupt) as exc:
-                error, stop = f"{call.name}: interrupted", exc
-            except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
-                error = f"{call.name}: {exc}"
-        if error:
-            details = dict(path=call.display_args.get("path", ""), added=0, removed=0, diff="", summary=error,
-                           status="cancelled" if stop is not None else "error", error=error)
-        elif details["diff"] and 0 < limit < len(details["summary"]) + 1 + len(details["diff"]):
-            # * Keep the summary visible, even when the configured limit is shorter than the path.
-            limit = max(1, limit - len(details["summary"]) - 1)
-            output = self.out_dir / f"edit-{uuid.uuid4().hex}.txt"
-            try:
-                with self.subagent_jobs.workspace.artifact(output):
-                    _atomicfile.write_bytes(output, (details["summary"] + "\n" + details["diff"]).encode("utf-8"))
-            except OSError:
-                # * The edit has already committed. A logging failure must not invite a retry.
-                details["summary"] += " (could not save full diff)"
-                details["diff"] = truncate_middle(details["diff"], limit, None)
-            else:
-                details["diff"] = truncate_middle(details["diff"], limit, str(output))
-        result = details["summary"] + ("\n" + details["diff"] if details["diff"] else "")
-        self.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
-        self._tool_end(call, result, cancelled=stop is not None, **details)
-        return stop
+        return _tool_dispatch.run_file_tool(self, call, self._tool_deps())
 
     def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
-        ok = details["status"] != "error"
-        self.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **details)
-        self._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
+        _tool_dispatch.checkpoint_end(self, call, details, append_result=append_result)
 
     def _run_checkpoint_tool(self, call: _ToolCall) -> _Checkpoint | None:
-        error = call.error
-        if _subagent.tools_disabled() or not self.cfg["checkpoint_tool"]["enabled"]:
-            error = "checkpoint is disabled"
-        elif self.edited_pending:
-            error = "the API must accept the pending transcript edit before checkpointing"
-        if not error:
-            try:
-                provider = self.provider.name
-                origins = self.meta["user_origins"]
-                needed = Counter(origins["digests"])
-                # * A steered user message can already be registered while still in the unsaved tail.
-                if needed - _user_counts(self.items, provider):
-                    raise ValueError("original user messages are missing or changed")
-                prefix = _checkpointtool.build_prefix(
-                    self.items[:self.saved_len], call.args.get("keep_recent_turns", 0), complete=origins["complete"],
-                    is_original=lambda item: user_digest(item, provider) in needed)
-                tail = self.items[self.saved_len:]
-                _checkpointtool.validate_pairs([*tail, self.provider.tool_result(call.provider_id, "")])
-                if needed - _user_counts(prefix + tail, provider):
-                    raise ValueError("checkpoint would lose original user messages")
-                return _Checkpoint(call, prefix)
-            except (ValueError, TypeError, RecursionError) as exc:
-                error = str(exc)
-        self._checkpoint_end(call, _checkpointtool.receipt(error=error))
-        return None
+        return _tool_dispatch.run_checkpoint_tool(self, call, self._tool_deps())
 
     def _turn_notes(self, *, checkpoint: bool = False) -> None:
-        self.flush_notes()
-        if checkpoint:
-            self.context_est = _compaction.context_tokens(self)
-        if self.cfg.get("status_line", True):
-            self.append_note(self.status_line())
+        _tool_dispatch.turn_notes(self, checkpoint=checkpoint)
 
     def _apply_checkpoint(self, plan: _Checkpoint) -> bool:
-        """Publish the shorter history and the current pair together, or leave the saved prefix intact."""
-        before = self.saved_len
-        removed = before - len(plan.prefix)
-        try:
-            # * Check the actual bytes before replacement. The normal edit loader adopts a competing edit on failure.
-            raw = (self.h / "transcript.json").read_bytes()
-            if sha(raw) != self.transcript_sha or self.edited_pending:
-                raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
-            if removed:
-                self.bash_jobs.confirm_before_conversion()
-                if not self._last_good.exists():
-                    write_json(self._last_good, {"items": self.items[:before]})
-        except (OSError, ValueError, RecursionError) as exc:
-            self._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
-            return False
-        details = _checkpointtool.receipt(removed)
-        if not removed:
-            self._checkpoint_end(plan.call, details)
-            return False
-        self.keepalive.invalidate()
-        original, notes, estimate = self.items, self.notes, self.context_est
-        self.items = plan.prefix + original[before:]
-        self._insert_result(self.provider.tool_result(plan.call.provider_id, details["summary"]))
-        self.edited_pending = True
-        self._snapshot_origins()
-        try:
-            self._turn_notes(checkpoint=True)
-            self.save_transcript(good=False, checkpoint=True)
-        except (OSError, ValueError, RecursionError) as exc:
-            # * A failed atomic replacement must not leak the draft into a later ordinary save.
-            self.items, self.notes, self.context_est = original, notes, estimate
-            self.edited_pending = self.meta["transcript_edit_pending"] = False
-            self.meta.pop("rollback_user_origins", None)
-            self._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
-            return False
-        self.request_ends = []
-        self.meta.pop("compaction_usage", None)
-        self.save_meta()
-        self.trace.edit(self.meta["turn"], "checkpoint", original[:before], plan.prefix)
-        self._checkpoint_end(plan.call, details, append_result=False)
-        return True
+        return _tool_dispatch.apply_checkpoint(self, plan, self._tool_deps())
 
     def _run_todo_tool(self, call: _ToolCall) -> None:
-        error = call.error if self.todo_enabled else "todo is disabled"
-        if not error:
-            try:
-                owned = self._foreground_owner == threading.get_ident()
-                with contextlib.nullcontext() if owned else self._session_lock():
-                    todos = _todotool.run(self.h, call.args)
-            except (OSError, ValueError, SessionBusy) as exc:
-                error = f"todo: {exc}"
-        if error:
-            receipt = {"status": "error", "error": error[:3000]}
-            result = receipt
-        else:
-            receipt = {"status": "ok", "count": len(todos)}
-            if call.args["action"] in ("read", "list"):
-                result = {**receipt, "todos": todos}
-            else:
-                # * A subsequent tool in the same reply must not warm the old plan's prefix.
-                self.keepalive.invalidate()
-                self.meta["todos_preserved"] = False
-                self._refresh_todo_prompt(committed=todos, publish=True)
-                result = receipt
-        details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
-        self.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
-        self._tool_end(call, json.dumps(result, ensure_ascii=False), **details)
+        _tool_dispatch.run_todo_tool(self, call, self._tool_deps())
 
     def _run_tool(self, call: _ToolCall) -> BaseException | _Checkpoint | None:
-        self._tool_start(call)
-        if call.name == "todo":
-            self._run_todo_tool(call)
-            return None
-        if call.name == "checkpoint":
-            return self._run_checkpoint_tool(call)
-        if call.name == "view_image":
-            self._run_image_tool(call)
-            return None
-        if call.name in _filetools.NAMES:
-            return self._run_file_tool(call)
-        result = error = call.error
-        stop = None
-        if result is None:
-            warming = None
-            try:
-                if _subagent.tools_disabled() and call.name not in ("subagent", "subagent_jobs"):
-                    result = error = f"{call.name}: tools are disabled for this process; nothing was run"
-                elif call.name == self.command_tool:
-                    warming = self.keepalive.start_tools()
-                    try:
-                        self._shell_call.current = call
-                        result = self.tool_bash(call.args, call.number)
-                    finally:
-                        self._shell_call.current = None
-                elif call.name == "subagent":
-                    if not call.args.get("background"):
-                        warming = self.keepalive.start_tools()
-                    if call.prepared is None:
-                        call.prepared = _subagent.prepare(self, call.args)
-                    result = _subagent.run(self, call.args, call.call_id, Cancelled, prepared=call.prepared)
-                elif call.name == "subagent_jobs":
-                    if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
-                        warming = self.keepalive.start_tools()
-                    result = self.subagent_jobs.tool(call.args)
-                    if self._cancel.is_set():
-                        stop = Cancelled()
-                elif call.name == "bash_jobs":
-                    if not self.cfg["bash_jobs"]["enabled"]:
-                        result = error = "bash_jobs is disabled for this session"
-                    else:
-                        if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
-                            warming = self.keepalive.start_tools()
-                        result = self.bash_jobs.tool(call.args, defer=True)
-                        if self._cancel.is_set():
-                            stop = Cancelled()
-                else:
-                    result = error = f"unknown tool {call.name}"
-            except _subagent.Interrupted as exc:
-                result, stop = exc.result, exc.stop
-            except (Cancelled, KeyboardInterrupt):
-                # A shell stop stays an open call. A synthetic result would replay as finished and hide crash repair.
-                raise
-            except Exception as exc:  # noqa: BLE001
-                result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-            finally:
-                self.keepalive.stop_tools(warming)
-        if error is not None and call.name == "bash_jobs":
-            result = json.dumps({"status": "error", "reason": str(error)[:3000]}, ensure_ascii=False)
-        elif error is not None and call.name not in ("subagent", "subagent_jobs"):
-            self.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
-        self._tool_end(call, result, cancelled=stop is not None)
-        return stop
+        return _tool_dispatch.run_tool(self, call, self._tool_deps())
 
     def _run_subagent_wave(self, wave: list[_ToolCall]) -> BaseException | None:
-        for call in wave:
-            self._tool_start(call)
-        requests = [(call.call_id, call.args, call.prepared) for call in wave if call.prepared is not None]
-        assert len(requests) == len(wave)
-        results: dict[int, str] = {}
-
-        def publish(index: int, result: str, cancelled: bool) -> None:
-            results[index] = self._tool_end(wave[index], result, cancelled=cancelled, append_result=False)
-
-        warming = self.keepalive.start_tools()
-        try:
-            stop = self.subagent_jobs.foreground(requests, publish)
-        finally:
-            self.keepalive.stop_tools(warming)
-        # * Live ends can arrive in completion order. Provider tool results follow the request order.
-        for i, call in enumerate(wave):
-            self._insert_result(self.provider.tool_result(call.provider_id, results[i]))
-        return stop
+        return _tool_dispatch.run_subagent_wave(self, wave, self._tool_deps())
 
     def _run_tools(self, calls: list[dict[str, Any]]) -> _Checkpoint | None:
-        try:
-            return self._run_tool_series(calls)
-        except (Cancelled, KeyboardInterrupt):
-            if self._first_image is not None:
-                self.load_transcript_if_edited(when="mid-turn")
-                self._close_interrupted_calls()
-                self.flush_notes()
-                self.save_transcript()
-                self.save_meta()
-            raise
-        except BaseException:
-            if self._first_image is not None:
-                self.load_transcript_if_edited(when="mid-turn")
-                self.save_transcript(good=False)
-                self.save_meta()
-            raise
-        finally:
-            self._first_image = None
+        return _tool_dispatch.run_tools(self, calls, self._tool_deps())
 
     def _run_tool_series(self, calls: list[dict[str, Any]]) -> _Checkpoint | None:
-        cursor = 0
-        barrier = -1
-        while cursor < len(calls):
-            self._check_cancel()
-            first = self._read_tool_call(cursor + 1, calls[cursor])
-            if first.name == "checkpoint" and len(calls) != 1:
-                first.error = "invoke checkpoint alone, without any other tool calls in the same response"
-            cursor += 1
-            wave = [first]
-            if first.number - 1 != barrier and self._parallel_subagent(first):
-                while cursor < len(calls):
-                    next_call = self._read_tool_call(cursor + 1, calls[cursor])
-                    if not self._parallel_subagent(next_call):
-                        barrier = cursor
-                        break
-                    wave.append(next_call)
-                    cursor += 1
-            if len(wave) == 1:
-                stop = self._run_tool(first)
-                if isinstance(stop, _Checkpoint):
-                    return stop
-            else:
-                stop = self._run_subagent_wave(wave)
-            if stop is not None:
-                if self._first_image is not None:
-                    raise stop
-                self.load_transcript_if_edited(when="mid-turn")
-                self.flush_notes()
-                self.save_transcript()
-                self.save_meta()
-                raise stop
+        return _tool_dispatch.run_tool_series(self, calls, self._tool_deps())
+
+    def _tool_deps(self) -> _tool_dispatch.ToolDependencies:
+        return _tool_dispatch.ToolDependencies(
+            cancelled=Cancelled,
+            session_busy=SessionBusy,
+            invalid_arguments=invalid_arguments,
+            truncate_middle=truncate_middle,
+            image_part=image_part,
+            sha=sha,
+            write_json=write_json,
+            user_digest=user_digest,
+            user_counts=_user_counts,
+        )
+
+    def _loop_deps(self) -> _loop.LoopDependencies:
+        return _loop.LoopDependencies(
+            monotonic=monotonic,
+            retry_delay_s=lambda: RETRY_DELAY_S,
+            write_json=write_json,
+            model_error=ModelError,
+            unpaired=UNPAIRED,
+            image_input_error=image_input_error,
+            usage_limit_code=USAGE_LIMIT_CODE,
+            continue_text=_legacy.CONTINUE,
+            auth=_auth,
+            compaction=_compaction,
+            progress=_progress,
+            subagent=_subagent,
+        )
 
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
-        if self.read_only:
-            return "error", _legacy.CONTINUE
-        completed = False
-        self._keepalive_in_turn = True
-        try:
-            status, summary = self._run_turn(interactive)
-            if status != "replied":
-                # * Headless runs have no continuing owner to receive or stop command trees.
-                self.bash_jobs.drain(cancel=True)
-                self.drain_subagents(cancel=status != "done")
-                self._check_cancel()
-            completed = status == "replied" and self.keepalive_idle
-            return status, summary
-        except BaseException:
-            self.drain_background_jobs(cancel=True)
-            raise
-        finally:
-            self._keepalive_in_turn = False
-            self._keepalive_reply = self._keepalive_wire = self._keepalive_policy = None
-            if not completed:
-                self.keepalive.invalidate()
+        return _loop.run_turn(self, interactive, self._loop_deps())
 
     def _run_turn(self, interactive: bool) -> tuple[str, str]:
-        if self._run_started is None:
-            self._run_started = monotonic()
-        # Keep session-wide turn numbers while giving each run its own loop budget.
-        start_turn = self.meta["turn"]
-        empty_replies = 0
-        progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
-        overflow_compacted = False
-        while True:
-            m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
-                return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
-            self._check_cancel()
-            self.load_transcript_if_edited()
-            self.flush_notes()
-            pending = self.take_pending_with_meta()
-            for text, images, meta in pending:
-                self.items.append(self._human_message(text, images))
-                self.journal("user", text=text, queued=True, images=len(images), **meta)
-                self.observe("delivered", text=text, images=images)
-            if pending:
-                self.save_transcript()
-                self.save_meta()
-            m["turn"] += 1
-            # * Budget the same system prefix that the main request uses, even after a tool or a lease handoff.
-            self._refresh_todo_prompt()
-            if not overflow_compacted:
-                self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
-            if progress is not None:
-                note = progress.continuation(self.has_background_jobs())
-                if note:
-                    self.append_note(note)
-                    self.journal("progress_reminder", count=progress.sent)
-                    self.save_transcript()
-            self.subagent_jobs.deliver(reopen=m["turn"] == start_turn + 1)
-            if not _subagent.tools_disabled():
-                self.bash_jobs.deliver(reopen=m["turn"] == start_turn + 1)
-            try:
-                self.observe("model_call", turn=m["turn"])
-                with self._with_edit_report():
-                    enabled = _compaction.settings(self.cfg)["enabled"]
-                    checkpoint = _compaction.usage_checkpoint(self) if enabled else None
-                    resp = self.call_model()
-            except ModelError as exc:
-                # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
-                if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
-                    return "error", self.failure_text(exc)
-                if _compaction.overflow(exc):
-                    if not overflow_compacted and self.compact_context(force=True):
-                        overflow_compacted = True
-                        continue
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                if self.edited_pending and exc.rejects_transcript_edit() and self._last_good.is_file():
-                    # * The rejection applies only to the submitted revision. Validate a newer edit separately.
-                    if self.load_transcript_if_edited(when="mid-turn"):
-                        continue
-                    self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
-                    self.meta["user_origins"] = m.pop("rollback_user_origins", m["user_origins"])
-                    m.pop("pending_edit_report", None)
-                    self.context_est = None
-                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
-                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
-                                     "the last accepted transcript was restored.")
-                    self.journal("transcript_revert", error=reason)
-                    self.edited_pending = False
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
-                    continue
-                image_rejected = ((exc.status in (400, 422)
-                                   and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
-                                        or image_input_error(exc.body)))
-                                  or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self._strip_images():
-                    # A rejected image part poisons every later request, including crash resumes: drop the attachments
-                    # and keep going rather than losing the run.
-                    # strip_images already leaves the existing rejection marker in place of each image.
-                    if exc.status in (400, 422):
-                        self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
-                                         "so every image attached so far was removed from your transcript. "
-                                         "Inspect such files with bash before viewing them.")
-                    self.journal("image_strip", error=f"HTTP {exc.status}")
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
-                        and self.provider.strip_reasoning(self.items)):
-                    # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
-                    self.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
-                                     "they were removed from your transcript. Error: " + exc.body[:1000])
-                    self.journal("reasoning_strip", error=exc.body[:1000])
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.code == USAGE_LIMIT_CODE:
-                    return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
-                if exc.code == "context_length_exceeded" or re.search(
-                        r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
-                        r"exceeded the model's context size",
-                        exc.body, re.I):
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                return "error", self.failure_text(exc)
-            except _auth.NeedLogin as exc:
-                return "error", f"{exc}"
-            accepted_edit = self.edited_pending
-            self.edited_pending = False      # the API accepted what we sent
-            m.pop("rollback_user_origins", None)
-            steering = self.steered(list(resp["_steered"])) if resp.get("_steered") else []
-            if accepted_edit or steering:
-                # * A tool can edit history before the next save. Unfinished calls never belong in rollback.
-                write_json(self._last_good, {"items": [*self.items, *steering]})
-            self.account(resp)
-            overflow_compacted = False
-            if checkpoint is not None:
-                self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
-            refused = self.handle_refusal(resp)
-            if refused:
-                # * A refused response discards model output, but accepted steering is still human input.
-                self.items.extend(steering)
-                self.save_transcript()
-                self.save_meta()
-                return "stopped_refusal", refused
-            new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
-                # A completed API request can still contain no answer. Retry without adding empty assistant turns
-                # or extra harness notes to the context; the trace and usage keep every attempt.
-                empty_replies += 1
-                self.items.extend(item for item in new_items if item.get("role") == "user")
-                self.save_transcript()
-                self.save_meta()
-                if empty_replies >= 3:
-                    return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
-                                     "no final answer was received")
-                self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
-                         f"({empty_replies}/2)")
-                self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
-                             attempt=empty_replies, max_retries=2, layer="empty")
-                self._sleep(RETRY_DELAY_S)
-                continue
-            empty_replies = 0
-            if progress is not None:
-                progress.observe(reply)
-            self.items.extend(new_items)
-            if resp.get("status") == "incomplete":
-                self.notes.append(f"[harness] the model response was cut off: "
-                                  f"{json.dumps(resp.get('incomplete_details'))}")
-            if reply:
-                self.journal("assistant", text=reply)
-            if calls or resp.get("status") != "incomplete":
-                self._retain_keepalive(resp, "tools" if calls else "idle")
-            with progress.tool_work(self.has_background_jobs) if progress is not None else contextlib.nullcontext():
-                plan = self._run_tools(calls)
-            if plan is None or not self._apply_checkpoint(plan):
-                self.load_transcript_if_edited(when="mid-turn")
-                self._turn_notes()
-                # * A rejected or empty checkpoint stays in the unsaved tail until the next normal save.
-                # * Accepted steering and other tools still require their ordinary durable delivery.
-                if steering or len(calls) != 1 or calls[0].get("name") != "checkpoint":
-                    self.save_transcript()
-                    self.save_meta()
-            self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
-            # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
-            if not calls and resp.get("status") != "incomplete":
-                return ("replied" if interactive else "done"), reply
+        return _loop.run_turn_loop(self, interactive, self._loop_deps())
 
 
 def main() -> int:

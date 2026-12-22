@@ -7,8 +7,6 @@ An integrity audit reports what it could see in the working directory. It is not
 from __future__ import annotations
 
 import base64
-import ctypes
-import hashlib
 import json
 import math
 import os
@@ -16,28 +14,34 @@ import re
 import select
 import shutil
 import signal
-import stat
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from contextlib import ExitStack
-from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Generator, Iterator
+from typing import Any, Callable
 
 try:
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import shellenv as _shellenv
+    from . import subagent_audit as _audit
+    from . import subagent_catalog as _catalog
+    from . import subagent_config as _config
+    from . import subagent_progress as _progress
     from . import subagent_usage as _usage
 except ImportError:
-    import atomicfile as _atomicfile  # noqa: E402
-    import auth as _auth  # noqa: E402
-    import shellenv as _shellenv  # noqa: E402
+    import atomicfile as _atomicfile
+    import auth as _auth
+    import shellenv as _shellenv
+    import subagent_audit as _audit
+    import subagent_catalog as _catalog
+    import subagent_config as _config
+    import subagent_progress as _progress
     import subagent_usage as _usage
 
 if os.name == "nt":
@@ -46,44 +50,23 @@ if os.name == "nt":
     else:
         import winprocess as _winprocess
 
-PROVIDERS = ("Freehand", "Cursor", "Dsh", "Codex", "Claude", "Kimi", "Pi")
+PROVIDERS = _config.PROVIDERS
 _ACP_PROVIDERS = ("Dsh", "Kimi")
 # * PowerShell starts before the provider timer. Allow startup, tree cleanup and report publication.
 _RELAY_EXIT_GRACE_S = 10
-_RUN_SCAN_BATCH = 4096
-_ACP_HEADER_BYTES = 512 * 1024
-_ACP_READ_BYTES = 256 * 1024
-_ACP_MAX_TOOLS = 8192
-MODES = ("read_only", "no_tools", "read_write")
-EXECUTIONS = ("sequential", "parallel")
-AUDIT_MODES = ("auto", "git", "off")
-AUDIT_MAX_ENTRIES = 50_000
-AUDIT_MAX_HASH_FILE_BYTES = 1024 * 1024
-AUDIT_MAX_HASH_TOTAL_BYTES = 32 * 1024 * 1024
-AUDIT_MAX_SECONDS = 10.0
-_AUDIT_WORKERS = threading.BoundedSemaphore(4)
-_AUDIT_POLL_SECONDS = 0.02
-_AUDIT_TIMEOUT = "workspace audit exceeded its time budget"
-_GIT_MAX_HASH_FILE_BYTES = 8 * 1024 * 1024
-_GIT_CLEAN_MAX_PATHS = 512
-_GIT_CLEAN_LIST_BYTES = 512 * 1024
-_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
-_GIT_STDERR_LINE_BYTES = 8192
-_GIT_EMPTY_TREE = {
-    40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-    64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
-}
-LEGACY_SNAPSHOT = "subagent_legacy_snapshot"
+MODES = _config.MODES
+EXECUTIONS = _config.EXECUTIONS
+AUDIT_MODES = _config.AUDIT_MODES
+LEGACY_SNAPSHOT = _config.LEGACY_SNAPSHOT
 AUDITED = ("read_only", "no_tools")
 ENV_ENVELOPE = "FREEHAND_SUBAGENT_ENVELOPE"
 ENV_RELAY = "FREEHAND_AGENTRELAY_SCRIPT"
 ENV_SHELL = "FREEHAND_AGENTRELAY_SHELL"
-_FREEHAND_SELECTORS = {"--connection", "--auth"}
-_FREEHAND_NEW_ONLY = {"--command-shell", "--provider", "--api-base", "--api-key-env", *_FREEHAND_SELECTORS}
-_FREEHAND_BLOCKED = ("--no-subagent", "--no-tools")
-_FLAG_REJECTION = "Invoke-Agent: Unsupported or relay-managed Freehand argument: "
-# * Exact stderr lines from AgentRelay Exit-Usage. A prefix or a blank line is not a rejection.
-_LEGACY_REJECTION_LINES = frozenset(_FLAG_REJECTION + flag for flag in _FREEHAND_BLOCKED)
+_FREEHAND_SELECTORS = _config._FREEHAND_SELECTORS
+_FREEHAND_NEW_ONLY = _config._FREEHAND_NEW_ONLY
+_FREEHAND_BLOCKED = _config._FREEHAND_BLOCKED
+_FLAG_REJECTION = _config._FLAG_REJECTION
+_LEGACY_REJECTION_LINES = _config._LEGACY_REJECTION_LINES
 _CURSOR_RETRY_INTERVAL = 0.75
 _CURSOR_RETRY_LOCK = threading.Lock()
 _cursor_next_retry = 0.0
@@ -97,50 +80,13 @@ _CURSOR_CONFIG_RENAME = re.compile(
 )
 _WINDOWS_POWERSHELL = {"powershell", "powershell.exe"}
 _PS7_REQUIRED = "AgentRelay requires PowerShell 7 (pwsh), not Windows PowerShell 5.1."
-_BULKY = {".venv", "node_modules", ".git", ".ci_cache", ".mypy_cache", ".pytest_cache", ".ruff_cache",
-          "__pycache__", ".cache", "target", "dist", "build"}
-_CATALOG_NAME = "sessions.json"
-_CATALOG_TEMP = re.compile(rf"\.{re.escape(_CATALOG_NAME)}\.[0-9a-f]{{32}}\.tmp")
-_ATOMIC_TEMP = re.compile(r"\.[0-9a-f]{32}\.tmp")
-_CATALOG_LOCK = threading.Lock()
-_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-_DIRECTORY = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
-# * A name surrogate can redirect a path to another filesystem object.
-_NAME_SURROGATE = 0x20000000
-# * Set on cloud placeholders. Opening the file recalls it, so the audit keeps directory metadata only.
-_RECALL = (getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_OPEN", 0x40000)
-           | getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS", 0x400000))
-_SYMLINK_TAG = 0xA000000C
-_MOUNT_POINT_TAG = 0xA0000003
-_LINK_REPARSE_TAGS = frozenset((_SYMLINK_TAG, _MOUNT_POINT_TAG))
-_OWNER_CLOCK_SLACK_NS = 2_000_000_000
-AUDIT_LIMITATIONS = (
-    "not an OS sandbox",
-    "does not see writes outside the working directory",
-    "does not see changes restored before the second snapshot",
-    "does not follow symlinks or directory junctions",
-    "records placeholder and other non-link reparse files by tag and ctime without opening them",
-    "Git checks tracked and non-ignored files; ignored caches and artifacts are not scanned",
-    "clean means no changes detected within the observed scope",
-    "the filesystem fallback checks large files by metadata and only the identity of opaque directories "
-    "(.git, caches, .venv, node_modules and build trees), not their contents",
-    "Stop and time limits bound the turn's wait; a blocked OS filesystem operation can outlive the audit",
-    "a blocked operation keeps its audit worker slot until it exits; audits are incomplete when all slots are busy",
-)
-DEFAULT_SUBAGENT: dict[str, Any] = {
-    "enabled": False,
-    "backend": "agentrelay",
-    "relay_script": None,
-    "shell": None,
-    "default_timeout_s": 600,
-    "auto_background": True,
-    "max_depth": 1,
-    "max_parallel": 16,
-    "audit": "auto",
-    "max_output_chars": 20000,
-    "default_model": None,
-    "models": {},
-}
+_RUN_SCAN_BATCH = _progress._RUN_SCAN_BATCH
+_ACP_HEADER_BYTES = _progress._ACP_HEADER_BYTES
+_ACP_READ_BYTES = _progress._ACP_READ_BYTES
+_ACP_MAX_TOOLS = _progress._ACP_MAX_TOOLS
+_OWNER_CLOCK_SLACK_NS = _progress._OWNER_CLOCK_SLACK_NS
+_CATALOG_LOCK = _catalog.LOCK
+DEFAULT_SUBAGENT: dict[str, Any] = _config.DEFAULT_SUBAGENT
 PROMPT_NOTE = (
     "\n## Subagent\n\n"
     "You can delegate a self-contained task with the subagent tool. Delegation is optional.\n"
@@ -255,159 +201,21 @@ def _child_depth() -> str:
     return "1"
 
 
-def _plain(value: Any, label: str, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
-        raise ValueError(f"{label} must be a non-empty string")
-    if len(value) > limit or any(ch in value for ch in "\x00\r\n"):
-        raise ValueError(f"{label} must be a single line of at most {limit} characters")
-    return value
-
-
-def _path_text(value: Any, label: str, limit: int) -> str:
-    """A literal filesystem path. Spaces, quotes and newlines stay in the path text."""
-    if not isinstance(value, str) or value == "":
-        raise ValueError(f"{label} must be a non-empty path")
-    if "\x00" in value:
-        raise ValueError(f"{label} must not contain a NUL character")
-    if len(value) > limit:
-        raise ValueError(f"{label} must be at most {limit} characters")
-    return value
-
-
-def _int_between(value: Any, label: str, lo: int, hi: int) -> int:
-    if type(value) is not int or not lo <= value <= hi:
-        raise ValueError(f"{label} must be an integer from {lo} to {hi}")
-    return value
-
-
-def _string_list(value: Any, label: str) -> list[str]:
-    if not isinstance(value, list) or any(not isinstance(item, str) or "\x00" in item for item in value):
-        raise ValueError(f"{label} must be a list of strings without NUL characters")
-    return value
-
-
-def _validate_role_utf8(text: str, label: str) -> None:
-    # * JSON can contain lone surrogates that cannot be written to the prompt or the journal.
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"{label} must be valid UTF-8 text") from None
-
-
-def _role_path(value: Any, label: str) -> None:
-    text = _path_text(value, label, 1024)
-    _validate_role_utf8(text, label)
-    if not text.strip():
-        raise ValueError(f"{label} must not be blank")
-    path = Path(text)
-    if path.drive and not path.root:
-        raise ValueError(f"{label} must not be drive-relative")
-
-
-def validate_config(value: Any) -> None:
-    """Reject illegal subagent settings. Unknown nested keys are kept by the caller."""
-    if value is None:
-        return
-    if not isinstance(value, dict):
-        raise ValueError("subagent must be a JSON object")
-    for key in ("enabled", "auto_background"):
-        if key in value and type(value[key]) is not bool:
-            raise ValueError(f"subagent.{key} must be true or false")
-    if "backend" in value and value["backend"] != "agentrelay":
-        raise ValueError('subagent.backend must be "agentrelay"')
-    for key in ("relay_script", "shell"):
-        if key not in value or value[key] is None:
-            continue
-        # * Config stores path text. Existence is checked when a call resolves the path.
-        _path_text(value[key], f"subagent.{key}", 1024)
-    if "default_model" in value and value["default_model"] is not None:
-        _plain(value["default_model"], "subagent.default_model", 1024)
-    if "default_timeout_s" in value:
-        _int_between(value["default_timeout_s"], "subagent.default_timeout_s", 1, 86400)
-    if "max_depth" in value:
-        _int_between(value["max_depth"], "subagent.max_depth", 1, 32)
-    if "max_parallel" in value:
-        _int_between(value["max_parallel"], "subagent.max_parallel", 1, 16)
-    if "audit" in value and value["audit"] not in AUDIT_MODES:
-        raise ValueError("subagent.audit must be auto, git, or off")
-    if "max_output_chars" in value:
-        _int_between(value["max_output_chars"], "subagent.max_output_chars", 1, 1_000_000)
-    models = value.get("models", {})
-    if models is None:
-        models = {}
-    if not isinstance(models, dict):
-        raise ValueError("subagent.models must be an object of route aliases")
-    for alias, entry in models.items():
-        _plain(alias, "subagent.models key", 128)
-        if not isinstance(entry, dict):
-            raise ValueError(f"subagent.models.{alias} must be an object")
-        if entry.get("provider") not in PROVIDERS:
-            names = ", ".join(PROVIDERS)
-            raise ValueError(f"subagent.models.{alias}.provider must be one of {names}")
-        if entry.get("connection") is not None:
-            label = f"subagent.models.{alias}.connection"
-            if entry["provider"] != "Freehand":
-                raise ValueError(f"{label} only applies to Freehand routes")
-            if _plain(entry["connection"], label, 1024).startswith("-"):
-                raise ValueError(f"{label} must be a connection ID or name without a leading dash")
-        _plain(entry.get("model"), f"subagent.models.{alias}.model", 512)
-        if "reasoning" in entry and entry["reasoning"] is not None:
-            _plain(entry["reasoning"], f"subagent.models.{alias}.reasoning", 32)
-        if "description" in entry and entry["description"] is not None:
-            _plain(entry["description"], f"subagent.models.{alias}.description", 512)
-        if entry.get("prompt_file") is not None:
-            _role_path(entry["prompt_file"], f"subagent.models.{alias}.prompt_file")
-        if entry.get("prompt_files") is not None:
-            label = f"subagent.models.{alias}.prompt_files"
-            for index, path in enumerate(_string_list(entry["prompt_files"], label)):
-                _role_path(path, f"{label}[{index}]")
-        inline = entry.get("system_prompt")
-        if inline is not None:
-            label = f"subagent.models.{alias}.system_prompt"
-            if not isinstance(inline, str) or not inline.strip() or "\x00" in inline:
-                raise ValueError(f"{label} must be non-blank text without NUL characters")
-            _validate_role_utf8(inline, label)
-        if type(entry.get("allow_delegation", False)) is not bool:
-            raise ValueError(f"subagent.models.{alias}.allow_delegation must be true or false")
-        if "provider_args" in entry and entry["provider_args"] is not None:
-            _string_list(entry["provider_args"], f"subagent.models.{alias}.provider_args")
-        if "timeout_s" in entry and entry["timeout_s"] is not None:
-            _int_between(entry["timeout_s"], f"subagent.models.{alias}.timeout_s", 1, 86400)
-        if entry.get("idle_timeout_s") is not None:
-            _int_between(entry["idle_timeout_s"], f"subagent.models.{alias}.idle_timeout_s", 1, 86400)
-        modes = entry.get("mode_args", {})
-        if modes is None:
-            modes = {}
-        if not isinstance(modes, dict):
-            raise ValueError(f"subagent.models.{alias}.mode_args must be an object")
-        for mode, args in modes.items():
-            if mode not in MODES:
-                raise ValueError(f"subagent.models.{alias}.mode_args keys must be {', '.join(MODES)}")
-            _string_list(args, f"subagent.models.{alias}.mode_args.{mode}")
-    default = value.get("default_model")
-    if isinstance(default, str) and default not in models:
-        raise ValueError("subagent.default_model must name a key in subagent.models")
-
-
-def merge_config(raw: Any) -> dict[str, Any]:
-    """Defaults plus the user's object, including keys this version does not interpret."""
-    validate_config(raw)
-    merged = {**DEFAULT_SUBAGENT, **(raw or {})}
-    merged["models"] = dict(merged["models"] or {})
-    return merged
-
-
-def snapshot_digest(raw: dict[str, Any]) -> str:
-    """Identify a stored legacy section without filling defaults or retaining its route arguments."""
-    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("ascii")).hexdigest()
-
-
-def configuration(agent: Any) -> dict[str, Any] | None:
-    raw = agent.cfg.get("subagent")
-    try:
-        return merge_config(raw)
-    except ValueError:
-        return None
+# * Route config and validation live in subagent_config; names stay on this facade.
+_plain = _config._plain
+_path_text = _config._path_text
+_int_between = _config._int_between
+_string_list = _config._string_list
+_validate_role_utf8 = _config._validate_role_utf8
+_role_path = _config._role_path
+validate_config = _config.validate_config
+merge_config = _config.merge_config
+snapshot_digest = _config.snapshot_digest
+configuration = _config.configuration
+_aliases = _config._aliases
+_route_args = _config._route_args
+_freehand_args = _config._freehand_args
+check_route_arguments = _config.check_route_arguments
 
 
 def _enabled(cfg: dict[str, Any]) -> bool:
@@ -613,759 +421,111 @@ def _same_dir(left: str, right: str) -> bool:
     return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
 
 
-def _reparse_tag(info: os.stat_result) -> int:
-    return int(getattr(info, "st_reparse_tag", 0) or 0)
-
-
-def _is_link(info: os.stat_result) -> bool:
-    # * Name surrogates only. Cloud placeholders and compressed files also have the reparse attribute.
-    return stat.S_ISLNK(info.st_mode) or _reparse_tag(info) in _LINK_REPARSE_TAGS
-
-
-def _metadata_reparse(info: os.stat_result) -> bool:
-    """A non-link reparse file. Opening it can hydrate a cloud placeholder."""
-    if _is_link(info) or stat.S_ISDIR(info.st_mode):
-        return False
-    if _reparse_tag(info):
-        return True
-    attributes = int(getattr(info, "st_file_attributes", 0) or 0)
-    return bool(attributes & (_REPARSE | _RECALL))
-
-
-def _entry_stat(entry: os.DirEntry) -> os.stat_result:
-    # * On Windows this is FindFirstFile data. lstat() would open a non-link reparse point and may hydrate it.
-    return entry.stat(follow_symlinks=False)
-
-
-def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def _matches_descriptor(fingerprint: tuple[int, ...], descriptor: int) -> bool:
-    # * Windows can report different ctimes for the same file through lstat and fstat.
-    opened = _fingerprint(os.fstat(descriptor))
-    return opened[:-1] == fingerprint[:-1] if os.name == "nt" else opened == fingerprint
-
-
-def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) -> str:
-    # * Nonblocking open protects the scan when a regular file is replaced with a FIFO between stat and open.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fingerprint = _fingerprint(info)
-    cooperate()
-    if os.name == "nt" and _windows_reparse(path) is not None:
-        raise OSError("file became a reparse point before hashing")
-    cooperate()
-    descriptor = os.open(path, flags)
-    try:
-        cooperate()
-        if not _matches_descriptor(fingerprint, descriptor):
-            raise OSError("file changed before hashing")
-        digest = hashlib.sha256()
-        remaining = info.st_size
-        while remaining:
-            cooperate()
-            chunk = os.read(descriptor, min(remaining, 1024 * 1024))
-            cooperate()
-            if not chunk:
-                raise OSError("file shrank while hashing")
-            digest.update(chunk)
-            remaining -= len(chunk)
-        cooperate()
-        if os.name == "nt" and _windows_reparse(path) is not None:
-            raise OSError("file became a reparse point while hashing")
-        cooperate()
-        latest = path.lstat()
-        cooperate()
-        if (_is_link(latest) or _fingerprint(latest) != fingerprint
-                or not _matches_descriptor(fingerprint, descriptor)):
-            raise OSError("file changed while hashing")
-        cooperate()
-        return digest.hexdigest()
-    finally:
-        os.close(descriptor)
-
-
-class _AuditLimit(Exception):
-    pass
-
-
-class _Snapshot:
-    def __init__(self, cooperate: Callable[[], None], deadline: float = math.inf) -> None:
-        self.cooperate = cooperate
-        self.deadline = deadline
-        self.entries = self.hash_bytes = self.hashed = self.metadata = 0
-        self.unreadable: set[str] = set()
-        self.records: dict[str, tuple[Any, ...]] = {}
-        self.strategy = "none"
-        self.git: str | None = None
-        self.head: str | None = None
-        # * Keep changes invisible to porcelain together so overlapping jobs can filter new artifact paths.
-        self.head_paths: dict[str, str] = {}
-        self.clean_hashes: dict[bytes, str] = {}
-        self.git_root: Path | None = None
-        self.missing_root = False
-        self.incomplete = False
-        self.reason = ""
-
-    def check(self) -> None:
-        self.cooperate()
-        if time.monotonic() >= self.deadline:
-            raise _AuditLimit(_AUDIT_TIMEOUT)
-
-    def count(self) -> None:
-        self.check()
-        self.entries += 1
-        if self.entries > AUDIT_MAX_ENTRIES:
-            raise _AuditLimit("workspace audit exceeded its entry budget")
-
-    def fingerprint(self, path: Path, info: os.stat_result, limit: int) -> tuple[Any, ...]:
-        self.check()
-        fingerprint = _fingerprint(info)
-        if _is_link(info):
-            target = os.readlink(path)
-            self.check()
-            if _fingerprint(path.lstat()) != fingerprint:
-                raise OSError("link changed while reading")
-            return ("link", target, *fingerprint)
-        if stat.S_ISREG(info.st_mode) and not _metadata_reparse(info) and info.st_size <= limit:
-            if self.strategy == "git" or self.hash_bytes + info.st_size <= AUDIT_MAX_HASH_TOTAL_BYTES:
-                self.hash_bytes += info.st_size
-                digest = _hash_file(path, info, self.check)
-                self.hashed += 1
-                return ("file", fingerprint, digest)
-        self.metadata += 1
-        if stat.S_ISREG(info.st_mode) and not _metadata_reparse(info):
-            return ("file", fingerprint, None)
-        return ("meta", _reparse_tag(info), *fingerprint)
+# * Audit state and scanning live in subagent_audit. Public and private names stay available on this facade.
+AUDIT_LIMITATIONS = _audit.AUDIT_LIMITATIONS
+AUDIT_MAX_ENTRIES = _audit.AUDIT_MAX_ENTRIES
+AUDIT_MAX_HASH_FILE_BYTES = _audit.AUDIT_MAX_HASH_FILE_BYTES
+AUDIT_MAX_HASH_TOTAL_BYTES = _audit.AUDIT_MAX_HASH_TOTAL_BYTES
+AUDIT_MAX_SECONDS = _audit.AUDIT_MAX_SECONDS
+_AUDIT_WORKERS = _audit._AUDIT_WORKERS
+_AUDIT_POLL_SECONDS = _audit._AUDIT_POLL_SECONDS
+_AUDIT_TIMEOUT = _audit._AUDIT_TIMEOUT
+_GIT_MAX_HASH_FILE_BYTES = _audit._GIT_MAX_HASH_FILE_BYTES
+_GIT_CLEAN_MAX_PATHS = _audit._GIT_CLEAN_MAX_PATHS
+_GIT_CLEAN_LIST_BYTES = _audit._GIT_CLEAN_LIST_BYTES
+_GIT_MAX_OUTPUT_BYTES = _audit._GIT_MAX_OUTPUT_BYTES
+_GIT_STDERR_LINE_BYTES = _audit._GIT_STDERR_LINE_BYTES
+_GIT_EMPTY_TREE = _audit._GIT_EMPTY_TREE
+_CATALOG_NAME = _audit._CATALOG_NAME
+_CATALOG_TEMP = _audit._CATALOG_TEMP
+_ATOMIC_TEMP = _audit._ATOMIC_TEMP
+_BULKY = _audit._BULKY
+_REPARSE = _audit._REPARSE
+_DIRECTORY = _audit._DIRECTORY
+_NAME_SURROGATE = _audit._NAME_SURROGATE
+_RECALL = _audit._RECALL
+_SYMLINK_TAG = _audit._SYMLINK_TAG
+_MOUNT_POINT_TAG = _audit._MOUNT_POINT_TAG
+_LINK_REPARSE_TAGS = _audit._LINK_REPARSE_TAGS
+_reparse_tag = _audit._reparse_tag
+_is_link = _audit._is_link
+_metadata_reparse = _audit._metadata_reparse
+_entry_stat = _audit._entry_stat
+_fingerprint = _audit._fingerprint
+_matches_descriptor = _audit._matches_descriptor
+_AuditLimit = _audit._AuditLimit
+_Snapshot = _audit._Snapshot
+_AuditGroup = _audit._AuditGroup
+_excluded = _audit._excluded
+_directory_info = _audit._directory_info
+_git_file = _audit._git_file
+_git = _audit._git
+_git_root = _audit._git_root
+_git_fields = _audit._git_fields
+_git_path = _audit._git_path
+_clean_git_paths = _audit._clean_git_paths
+_clean_file_info = _audit._clean_file_info
+_sample_clean_git = _audit._sample_clean_git
+_scan_git = _audit._scan_git
+_scan = _audit._scan
+_visible = _audit._visible
+_record_changed = _audit._record_changed
+_git_change = _audit._git_change
+_preview_integrity = _audit._preview_integrity
+_windows_path = _audit._windows_path
+_windows_attributes = _audit._windows_attributes
+_windows_reparse = _audit._windows_reparse
+if os.name == "nt":
+    _FileAttributes = _audit._FileAttributes
+    _FindData = _audit._FindData
+    _file_api = _audit._file_api
+    _get_file_attributes = _audit._get_file_attributes
+    _find_first_file = _audit._find_first_file
+    _find_close = _audit._find_close
+    _INVALID_FIND_HANDLE = _audit._INVALID_FIND_HANDLE
 
 
 def _path_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
-def _excluded(path: Path, exclude: set[Path]) -> bool:
-    # * Only the parent session's own directories can contain its atomic replacement files.
-    return (path in exclude or bool(_ATOMIC_TEMP.fullmatch(path.name) and any(path.parent == p.parent for p in exclude))
-            or bool(_CATALOG_TEMP.fullmatch(path.name) and path.with_name(_CATALOG_NAME) in exclude))
-
-
-def _scan_metadata(root: Path, exclude: set[Path], snap: _Snapshot) -> None:
-    stack = [root]
-    while stack:
-        snap.check()
-        directory = stack.pop()
-        try:
-            identity, directory_info = _directory_info(directory, snap)
-            with os.scandir(directory) as iterator:
-                snap.check()
-                for entry in iterator:
-                    snap.count()
-                    path = Path(entry.path)
-                    if _excluded(path, exclude):
-                        continue
-                    try:
-                        listed = _entry_stat(entry)
-                        snap.check()
-                        flags = getattr(listed, "st_file_attributes", 0)
-                        directory_entry = stat.S_ISDIR(listed.st_mode) and not _is_link(listed)
-                        if directory_entry and entry.name.lower() in _BULKY:
-                            # * Windows directory listings can omit inode numbers. Avoid opening recall points.
-                            info = listed if flags & (_REPARSE | _RECALL) else path.lstat()
-                            snap.check()
-                            if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-                                raise OSError("directory changed during scan")
-                            snap.records[str(path)] = ("dir-opaque", info.st_dev, info.st_ino, info.st_mode,
-                                                       _reparse_tag(info))
-                            snap.metadata += 1
-                            continue
-                        if directory_entry and flags & (_REPARSE | _RECALL):
-                            snap.records[str(path)] = ("dir-reparse", _reparse_tag(listed), *_fingerprint(listed))
-                            snap.metadata += 1
-                            continue
-                        info = listed if _metadata_reparse(listed) else path.lstat()
-                        snap.check()
-                        if not _is_link(info) and stat.S_ISDIR(info.st_mode):
-                            stack.append(path)
-                            snap.records[str(path)] = ("dir", info.st_dev, info.st_ino, info.st_mode)
-                        else:
-                            snap.records[str(path)] = snap.fingerprint(path, info, AUDIT_MAX_HASH_FILE_BYTES)
-                    except OSError:
-                        snap.unreadable.add(str(path))
-                    snap.check()
-            snap.check()
-            current, fingerprint = _directory_info(directory, snap)
-            if current != identity or (fingerprint != directory_info
-                                       and not any(p.parent == directory for p in exclude)):
-                raise OSError("directory changed during scan")
-            if directory == root:
-                snap.records[str(root)] = identity
-        except OSError:
-            snap.unreadable.add(str(directory))
-
-
-if os.name == "nt":
-    class _FileAttributes(ctypes.Structure):
-        _fields_ = [
-            ("flags", wintypes.DWORD), ("created", wintypes.FILETIME), ("accessed", wintypes.FILETIME),
-            ("written", wintypes.FILETIME), ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD),
-        ]
-
-    class _FindData(ctypes.Structure):
-        _fields_ = [
-            ("attrs", _FileAttributes), ("tag", wintypes.DWORD), ("reserved", wintypes.DWORD),
-            ("name", wintypes.WCHAR * 260), ("alternate_name", wintypes.WCHAR * 14),
-        ]
-
-    _file_api = ctypes.WinDLL("kernel32", use_last_error=True)
-    _get_file_attributes = _file_api.GetFileAttributesExW
-    _get_file_attributes.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_FileAttributes))
-    _get_file_attributes.restype = wintypes.BOOL
-    _find_first_file = _file_api.FindFirstFileW
-    _find_first_file.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_FindData))
-    _find_first_file.restype = wintypes.HANDLE
-    _find_close = _file_api.FindClose
-    _find_close.argtypes = (wintypes.HANDLE,)
-    _find_close.restype = wintypes.BOOL
-    _INVALID_FIND_HANDLE = ctypes.c_void_p(-1).value
-
-
-def _windows_path(path: Path) -> str:
-    name = str(path)
-    if not name.startswith("\\\\?\\"):
-        name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
-    return name
-
-
-def _windows_attributes(path: Path) -> _FileAttributes:
-    # * A targeted attributes lookup avoids opening placeholders or enumerating ignored siblings.
-    attrs = _FileAttributes()
-    if not _get_file_attributes(_windows_path(path), 0, ctypes.byref(attrs)):
-        error = ctypes.get_last_error()
-        if error in (2, 3):
-            raise FileNotFoundError(str(path))
-        raise ctypes.WinError(error)
-    return attrs
-
-
-def _windows_reparse(path: Path) -> tuple[int, ...] | None:
-    attrs = _windows_attributes(path)
-    if attrs.flags & (_REPARSE | _RECALL):
-        return (attrs.flags, attrs.size_high, attrs.size_low, attrs.created.dwHighDateTime,
-                attrs.created.dwLowDateTime, attrs.written.dwHighDateTime, attrs.written.dwLowDateTime)
-    return None
-
-
-def _directory_info(path: Path, snap: _Snapshot) -> tuple[tuple[Any, ...], tuple[int, ...]]:
-    snap.check()
-    if os.name == "nt" and path.parent != path:
-        attrs = _windows_attributes(path)
-        if attrs.flags & _RECALL:
-            raise OSError("directory is an opaque recall placeholder")
-        if attrs.flags & _REPARSE:
-            # * FindFirstFileW reports the tag without opening the target. Drive and UNC anchors use lstat.
-            snap.check()
-            found = _FindData()
-            handle = _find_first_file(_windows_path(path), ctypes.byref(found))
-            if handle == _INVALID_FIND_HANDLE:
-                error = ctypes.get_last_error()
-                if error in (2, 3):
-                    raise FileNotFoundError(str(path))
-                raise ctypes.WinError(error)
-            if not _find_close(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-            attrs = found.attrs
-            if not attrs.flags & _DIRECTORY or attrs.flags & _RECALL:
-                raise OSError("directory is unavailable without recall")
-            if attrs.flags & _REPARSE:
-                if not found.tag or found.tag & _NAME_SURROGATE:
-                    raise OSError("directory is a link or has an unknown reparse tag")
-                identity = (attrs.flags, found.tag, attrs.created.dwHighDateTime, attrs.created.dwLowDateTime)
-                return ("dir-reparse", *identity), (*identity, attrs.written.dwHighDateTime,
-                                                    attrs.written.dwLowDateTime)
-    snap.check()
-    info = path.lstat()
-    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise OSError("audit path is a link or non-directory")
-    return ("dir", info.st_dev, info.st_ino, info.st_mode), _fingerprint(info)
-
-
-def _git_file(root: Path, path: Path, snap: _Snapshot) -> tuple[Any, ...] | None:
-    try:
-        parent = root
-        for part in path.relative_to(root).parts[:-1]:
-            parent /= part
-            _directory_info(parent, snap)
-        if os.name == "nt":
-            snap.check()
-            reparse = _windows_reparse(path)
-            snap.check()
-            if reparse is not None:
-                snap.metadata += 1
-                return ("reparse", *reparse)
-        snap.check()
-        return snap.fingerprint(path, path.lstat(), _GIT_MAX_HASH_FILE_BYTES)
-    except FileNotFoundError:
-        return None
-
-
-def _git(root: Path, snap: _Snapshot, *args: str, sample: bool = False) -> tuple[int, bytes, bool]:
-    snap.check()
-    assert snap.git is not None
-    env = {key: val for key, val in os.environ.items() if key.upper() not in {
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_LITERAL_PATHSPECS",
-        "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
-    }}
-    env["LC_ALL"] = "C"
-    env["GIT_NO_LAZY_FETCH"] = "1"
-    # * Older Git can attempt a fetch for missing objects even during a tree diff.
-    env["GIT_ALLOW_PROTOCOL"] = ""
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-    proc = subprocess.Popen(
-        [snap.git, "-C", str(root), "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", *args],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **options,
+def _audit_runtime() -> _audit.AuditRuntime:
+    reparse = None
+    attributes = None
+    if os.name == "nt":
+        if _windows_reparse is not _audit._windows_reparse:
+            reparse = _windows_reparse
+        attributes = _get_file_attributes
+    return _audit.AuditRuntime(
+        hash_file=_hash_file,
+        entry_stat=_entry_stat,
+        windows_reparse=reparse,
+        get_file_attributes=attributes,
+        attach_live_job=_attach_live_job,
+        exit_check=_exit_check,
+        reap=_reap,
+        max_entries=AUDIT_MAX_ENTRIES,
+        max_hash_file_bytes=AUDIT_MAX_HASH_FILE_BYTES,
+        max_hash_total_bytes=AUDIT_MAX_HASH_TOTAL_BYTES,
+        git_max_hash_file_bytes=_GIT_MAX_HASH_FILE_BYTES,
+        workers=_AUDIT_WORKERS,
     )
-    job = None
-    limit = _GIT_CLEAN_LIST_BYTES if sample else _GIT_MAX_OUTPUT_BYTES
-    output = b""
-    read_errors: list[Exception] = []
-    outside_worktree = unreadable = False
-
-    def read_stdout() -> None:
-        nonlocal output
-        try:
-            output = proc.stdout.read(limit + 1)
-        except OSError as exc:
-            read_errors.append(exc)
-
-    def read_stderr() -> None:
-        nonlocal outside_worktree, unreadable
-        try:
-            while True:
-                snap.check()
-                line = proc.stderr.readline(_GIT_STDERR_LINE_BYTES).lower()
-                if not line:
-                    return
-                outside_worktree |= line.startswith((b"fatal: not a git repository",
-                                                     b"fatal: this operation must be run in a work tree"))
-                unreadable |= line.startswith((b"warning: could not open directory ", b"warning: unable to access ",
-                                               b"warning: cannot access ", b"warning: could not read "))
-                unreadable |= (line.startswith((b"warning: ", b"error: "))
-                               and line.rstrip().endswith((b": permission denied", b": access is denied")))
-        except (OSError, _AuditLimit) as exc:
-            read_errors.append(exc)
-
-    readers = [threading.Thread(target=read, daemon=True) for read in (read_stdout, read_stderr)]
-    try:
-        if os.name == "nt":
-            job = _attach_live_job(proc)
-        snap.check()
-        with ExitStack() as stack:
-            exited = _exit_check(proc, stack)
-            for reader in readers:
-                reader.start()
-            while True:
-                reading = any(reader.is_alive() for reader in readers)
-                snap.check()
-                if read_errors:
-                    raise read_errors[0]
-                if len(output) > limit:
-                    if sample:
-                        break
-                    raise _AuditLimit("Git status exceeded the audit output budget")
-                if not reading:
-                    break
-                for reader in readers:
-                    reader.join(timeout=0.01)
-            while len(output) <= limit and not exited():
-                snap.check()
-                time.sleep(0.01)
-            snap.check()
-    finally:
-        problem = _reap(proc, job, {})
-        # * Keep the scan's slot until both pipe readers exit, even if process cleanup stalls.
-        for reader in readers:
-            if reader.ident is not None:
-                reader.join()
-        proc.stdout.close()
-        proc.stderr.close()
-        if problem:
-            snap.reason = f"Git audit cleanup failed: {problem}"
-    if snap.reason:
-        raise OSError(snap.reason)
-    if unreadable:
-        raise OSError("Git could not access workspace paths during the audit")
-    if sample and len(output) > limit:
-        # * A large index only rules out the optional clean-file sample.
-        return 0, b"", False
-    return proc.returncode, output, outside_worktree
 
 
-def _git_root(root: Path, snap: _Snapshot) -> Path | None:
-    # * Windows executable lookup otherwise checks the process cwd before the configured PATH.
-    executable = "git.exe" if os.name == "nt" else "git"
-    for directory in os.get_exec_path():
-        snap.check()
-        candidate = Path(directory.strip('"')) / executable
-        if candidate.is_absolute() and candidate.is_file():
-            snap.check()
-            if os.access(candidate, os.X_OK):
-                snap.git = str(candidate)
-                break
-    if snap.git is None:
-        return None
-    rc, output, outside_worktree = _git(root, snap, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
-    if rc and outside_worktree:
-        return None
-    inside, _, top = output.removesuffix(b"\n").partition(b"\n")
-    if os.name == "nt":
-        top = top.removesuffix(b"\r")
-    if rc or inside.rstrip(b"\r") != b"true" or not top:
-        raise OSError("Git could not identify the workspace")
-    snap.check()
-    git_root = Path(os.fsdecode(top)).resolve(strict=True)
-    if not root.is_relative_to(git_root):
-        raise OSError("Git worktree does not contain the audited directory")
-    return git_root
-
-
-def _git_fields(output: bytes, snap: _Snapshot) -> Iterator[bytes]:
-    start = 0
-    while start < len(output):
-        snap.count()
-        end = output.find(b"\0", start)
-        if end < 0:
-            raise OSError("truncated Git audit output")
-        yield output[start:end]
-        start = end + 1
-
-
-def _git_path(base: Path, root: Path, field: bytes, exclude: set[Path]) -> Path | None:
-    path = base / os.fsdecode(field)
-    if not field or ".." in path.parts or not path.is_relative_to(root):
-        return None
-    if _excluded(path, exclude) or any(p in exclude for p in path.parents):
-        return None
-    return path
-
-
-def _clean_git_paths(root: Path, snap: _Snapshot, pathspec: list[str]) -> Iterator[bytes]:
-    rc, output, _ = _git(root, snap, "ls-files", "-z", "--cached", "--stage", "--full-name", "--", *pathspec,
-                         sample=True)
-    if rc:
-        raise OSError("Git could not list tracked files")
-    if output.count(b"\0") > _GIT_CLEAN_MAX_PATHS:
-        return
-    for row in output.removesuffix(b"\0").split(b"\0"):
-        snap.check()
-        mode, _, filename = row.partition(b"\t")
-        # * A Git symlink can appear as a regular file on Windows. Skip it, gitlinks and unmerged stages.
-        if mode.startswith((b"100644 ", b"100755 ")) and mode.endswith(b" 0"):
-            yield filename
-
-
-def _clean_file_info(root: Path, path: Path, snap: _Snapshot) -> os.stat_result | None:
-    # * Attribute probes avoid opening offline files or following junctions through a tracked path.
-    opaque = _REPARSE | _RECALL | stat.FILE_ATTRIBUTE_OFFLINE
-    parent = root
-    for part in path.relative_to(root).parts:
-        snap.check()
-        flags = _windows_attributes(parent).flags
-        if flags & opaque or not flags & _DIRECTORY:
-            return None
-        parent /= part
-    snap.check()
-    if _windows_attributes(path).flags & (opaque | _DIRECTORY):
-        return None
-    snap.check()
-    info = path.lstat()
-    if stat.S_ISREG(info.st_mode) and not info.st_file_attributes & opaque:
-        return info
-    return None
-
-
-def _sample_clean_git(root: Path, top: Path, exclude: set[Path], snap: _Snapshot, before: _Snapshot | None,
-                      rows: dict[Path, bytes], pathspec: list[str]) -> None:
-    # * Git for Windows can miss same-size edits with restored mtime. Compare only paired content digests.
-    if root.drive.startswith("\\\\") or (before and (top != before.git_root or snap.head != before.head)):
-        return
-    candidates = iter(before.clean_hashes) if before else _clean_git_paths(root, snap, pathspec)
-    remaining = AUDIT_MAX_HASH_TOTAL_BYTES
-    for filename in candidates:
-        snap.check()
-        path = _git_path(top, root, filename, exclude)
-        if path is None or path in rows:
-            continue
-        try:
-            info = _clean_file_info(root, path, snap)
-            if info is None or info.st_size > min(remaining, AUDIT_MAX_HASH_FILE_BYTES):
-                continue
-            remaining -= info.st_size
-            digest = _hash_file(path, info, snap.check)
-            snap.hashed += 1
-            if before is None:
-                snap.clean_hashes[filename] = digest
-            elif before.clean_hashes[filename] != digest:
-                snap.head_paths[str(path)] = "modified"
-        except OSError:
-            # * An unavailable sample is not evidence of an edit. Dirty files retain their mandatory audit.
-            continue
-
-
-def _scan_git(root: Path, top: Path, exclude: set[Path], snap: _Snapshot, before: _Snapshot | None) -> None:
-    previous_head = before.head if before is not None and before.git_root == top else None
-    rc, head, _ = _git(root, snap, "rev-parse", "--verify", "--quiet", "HEAD")
-    if rc == 1 and not head:
-        snap.head = ""
-    elif rc == 0 and re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head.strip()):
-        snap.head = head.strip().decode("ascii")
-    else:
-        raise OSError("Git could not read HEAD")
-    pathspec = [".", *(f":(exclude,literal){p.relative_to(root).as_posix()}"
-                       for p in sorted(exclude) if p.is_relative_to(root))]
-    rc, output, _ = _git(root, snap, "status", "--porcelain=v1", "-z", "-uall", "--", *pathspec)
-    if rc:
-        raise OSError("Git status failed")
-    rows: dict[Path, bytes] = {}
-    fields = _git_fields(output, snap)
-    staged = False
-    for field in fields:
-        if len(field) < 4 or field[2:3] != b" ":
-            raise OSError("invalid Git status output")
-        xy = field[:2]
-        path = _git_path(top, root, field[3:], exclude)
-        staged |= xy[:1] not in (b" ", b"?")
-        if b"R" in xy or b"C" in xy:
-            filename = next(fields, b"")
-            if not filename:
-                raise OSError("truncated Git rename")
-            source = _git_path(top, root, filename, exclude)
-            if source is not None and b"R" in xy:
-                rows.setdefault(source, b" D")
-        if path is not None:
-            rows[path] = xy
-    index: dict[Path, bytes] = {}
-    if staged:
-        # * XY alone does not change when a child stages new contents for an already staged file.
-        rc, cached, _ = _git(root, snap, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev",
-                             "--no-ext-diff", "--no-relative", "--", *pathspec)
-        if rc:
-            raise OSError("Git could not read staged changes")
-        fields = _git_fields(cached, snap)
-        for field in fields:
-            filename = next(fields, b"")
-            if not field.startswith(b":") or not filename:
-                raise OSError("invalid Git index diff")
-            path = _git_path(top, root, filename, exclude)
-            if path is not None:
-                index[path] = field
-    for path, xy in rows.items():
-        snap.check()
-        try:
-            fingerprint = _git_file(root, path, snap)
-            if fingerprint is None and b"D" not in xy:
-                raise OSError("dirty file disappeared during the audit")
-            snap.records[str(path)] = (xy, fingerprint, index.get(path))
-        except OSError:
-            snap.unreadable.add(str(path))
-    if previous_head is not None and snap.head != previous_head:
-        # * Git recognizes its empty tree without storing an object. This also covers multiple new commits.
-        empty_tree = _GIT_EMPTY_TREE[len(previous_head or snap.head)]
-        rc, committed, _ = _git(root, snap, "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
-                                "--no-relative", previous_head or empty_tree, snap.head or empty_tree, "--", *pathspec)
-        if rc:
-            raise OSError("Git could not compare the previous and current HEAD")
-        fields = _git_fields(committed, snap)
-        for code in fields:
-            filename = next(fields, b"")
-            if not filename:
-                raise OSError("truncated Git HEAD diff")
-            path = _git_path(top, root, filename, exclude)
-            if path is not None:
-                snap.head_paths[str(path)] = {b"A": "created", b"D": "deleted"}.get(code, "modified")
-    if os.name == "nt":
-        _sample_clean_git(root, top, exclude, snap, before, rows, pathspec)
-
-
-def _scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate: Callable[[], None],
-          before: _Snapshot | None, *, deadline: float) -> _Snapshot:
-    snap = _Snapshot(cooperate, deadline)
-    try:
-        snap.check()
-        try:
-            _directory_info(root, snap)
-        except FileNotFoundError:
-            snap.missing_root = True
-            snap.strategy = before.strategy if before else "metadata"
-            return snap
-        snap.check()
-        if before is None or before.strategy == "git":
-            snap.strategy = "git"
-            top = _git_root(root, snap)
-            if top is not None:
-                snap.git_root = top
-                _scan_git(root, top, exclude, snap, before)
-                snap.check()
-                return snap
-            if before is not None:
-                raise OSError("the Git worktree became unavailable")
-        if mode == "auto" and restricted:
-            snap.strategy = "metadata"
-            _scan_metadata(root, exclude, snap)
-        else:
-            snap.strategy = "none"
-            snap.reason = "no available Git worktree"
-        snap.check()
-    except (OSError, RuntimeError, ValueError, _AuditLimit) as exc:
-        snap.incomplete = True
-        if snap.strategy == "none":
-            snap.strategy = before.strategy if before else "git"
-        if not snap.reason:
-            snap.reason = str(exc)
-    return snap
+def _hash_file(path: Path, info: os.stat_result, cooperate: Callable[[], None]) -> str:
+    return _audit._hash_file(path, info, cooperate, runtime=_audit_runtime())
 
 
 def _supervised_scan(root: Path, exclude: set[Path], mode: str, restricted: bool, cooperate: Callable[[], None],
-                     before: _Snapshot | None = None, *, limit: float = math.inf) -> _Snapshot:
-    """Keep the turn responsive while a read-only OS operation is in flight."""
-    deadline = min(limit, time.monotonic() + AUDIT_MAX_SECONDS)
-    stop = threading.Event()
-    done = threading.Event()
-    result = None
-
-    def check_stop() -> None:
-        if stop.is_set():
-            raise _AuditLimit("workspace audit stopped")
-
-    def incomplete(reason: str) -> _Snapshot:
-        snap = _Snapshot(check_stop, deadline)
-        snap.strategy = before.strategy if before is not None else "none"
-        snap.incomplete, snap.reason = True, reason
-        return snap
-
-    def collect() -> None:
-        nonlocal result
-        try:
-            # * A stuck scan retains a slot, so repeated turns cannot accumulate blocked filesystem readers.
-            if not _AUDIT_WORKERS.acquire(blocking=False):
-                result = incomplete("all workspace audit workers are busy")
-                return
-            try:
-                result = _scan(root, exclude, mode, restricted, check_stop, before, deadline=deadline)
-            finally:
-                _AUDIT_WORKERS.release()
-        except Exception as exc:
-            result = incomplete(f"workspace audit worker failed: {exc}")
-        finally:
-            done.set()
-
-    cooperate()
-    try:
-        try:
-            threading.Thread(target=collect, name="freehand-workspace-audit", daemon=True).start()
-        except RuntimeError as exc:
-            return incomplete(f"workspace audit worker could not start: {exc}")
-        while True:
-            cooperate()
-            finished = done.is_set()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return incomplete(_AUDIT_TIMEOUT)
-            if finished:
-                return result if result is not None else incomplete("workspace audit stopped without a snapshot")
-            done.wait(min(remaining, _AUDIT_POLL_SECONDS))
-    finally:
-        # * Only the turn copies completed evidence into the shared audit group.
-        stop.set()
-
-
-def _visible(path: str, opaque: set[str]) -> bool:
-    if not opaque:
-        return True
-    return path not in opaque and all(str(parent) not in opaque for parent in Path(path).parents)
-
-
-def _record_changed(left: tuple[Any, ...] | None, right: tuple[Any, ...] | None) -> bool:
-    if left and right and left[0] == right[0] == "file":
-        return left[1] != right[1] or bool(left[2] and right[2] and left[2] != right[2])
-    return left != right
-
-
-def _git_change(left: tuple[Any, ...] | None, right: tuple[Any, ...] | None) -> str | None:
-    if left is None:
-        xy, fingerprint, _ = right
-        if fingerprint is None and b"D" in xy:
-            return "deleted"
-        return "created" if xy in (b"??", b" R") or xy[:1] in (b"A", b"R", b"C") else "modified"
-    if right is None:
-        return "deleted" if left[0] == b"??" else "modified"
-    old_xy, old_file, old_index = left
-    new_xy, new_file, new_index = right
-    if new_file is None and old_file is not None and b"D" in new_xy:
-        return "deleted"
-    if old_xy != new_xy or old_index != new_index or _record_changed(old_file, new_file):
-        return "modified"
-    return None
+                     before: _Snapshot | None = None, *, limit: float = math.inf,
+                     timeout_s: float | None = None) -> _Snapshot:
+    effective = AUDIT_MAX_SECONDS if timeout_s is None else timeout_s
+    return _audit._supervised_scan(root, exclude, mode, restricted, cooperate, before, limit=limit,
+                                   timeout_s=effective, runtime=_audit_runtime())
 
 
 def _diff(before: _Snapshot | None, after: _Snapshot | None, cleanup_error: str, audit_error: str) -> dict[str, Any]:
-    changes: dict[str, Any] = dict(created=[], modified=[], deleted=[], unreadable=[])
-    strategy = before.strategy if before else "none"
-    if strategy == "none" and not audit_error and not (before and before.incomplete):
-        return dict(changes, strategy=strategy, status="skipped", incomplete=False,
-                    reason=before.reason if before else "")
-    snapshots = [snap for snap in (before, after) if snap is not None]
-    opaque = set().union(*(snap.unreadable for snap in snapshots))
-    changes["unreadable"] = sorted(opaque)
-    reasons = dict.fromkeys(filter(None, (audit_error, cleanup_error, *(snap.reason for snap in snapshots))))
-    incomplete = bool(reasons or opaque or after is None or any(snap.incomplete for snap in snapshots))
-    head_changed = False
-    root_changed = False
-    if before is not None and after is not None:
-        left, right = before.records, after.records
-        root_changed = after.missing_root and not before.missing_root
-        if strategy == "git" and before.git_root is not None and after.git_root is not None:
-            root_changed |= before.git_root != after.git_root
-            head_changed = before.head is not None and after.head is not None and before.head != after.head
-        for path in sorted(left.keys() | right.keys() | after.head_paths.keys()):
-            if path in after.head_paths:
-                changes[after.head_paths[path]].append(path)
-                continue
-            if not _visible(path, opaque):
-                continue
-            if (path not in left and before.reason) or (path not in right and after.reason):
-                continue
-            if root_changed and after.missing_root:
-                kind = "deleted"
-            elif strategy == "git":
-                kind = _git_change(left.get(path), right.get(path))
-            elif path not in left:
-                kind = "created"
-            elif path not in right:
-                kind = "deleted"
-            else:
-                kind = "modified" if _record_changed(left[path], right[path]) else None
-            if kind:
-                changes[kind].append(path)
-    # * Git accepts filenames with arbitrary bytes on POSIX. Reports still need to be valid UTF-8.
-    for key, paths in changes.items():
-        changes[key] = [path.encode("utf-8", errors="backslashreplace").decode("utf-8") for path in paths]
-    changed = head_changed or root_changed or any(changes[key] for key in ("created", "modified", "deleted"))
-    return dict(changes, strategy=strategy, status="changed" if changed else "incomplete" if incomplete else "clean",
-                reason=", ".join(reasons) or ("workspace paths could not be read" if opaque else ""),
-                incomplete=incomplete, hashed=sum(snap.hashed for snap in snapshots),
-                metadata=sum(snap.metadata for snap in snapshots), head_changed=head_changed, root_changed=root_changed)
-
-
-def _preview_integrity(full: dict[str, Any]) -> dict[str, Any]:
-    counts = {key: len(full.get(key, [])) for key in ("created", "modified", "deleted", "unreadable")}
-    shown = {key: full[key][:20] for key, count in counts.items() if count}
-    details = {key: full[key] for key in ("strategy", "reason", "head_changed", "root_changed",
-                                         "concurrent_read_write_in_same_cwd",
-                                         "concurrent_parent_activity_in_same_cwd") if full.get(key)}
-    return dict(shown, **details, status=full["status"], counts=counts, incomplete=full["incomplete"],
-                truncated=any(count > 20 for count in counts.values()))
-
-
+    return _audit._diff(before, after, cleanup_error, audit_error)
 
 class _Call:
     """Inputs and collected artifacts for one invocation."""
@@ -1375,6 +535,7 @@ class _Call:
         self.usage = _usage.normalize()
         self.call_dir: Path | None = None
         self.audit_mode = "auto"
+        self.audit_timeout_s: float | None = None
         self.audit: _AuditGroup | None = None
         self.status = "error"
         self.attempts: list[dict[str, Any]] = []
@@ -1395,7 +556,7 @@ class _Call:
         self.acp_progress: dict[str, Any] | None = None
         self.diagnostic_session: str | None = None
         self.require_status = False
-        self.limit = 20000
+        self.limit = DEFAULT_SUBAGENT["max_output_chars"]
         self.catalog_error = ""
         self.cleanup_error = ""
         self.launched = False
@@ -1454,31 +615,28 @@ def _write_json(path: Path, data: Any) -> None:
     _atomicfile.write_bytes(path, raw)
 
 
-def _catalog_path(agent: Any) -> Path:
-    return Path(agent.h).resolve() / "subagents" / _CATALOG_NAME
+# * Resume bindings and usage baselines live in subagent_catalog. Names stay on this facade.
+_catalog_path = _catalog.catalog_path
+_load_catalog = _catalog.load
+_resume_binding = _catalog.resume_binding
+_update_resume_usage = _catalog.update_resume_usage
+_remember = _catalog.remember
+_drop_binding = _catalog.drop_binding
 
-
-def _load_catalog(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"subagents/sessions.json cannot be read ({exc})") from exc
-    if not isinstance(data, dict):
-        raise ValueError("subagents/sessions.json must be a JSON object")
-    return data
-
-
-
-def _aliases(cfg: dict[str, Any]) -> str:
-    names = sorted(str(key) for key in cfg.get("models") or {})
-    if not names:
-        return "(none)"
-    shown = names[:40]
-    extra = len(names) - len(shown)
-    text = ", ".join(shown)
-    return text if extra <= 0 else f"{text}, and {extra} more"
+# * Run observation and ACP progress parsing live in subagent_progress; names stay on this facade.
+_regular_file = _progress._regular_file
+_direct_child = _progress._direct_child
+_pid_matches = _progress._pid_matches
+_run_dir = _progress._run_dir
+_owns_run = _progress._owns_run
+_scan_run_dirs = _progress._scan_run_dirs
+_owned_run_dir = _progress._owned_run_dir
+_RunProgress = _progress._RunProgress
+RawProgress = _progress.RawProgress
+AcpProgress = _progress.AcpProgress
+_acp_progress = _progress._acp_progress
+_acp_setup_session = _progress._acp_setup_session
+_read_acp_progress = _progress._read_acp_progress
 
 
 def _resolve_existing(text: str, label: str) -> Path:
@@ -1545,50 +703,6 @@ def _resolve_cwd(value: str | None, fallback: str) -> str:
     if not path.is_dir():
         raise ValueError(f"cwd is not a directory: {path}")
     return str(path)
-
-
-def _route_args(entry: dict[str, Any], mode: str) -> list[str]:
-    args = (entry.get("provider_args") or []) + ((entry.get("mode_args") or {}).get(mode) or [])
-    if entry.get("connection") is not None:
-        args.extend(("--connection", entry["connection"]))
-    return args
-
-
-def _freehand_args(args: list[str], *, resume: bool, drop_blocked: bool) -> list[str]:
-    out: list[str] = []
-    seen = set()
-    index = 0
-    while index < len(args):
-        flag = args[index]
-        if drop_blocked and flag in _FREEHAND_BLOCKED:
-            index += 1
-            continue
-        if "=" in flag and flag.partition("=")[0] in _FREEHAND_SELECTORS:
-            raise ValueError("Freehand --connection and --auth require separate values.")
-        if flag in _FREEHAND_SELECTORS or (resume and flag in _FREEHAND_NEW_ONLY):
-            # * A missing value must never consume the next flag when stripping pairs on resume.
-            if index + 1 >= len(args) or args[index + 1].strip() == "" or args[index + 1].startswith("-"):
-                raise ValueError(f"Freehand option {flag} requires a separate value.")
-            if not resume:
-                if flag in seen:
-                    raise ValueError(f"Specify Freehand {flag} only once across the route and its arguments.")
-                seen.add(flag)
-                value = args[index + 1]
-                if flag == "--auth" and value not in ("auto", "chatgpt", "api_key"):
-                    raise ValueError("Freehand --auth must be auto, chatgpt or api_key.")
-                out.extend((flag, value))
-            index += 2
-            continue
-        out.append(flag)
-        index += 1
-    return out
-
-
-def check_route_arguments(entry: dict[str, Any]) -> None:
-    """Reject conflicts in an edited route without invalidating resumable calls in older settings."""
-    if entry["provider"] == "Freehand":
-        for mode in MODES:
-            _freehand_args(_route_args(entry, mode), resume=False, drop_blocked=False)
 
 
 def _delegation_blocked(state: _Call) -> bool:
@@ -1677,15 +791,6 @@ def _contract(state: _Call) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _regular_file(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    # * A symlink or junction is a redirect. A cloud or compressed reparse point can still be a regular file.
-    return stat.S_ISREG(info.st_mode) and not _is_link(info)
-
-
 def _load_report(path: Path) -> dict[str, Any] | None:
     try:
         if not _regular_file(path):
@@ -1696,299 +801,6 @@ def _load_report(path: Path) -> dict[str, Any] | None:
         return None
     if isinstance(data, dict) and isinstance(data.get("status"), str):
         return data
-    return None
-
-
-def _direct_child(path: Path, root: Path) -> bool:
-    """True when path's parent is root. Symlinks and junctions in the parent are not resolved."""
-    parent = os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path.parent))))
-    base = os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(root))))
-    return parent == base
-
-
-def _pid_matches(path: Path, pid: bytes) -> bool:
-    """True when the file's whole contents are exactly this pid. A longer file is not a prefix match."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(path, flags)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or _is_link(info):
-            return False
-        blob = os.read(descriptor, len(pid) + 8)
-        rest = os.read(descriptor, 1)
-    finally:
-        os.close(descriptor)
-    return not rest and blob.strip() == pid
-
-
-def _run_dir(value: Any, root: Path) -> Path | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        path = Path(value)
-        if not path.is_absolute() or path.name in ("", ".", "..") or not _direct_child(path, root):
-            return None
-        path = root / path.name
-        info = path.lstat()
-        if stat.S_ISDIR(info.st_mode) and not _is_link(info):
-            return path
-    except (OSError, ValueError, RuntimeError):
-        pass
-    return None
-
-
-def _owns_run(run: Path, attempt: dict[str, Any], ended_ns: int) -> bool:
-    try:
-        owner = run / "owner.pid"
-        info = owner.lstat()
-        low = attempt["started_ns"] - _OWNER_CLOCK_SLACK_NS
-        return (stat.S_ISREG(info.st_mode) and not _is_link(info)
-                and low <= info.st_mtime_ns <= ended_ns + _OWNER_CLOCK_SLACK_NS
-                and _pid_matches(owner, str(attempt["pid"]).encode("ascii")))
-    except (KeyError, OSError):
-        return False
-
-
-def _scan_run_dirs(root: Path, attempt: dict[str, Any], *, batch: int = 0) -> Generator[Path | None, None, None]:
-    # * Yield between live polls, but never bind a candidate until the entire scan proves it unique.
-    if "pid" not in attempt or "started_ns" not in attempt or "ended_ns" not in attempt:
-        return
-    match = None
-    with os.scandir(root) as entries:
-        for index, entry in enumerate(entries):
-            if batch and index and index % batch == 0:
-                yield None
-            if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", entry.name):
-                continue
-            run = _run_dir(entry.path, root)
-            if run is not None and _owns_run(run, attempt, attempt["ended_ns"]):
-                if match is not None:
-                    return
-                match = run
-    if match is not None:
-        yield match
-
-
-def _owned_run_dir(root: Path, attempt: dict[str, Any]) -> Path | None:
-    # * An interrupted relay may have written raw logs without finishing its report.
-    return next(_scan_run_dirs(root, attempt), None)
-
-
-class _RunProgress:
-    """Bind observations to one live relay attempt, independently of its eventual report."""
-
-    def __init__(self) -> None:
-        self.run: Path | None = None
-        self._scan: Generator[Path | None, None, None] | None = None
-
-    def close(self) -> None:
-        if self._scan is not None:
-            self._scan.close()
-            self._scan = None
-
-    def live_run(self, attempt: dict[str, Any]) -> Path | None:
-        if "pid" not in attempt or "ended_ns" in attempt:
-            return None
-        root = (Path(tempfile.gettempdir()) / "agent-runs").resolve(strict=True)
-        if self.run is None:
-            if self._scan is None:
-                self._scan = _scan_run_dirs(root, dict(attempt, ended_ns=time.time_ns()), batch=_RUN_SCAN_BATCH)
-            try:
-                self.run = next(self._scan)
-            except StopIteration:
-                self._scan = None
-                return None
-        run = self.run
-        if run is None or _run_dir(str(run), root) != run:
-            return None
-        return run if _owns_run(run, attempt, time.time_ns()) else None
-
-
-class RawProgress(_RunProgress):
-    """Only growth of the provider's two streams counts as raw activity."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.sizes: dict[str, int] = {}
-
-    def poll(self, attempt: dict[str, Any]) -> bool:
-        try:
-            run = self.live_run(attempt)
-        except (OSError, RuntimeError, ValueError):
-            return False
-        if run is None:
-            return False
-        advanced = False
-        for name in ("stdout.txt", "stderr.txt"):
-            try:
-                path = run / name
-                if not _regular_file(path):
-                    continue
-                # * Query an open handle. Windows directory metadata can lag an active writer.
-                with path.open("rb") as stream:
-                    size = os.fstat(stream.fileno()).st_size
-            except OSError:
-                continue
-            if size > self.sizes.get(name, 0):
-                self.sizes[name] = size
-                advanced = True
-        return advanced
-
-
-class AcpProgress(_RunProgress):
-    """Read a bounded slice of an owned relay stream, retaining only protocol identity and tool stages."""
-
-    def __init__(self, session: str | None) -> None:
-        super().__init__()
-        self.session = session
-        self.initialized = False
-        self.identity: tuple[int, int] | None = None
-        self.offset = 0
-        self.partial = b""
-        self.discard = False
-        self.stages: dict[str, int] = {}
-
-    def _advances(self, raw: bytes) -> bool:
-        try:
-            msg = json.loads(raw.decode("utf-8"))
-        except (ValueError, RecursionError):
-            return False
-        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            return False
-        if self.session is None:
-            # * Session notifications cannot establish the identity of a newly created session.
-            result = msg.get("result")
-            if ("method" not in msg and "error" not in msg and type(msg.get("id")) is int
-                    and isinstance(result, dict)):
-                if msg["id"] == 1 and result.get("protocolVersion") == 1:
-                    self.initialized = True
-                elif self.initialized and msg["id"] == 2:
-                    candidate = result.get("sessionId")
-                    if isinstance(candidate, str) and candidate.strip() and len(candidate) <= 1024:
-                        self.session = candidate
-            return False
-        params = msg.get("params")
-        if ("id" in msg or msg.get("method") != "session/update" or not isinstance(params, dict)
-                or params.get("sessionId") != self.session):
-            return False
-        update = params.get("update")
-        if not isinstance(update, dict):
-            return False
-        kind = update.get("sessionUpdate")
-        if kind in ("agent_message_chunk", "agent_thought_chunk"):
-            content = update.get("content")
-            return (isinstance(content, dict) and content.get("type") == "text"
-                    and isinstance(content.get("text"), str) and bool(content["text"]))
-        key, status = update.get("toolCallId"), update.get("status")
-        if (kind not in ("tool_call", "tool_call_update") or not isinstance(key, str) or not key.strip()
-                or len(key) > 1024 or (len(self.stages) >= _ACP_MAX_TOOLS and key not in self.stages)):
-            return False
-        if not status and kind == "tool_call":
-            status = "pending"
-        if not isinstance(status, str):
-            return False
-        rank = {"pending": 1, "in_progress": 2, "completed": 3, "failed": 3}.get(status, 0)
-        if rank <= self.stages.get(key, 0):
-            return False
-        self.stages[key] = rank
-        return True
-
-    def _read(self, attempt: dict[str, Any]) -> bytes:
-        run = self.live_run(attempt)
-        if run is None:
-            return b""
-        path = run / "stdout.txt"
-        if not _regular_file(path):
-            return b""
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(path, flags)
-        try:
-            info = os.fstat(fd)
-            identity = (info.st_dev, info.st_ino)
-            if (not stat.S_ISREG(info.st_mode) or _is_link(info) or not os.path.samestat(info, path.lstat())
-                    or self.identity not in (None, identity) or info.st_size <= self.offset):
-                return b""
-            self.identity = identity
-            os.lseek(fd, self.offset, os.SEEK_SET)
-            return os.read(fd, _ACP_READ_BYTES)
-        finally:
-            os.close(fd)
-
-    def poll(self, attempt: dict[str, Any]) -> bool:
-        try:
-            data = self._read(attempt)
-        except (OSError, RuntimeError, ValueError):
-            # * A missing or unreadable observation never aborts a real request or extends its idle window.
-            return False
-        if not data:
-            return False
-        self.offset += len(data)
-        lines = (self.partial + data).split(b"\n")
-        self.partial = lines.pop()
-        advanced = False
-        for raw in lines:
-            if not self.discard and len(raw) <= _ACP_READ_BYTES:
-                advanced |= self._advances(raw)
-            self.discard = False
-        if len(self.partial) > _ACP_READ_BYTES:
-            self.partial, self.discard = b"", True
-        return advanced
-
-
-def _acp_progress(value: Any) -> dict[str, Any] | None:
-    """Keep protocol coordinates only. Never expose provider content from the raw logs."""
-    if not isinstance(value, dict) or value.get("phase") not in ("encode", "write", "await_response", "drain"):
-        return None
-    if value.get("method") not in ("initialize", "session/list", "session/new", "session/resume",
-                                    "session/set_config_option", "session/set_mode", "session/prompt", "session/close"):
-        return None
-    if (type(value.get("request_id")) is not int or not 1 <= value["request_id"] <= 2**31 - 1
-            or type(value.get("prompt_written")) is not bool):
-        return None
-    return {key: value[key] for key in ("phase", "method", "request_id", "prompt_written")}
-
-
-def _acp_setup_session(path: Path) -> str | None:
-    """Read only the bounded initialize/new exchange. A notification cannot establish session identity."""
-    if not _regular_file(path):
-        return None
-    remaining = _ACP_HEADER_BYTES
-    initialized = False
-    with path.open("rb") as source:
-        while remaining > 0:
-            raw = source.readline(remaining)
-            if not raw.endswith(b"\n"):
-                break
-            remaining -= len(raw)
-            message = json.loads(raw.decode("utf-8"))
-            if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                break
-            if "method" in message:
-                continue
-            result = message.get("result")
-            if "error" in message or not isinstance(result, dict) or type(message.get("id")) is not int:
-                break
-            if not initialized and message["id"] == 1 and result.get("protocolVersion") == 1:
-                initialized = True
-                continue
-            if initialized and message["id"] == 2:
-                session_id = result.get("sessionId")
-                if isinstance(session_id, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,1024}", session_id):
-                    return session_id
-            break
-    return None
-
-
-def _read_acp_progress(run: Path) -> dict[str, Any] | None:
-    try:
-        snapshot = run / "acp-progress.json"
-        if _regular_file(snapshot):
-            with snapshot.open("rb") as source:
-                raw = source.read(4097)
-                if len(raw) <= 4096:
-                    return _acp_progress(json.loads(raw))
-    except (OSError, ValueError, RecursionError):
-        pass
     return None
 
 
@@ -2507,6 +1319,20 @@ def _report_reason(report: dict[str, Any] | None) -> str:
     return reason[:4000] if isinstance(reason, str) else ""
 
 
+def _acp_final_answer(report: dict[str, Any], provider: str | None, *, success: bool) -> bool:
+    """Whether a successful ACP report carries the dedicated final answer key."""
+    return bool(success and provider in _ACP_PROVIDERS and "final_answer" in report)
+
+
+def _report_answer(report: dict[str, Any], *, provider: str | None = None, success: bool) -> str:
+    # * ACP separates the final report from progress and diagnostics; legacy reports only have answer.
+    if _acp_final_answer(report, provider, success=success):
+        value = report["final_answer"]
+        return value if isinstance(value, str) else ""
+    answer = report.get("answer")
+    return answer if isinstance(answer, str) else ""
+
+
 def _ensure_dir(agent: Any, call_id: str) -> Path:
     root = Path(agent.h).resolve() / "subagents"
     root.mkdir(parents=True, exist_ok=True)
@@ -2541,28 +1367,6 @@ def _resumable_timeout(state: _Call, integrity: dict[str, Any]) -> bool:
     except (OSError, KeyError):
         return False
     return False
-
-
-def _resume_binding(state: _Call, *, allow_empty_hint: bool = False,
-                    session_id: str | None = None) -> dict[str, Any] | None:
-    """Catalog fields for a new id, or None when the relay did not provide a real continuation."""
-    if not (allow_empty_hint and state.report is None and session_id is not None):
-        report = state.report or {}
-        try:
-            session_id = _plain(report.get("session_id"), "relay session id", 1024)
-        except ValueError:
-            return None
-        # * AgentRelay leaves the hint empty for stopped Freehand children. Its argv text is never executed.
-        hint = report.get("resume_hint", "")
-        if not isinstance(hint, str) or (not hint.strip() and not (allow_empty_hint and hint == "")):
-            return None
-    binding: dict[str, Any] = {
-        "route": state.route, "provider": state.provider, "model": state.model, "cwd": state.cwd,
-        "relay_session_id": session_id, "reasoning": state.reasoning,
-    }
-    if state.role_parts:
-        binding["has_role"] = True
-    return binding
 
 
 def _has_freehand_prompt(transcript: Any) -> bool:
@@ -2670,10 +1474,17 @@ def _freehand_resumable_session(agent: Any, state: _Call, integrity: dict[str, A
         return None
 
 
+def _usage_fallback(state: _Call, usage: dict[str, Any]) -> dict[str, Any]:
+    # * A delegating Freehand child without verified nested metadata must not look descendant-empty.
+    if state.provider == "Freehand" and state.allow_delegation and not isinstance(usage.get("subagents"), dict):
+        return _usage.with_unknown_descendants(usage)
+    return usage
+
+
 def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
     report = state.report
     if not report or _identity_error(report, state):
-        return _usage.normalize()
+        return _usage_fallback(state, _usage.normalize())
     sid = report.get("session_id")
     if not isinstance(sid, str):
         sid = ""
@@ -2682,7 +1493,7 @@ def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
         run = Path(attempt["relay_run_dir"]) if attempt.get("relay_run_dir") else None
         if (run is None or "pid" not in attempt or not _owns_run(run, attempt, attempt["ended_ns"])
                 or (state.provider == "Freehand" and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid))):
-            return _usage.read(state.provider, None, sid, None, report=report)
+            return _usage_fallback(state, _usage.read(state.provider, None, sid, None, report=report))
         child = None
         prompt_id = None
         if state.provider in _ACP_PROVIDERS:
@@ -2696,60 +1507,10 @@ def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
             if directory is not None:
                 child = directory / ".state" / "meta.json"
         stdout = attempt.get("relay_stdout")
-        return _usage.read(state.provider, Path(stdout) if stdout else None, sid, child,
-                           report=report, prompt_id=prompt_id)
+        return _usage_fallback(state, _usage.read(state.provider, Path(stdout) if stdout else None, sid, child,
+                                                 report=report, prompt_id=prompt_id))
     except (OSError, ValueError, RecursionError):
-        return _usage.normalize()
-
-
-def _update_resume_usage(agent: Any, state: _Call) -> None:
-    """Serialize cumulative counter comparisons without creating a new continuation."""
-    path = _catalog_path(agent)
-    try:
-        with _CATALOG_LOCK:
-            data = _load_catalog(path)
-            binding = data.get(state.resume_id)
-            if not isinstance(binding, dict) or binding.get("relay_session_id") != state.relay_session:
-                raise ValueError("resume binding changed")
-            previous = binding.get("usage_baseline")
-            binding["usage_baseline"] = state.usage
-            _write_json(path, data)
-            state.usage = _usage.delta(state.usage, previous)
-    except (OSError, ValueError) as exc:
-        state.usage = _usage.normalize()
-        state.catalog_error = str(exc)[:500]
-
-
-def _remember(agent: Any, state: _Call, *, allow_empty_hint: bool = False, session_id: str | None = None) -> str | None:
-    """Publish a new continuation only after its artifacts exist."""
-    binding = _resume_binding(state, allow_empty_hint=allow_empty_hint, session_id=session_id)
-    if binding is None:
-        return None
-    if state.provider == "Freehand" and state.report is not None:
-        binding["usage_baseline"] = state.usage
-    opaque = uuid.uuid4().hex
-    path = _catalog_path(agent)
-    try:
-        with _CATALOG_LOCK:
-            data = _load_catalog(path)
-            if opaque in data:
-                raise ValueError("resume id already exists")
-            data[opaque] = binding
-            _write_json(path, data)
-    except (OSError, ValueError) as exc:
-        state.catalog_error = str(exc)[:500]
-        return None
-    return opaque
-
-
-def _drop_binding(agent: Any, opaque: str) -> None:
-    path = _catalog_path(agent)
-    with _CATALOG_LOCK:
-        data = _load_catalog(path)
-        if opaque not in data:
-            return
-        del data[opaque]
-        _write_json(path, data)
+        return _usage_fallback(state, _usage.normalize())
 
 
 def _integrity(state: _Call, after: _Snapshot | None) -> dict[str, Any]:
@@ -2781,7 +1542,7 @@ def _integrity_confirmed(full: dict[str, Any]) -> bool:
 
 
 def _compose(agent: Any, state: _Call, status: str) -> str:
-    """Persist complete artifacts and apply the character budget only to model-facing answer text."""
+    """Persist complete artifacts and apply one per-result safeguard to model-facing answer text."""
     full = _integrity(state, state.audit.after if state.audit else None)
     underlying = status
     retried_acp = state.provider in _ACP_PROVIDERS and len(state.attempts) > 1
@@ -2793,18 +1554,40 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         status = "error"
         state.reason = "integrity audit incomplete"
     report = state.report or {}
-    answer = report.get("answer")
-    if not isinstance(answer, str):
-        answer = ""
-    output_text = answer or state.reason
-    if underlying == "timed_out" and answer:
-        output_text = f"{state.reason}\n\n{answer}"
+    success = underlying == "ok" and state.exit_code == 0 and report.get("status") == "ok"
+    answer = _report_answer(report, provider=state.provider, success=success)
+    if _acp_final_answer(report, state.provider, success=success):
+        # * An empty final answer stays empty; progress and diagnostics never replace it.
+        output_text = answer
+    else:
+        output_text = answer or state.reason
+        if underlying == "timed_out" and answer:
+            output_text = f"{state.reason}\n\n{answer}"
+    output = state.call_dir / "output.txt" if state.call_dir is not None else None
+    write_error: Exception | None = None
+    artifact: str | None = None
+    if output is not None:
+        try:
+            # * Save the full output untouched. Only the delivered summary applies the safeguard.
+            _write_text(output, output_text)
+        except (OSError, UnicodeError) as exc:
+            write_error = exc
+        else:
+            artifact = str(output)
+    truncated = len(output_text) > state.limit
+    summary = output_text
+    if truncated:
+        destination = f"; full output: {artifact}" if artifact else ""
+        summary = (output_text[:state.limit]
+                   + f"\n…[output truncated: showing first {state.limit} of {len(output_text)} characters"
+                     f"{destination}]…")
     result = {
         "status": status, "route": state.route, "provider": state.provider, "model": state.model,
         "mode": state.mode, "cwd": state.cwd, "resume_id": None,
         "exit_code": 124 if underlying == "timed_out" else state.exit_code,
         "duration_s": round(state.duration_s, 3),
-        "integrity": _preview_integrity(full), "summary": output_text[:state.limit],
+        "integrity": _preview_integrity(full), "summary": summary,
+        "summary_truncated": truncated, "answer_chars": len(answer), "max_output_chars": state.limit,
         "artifact": None, "metadata": None,
     }
     if state.job_id and (state.batch_id or state.background):
@@ -2832,18 +1615,14 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         result["model_used"] = [report["model_used"][:512]] if report["model_used"] else []
     if state.call_dir is None:
         return _dumps(result)
-    output = state.call_dir / "output.txt"
+    if write_error is not None:
+        _artifact_error(result, write_error)
+    else:
+        result["artifact"] = artifact
     metadata = state.call_dir / "meta.json"
     latest = state.attempts[-1] if state.attempts else {}
     if "report" in latest and Path(latest["report"]).is_file():
         result["report"] = latest["report"]
-    try:
-        # * Save the full answer. The character budget applies only to summary above.
-        _write_text(output, output_text)
-    except (OSError, UnicodeError) as exc:
-        _artifact_error(result, exc)
-    else:
-        result["artifact"] = str(output)
     logs: dict[str, Any] = {key: latest[key] for key in ("stdout", "stderr") if key in latest}
     if result.get("artifact"):
         logs["output"] = result["artifact"]
@@ -2865,7 +1644,8 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
             "timed_out": underlying == "timed_out",
             "retried_without_freehand_flags": state.provider == "Freehand" and len(state.attempts) > 1,
             "require_status": state.require_status, "answer_chars": len(answer),
-            "max_output_chars": state.limit, "integrity": full, "audit_limitations": AUDIT_LIMITATIONS,
+            "max_output_chars": state.limit, "summary_truncated": truncated,
+            "integrity": full, "audit_limitations": AUDIT_LIMITATIONS,
             "result": result, "logs": logs, "relay_run_dir": (state.attempts[-1].get("relay_run_dir")
                                                               if state.attempts else None),
         }
@@ -2982,8 +1762,7 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
     saved = None
     resume_id = args.get("resume_id")
     if resume_id is not None:
-        with _CATALOG_LOCK:
-            saved = _load_catalog(_catalog_path(agent)).get(resume_id)
+        saved = _catalog.saved_binding(agent, resume_id)
         if not isinstance(saved, dict):
             raise ValueError(f"unknown resume id {resume_id!r}")
         for key in ("route", "provider", "model", "relay_session_id"):
@@ -3023,6 +1802,14 @@ def _parse_request(agent: Any, cfg: dict[str, Any], args: dict[str, Any], state:
     state.shell = _resolve_shell(cfg)
 
 
+def _configured_audit_timeout(cfg: dict[str, Any]) -> float | None:
+    """Honor an explicit configured snapshot deadline; the built-in default leaves the module hook active."""
+    value = cfg.get("audit_timeout_s")
+    if value is None or value == DEFAULT_SUBAGENT["audit_timeout_s"]:
+        return None
+    return float(value)
+
+
 def prepare(agent: Any, args: dict[str, Any]) -> list[_Call]:
     """Resolve every target before allocating artifacts or admitting the first process."""
     state = _Call()
@@ -3038,11 +1825,13 @@ def prepare(agent: Any, args: dict[str, Any]) -> list[_Call]:
         aliases = common.pop("models", None)
         batch_id = "batch_" + uuid.uuid4().hex if aliases else None
         targets = [dict(common, model=alias) for alias in aliases] if aliases else [common]
-        limit, extra = divmod(cfg["max_output_chars"], len(targets))
+        limit = cfg["max_output_chars"]
+        audit_timeout = _configured_audit_timeout(cfg)
         states = []
         for index, target in enumerate(targets):
             state = _Call()
-            state.limit, state.audit_mode = limit + int(index < extra), cfg["audit"]
+            state.limit, state.audit_mode = limit, cfg["audit"]
+            state.audit_timeout_s = audit_timeout
             _parse_request(agent, cfg, target, state)
             state.job_id, state.index, state.batch_id = "job_" + uuid.uuid4().hex, index, batch_id
             states.append(state)
@@ -3050,22 +1839,6 @@ def prepare(agent: Any, args: dict[str, Any]) -> list[_Call]:
         state.reason = str(exc)
         return [state]
     return states
-
-
-class _AuditGroup:
-    def __init__(self, state: _Call) -> None:
-        self.root = Path(state.cwd)
-        self.states: list[_Call] = []
-        self.before: _Snapshot | None = None
-        self.after: _Snapshot | None = None
-        self.error = ""
-        self.concurrent_writer = False
-        self.concurrent_parent = False
-        self.artifacts: set[Path] = set()
-
-    @property
-    def mixed(self) -> bool:
-        return any(s.mode in AUDITED for s in self.states) and any(s.mode == "read_write" for s in self.states)
 
 
 def begin(agent: Any, calls: list[tuple[str, _Call]], *, background: bool = False) -> set[Path]:
@@ -3107,7 +1880,8 @@ def audit_before(agent: Any, states: list[_Call], exclude: set[Path]) -> None:
             continue
         # * Keep this reason if Stop interrupts snapshot collection before it can return evidence.
         audit.error = "workspace audit interrupted before completing the initial snapshot"
-        audit.before = _supervised_scan(audit.root, exclude, mode, restricted, agent._check_cancel)
+        audit.before = _supervised_scan(audit.root, exclude, mode, restricted, agent._check_cancel,
+                                        timeout_s=audit.timeout_s)
         audit.error = ""
 
 
@@ -3122,7 +1896,8 @@ def audit_after(agent: Any, states: list[_Call], exclude: set[Path]) -> None:
         audit.error = "workspace audit interrupted before completing the final snapshot"
         agent._check_cancel()
         audit.after = _supervised_scan(audit.root, exclude, audit.states[0].audit_mode,
-                                       any(s.mode in AUDITED for s in audit.states), agent._check_cancel, audit.before)
+                                       any(s.mode in AUDITED for s in audit.states), agent._check_cancel, audit.before,
+                                       timeout_s=audit.timeout_s)
         audit.error = ""
 
 

@@ -707,6 +707,7 @@ def test_subagent_settings_get_normalizes_routes_and_uses_supported_options(clie
         "max_output_chars": subagent.DEFAULT_SUBAGENT["max_output_chars"],
         "max_parallel": subagent.DEFAULT_SUBAGENT["max_parallel"],
         "audit": subagent.DEFAULT_SUBAGENT["audit"],
+        "audit_timeout_s": subagent.DEFAULT_SUBAGENT["audit_timeout_s"],
         "backend": subagent.DEFAULT_SUBAGENT["backend"],
         "models": {
             "alpha": {"provider": "Cursor", "model": "cursor/model"},

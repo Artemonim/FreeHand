@@ -97,6 +97,10 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     open_subagents(chrome_page)
     assert chrome_page.eval("document.querySelector('.settings-select').value") == "subagents"
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default route\"]').value") == ""
+    chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings').open = true")
+    for name, value in (("max_output_chars", "1000000"), ("audit_timeout_s", "30")):
+        assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
+                                f".elements.namedItem({json.dumps(name)}).value") == value
 
     chrome_page.eval("document.querySelector('.subagent-settings [role=switch]').click()")
     wait_until(lambda: session.read_settings().get("subagent", {}).get("enabled") is True,
@@ -145,6 +149,7 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
         "shell": r"C:\Program Files\PowerShell\7\pwsh.exe",
         "max_depth": "3",
         "default_timeout_s": "456",
+        "audit_timeout_s": "45",
         "max_output_chars": "7890",
         "max_parallel": "4",
         "audit": "git",
@@ -155,9 +160,12 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form').requestSubmit()")
     wait_until(lambda: session.read_settings()["subagent"].get("default_timeout_s") == 456,
                what="the section Advanced settings")
+    wait_until(lambda: session.read_settings()["subagent"].get("audit_timeout_s") == 45,
+               what="the custom audit timeout")
     saved = session.read_settings()["subagent"]
     assert saved["relay_script"] == section_values["relay_script"] and saved["shell"] == section_values["shell"]
     assert saved["max_depth"] == 3 and saved["max_output_chars"] == 7890
+    assert saved["audit_timeout_s"] == 45
     assert saved["max_parallel"] == 4 and type(saved["max_parallel"]) is int and saved["audit"] == "git"
 
     form = "document.querySelector('.subagent-settings > details.more-settings > form')"
@@ -182,6 +190,8 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default route\"]').value") == "zeta"
     assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
                             ".elements.namedItem('default_timeout_s').value") == "456"
+    for name, value in (("max_output_chars", "7890"), ("audit_timeout_s", "45")):
+        assert chrome_page.eval(f"{form}.elements.namedItem({json.dumps(name)}).value") == value
 
     click_route_button(chrome_page, "zeta", "Edit")
     chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
@@ -223,6 +233,10 @@ def test_subagent_settings_full_workflow_arguments_recovery_and_reload(client, c
                             ".elements.namedItem('max_parallel').value") == "4"
     assert chrome_page.eval("document.querySelector('.subagent-settings > details.more-settings > form')"
                             ".elements.namedItem('audit').value") == "git"
+    for name, value in (("max_output_chars", "7890"), ("audit_timeout_s", "45")):
+        assert chrome_page.eval(f"{form}.elements.namedItem({json.dumps(name)}).value") == value
+    saved = session.read_settings()["subagent"]
+    assert saved["max_output_chars"] == 7890 and saved["audit_timeout_s"] == 45
     click_route_button(chrome_page, "renamed", "Edit")
     chrome_page.wait_for(f"Boolean({ROUTE_FORM})")
     open_route_advanced(chrome_page)

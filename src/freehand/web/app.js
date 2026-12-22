@@ -908,7 +908,7 @@ function subagentFields(args, data) {
     cwd: plainText(call.cwd).trim(),
     resume_id: plainText(call.resume_id).trim(),
     model: "", route: "", provider: "", status: "", status_line: "",
-    ok: false, done: false, summary: "", reason: "", artifact: "", metadata: "",
+    ok: false, done: false, summary: "", summary_truncated: false, reason: "", artifact: "", metadata: "",
     underlying_status: "", exit_code: null, duration_s: null, integrity: {},
   };
   if (data && data.status === "stopped" && !card) {
@@ -932,6 +932,7 @@ function subagentFields(args, data) {
   fields.ok = card.ok === true;
   fields.done = card.done === true;
   fields.summary = plainText(card.summary) || plainText(data && data.output);
+  fields.summary_truncated = card.summary_truncated === true;
   fields.reason = plainText(card.reason);
   fields.artifact = plainText(card.artifact).trim();
   fields.metadata = plainText(card.metadata).trim();
@@ -1007,6 +1008,9 @@ function paintSubagent(tool, fields, running) {
   }
   add("Integrity", bits.join(" · "));
   add("Audit reason", integrity.reason);
+  if (typeof integrity.reason_kind === "string" && integrity.reason_kind) {
+    add("Audit cause", integrity.reason_kind);
+  }
   if (integrity.concurrent_read_write_in_same_cwd === true) {
     meta.append(el("div", "", "The same directory was shared with a read_write call."));
   }
@@ -1027,6 +1031,7 @@ function paintSubagent(tool, fields, running) {
     meta.append(row);
   }
   add("Artifact", fields.artifact);
+  if (!running && fields.summary_truncated === true) add("Summary truncated", fields.artifact);
   add("Usage", fields.usage);
   add("Metadata", fields.metadata);
   add("Underlying status", fields.underlying_status);
@@ -7246,6 +7251,8 @@ function renderSubagentSettings(pane, config, options, save) {
     input(settings, "Maximum depth", "max_depth", config.max_depth, { ...required, max: 32 }),
     input(settings, "Default timeout (seconds)", "default_timeout_s", config.default_timeout_s,
       { ...required, max: 86400 }),
+    input(settings, "Workspace audit timeout (seconds)", "audit_timeout_s", config.audit_timeout_s,
+      { ...required, max: 3600 }),
     input(settings, "Maximum output characters", "max_output_chars", config.max_output_chars,
       { ...required, max: 1000000 }),
     input(settings, "Maximum parallel subagents", "max_parallel", config.max_parallel, { ...required, max: 16 }),

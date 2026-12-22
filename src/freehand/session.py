@@ -11,32 +11,34 @@ import json
 import os
 import platform
 import re
-import stat
-import subprocess
 import time
-import urllib.parse
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, legacy, prompt_cache,
-                              providers, routes, shellenv, subagent, todotool)
+from freehand.runtime import auth, checkpointtool, filetools, legacy, prompt_cache, providers, routes, subagent
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
-                                    base_model, user_origins, validate_session_config)
+                                    user_origins)
+from freehand.sessions import context as _context
+from freehand.sessions import model_catalog as _model_catalog
+from freehand.sessions import settings as _settings
+from freehand.sessions import store as _store
 from freehand.textutil import edit_note, viewed_note
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.CHAT: None}
-DEFAULT_CATALOG_URL = "https://models.dev/api.json"
+DEFAULT_CATALOG_URL = _model_catalog.DEFAULT_CATALOG_URL
 SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_depth", "default_timeout_s",
-                     "max_output_chars", "max_parallel", "audit", "auto_background")
+                     "max_output_chars", "max_parallel", "audit", "audit_timeout_s", "auto_background")
 SUBAGENT_ROUTE_FIELDS = ("provider", "connection", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
                          "allow_delegation")
-TRASHED_AT = ".trashed-at"
+TRASHED_AT = _store.TRASHED_AT
+# * The server settings view reads the todo tool validator through this facade.
+todotool = _settings.todotool
 # * Web and Desktop render Markdown images. Headless sessions keep the base prompt.
 DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "In the web and desktop interfaces, show a local image in your reply with "
@@ -56,7 +58,7 @@ USER_SETTINGS = ("bash_timeout_s", "shell_environment_policy", "retry_budget_s",
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = routes.PROVIDER_SETTINGS
 CONNECTION_SETTINGS = routes.CONNECTION_SETTINGS
-PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+PROJECT_FILES = _context.PROJECT_FILES
 # * The CLI and Settings share one set of built-in routes and credential names.
 SERVICES: dict[str, dict[str, Any]] = {
     "openai": {"label": "OpenAI", "provider": providers.RESPONSES, "api_key_env": "OPENAI_API_KEY"},
@@ -65,176 +67,38 @@ SERVICES: dict[str, dict[str, Any]] = {
     "kimi-coding": {"label": "Kimi Coding", "provider": providers.CHAT, "api_key_env": providers.KIMI_ENV,
                     "api_base": providers.KIMI_BASE, "model": "k3.1-pro"},
 }
-# Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
-CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
-                   "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
-                   "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
-                   # Anthropic documented model context windows, 2026-11
-                   "claude-fable-5-2": 1000000, "claude-fable-5-1": 1000000, "claude-fable-5": 1000000,
-                   "claude-opus-5-5": 1000000,
-                   "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
-                   "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-sonnet-5-5": 1000000,
-                   "claude-sonnet-5": 1000000, "claude-haiku-5-5": 1000000, "claude-haiku-4-5": 200000,
-                   "claude-sonnet-4-5": 200000, "claude-opus-4-5": 200000,
-                   # Mainstream third-party models when GET /models omits a context window.
-                   "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "gemini-4-carbon": 1048576,
-                   "gemini-4-argon": 1048576, "gemini-3.8-flash": 1048576, "gemini-3.1-pro-preview": 1048576,
-                   "gemini-2.5-pro": 1048576, "gemini-2.5-flash": 1048576,
-                   "deepseek-v4-pro": 1048576, "deepseek-v4.1-flash": 1048576, "deepseek-v4-flash": 1048576,
-                   "deepseek-chat": 128000, "deepseek-reasoner": 128000,
-                   "kimi-k3.1-pro": 1048576, "kimi-k3": 1048576, "kimi-k2.7-code": 262144, "kimi-k2.6": 262144,
-                   "qwen4-max": 1000000, "qwen3.8-max": 1000000, "qwen3.8-flash": 1000000,
-                   "glm-5.3": 1048576, "glm-5.3-flash": 1048576, "glm-5": 200000, "glm-4.7": 200000,
-                   "MiniMax-M3": 1000000, "MiniMax-M3.1-Flash": 1048576, "minimax-m3": 1000000,
-                   "minimax-m3.1-flash": 1048576, "mistral-large-4": 1048576, "mistral-large-4-0": 1048576,
-                   "devstral-2512": 262144, "gpt-oss-120b": 131072,
-                   "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000}
-MODELS_TTL_S = 24 * 3600
-MODEL_DATE_SUFFIX = re.compile(r"-(?:[0-9]{4}|[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
+CONTEXT_WINDOWS = _model_catalog.CONTEXT_WINDOWS
+MODELS_TTL_S = _model_catalog.MODELS_TTL_S
+MODEL_DATE_SUFFIX = _model_catalog.MODEL_DATE_SUFFIX
 INHERITED_MODEL_OPTIONS = ("context_window", "max_output_tokens", "reasoning_effort", "service_tier")
 
 
 def sessions_dir() -> Path:
-    return auth.home() / "sessions"
+    return _store.sessions_dir()
 
 
-class SettingsError(ValueError):
-    """config.json is there but cannot be used; the message says where and why."""
-
-
-def settings_path() -> Path:
-    return auth.home_path() / "config.json"
-
-
-def _settings_bytes(*, locked: bool = False) -> bytes | None:
-    path = settings_path()
-    try:
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            return None
-        except PermissionError:
-            if os.name != "nt" or locked:
-                raise
-            # * On Windows a concurrent replace can briefly deny new opens. Wait for that writer only.
-            with filelock.hold(path.parent / "config.lock", shared=True, existing_only=True):
-                return path.read_bytes()
-    except OSError as exc:
-        raise SettingsError(f"{path} cannot be read ({exc}).") from None
-
-
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise SettingsError("Duplicate JSON keys in config.json. Resolve them before saving settings.")
-    return obj
-
-
-def _parse_settings(raw: bytes | None) -> tuple[dict, bool]:
-    path = settings_path()
-    try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys) if raw is not None else {}
-    except json.JSONDecodeError as exc:
-        raise SettingsError(f"{path} is not valid JSON (line {exc.lineno}, column {exc.colno}: {exc.msg}). Fix it, or "
-                            "move the file away to start from the defaults.") from None
-    except SettingsError:
-        raise
-    except (ValueError, RecursionError):
-        raise SettingsError(f"{path} cannot be decoded as UTF-8 JSON.") from None
-    normalized = _normalize_settings(data)
-    return normalized, raw is not None and normalized != data
-
-
-def _normalize_settings(data: dict) -> dict:
-    from freehand import connections
-
-    path = settings_path()
-    if not isinstance(data, dict):
-        raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
-                            "the file away to start from the defaults.")
-    try:
-        # * Reject non-finite numbers and unpaired surrogates before a backup or a partial rewrite is possible.
-        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        validate_session_config(data)
-        # * Check types only. Unknown nested keys stay in the file for later writers.
-        if "subagent" in data:
-            subagent.validate_config(data["subagent"])
-        if "file_tools" in data:
-            filetools.settings(data["file_tools"])
-        if "checkpoint_tool" in data:
-            checkpointtool.settings(data["checkpoint_tool"])
-        if "todo_tool" in data:
-            todotool.settings(data["todo_tool"])
-        if "bash_jobs" in data:
-            bash_jobs.settings(data["bash_jobs"])
-        if "prompt_cache" in data:
-            prompt_cache.profiles(data["prompt_cache"])
-        return connections.materialize(data)
-    except (RecursionError, UnicodeError):
-        raise SettingsError(f"{path} cannot be saved as UTF-8 JSON.") from None
-    except ValueError as exc:
-        raise SettingsError(f"{path}: {exc}") from None
-
-
-def read_settings() -> dict[str, Any]:
-    """Read a private, normalized snapshot without migrating the file or creating a home directory."""
-    return _parse_settings(_settings_bytes())[0]
-
-
-def load_settings() -> dict[str, Any]:
-    """Best-effort display preferences, including while the Web recovery panel is open."""
-    try:
-        return read_settings()
-    except SettingsError:
-        return {}
-
-
-@contextlib.contextmanager
-def _settings_lock() -> Iterator[None]:
-    """Serialize config.json / models.json read-modify-write across concurrent CLI and Web processes."""
-    home = auth.home()
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with filelock.hold(home / "config.lock"):
-        yield
+# * Settings persistence lives in sessions.settings; names stay on this facade.
+SettingsError = _settings.SettingsError
+settings_path = _settings.settings_path
+_settings_bytes = _settings._settings_bytes
+_unique_keys = _settings._unique_keys
+_parse_settings = _settings._parse_settings
+_normalize_settings = _settings._normalize_settings
+read_settings = _settings.read_settings
+load_settings = _settings.load_settings
+_settings_lock = _settings.settings_lock
+_backup_settings = _settings._backup_settings
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        staged.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-        atomicfile.replace(staged, path)
-    finally:
-        staged.unlink(missing_ok=True)
-
-
-def _backup_settings(path: Path, raw: bytes) -> None:
-    # * All writers hold config.lock. Publish only complete backups so a retry can trust an existing file.
-    try:
-        mode = path.stat().st_mode
-    except FileNotFoundError:
-        atomicfile.write_bytes(path, raw)
-    else:
-        if not stat.S_ISREG(mode):
-            raise SettingsError(f"{path} is not a regular backup file.")
+    _store.atomic_write_json(path, data)
 
 
 @contextlib.contextmanager
 def edit_settings() -> Iterator[dict[str, Any]]:
     """Hold one cross-process lock from reading the source through publishing a single complete update."""
-    with _settings_lock():
-        raw = _settings_bytes(locked=True)
-        data, migration = _parse_settings(raw)
-        original = json.dumps(data)
+    with _settings.edit_settings(_atomic_write_json) as data:
         yield data
-        if json.dumps(data) != original:
-            data = _normalize_settings(data)
-        elif not migration:
-            return
-        path = settings_path()
-        if migration and raw is not None:
-            _backup_settings(path.with_name("config.json.pre-reborn.bak"), raw)
-        _atomic_write_json(path, data)
 
 
 def migrate_settings() -> dict:
@@ -511,236 +375,23 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             "  freehand login kimi-coding save a Kimi Coding key")
 
 
-def models_cache() -> dict[str, Any]:
-    try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
-        return {}
+# * Model catalog, models.json cache and context-window lookup live in sessions.model_catalog.
+models_cache = _model_catalog.models_cache
+_normalized_api_base = _model_catalog._normalized_api_base
+_model_source_key = _model_catalog._model_source_key
+same_endpoint = _model_catalog.same_endpoint
+_mapping = _model_catalog._mapping
+_valid_context_window = _model_catalog._valid_context_window
+refresh_models = _model_catalog.refresh_models
+sync_catalog = _model_catalog.sync_catalog
+models_stale = _model_catalog.models_stale
 
 
-_normalized_api_base = routes.normalized_api_base
-
-
-def _model_source_key(provider: str, api_base: str | None) -> str:
-    if not api_base and provider in providers.PROVIDERS:
-        api_base = providers.get(provider).api_base
-    base = _normalized_api_base(api_base)
-    return f"{provider}|{base}" if provider and base else ""
-
-
-def same_endpoint(left: dict, right: dict) -> bool:
-    """Compare protocol and normalized address, including the provider's implicit endpoint."""
-    provider = left.get("provider") or providers.RESPONSES
-    if provider != (right.get("provider") or providers.RESPONSES):
-        return False
-    if left.get("api_base") == right.get("api_base"):
-        return True
-    source = _model_source_key(provider, left.get("api_base"))
-    return bool(source) and source == _model_source_key(provider, right.get("api_base"))
-
-
-def _mapping(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _valid_context_window(value: Any) -> int | None:
-    return value if type(value) is int and 0 < value <= 100_000_000 else None
-
-
-def refresh_models(token: str | None, api_base: str, provider: str = providers.RESPONSES,
-                   timeout: float = 60) -> list[dict[str, Any]]:
-    """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
-    data = _mapping(auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout))
-    if isinstance(data.get("models"), list):
-        models = [m for m in data["models"] if isinstance(m, dict)]
-        for m in models:
-            if "context_window" in m:
-                m["context_window"] = _valid_context_window(m["context_window"])
-    elif isinstance(data.get("data"), list):
-        models = [
-            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-             "context_window": (_valid_context_window(m.get("context_window"))
-                                or _valid_context_window(m.get("context_length"))
-                                or _valid_context_window(m.get("max_model_len"))
-                                or _valid_context_window(m.get("input_token_limit"))
-                                or _valid_context_window(_mapping(m.get("top_provider")).get("context_length")))}
-            for m in data["data"] if isinstance(m, dict)
-        ]
-    else:
-        raise ValueError("Expected a model list.")
-    models = [m for m in models if isinstance(m.get("slug"), str) and m["slug"]]
-    key = _model_source_key(provider, api_base)
-    with _settings_lock():
-        cache = models_cache()
-        known = _mapping(cache.get("models"))
-        sources = _mapping(cache.get("sources"))
-        source = _mapping(sources.get(key))
-        scoped = _mapping(source.get("models"))
-        # * Merge independently so a partial reply never imports another service's limits into this source.
-        for m in models:
-            slug = m.get("slug")
-            if not isinstance(slug, str) or not slug:
-                continue
-            fields = {k: m[k] for k in ("display_name", "context_window", "visibility", "input_modalities")
-                      if m.get(k) is not None}
-            scoped[slug] = {**_mapping(scoped.get(slug)), **fields}
-            prev = _mapping(known.get(slug))
-            # * Preserve a neutral catalog window for services without their own discovery data.
-            if not key or (prev.get("context_window") is not None and prev.get("context_window_source") is None):
-                fields.pop("context_window", None)
-            elif "context_window" in fields:
-                fields["context_window_source"] = key
-            known[slug] = {**prev, **fields}
-        now = time.time()
-        cache.update(fetched=now, models=known)
-        if key:
-            sources[key] = {**source, "fetched": now, "models": scoped}
-            cache["sources"] = sources
-        _atomic_write_json(auth.home() / "models.json", cache)
-    return models
-
-
-def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
-    """Sync model context windows and per-token pricing from an external JSON catalog (default: models.dev/api.json)
-    into models.json, including output limits and capabilities. Returns the number of updated model entries;
-    returns 0 if catalog sync is disabled."""
-    settings = load_settings()
-    target = url if url is not None else settings.get("model_catalog_url", DEFAULT_CATALOG_URL)
-    if not target:
-        return 0
-    raw = auth.get_json(str(target), timeout=timeout)
-    if not isinstance(raw, dict):
-        return 0
-    updates: dict[str, dict[str, Any]] = modelmetadata.build(raw)
-    efforts = modelmetadata.build_efforts(raw)
-    scoped_prices: dict[str, dict[str, Any]] = {}
-    for source, prov in raw.items():
-        models = prov.get("models") if isinstance(prov, dict) else None
-        if not isinstance(models, dict):
-            continue
-        api = prov.get("api")
-        host = urllib.parse.urlsplit(api).hostname if isinstance(api, str) else None
-        for slug, info in models.items():
-            if not isinstance(info, dict):
-                continue
-            entry: dict[str, Any] = {}
-            if info.get("name"):
-                entry["display_name"] = str(info["name"])
-            cost = info.get("cost") if isinstance(info.get("cost"), dict) else None
-            if cost and isinstance(cost.get("input"), (int, float)) and isinstance(cost.get("output"), (int, float)):
-                inp = float(cost["input"]) / 1e6
-                out = float(cost["output"]) / 1e6
-                cr = float(cost.get("cache_read") if isinstance(cost.get("cache_read"), (int, float)) else 0.0) / 1e6
-                cw_raw = cost.get("cache_write")
-                cw = float(cw_raw) / 1e6 if isinstance(cw_raw, (int, float)) else inp
-                entry["pricing"] = {"input": inp, "cached_input": cr, "cache_write": cw, "output": out}
-                # * Bare aliases in the general cost table can point to a different billing service.
-                if all(prompt_cache.amount(cost.get(key)) is not None for key in ("input", "output")):
-                    scoped = {"input": inp, "output": out}
-                    if prompt_cache.amount(cost.get("cache_read")) is not None:
-                        scoped["cached_input"] = cr
-                    if prompt_cache.amount(cw_raw) is not None:
-                        scoped["cache_write"] = cw
-                    scoped_prices.setdefault(host or source, {})[slug] = scoped
-            if entry:
-                for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
-                    updates.setdefault(key, {}).update(entry)
-    if not updates:
-        return 0
-    with _settings_lock():
-        cache = models_cache()
-        known = _mapping(cache.get("models"))
-        for slug, entry in updates.items():
-            known[slug] = {**_mapping(known.get(slug)), **entry}
-            if "context_window" in entry:
-                known[slug].pop("context_window_source", None)
-        now = time.time()
-        cache.update(fetched=now, catalog_synced=now, models=known, efforts=efforts or cache.get("efforts") or {},
-                     prompt_cache_pricing=scoped_prices or cache.get("prompt_cache_pricing") or {})
-        _atomic_write_json(auth.home() / "models.json", cache)
-    return len(updates)
-
-
-def models_stale() -> bool:
-    return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
-
-
-def _model_tables(cache: dict[str, Any] | None, provider: str | None, api_base: str | None,
-                  sources: dict | None = None) -> tuple[dict, dict, str | None]:
-    """The requested source and flat catalog. A caller with no scope sees the entire legacy table."""
-    if cache is None:
-        full = models_cache()
-        cache = _mapping(full.get("models"))
-        sources = full.get("sources")
-    if not provider and not api_base:
-        return {}, cache, None
-    sources = _mapping(sources)
-    if provider:
-        key = _model_source_key(provider, api_base)
-    else:
-        base = _normalized_api_base(api_base)
-        matches = [k for k in sources if base and k.partition("|")[2] == base]
-        key = matches[0] if len(matches) == 1 else ""
-    source = _mapping(sources.get(key)) if key else {}
-    return _mapping(source.get("models")), cache, key
-
-
-def _undated_model(model: str) -> str | None:
-    """Only one complete calendar suffix may stand in for a dated model's base name."""
-    if not isinstance(model, str):
-        return None
-    match = MODEL_DATE_SUFFIX.search(model)
-    if not match:
-        return None
-    digits = match.group().replace("-", "")
-    try:
-        date(int(digits[:-4] or "2024"), int(digits[-4:-2]), int(digits[-2:]))
-    except ValueError:
-        return None
-    return model[:match.start()]
-
-
-def _context_window(model: str, scoped: dict, known: dict, source: str | None) -> int | None:
-    if not isinstance(model, str):
-        return None
-
-    def lookup(name: str) -> int | None:
-        bm = base_model(name)
-        for table in (scoped, known):
-            for slug in (name, bm):
-                entry = _mapping(table.get(slug))
-                if source is not None and entry.get("context_window_source") not in (None, source):
-                    continue
-                window = modelmetadata.clean(entry).get("context_window")
-                if window:
-                    return window
-        return (CONTEXT_WINDOWS.get(name) or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
-                or modelmetadata.lookup(name).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
-
-    exact = lookup(model)
-    if exact:
-        return exact
-    undated = _undated_model(model)
-    return lookup(undated) if undated else None
-
-
-def context_window(model: str, *, cache: dict[str, Any] | None = None, provider: str | None = None,
-                   api_base: str | None = None) -> int | None:
-    return _context_window(model, *_model_tables(cache, provider, api_base))
-
-
-def model_metadata(model: str, *, cache: dict[str, Any] | None = None, provider: str | None = None,
-                   api_base: str | None = None, sources: dict | None = None,
-                   include_sourced: bool = True) -> dict[str, Any]:
-    scoped, known, source = _model_tables(cache, provider, api_base, sources)
-    if source is None and not include_sourced:
-        source = ""
-    metadata = modelmetadata.lookup(model) or modelmetadata.lookup(base_model(model))
-    metadata.update(modelmetadata.clean(known.get(model)))
-    metadata.update(modelmetadata.clean(scoped.get(model)))
-    metadata["context_window"] = _context_window(model, scoped, known, source)
-    return modelmetadata.clean(metadata)
+_model_tables = _model_catalog._model_tables
+_undated_model = _model_catalog._undated_model
+_context_window = _model_catalog._context_window
+context_window = _model_catalog.context_window
+model_metadata = _model_catalog.model_metadata
 
 
 def _connection_model_options(settings: dict[str, Any], provider: str, target: str) -> dict[str, Any]:
@@ -855,166 +506,41 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
 
 def _create(root: Path, cwd: Path | None, interactive: bool, overrides: dict[str, Any] | None, project: bool,
             worktree: dict[str, Any] | None, web: bool, settings: dict[str, Any] | None = None) -> Path:
-    # * A delegated headless child uses one UUID for both the relay session and the runtime's provider identity.
-    sid = uuid.uuid4().hex
-    if interactive or not os.environ.get(shellenv.ENV_SUBAGENT_DEPTH):
-        sid = time.strftime("%Y%m%d-%H%M%S") + "-" + sid[:6]
-    d = root / sid
-    workspace = cwd is None
-    if cwd is None:
-        project = False
-        # Outside the session: trashing its conversation must not remove files a branch still works on.
-        cwd = (auth.home() / "workspaces" / sid).resolve()
-    config = new_config(cwd, interactive=interactive, overrides=overrides, settings=settings)
-    d.mkdir(parents=True)
-    if workspace:
-        cwd.mkdir(parents=True)
-    prompt = PROMPT.read_text(encoding="utf-8")
-    prompt += DISPLAY_NOTE if web else ""
-    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
-    # * Process-only controls never replace explicit session settings on disk.
-    for name in VANILLA_TOOLS:
-        if overrides and name in overrides:
-            config[name] = overrides[name]
-        else:
-            config.pop(name, None)
-    if overrides and "subagent" in overrides:
-        config["subagent"] = overrides["subagent"]
-        config["subagent_source"] = "session"
-    else:
-        config["subagent_source"] = "settings"
-        config.pop("subagent", None)
-    # * The selected project can differ from the worktree whose instructions the session loads.
-    config.setdefault("project_instructions", project and trust(cwd) is True)
-    if not project:
-        config.update(workdir=str(cwd), project_instructions=False)
-    _atomic_write_json(d / "config.json", config)
-    info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
-    if worktree and project:
-        info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
-                                                                 for k in ("branch", "base")})
-    (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
-    return d
-
-
-def project_path(info: dict[str, Any]) -> str | None:
-    """The selected folder, not the working directory; older sessions were always started in a project."""
-    return info.get("project", info.get("cwd"))
-
-
-def copy_path_fields(d: Path) -> dict[str, str]:
-    """Shell-only sessions can exist before the first model turn writes a transcript."""
-    directory = d.absolute()
-    transcript = directory / "transcript.json"
-    if transcript.is_file():
-        return {"transcript_path": str(transcript)}
-    return {"session_folder_path": str(directory)}
-
-
-def info(d: Path) -> dict[str, Any]:
-    try:
-        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        meta = {}
-    if not isinstance(meta, dict):
-        meta = {}
-    data["turns"] = meta.get("turn", 0)
-    data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
-    # when the person last sent a message: what lists are ordered by, so a session does not move while it works
-    try:
-        records = json.loads((d / "messages.json").read_text(encoding="utf-8"))
-        data["asked"] = float(records[-1]["time"]) if records else 0.0
-        data["has_messages"] = bool(records)
-    except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
-        data["asked"], data["has_messages"] = 0.0, False
-    if not data["has_messages"] and not data["turns"] and (d / "transcript.json").is_file():
-        try:
-            data["has_messages"] = bool(data.get("continued_from") or legacy.source(d)) and bool(_transcript_items(d))
-        except (ValueError, OSError):
-            pass
-    data["asked"] = data["asked"] or data["updated"]
-    data["title"] = data.get("title") or first_user_text(d)
-    data["path"] = d
-    data["meta"] = meta
-    return data
-
-
-def _transcript_items(d: Path) -> list[dict[str, Any]]:
-    """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
-    try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
-    except ValueError:
-        try:
-            return legacy.view_items(d)[0] if legacy.source(d) else []
-        except (ValueError, OSError):
-            return []
-    except OSError:
-        return []
-    items = data.get("items") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
-    return [it for it in items if isinstance(it, dict)]
-
-
-def first_user_text(d: Path) -> str:
-    """The person's first words in the session, without the context block that precedes them."""
-    for it in _transcript_items(d):
-        if it.get("role") == "user":
-            content = it.get("content") or []
-            # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+    def config_for(target: Path, selected_project: bool) -> dict[str, Any]:
+        config = new_config(target, interactive=interactive, overrides=overrides, settings=settings)
+        # * Process-only controls never replace explicit session settings on disk.
+        for name in VANILLA_TOOLS:
+            if overrides and name in overrides:
+                config[name] = overrides[name]
             else:
-                text = ""
-            from freehand import export
-            shown = export.user_text(text)
-            # * A command template can fence the skill call, leaving its generated header in the fallback title.
-            if shown.startswith("<invoked_skill "):
-                with contextlib.suppress(OSError):
-                    for ev in export.journal(d):
-                        if ev.get("kind") == "user" and not ev.get("context_only") and ev.get("text") == text:
-                            if isinstance(display := ev.get("display"), str):
-                                shown = display.strip()
-                            break
-            return clip_title(shown.splitlines()[0]) if shown else ""
-    return ""
+                config.pop(name, None)
+        if overrides and "subagent" in overrides:
+            config["subagent"] = overrides["subagent"]
+            config["subagent_source"] = "session"
+        else:
+            config["subagent_source"] = "settings"
+            config.pop("subagent", None)
+        # * The selected project can differ from the worktree whose instructions the session loads.
+        config.setdefault("project_instructions", selected_project and trust(target) is True)
+        if not selected_project:
+            config.update(workdir=str(target), project_instructions=False)
+        return config
+
+    prompt = PROMPT.read_text(encoding="utf-8") + (DISPLAY_NOTE if web else "") + (
+        INTERACTIVE_NOTE if interactive else "")
+    return _store.create(cwd, interactive=interactive, project=project, worktree=worktree,
+                         config_for=config_for, prompt=prompt, root=root)
 
 
-def clip_title(line: str, limit: int = 80) -> str:
-    """A first line too long to be a title, ended at a word with an ellipsis: cut mid-word, it reads as a fault."""
-    if len(line) <= limit:
-        return line
-    cut = line[:limit - 1]
-    space = cut.rfind(" ")
-    if space > limit // 2:                            # text without spaces (Chinese, a path) is cut where it is
-        cut = cut[:space]
-    return cut.rstrip(" ,;:-") + "…"
-
-
-def all_sessions() -> list[dict[str, Any]]:
-    """Every session the person has sent a message in, or that has run a model call; the one they wrote to last
-    first."""
-    root = sessions_dir()
-    if not root.is_dir():
-        return []
-    found = [info(d) for d in root.iterdir() if d.is_dir() and (d / "session.json").exists()]
-    return sorted((s for s in found if s.get("turns") or s.get("has_messages")), key=lambda s: s["asked"],
-                  reverse=True)
-
-
-def find(prefix: str) -> Path | None:
-    root = sessions_dir()
-    matches = [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
-    return matches[0] if len(matches) == 1 else None
+project_path = _store.project_path
+copy_path_fields = _store.copy_path_fields
+header = _store.header
+info = _store.info
+_transcript_items = _store.transcript_items
+first_user_text = _store.first_user_text
+clip_title = _store.clip_title
+all_sessions = _store.all_sessions
+find = _store.find
 
 
 def check_rewind(agent: Agent) -> None:
@@ -1076,31 +602,7 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
         save_rewind_meta(agent, conversation=True)
 
 
-def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | None = None) -> None:
-    """Mark a branch boundary so unfinished children remain owned only by the source."""
-    import shutil
-    from freehand import export
-
-    (new / "log").mkdir(exist_ok=True)
-    source, target = d / "log" / "journal.jsonl", new / "log" / "journal.jsonl"
-    if legacy_items is not None and next(export.recorded_journal(d), None) is None:
-        with target.open("w", encoding="utf-8") as stream:
-            for event in legacy.journal(legacy_items):
-                stream.write(json.dumps(event) + "\n")
-    elif source.exists():
-        shutil.copy2(source, target)
-    else:
-        return
-    with target.open("ab+") as stream:
-        if stream.tell():
-            stream.seek(-1, os.SEEK_END)
-            if stream.read(1) != b"\n":
-                stream.write(b"\n")
-        if legacy_items is not None:
-            # * Inline legacy images can have no file, even when their journal counts are nonzero.
-            last = max((int(p.stem) for p in export.stored_images(new) if p.stem.isdecimal()), default=0)
-            stream.write(json.dumps({"kind": "legacy_images", "last": last}).encode() + b"\n")
-        stream.write(b'{"kind":"fork"}\n')
+copy_journal = _store.copy_journal
 
 
 def continue_legacy(d: Path, cid: str, *, web: bool = False) -> Path:
@@ -1223,65 +725,15 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
     return new
 
 
-@contextlib.contextmanager
-def exclusive_lock(d: Path) -> Iterator[None]:
-    """Keep the source stable during a copy or removal by a caller without a local Agent."""
-    lock = filelock.session_lock_path(d)
-    lock.parent.mkdir(exist_ok=True)
-    with contextlib.ExitStack() as stack:
-        try:
-            stack.enter_context(filelock.hold(lock, blocking=False))
-        except BlockingIOError:
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
-        yield
+exclusive_lock = _store.exclusive_lock
+removal_lock = _store.removal_lock
+trash = _store.trash
+_move_to_trash = _store._move_to_trash
 
 
-removal_lock = exclusive_lock
-
-
-def trash(d: Path) -> Path:
-    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
-    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    with removal_lock(d):
-        return _move_to_trash(d)
-
-
-def _move_to_trash(d: Path) -> Path:
-    import shutil
-    target = auth.home() / "trash" / d.name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target = target.with_name(f"{d.name}-{int(time.time())}")
-    # Write the timestamp before the session becomes visible to gc.
-    (d / TRASHED_AT).touch()
-    shutil.move(str(d), str(target))
-    return target
-
-
-def set_title(d: Path, title: str) -> None:
-    _write_title(d, title, automatic=False)
-
-
-@contextlib.contextmanager
-def header_lock(d: Path) -> Iterator[None]:
-    """Serialize title and flag updates to the same session header across clients."""
-    with filelock.hold(d / ".title.lock"):
-        yield
-
-
-def _write_title(d: Path, title: str, *, automatic: bool) -> bool:
-    # * A manual rename can land while the title service is answering, including from another client.
-    with header_lock(d):
-        path = d / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if automatic and (not isinstance(data, dict) or data.get("title")):
-            return False
-        data["title"] = title
-        _atomic_write_json(path, data)
-        return True
+set_title = _store.set_title
+header_lock = _store.header_lock
+_write_title = _store.write_title
 
 
 TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "
@@ -1418,143 +870,21 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     return "\n".join(out)
 
 
-def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
-    """Sessions started in *cwd* (the interactive ones, unless told otherwise), most recently used first."""
-    root = sessions_dir()
-    if not root.is_dir():
-        return []
-    found = [info(d) for d in root.iterdir() if d.is_dir()]
-    return sorted((s for s in found if s.get("cwd") == str(cwd) and (s.get("turns") or s.get("has_messages"))
-                   and (s.get("interactive") or not interactive_only)), key=lambda s: s["asked"], reverse=True)
+for_cwd = _store.for_cwd
 
 
 # ---- context for the first message ------------------------------------------------------------------------------- #
-# Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
-# (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code from it.
-GIT = ("git", "-c", "core.fsmonitor=false")
-
-
-def _project_git(cwd: Path, *args: str) -> bytes:
-    # * An inherited GIT_DIR or GIT_WORK_TREE must not redirect a trust lookup to another repository.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    return subprocess.run(shellenv.git_command(*GIT[1:], *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=5, check=True).stdout
-
-
-def _decode_git_path(raw: bytes) -> str:
-    return raw.decode("utf-8") if os.name == "nt" else os.fsdecode(raw)
-
-
-def _rev_parse_path(cwd: Path, option: str) -> Path:
-    # * A POSIX path can contain line breaks and end in a carriage return or spaces.
-    raw = _project_git(cwd, "rev-parse", option)
-    if not raw.endswith(b"\n") or b"\x00" in raw:
-        raise ValueError("invalid rev-parse output")
-    raw = raw[:-1]
-    if os.name == "nt":
-        raw = raw.removesuffix(b"\r")
-    path = _decode_git_path(raw)
-    if not path:
-        raise ValueError("empty rev-parse path")
-    return Path(path)
-
-
-def git_root(cwd: Path) -> Path | None:
-    try:
-        return _rev_parse_path(cwd, "--show-toplevel")
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-
-
-def _validated_git_root(cwd: Path) -> Path | None:
-    try:
-        resolved_cwd = cwd.resolve(strict=True)
-        root = _rev_parse_path(resolved_cwd, "--show-toplevel")
-        if not root.is_absolute():
-            return None
-        resolved_root = root.resolve(strict=True)
-        if not resolved_cwd.is_relative_to(resolved_root):
-            return None
-        if resolved_root != resolved_cwd:
-            # * A nested repository can point core.worktree at an ancestor with a different Git directory.
-            cwd_git_dir = (resolved_cwd / _rev_parse_path(resolved_cwd, "--git-dir")).resolve(strict=True)
-            root_git_dir = (resolved_root / _rev_parse_path(resolved_root, "--git-dir")).resolve(strict=True)
-            if cwd_git_dir != root_git_dir:
-                return None
-        return root
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def project_key(cwd: Path) -> str:
-    """What a trust decision is recorded for: the repository a folder is in, or the folder itself."""
-    resolved = cwd.resolve()
-    return str(_validated_git_root(resolved) or resolved)
-
-
-def _worktree_identity(root: Path) -> tuple[Path, Path, Path]:
-    top = _rev_parse_path(root, "--show-toplevel")
-    private = _rev_parse_path(root, "--git-dir")
-    common = _rev_parse_path(root, "--git-common-dir")
-    if not top.is_absolute() or top.resolve(strict=True) != root:
-        raise ValueError("inconsistent worktree root")
-    return top, (root / private).resolve(strict=True), (root / common).resolve(strict=True)
-
-
-def _main_project_key(root: Path) -> str | None:
-    """Only a live linked worktree registered alongside its main worktree can inherit trust."""
-    try:
-        root = root.resolve(strict=True)
-        _, private, common = _worktree_identity(root)
-        if private == common:
-            return None
-        raw = _project_git(root, "worktree", "list", "--porcelain", "-z")
-        if not raw.endswith(b"\0\0"):
-            return None
-        # * The first record identifies the main worktree. Never promote a later record if it is stale.
-        records: dict[Path, bool] = {}
-        for block in raw[:-2].split(b"\0\0"):
-            fields = block.split(b"\0")
-            if not fields[0].startswith(b"worktree "):
-                return None
-            keys = [field.partition(b" ")[0] for field in fields]
-            path = Path(_decode_git_path(fields[0][len(b"worktree "):]))
-            if (not path.is_absolute() or len(set(keys)) != len(keys)
-                    or not (b"HEAD" in keys or b"bare" in keys)):
-                return None
-            registered = path.resolve()
-            if registered in records:
-                return None
-            records[registered] = b"bare" not in keys and b"prunable" not in keys
-        main = next(iter(records))
-        if main == root or not records[main] or not records.get(root) or not main.is_dir():
-            return None
-        top, main_private, main_common = _worktree_identity(main)
-        if main_private != common or main_common != common:
-            return None
-        # * Use the verified --show-toplevel spelling, as project_key does, without a second Git lookup.
-        return str(top)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def trust(cwd: Path) -> bool | None:
-    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
-    projects = load_settings().get("projects")
-    if not isinstance(projects, dict) or not projects:
-        return None
-    cwd = cwd.resolve()
-    root = _validated_git_root(cwd)
-    key = str(root or cwd)
-    if key not in projects:
-        if root is None:
-            return None
-        key = _main_project_key(root)
-        if key is None:
-            return None
-    # * A malformed local decision also blocks inheritance.
-    level = projects.get(key)
-    return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
+# * Project identity, trust and context-file discovery live in sessions.context; names stay on this facade.
+GIT = _context.GIT
+_project_git = _context._project_git
+_decode_git_path = _context._decode_git_path
+_rev_parse_path = _context._rev_parse_path
+git_root = _context.git_root
+_validated_git_root = _context._validated_git_root
+project_key = _context.project_key
+_worktree_identity = _context._worktree_identity
+_main_project_key = _context._main_project_key
+trust = _context.trust
 
 
 def set_trust(cwd: Path, trusted: bool) -> None:
@@ -1564,18 +894,7 @@ def set_trust(cwd: Path, trusted: bool) -> None:
         data["projects"] = projects
 
 
-def project_files(cwd: Path) -> list[Path]:
-    """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first."""
-    cwd = cwd.resolve()
-    root = git_root(cwd) or cwd
-    dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
-    found = []
-    for d in reversed(dirs):
-        for name in PROJECT_FILES:
-            if (d / name).is_file():
-                found.append(d / name)
-                break
-    return found
+project_files = _context.project_files
 
 
 def environment(cwd: Path, model: str | None = None) -> str:
@@ -1598,69 +917,11 @@ def environment(cwd: Path, model: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def user_file() -> Path | None:
-    """The person's own instructions for every session: AGENTS.md in $FREEHAND_HOME."""
-    f = auth.home() / "AGENTS.md"
-    return f if f.is_file() else None
-
-
-def front_matter(text: str | Iterator[str]) -> dict[str, str]:
-    """The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
-    indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only."""
-    lines = iter(text.splitlines()) if isinstance(text, str) else text
-    if next(lines, "").strip() != "---":
-        return {}
-    out: dict[str, str] = {}
-    key = None
-    for line in lines:
-        if line.rstrip() == "---":
-            break
-        if key and line[:1] in (" ", "\t"):
-            out[key] = (out[key] + " " + line.strip()).strip()
-            continue
-        name, sep, value = line.partition(":")
-        if not sep or not name.strip() or name.lstrip().startswith("#"):
-            continue
-        key, value = name.strip(), value.strip()
-        if value in (">", "|", ">-", "|-"):
-            value = ""
-        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-            value = value[1:-1]
-        out[key] = value
-    return out
-
-
-def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
-    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [Path.home() / ".agents" / "skills", auth.home().absolute() / "skills"]
-    if project:
-        cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
-            dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
-    return dirs
-
-
-def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
-    """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
-    description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
-    found: dict[str, dict[str, str]] = {}
-    for root in skill_dirs(cwd, project):
-        for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
-            try:
-                with f.open(encoding="utf-8-sig", errors="replace") as source:
-                    meta = front_matter(source)
-            except OSError:
-                continue
-            name = meta.get("name") or f.parent.name
-            found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
-    return list(found.values())
-
-
-def _model_invocation(value: str | None) -> bool:
-    """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
-    frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
-    return (value or "").strip().lower() not in ("true", "yes", "1")
+user_file = _context.user_file
+front_matter = _context.front_matter
+skill_dirs = _context.skill_dirs
+skills = _context.skills
+_model_invocation = _context._model_invocation
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, model: str | None = None) -> str:

@@ -1139,8 +1139,10 @@ def test_read_write_artifacts_output_budget_and_resume(tmp_path, relay, monkeypa
     agent = make_agent(tmp_path, relay_config(relay.script, models, default_model="route", max_output_chars=64))
     first = invoke(agent, {"description": "Write", "prompt": "new task", "mode": "read_write"}, "new-call")
     assert first["status"] == "ok" and first["integrity"]["status"] == "skipped"
-    assert len(first["summary"]) == 64 and first["resume_id"]
     artifact = Path(first["artifact"])
+    assert first["resume_id"] and first["summary_truncated"] is True and first["max_output_chars"] == 64
+    assert first["answer_chars"] == 25000 and first["summary"].startswith("x" * 64)
+    assert str(artifact) in first["summary"]
     assert artifact.read_text(encoding="utf-8") == "x" * 25000
     assert (Path(agent.cfg["workdir"]) / "delegated.txt").is_file()
     for name in ("prompt.md", "stdout.log", "stderr.log", "report.json", "meta.json", "output.txt"):
@@ -1820,7 +1822,9 @@ def test_fanout_shares_one_prompt_and_budget_across_independent_children(job_ses
     assert [result["index"] for result in results] == [0, 1, 2]
     assert len({result["job_id"] for result in results}) == 3
     summaries = [result["summary"] for result in results]
-    assert all(summaries) and sum(map(len, summaries)) <= budget
+    assert all(summary.startswith("x" * budget) for summary in summaries)
+    assert all(result["summary_truncated"] is True and result["max_output_chars"] == budget
+               and result["artifact"] in result["summary"] for result in results)
     assert len({Path(result["artifact"]).parent for result in results}) == 3
     catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
     assert set(catalog) == {result["resume_id"] for result in results} and len(catalog) == 3

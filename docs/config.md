@@ -174,6 +174,17 @@ and provider restrictions. Freehand still enforces `max_depth`, read-only access
 from `read_only`, and the tool ban in `no_tools`. See [Delegating to subagents](subagents.md) for relay
 setup, trust boundaries and artifacts.
 
+`subagent.audit` selects `"auto"` (default), `"git"`, or `"off"`. `subagent.audit_timeout_s` (1–3600,
+default `30`) bounds each workspace audit snapshot and any background checkpoint scan; see
+[Delegating to subagents](subagents.md#workspace-audit) for the checks and failure semantics.
+
+`subagent.max_output_chars` (1–1,000,000, default `1,000,000`) applies as a per-result safeguard to each
+delivered subagent summary. Explicitly saved values, including small limits, are preserved. Above the
+limit the summary is marked truncated and names the full artifact path while `output.txt` keeps the
+complete answer. See [Calls and artifacts](subagents.md#calls-and-artifacts). A successful Dsh or Kimi
+ACP report supplies its final text in `final_answer`; Freehand uses legacy `answer` only when that key is
+absent.
+
 Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The total limit defaults to
 `subagent.default_timeout_s` (600). The idle limit is off by default. Dsh and Kimi count ACP text,
 thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
