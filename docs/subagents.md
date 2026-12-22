@@ -168,7 +168,12 @@ gaps shorter than five minutes. Leave the idle field empty to disable this limit
 - For Freehand, Codex, Cursor, Claude and Pi, Freehand measures byte growth in the current relay
   attempt's `stdout.txt` or `stderr.txt`. This is a signal of activity. Repeated diagnostics can keep a
   job active, while a productive tool can stay silent. Claude's JSON output can arrive only at the end.
-  Changes to other files do not reset the timer. Choose a limit longer than the longest expected gap.
+  Choose a limit longer than the longest expected gap.
+- A Freehand child also relays progress it observes in its own subagents, including foreground calls.
+  This keeps the parent waiting while the child is silent but its workers are producing output.
+  The child writes a rate-limited counter to `AGENTRELAY_TEMP/freehand-progress`, not the output itself.
+  Only a higher counter in the current Freehand attempt's `tmp` directory counts. Older clients and
+  missing or unreadable counters fall back to stream growth. Neither polling nor a live process counts.
 
 Automatic handoff defaults to `true` on every provider. Delegation itself stays off until you enable
 `subagent.enabled`. For one run, `freehand --vanilla` or `freehand web --vanilla` disables automatic handoff,
@@ -352,8 +357,9 @@ An explicit `timeout_s` on the launch sets a hard total limit for every provider
 After 300 seconds without observed progress on any provider, `wait` returns `status: "timed_out"`
 with `reason: "no_progress"`. The job stays alive and reports `progress: "no_progress"` and `idle_s`.
 The caller can wait again or cancel it. Continued silence can trigger another warning after five
-more minutes. Fresh activity restores `progress: "active"`. A warning leaves any hard deadline in
-place. Only a terminal result confirms the outcome.
+more minutes. Fresh activity restores `progress: "active"`. A fully silent chain can still trigger a
+warning even while doing useful work. Progress never extends a wait's `timeout_s` or the job's hard
+deadline. Only a terminal result confirms the outcome.
 
 ## Trust boundary
 

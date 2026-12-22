@@ -3021,7 +3021,8 @@ def test_same_cwd_wave_uses_one_shared_git_snapshot_pair(tmp_path, relay, monkey
         real_popen = subprocess.Popen
 
         def observe_git(command, *args, **kwargs):
-            if isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
+            # * Record from the first fake API wave; delivery-time probes before it are not part of the wave.
+            if srv.requests and isinstance(command, list) and Path(command[0]).name.lower() in ("git", "git.exe"):
                 commands.append(command)
             return real_popen(command, *args, **kwargs)
 
@@ -6116,3 +6117,557 @@ def test_auto_background_handoff_policy_mixed_batch_and_lease(tmp_path, relay, r
                  if event.get("kind") == "subagent_job" and event.get("state") == "terminal")
     assert event["background"] is True and event["result"]["status"] == "timed_out"
     assert event["result"]["timeout_kind"] in ("watchdog", "wall")
+
+
+class _TrackingClock(_WorkerClock):
+    """Fake clock exposing its instant and reader threads without recording test reads."""
+
+    def now(self) -> float:
+        """Return the current fake instant without counting a read."""
+        with self._condition:
+            return self._now
+
+    def readers(self) -> set[int]:
+        """Return identifiers of threads that have read this clock."""
+        with self._condition:
+            return {ident for ident, _ in self._reads}
+
+    def readers_at(self, value: float) -> set[int]:
+        """Return identifiers of threads that have read this clock at one fake instant."""
+        with self._condition:
+            return {ident for ident, instant in self._reads if instant == value}
+
+
+class _WaitTracker:
+    """Start scripted wait turns and confirm their deadline reads before moving the fake clock."""
+
+    def __init__(self, clock: _TrackingClock, job_id: str | None = None) -> None:
+        self.clock, self.job_id = clock, job_id
+        self.lock = threading.Lock()
+        self._signals: dict[str, threading.Event] = {}
+        self._starts: dict[str, tuple[int, float, int]] = {}
+        self.silences: list[dict] = []
+        self.active = threading.Event()
+
+    def observe(self, kind: str, event: dict) -> None:
+        """Record tool-start barriers and observable job transitions for the watched job."""
+        if kind == "tool_start":
+            call_id = event.get("call_id")
+            with self.lock:
+                signal = self._signals.get(call_id)
+                if signal is None:
+                    return
+                ident = threading.get_ident()
+                value = self.clock.now()
+                self._starts[call_id] = (ident, value, self.clock.read_count(ident, value))
+                signal.set()
+        elif kind == "subagent_job" and event.get("job_id") == self.job_id:
+            if event.get("state") == "no_progress":
+                with self.lock:
+                    self.silences.append(event)
+            elif event.get("state") == "running" and event.get("progress") == "active":
+                self.active.set()
+
+    def start(self, agent, pool, prompt: str, call_id: str):
+        """Run one scripted turn and return its future once the wait tool read its deadline."""
+        signal = threading.Event()
+        with self.lock:
+            self._signals[call_id] = signal
+        future = pool.submit(agent.submit, prompt)
+        assert signal.wait(20), f"{call_id} did not start"
+        with self.lock:
+            ident, value, baseline = self._starts.pop(call_id)
+        self.clock.wait_for_reads(ident, value, baseline + 1, what=f"{call_id} deadline read")
+        return future
+
+
+def nested_marker_value(path: Path) -> int:
+    """Read the shared nested progress counter, treating missing or malformed records as zero."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return 0
+    return int(raw) if re.fullmatch(rb"[1-9][0-9]*\n", raw) else 0
+
+
+def started_session_agent(root: Path, server, delegation: dict, clock) -> Agent:
+    """Start an isolated agent whose runtime copy lives under its own test directory."""
+    root.mkdir()
+    h = make_session(root, server.url, subagent=delegation, auth="none")
+    agent = Agent(h, subagent_clock=clock)
+    agent.log_to_stderr = False
+    agent.start()
+    return agent
+
+
+def _replied(future) -> None:
+    """Assert one scripted turn returned a normal reply."""
+    assert future.result(timeout=20)[0] == "replied"
+
+
+def _empty_provider_stdout(tmp_path, monkeypatch) -> None:
+    """Point the relay stub at an empty fixture so startup never writes transient stdout bytes."""
+    path = tmp_path / "empty-provider-stdout.txt"
+    path.write_bytes(b"")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_PROVIDER_STDOUT", str(path))
+
+
+def _wait_for_worker_ready(clock: _TrackingClock, worker: int, value: float, what: str) -> None:
+    """Wait until a worker read its deadline, installed polling, and started its first poll."""
+    # * The publication, deadline, budget, process and progress setup reads precede the first poll.
+    clock.wait_for_reads(worker, value, 7, what=what)
+
+
+def _wait_for_poll(clock: _TrackingClock, worker: int, value: float, what: str) -> None:
+    """Wait for a worker poll that started after the caller wrote files at this fake instant."""
+    # * One poll can record up to four reads; five more guarantee a poll started after the write.
+    baseline = clock.read_count(worker, value)
+    clock.wait_for_reads(worker, value, baseline + 5, what=what)
+
+
+def _new_reader(clock: _TrackingClock, what: str) -> int:
+    """Wait for exactly one worker thread to read the clock at its current fake instant."""
+    # * Thread identifiers can be reused by sequential workers, so scope the barrier to the instant.
+    main = threading.get_ident()
+
+    def workers() -> set[int]:
+        return clock.readers_at(clock.now()) - {main}
+
+    wait_until(lambda: len(workers()) == 1, what=what)
+    reader, = workers()
+    return reader
+
+
+@contextmanager
+def _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                     outer_script, inner_script, inner_prompt):
+    """Start an outer Freehand leader and an inner worker session in isolated relay run dirs."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_EMPTY_STDOUT", "1")
+    monkeypatch.delenv("AGENTRELAY_TEMP", raising=False)
+    _empty_provider_stdout(tmp_path, monkeypatch)
+    parent_tmp = tmp_path / "agent-runs" / "outer-parent" / "tmp"
+    parent_tmp.mkdir(parents=True)
+    monkeypatch.setenv("AGENTRELAY_TEMP", str(parent_tmp))
+    outer_models = {"lead": {"provider": "Freehand", "model": "test/lead", "timeout_s": 21600}}
+    inner_models = {"worker": {"provider": "Pi", "model": "test/inner", "timeout_s": 3600}}
+    with ExitStack() as resources:
+        outer_server = FakeResponses(outer_script)
+        resources.callback(outer_server.close)
+        inner_server = FakeResponses(inner_script)
+        resources.callback(inner_server.close)
+        pool = resources.enter_context(ThreadPoolExecutor(max_workers=2))
+        outer = started_session_agent(
+            tmp_path / "outer", outer_server,
+            relay_config(relay.script, outer_models, auto_background=False, audit="off"), outer_clock)
+        resources.callback(outer.cancel)
+        assert outer.submit("start lead")[0] == "replied"
+        outer_ready = relay_gate.next()
+        run_dir = Path(outer_ready["run_dir"])
+        run_tmp = run_dir / "tmp"
+        run_tmp.mkdir()
+        assert (run_dir / "stdout.txt").read_bytes() == b""
+        assert (run_dir / "stderr.txt").read_bytes() == b""
+        outer_worker = _new_reader(outer_clock, "the outer worker clock")
+        _wait_for_worker_ready(outer_clock, outer_worker, 0.0, "the outer worker startup")
+        monkeypatch.setenv("AGENTRELAY_TEMP", str(run_tmp))
+        inner = started_session_agent(
+            tmp_path / "inner", inner_server,
+            relay_config(relay.script, inner_models, auto_background=False, audit="off"), inner_clock)
+        resources.callback(inner.cancel)
+        submitter = {}
+
+        def run_inner():
+            submitter["ident"] = threading.get_ident()
+            return inner.submit(inner_prompt)
+
+        inner_running = pool.submit(run_inner)
+        yield SimpleNamespace(
+            outer=outer, inner=inner, pool=pool, outer_server=outer_server, inner_server=inner_server,
+            inner_running=inner_running, submitter=submitter, outer_pid=outer_ready["pid"],
+            run_dir=run_dir, run_tmp=run_tmp, marker=run_tmp / "freehand-progress",
+            parent_marker=parent_tmp / "freehand-progress")
+
+
+def test_nested_progress_keeps_outer_wait_active_then_warns_after_silence(tmp_path, relay, relay_gate,
+                                                                         monkeypatch):
+    """A silent intermediate Freehand run relays inner progress, warns only after silence, and keeps limits."""
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    outer_script = [
+        [call("subagent", 1, description="Lead", prompt="lead task", model="lead", background=True)],
+        [say("lead started")],
+        [call("subagent_jobs", 2, action="wait", timeout_s=14400)],
+        [say("silent warning")],
+        [call("subagent_jobs", 3, action="wait", timeout_s=14400)],
+        [say("second warning")],
+        [call("subagent_jobs", 4, action="wait", timeout_s=14400)],
+        [say("repeat warning")],
+        [call("subagent_jobs", 5, action="wait", timeout_s=120)],
+        [say("explicit timeout")],
+        [call("subagent_jobs", 6, action="wait", timeout_s=14400)],
+        [say("complete")],
+    ]
+    inner_script = [
+        [call("subagent", 1, description="Inner", prompt="inner work", model="worker", timeout_s=3600)],
+        [say("inner finished")],
+    ]
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          outer_script, inner_script, "run inner") as sessions:
+        outer, pool = sessions.outer, sessions.pool
+        outer_server, inner_server = sessions.outer_server, sessions.inner_server
+        inner_running = sessions.inner_running
+        outer_pid, run_dir = sessions.outer_pid, sessions.run_dir
+        marker, parent_marker = sessions.marker, sessions.parent_marker
+        inner_ready = relay_gate.next()
+        inner_pid = inner_ready["pid"]
+        inner_run = Path(inner_ready["run_dir"])
+        outer_trace, = [trace for trace in traces(relay) if trace["pid"] == outer_pid]
+        inner_trace, = [trace for trace in traces(relay) if trace["pid"] == inner_pid]
+        assert outer_trace["provider"] == "Freehand" and outer_trace["timeout_s"] == "21600"
+        assert inner_trace["provider"] == "Pi" and inner_trace["timeout_s"] == "3600"
+        assert not inner_trace["idle_timeout_s"]
+        outer_job, = jobs_for_route(outer, "lead")
+        assert not marker.exists() and not parent_marker.exists()
+        tracker = _WaitTracker(outer_clock, outer_job.id)
+        outer.observer = tracker.observe
+
+        def advance_nested(inner_value, outer_value, expected, published):
+            outer_clock.set(outer_value)
+            inner_clock.set(inner_value)
+            with (inner_run / "stdout.txt").open("ab") as stream:
+                stream.write(b"inner progress\n")
+            wait_until(lambda: nested_marker_value(marker) == expected,
+                       what=f"nested progress marker {expected}")
+            wait_until(lambda: nested_marker_value(parent_marker) > published,
+                       what=f"outer publication {published + 1}")
+
+        waiting = tracker.start(outer, pool, "wait silent", "call_subagent_jobs_2")
+        outer_clock.set(300)
+        _replied(waiting)
+        waited = job_call_result(outer_server.requests[3]["input"], "subagent_jobs", 2)
+        assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+        assert waited["completed"] == []
+        row, = waited["running"]
+        assert row["job_id"] == outer_job.id and row["progress"] == "no_progress"
+        assert not marker.exists() and not parent_marker.exists() and not inner_running.done()
+        assert (run_dir / "stdout.txt").read_bytes() == b""
+        assert (run_dir / "stderr.txt").read_bytes() == b""
+
+        waiting = tracker.start(outer, pool, "wait active", "call_subagent_jobs_3")
+        tracker.active.clear()
+        advance_nested(150, 300, 1, 0)
+        assert tracker.active.wait(20), "fresh nested progress must restore active"
+        with tracker.lock:
+            silent_before = len(tracker.silences)
+        published = 1
+        for inner_value, outer_value, expected in ((300, 500, 2), (450, 700, 3), (600, 900, 4)):
+            advance_nested(inner_value, outer_value, expected, published)
+            published = expected
+            assert not waiting.done()
+        with tracker.lock:
+            assert len(tracker.silences) == silent_before
+        outer_clock.set(1200)
+        _replied(waiting)
+        waited = job_call_result(outer_server.requests[5]["input"], "subagent_jobs", 3)
+        assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+        row, = waited["running"]
+        assert row["job_id"] == outer_job.id and row["progress"] == "no_progress"
+        assert nested_marker_value(marker) == 4
+        assert nested_marker_value(parent_marker) == 4
+        assert (run_dir / "stdout.txt").read_bytes() == b""
+        assert (run_dir / "stderr.txt").read_bytes() == b""
+
+        waiting = tracker.start(outer, pool, "wait repeat", "call_subagent_jobs_4")
+        outer_clock.set(1500)
+        _replied(waiting)
+        waited = job_call_result(outer_server.requests[7]["input"], "subagent_jobs", 4)
+        assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+
+        waiting = tracker.start(outer, pool, "wait explicit", "call_subagent_jobs_5")
+        tracker.active.clear()
+        advance_nested(750, 1500, 5, 4)
+        assert tracker.active.wait(20), "a higher counter must restore active after repeated warnings"
+        advance_nested(900, 1560, 6, 5)
+        assert not waiting.done()
+        outer_clock.set(1620)
+        _replied(waiting)
+        waited = job_call_result(outer_server.requests[9]["input"], "subagent_jobs", 5)
+        assert waited["status"] == "timed_out" and waited["reason"] == "timeout"
+        row, = waited["running"]
+        assert row["job_id"] == outer_job.id and row["progress"] == "active"
+        assert waited["completed"] == []
+
+        collecting = tracker.start(outer, pool, "collect", "call_subagent_jobs_6")
+        relay_gate.release(inner_pid)
+        _replied(inner_running)
+        inner_result = job_call_result(inner_server.requests[1]["input"], "subagent", 1)
+        assert inner_result["status"] == "ok"
+        relay_gate.release(outer_pid)
+        _replied(collecting)
+        waited = job_call_result(outer_server.requests[11]["input"], "subagent_jobs", 6)
+        assert waited["status"] == "ok" and waited["running"] == []
+        result, = waited["completed"]
+        assert result["job_id"] == outer_job.id and result["status"] == "ok"
+        assert (run_dir / "stdout.txt").read_bytes() == b""
+        assert (run_dir / "stderr.txt").read_bytes() == b""
+
+
+def test_nested_progress_rejects_foreign_invalid_and_regressive_markers(tmp_path, relay, relay_gate, job_session,
+                                                                         monkeypatch):
+    """Malformed, foreign, repeated or smaller counters must never revive progress; stream growth still counts."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_EMPTY_STDOUT", "1")
+    monkeypatch.delenv("AGENTRELAY_TEMP", raising=False)
+    _empty_provider_stdout(tmp_path, monkeypatch)
+    clock = _TrackingClock()
+    foreign_tmp = tmp_path / "agent-runs" / "20260101-000000-deadbeef" / "tmp"
+    foreign_tmp.mkdir(parents=True)
+    foreign_marker = foreign_tmp / "freehand-progress"
+    foreign_marker.write_bytes(b"999\n")
+    routes = {"fh": {"provider": "Freehand", "model": "test/fh", "timeout_s": 7200},
+              "raw": {"provider": "Pi", "model": "test/raw", "timeout_s": 7200}}
+    script = [
+        [call("subagent", 1, description="Freehand", prompt="fh task", model="fh", background=True)],
+        [say("fh started")],
+        [call("subagent_jobs", 2, action="wait", timeout_s=14400)],
+        [say("fh silent")],
+        [call("subagent_jobs", 3, action="wait", timeout_s=14400)],
+        [say("fh warned")],
+        [call("subagent_jobs", 4, action="wait", timeout_s=14400)],
+        [say("fh completed")],
+        [call("subagent", 5, description="Raw", prompt="raw task", model="raw", background=True)],
+        [say("raw started")],
+        [call("subagent_jobs", 6, action="wait", timeout_s=14400)],
+        [say("raw silent")],
+        [call("subagent_jobs", 7, action="wait", timeout_s=14400)],
+        [say("all completed")],
+    ]
+    agent, server, pool = job_session(script, routes, clock=clock,
+                                      settings={"audit": "off", "auto_background": False})
+    assert agent.submit("start fh")[0] == "replied"
+    ready = relay_gate.next()
+    fh_pid = ready["pid"]
+    run_dir = Path(ready["run_dir"])
+    run_tmp = run_dir / "tmp"
+    run_tmp.mkdir()
+    marker = run_tmp / "freehand-progress"
+    fh_job, = jobs_for_route(agent, "fh")
+    fh_worker = _new_reader(clock, "the freehand worker clock")
+    _wait_for_worker_ready(clock, fh_worker, 0.0, "the freehand worker startup")
+    tracker = _WaitTracker(clock, fh_job.id)
+    agent.observer = tracker.observe
+
+    def write_marker(value, payload):
+        clock.set(value)
+        marker.write_bytes(payload)
+        _wait_for_poll(clock, fh_worker, value, f"freehand poll at {value}")
+
+    waiting = tracker.start(agent, pool, "wait silent", "call_subagent_jobs_2")
+    write_marker(50, b"not-a-number\n")
+    write_marker(100, b"4")
+    foreign_marker.write_bytes(b"1000\n")
+    write_marker(150, b"0\n")
+    clock.set(320)
+    _replied(waiting)
+    waited = job_call_result(server.requests[3]["input"], "subagent_jobs", 2)
+    assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+    row, = waited["running"]
+    assert row["job_id"] == fh_job.id and row["progress"] == "no_progress"
+    assert marker.read_bytes() == b"0\n"
+    assert foreign_marker.read_bytes() == b"1000\n"
+
+    tracker.active.clear()
+    waiting = tracker.start(agent, pool, "wait active", "call_subagent_jobs_3")
+    clock.set(400)
+    with (run_dir / "stdout.txt").open("ab") as stream:
+        stream.write(b"stdout progress\n")
+    assert tracker.active.wait(20), "stream growth must stay visible beside an invalid marker"
+    write_marker(400, b"5\n")
+    write_marker(450, b"5\n")
+    write_marker(500, b"4\n")
+    clock.set(710)
+    _replied(waiting)
+    waited = job_call_result(server.requests[5]["input"], "subagent_jobs", 3)
+    assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+    assert marker.read_bytes() == b"4\n"
+
+    waiting = tracker.start(agent, pool, "collect fh", "call_subagent_jobs_4")
+    relay_gate.release(fh_pid)
+    _replied(waiting)
+    waited = job_call_result(server.requests[7]["input"], "subagent_jobs", 4)
+    assert waited["status"] == "ok" and waited["running"] == []
+    result, = waited["completed"]
+    assert result["job_id"] == fh_job.id and result["status"] == "ok"
+
+    clock.set(720)
+    assert agent.submit("start raw")[0] == "replied"
+    raw_ready = relay_gate.next()
+    raw_pid = raw_ready["pid"]
+    raw_dir = Path(raw_ready["run_dir"])
+    raw_tmp = raw_dir / "tmp"
+    raw_tmp.mkdir()
+    raw_marker = raw_tmp / "freehand-progress"
+    raw_job, = jobs_for_route(agent, "raw")
+    raw_worker = _new_reader(clock, "the raw worker clock")
+    _wait_for_worker_ready(clock, raw_worker, 720.0, "the raw worker startup")
+    tracker.job_id = raw_job.id
+
+    def write_raw_marker(value, payload):
+        clock.set(value)
+        raw_marker.write_bytes(payload)
+        _wait_for_poll(clock, raw_worker, value, f"raw poll at {value}")
+
+    waiting = tracker.start(agent, pool, "wait raw silent", "call_subagent_jobs_6")
+    write_raw_marker(760, b"1\n")
+    write_raw_marker(810, b"2\n")
+    write_raw_marker(860, b"3\n")
+    clock.set(1020)
+    _replied(waiting)
+    waited = job_call_result(server.requests[11]["input"], "subagent_jobs", 6)
+    assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+    row, = waited["running"]
+    assert row["job_id"] == raw_job.id and row["progress"] == "no_progress"
+    assert raw_marker.read_bytes() == b"3\n"
+
+    waiting = tracker.start(agent, pool, "collect raw", "call_subagent_jobs_7")
+    relay_gate.release(raw_pid)
+    _replied(waiting)
+    waited = job_call_result(server.requests[13]["input"], "subagent_jobs", 7)
+    assert waited["status"] == "ok" and waited["running"] == []
+    result, = waited["completed"]
+    assert result["job_id"] == raw_job.id and result["status"] == "ok"
+
+
+def test_nested_progress_shared_by_parallel_children_and_hard_deadline(tmp_path, relay, relay_gate, monkeypatch):
+    """Parallel Freehand workers must share one bounded counter without extending an explicit hard deadline."""
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    outer_script = [
+        [call("subagent", 1, description="Lead", prompt="lead task", model="lead", background=True)],
+        [say("lead started")],
+        [call("subagent_jobs", 2, action="wait", timeout_s=14400)],
+        [say("inner timed out")],
+        [call("subagent_jobs", 3, action="wait", timeout_s=14400)],
+        [say("complete")],
+    ]
+    inner_script = [
+        [call("subagent", 1, description="Child A", prompt="child-a", model="worker",
+              execution="parallel", timeout_s=450),
+         call("subagent", 2, description="Child B", prompt="child-b", model="worker",
+              execution="parallel", timeout_s=450)],
+        [say("inner batch done")],
+    ]
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          outer_script, inner_script, "run parallel") as sessions:
+        outer, inner, pool = sessions.outer, sessions.inner, sessions.pool
+        outer_server, inner_running = sessions.outer_server, sessions.inner_running
+        outer_pid, run_dir = sessions.outer_pid, sessions.run_dir
+        run_tmp, marker, parent_marker = sessions.run_tmp, sessions.marker, sessions.parent_marker
+        submitter = sessions.submitter
+        ready = [relay_gate.next(), relay_gate.next()]
+        runs, pids = {}, []
+        for item in ready:
+            trace, = [entry for entry in traces(relay) if entry["pid"] == item["pid"]]
+            assert trace["provider"] == "Pi" and trace["timeout_s"] == "450"
+            assert not trace["idle_timeout_s"]
+            if trace["prompt"].endswith("child-a\n"):
+                key = "a"
+            else:
+                assert trace["prompt"].endswith("child-b\n")
+                key = "b"
+            runs[key] = Path(item["run_dir"])
+            pids.append(item["pid"])
+        assert set(runs) == {"a", "b"}
+        outer_job, = jobs_for_route(outer, "lead")
+        inner_jobs = jobs_for_route(inner, "worker")
+        assert {job.info["description"] for job in inner_jobs} == {"Child A", "Child B"}
+        wait_until(lambda: "ident" in submitter, what="the inner submitter thread")
+        known_inner = {submitter["ident"]}
+        wait_until(lambda: len(inner_clock.readers() - known_inner) == 2,
+                   what="both parallel worker clocks")
+        inner_workers = sorted(inner_clock.readers() - known_inner)
+        for worker in inner_workers:
+            _wait_for_worker_ready(inner_clock, worker, 0.0, "a parallel child startup")
+        tracker = _WaitTracker(outer_clock, outer_job.id)
+        outer.observer = tracker.observe
+        assert not marker.exists() and not parent_marker.exists()
+        waiting = tracker.start(outer, pool, "wait inner", "call_subagent_jobs_2")
+
+        def write_child(key, payload):
+            with (runs[key] / "stdout.txt").open("ab") as stream:
+                stream.write(payload)
+
+        def consume_outer(previous):
+            wait_until(lambda: nested_marker_value(parent_marker) > previous,
+                       what="outer progress publication")
+            return nested_marker_value(parent_marker)
+
+        before = nested_marker_value(marker)
+        outer_seq = nested_marker_value(parent_marker)
+        outer_clock.set(100)
+        inner_clock.set(100)
+        write_child("a", b"child-a output " + b"x" * 512)
+        write_child("b", b"child-b output " + b"y" * 512)
+        baselines = {worker: inner_clock.read_count(worker, 100) for worker in inner_workers}
+        for worker in inner_workers:
+            inner_clock.wait_for_reads(worker, 100, baselines[worker] + 5,
+                                       what=f"post-write poll on worker {worker}")
+        assert nested_marker_value(marker) == before + 1
+        outer_seq = consume_outer(outer_seq)
+        assert not waiting.done()
+        raw = marker.read_bytes()
+        assert re.fullmatch(rb"[1-9][0-9]*\n", raw) and len(raw) <= 32
+        assert {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress"}
+
+        published = nested_marker_value(marker)
+        inner_clock.set(200)
+        outer_clock.set(200)
+        write_child("a", b"resume after interval\n")
+        wait_until(lambda: nested_marker_value(marker) > published,
+                   what="nested progress resumed after the interval")
+        assert nested_marker_value(marker) == published + 1
+        published = nested_marker_value(marker)
+        outer_seq = consume_outer(outer_seq)
+
+        inner_clock.set(300)
+        outer_clock.set(450)
+        write_child("b", b"child-b again\n")
+        wait_until(lambda: nested_marker_value(marker) > published,
+                   what="third nested progress after the interval")
+        assert nested_marker_value(marker) == published + 1
+        published = nested_marker_value(marker)
+        outer_seq = consume_outer(outer_seq)
+        assert not waiting.done()
+        with tracker.lock:
+            assert not tracker.silences
+
+        with process_handles(pids) as handles:
+            inner_clock.set(470)
+            _replied(inner_running)
+            assert_processes_stopped(pids, handles)
+        inner_results = {item["call_id"]: json.loads(item["output"]) for item in transcript(inner.h)
+                         if item.get("type") == "function_call_output"
+                         and item["call_id"].startswith("call_subagent_")}
+        assert set(inner_results) == {"call_subagent_1", "call_subagent_2"}
+        assert all(result["status"] == "timed_out" and result["timeout_kind"] in ("watchdog", "wall")
+                   for result in inner_results.values())
+        stable = marker.read_bytes()
+        assert re.fullmatch(rb"[1-9][0-9]*\n", stable) and len(stable) <= 32
+        assert int(stable) == published
+        assert nested_marker_value(parent_marker) == outer_seq
+        assert {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress"}
+        assert (run_dir / "stdout.txt").read_bytes() == b""
+        assert (run_dir / "stderr.txt").read_bytes() == b""
+
+        outer_clock.set(750)
+        _replied(waiting)
+        waited = job_call_result(outer_server.requests[3]["input"], "subagent_jobs", 2)
+        assert waited["status"] == "timed_out" and waited["reason"] == "no_progress"
+        row, = waited["running"]
+        assert row["job_id"] == outer_job.id and row["progress"] == "no_progress"
+        collecting = tracker.start(outer, pool, "collect", "call_subagent_jobs_3")
+        relay_gate.release(outer_pid)
+        _replied(collecting)
+        waited = job_call_result(outer_server.requests[5]["input"], "subagent_jobs", 3)
+        assert waited["status"] == "ok" and waited["running"] == []
+        result, = waited["completed"]
+        assert result["job_id"] == outer_job.id and result["status"] == "ok"

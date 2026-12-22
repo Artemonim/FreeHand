@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Generator
@@ -24,6 +25,9 @@ _ACP_HEADER_BYTES = 512 * 1024
 _ACP_READ_BYTES = 256 * 1024
 _ACP_MAX_TOOLS = 8192
 _OWNER_CLOCK_SLACK_NS = 2_000_000_000
+_NESTED_PROGRESS = "freehand-progress"
+_MAX_SEQUENCE = 2**63 - 1
+_WRITE_INTERVAL_S = 0.25
 
 
 def _regular_file(path: Path) -> bool:
@@ -110,6 +114,67 @@ def _owned_run_dir(root: Path, attempt: dict[str, Any]) -> Path | None:
     return next(_scan_run_dirs(root, attempt), None)
 
 
+class ProgressPublisher:
+    """Share one sequence and write budget across the delegated Freehand run's workers."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._sequence = 0
+        self._next_write = -float("inf")
+
+    @classmethod
+    def from_relay(cls) -> ProgressPublisher | None:
+        directory = Path(os.environ.get("AGENTRELAY_TEMP", ""))
+        if not directory.is_absolute() or directory.name != "tmp":
+            return None
+        try:
+            # * An isolated runtime can inherit a different relay's temporary directory.
+            if directory.is_dir() and directory.parent.parent.samefile(Path(tempfile.gettempdir()) / "agent-runs"):
+                return cls(directory / _NESTED_PROGRESS)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def publish(self, now: float) -> None:
+        # * Concurrent observations coalesce. No worker waits for another job's file I/O.
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if now < self._next_write or self._sequence >= _MAX_SEQUENCE:
+                return
+            self._next_write = now + _WRITE_INTERVAL_S
+            self._sequence += 1
+            # * A single binary write with a final newline lets readers reject partial records without
+            # * staging files or retrying replacement against an open Windows reader.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(self._path, flags, 0o600)
+            try:
+                os.write(fd, f"{self._sequence}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            # * A missing or busy relay directory must never affect the worker or its deadlines.
+            pass
+        finally:
+            self._lock.release()
+
+
+def _nested_sequence(run: Path) -> int:
+    path = run / "tmp" / _NESTED_PROGRESS
+    try:
+        if _regular_file(path):
+            with path.open("rb", buffering=0) as stream:
+                raw = stream.read(64)
+            if re.fullmatch(rb"[1-9][0-9]*\n", raw):
+                sequence = int(raw)
+                if sequence <= _MAX_SEQUENCE:
+                    return sequence
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 class _RunProgress:
     """Bind observations to one live relay attempt, independently of its eventual report."""
 
@@ -141,11 +206,12 @@ class _RunProgress:
 
 
 class RawProgress(_RunProgress):
-    """Only growth of the provider's two streams counts as raw activity."""
+    """Observe stream growth and, for Freehand only, measured progress of its descendants."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, freehand: bool = False) -> None:
         super().__init__()
         self.sizes: dict[str, int] = {}
+        self._sequence = 0 if freehand else None
 
     def poll(self, attempt: dict[str, Any]) -> bool:
         try:
@@ -167,6 +233,12 @@ class RawProgress(_RunProgress):
                 continue
             if size > self.sizes.get(name, 0):
                 self.sizes[name] = size
+                advanced = True
+        if self._sequence is not None:
+            # * Consume both signals in the same poll even when a stream also grows.
+            sequence = _nested_sequence(run)
+            if sequence > self._sequence:
+                self._sequence = sequence
                 advanced = True
         return advanced
 

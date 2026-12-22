@@ -16,10 +16,12 @@ from typing import Any, Callable, Iterator
 if __package__:
     from . import message_ids
     from . import subagent as relay
+    from . import subagent_progress
     from . import subagent_usage
 else:
     import message_ids
     import subagent as relay
+    import subagent_progress
     import subagent_usage
 
 
@@ -181,6 +183,8 @@ class _Job:
                 self.last_progress = self.next_warning = now
             silent = self.silent(now)
             changed = self.background and silent != (self.event["state"] == "no_progress")
+        if advanced and self.manager.upstream is not None:
+            self.manager.upstream.publish(now)
         if changed:
             self.manager._publish(self, "no_progress" if silent else "running")
         return advanced
@@ -191,10 +195,15 @@ class _Job:
         idle = self.call.idle_timeout_s
         handoff = self.call.can_handoff and math.isfinite(deadline)
         observed = False
-        if self.background or idle or handoff:
+        local_observer = self.background or idle or handoff
+        # * A foreground child with only a hard deadline can still advance an enclosing Freehand job.
+        if local_observer or self.manager.upstream is not None:
             with self.manager.changed:
                 self.last_progress = self.next_warning = self.clock.monotonic()
-                self.progress = relay.AcpProgress(self.call.relay_session) if acp else relay.RawProgress()
+                if acp:
+                    self.progress = relay.AcpProgress(self.call.relay_session)
+                else:
+                    self.progress = relay.RawProgress(freehand=self.call.provider == "Freehand")
         try:
             while not exited():
                 self._check_cancel()
@@ -219,7 +228,7 @@ class _Job:
                     deadline = math.inf
                     handoff = False
                     continue
-                interval = _POLL_S if self.progress is not None else 0.1
+                interval = _POLL_S if local_observer else 0.1
                 self._sleep(min(interval, deadline - now, idle_deadline - now))
         finally:
             if self.progress is not None:
@@ -436,6 +445,7 @@ class Manager:
     def __init__(self, agent: Any, cancelled: type[Exception], clock: Any = None) -> None:
         self.agent, self.cancelled = agent, cancelled
         self.clock = clock if clock is not None else relay.time
+        self.upstream = subagent_progress.ProgressPublisher.from_relay()
         self.workspace = _Workspace()
         self.pending = _Pending(agent)
         self.changed = threading.Condition()

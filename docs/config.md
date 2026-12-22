@@ -190,6 +190,7 @@ absent.
 Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The total limit defaults to
 `subagent.default_timeout_s` (600). The idle limit is off by default. Dsh and Kimi count ACP text,
 thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
+A Freehand child can also report measured progress from nested subagents while it waits for them.
 This measures activity and can miss silent work, including Claude calls that emit only a final JSON result.
 
 With `subagent.auto_background: true` (the default), a foreground job reaching its inherited limit
