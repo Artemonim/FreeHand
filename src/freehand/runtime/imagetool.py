@@ -1,7 +1,9 @@
 """Local image input and bounded header inspection for the agent runtime."""
 from __future__ import annotations
 
+import base64
 import stat
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,124 @@ if __package__:
     from . import providers
 else:
     import providers
+
+
+MAX_FILE_BYTES = 32_000_000
+MAX_PIXELS = 40_000_000
+
+
+class ImageLimitError(ValueError):
+    """A stored attachment cannot fit the selected route's request."""
+
+
+class UndecodableImage(ValueError):
+    """An inline block has no decodable frame. Native manual-edit handling can still report its header."""
+
+
+def validate_limits(limits: Any) -> None:
+    if limits is not None and (not isinstance(limits, dict) or limits.keys() - {"max_side", "max_bytes"}
+                               or any(type(n) is not int or n < 1 for n in limits.values())):
+        raise ValueError("image_limits accepts positive integer max_side and max_bytes settings")
+
+
+def limits(cfg: dict[str, Any], count: int = 1) -> dict[str, int]:
+    """Only apply documented destination caps or explicit connection settings."""
+    explicit = cfg.get("image_limits")
+    validate_limits(explicit)
+    result = dict(explicit or {})
+    extra = cfg.get("request_extra") if cfg.get("provider") == providers.CHAT else None
+    model = extra.get("model", cfg.get("model")) if isinstance(extra, dict) else cfg.get("model")
+    options = cfg.get("model_options")
+    selected = options.get(model) if isinstance(options, dict) and isinstance(model, str) else None
+    if isinstance(selected, dict) and "image_limits" in selected:
+        validate_limits(selected["image_limits"])
+        for key, cap in (selected["image_limits"] or {}).items():
+            result[key] = min(result.get(key, cap), cap)
+    if (cfg.get("provider") == providers.CHAT and isinstance(model, str)
+            and model.lower().startswith("anthropic/claude-")
+            and urllib.parse.urlsplit(str(cfg.get("api_base") or "")).hostname == "openrouter.ai"):
+        # * Claude counts all images in the request. The 10 MB limit includes base64 expansion.
+        for key, cap in (("max_side", 3000 if count > 20 else 8000), ("max_bytes", 7_500_000)):
+            result[key] = min(result.get(key, cap), cap)
+    return result
+
+
+def encode(data: bytes, **bounds: int) -> bytes | None:
+    """Only Harbor lacks the application package. A broken installed codec must fail closed."""
+    try:
+        from freehand.images import UndecodableImage as DecodeError, webp
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("freehand", "freehand.images") and (__package__ or exc.name != "PIL"):
+            raise
+        return None
+    try:
+        return webp(data, **bounds)
+    except DecodeError as exc:
+        # * Script-mode hosts may import runtime siblings outside the installed package namespace.
+        raise UndecodableImage(str(exc)) from exc
+
+
+def inline_bytes(url: str) -> bytes:
+    header = url[:64].partition(",")[0]
+    if not header.startswith("data:image/") or not header.endswith(";base64") or len(header) >= 64:
+        raise ValueError("expected an inline base64 image")
+    if len(url) - len(header) - 1 > 4 * ((MAX_FILE_BYTES + 2) // 3):
+        raise ValueError("image exceeds the file size safety limit")
+    data = base64.b64decode(url[len(header) + 1:], validate=True)
+    if len(data) > MAX_FILE_BYTES or not providers.image_mime(data):
+        raise ValueError("expected a supported image within the file size safety limit")
+    return data
+
+
+def fits(size: dict[str, int], length: int, bounds: dict[str, int]) -> bool:
+    return (max(size.values(), default=0) <= bounds.get("max_side", MAX_PIXELS)
+            and length <= bounds.get("max_bytes", MAX_FILE_BYTES))
+
+
+def fit_request(items: list[dict[str, Any]], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Refit on a route switch or many-image request without altering accepted bytes or their digests."""
+    if not limits(cfg):
+        return items
+    parts = []
+    for i, item in enumerate(items):
+        if item.get("role") == "user":
+            field = "content"
+        elif cfg.get("provider") != providers.CHAT and item.get("type") == "function_call_output":
+            field = "output"
+        else:
+            continue
+        if isinstance(item.get(field), list):
+            parts.extend((i, field, j, p) for j, p in enumerate(item[field])
+                         if isinstance(p, dict) and p.get("type") in ("input_image", "image_url"))
+    bounds = limits(cfg, len(parts))
+    result = items.copy()
+    prefix = "data:image/webp;base64,"
+    for i, field, j, part in parts:
+        raw = part.get("image_url")
+        url = raw.get("url") if isinstance(raw, dict) else raw
+        if not isinstance(url, str) or not url.startswith(prefix):
+            continue
+        # * The complete WebP dimensions fit in the first 30 bytes. Avoid decoding every screenshot on every turn.
+        length = (len(url) - len(prefix)) // 4 * 3 - url.endswith("=") - url.endswith("==")
+        try:
+            head = base64.b64decode(url[len(prefix):len(prefix) + 40], validate=True)
+        except ValueError:
+            # * An unrecognized manual edit follows the provider's existing rejection and rollback path.
+            continue
+        if fits(dimensions(head), length, bounds):
+            continue
+        try:
+            data = encode(inline_bytes(url), **bounds)
+        except ValueError as exc:
+            raise ImageLimitError(f"Cannot fit a stored image to the selected route: {exc}") from exc
+        if data is None:
+            continue
+        fitted = "data:image/webp;base64," + base64.b64encode(data).decode("ascii")
+        if result[i] is items[i]:
+            result[i] = {**items[i], field: items[i][field].copy()}
+        value = {**raw, "url": fitted} if isinstance(raw, dict) else fitted
+        result[i][field][j] = {**part, "image_url": value}
+    return result
 
 
 def tool_spec() -> dict[str, Any]:
@@ -94,6 +214,7 @@ def dimensions(head: bytes) -> dict[str, int]:
 
 
 def read(path: Path, limit: int) -> tuple[bytes, dict[str, Any]]:
+    limit = min(limit, MAX_FILE_BYTES)
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("expected a regular file")
@@ -107,6 +228,8 @@ def read(path: Path, limit: int) -> tuple[bytes, dict[str, Any]]:
     if not mime:
         raise ValueError("expected a PNG, JPEG, GIF or WebP image")
     size = dimensions(data)
+    if size and size["w"] * size["h"] > MAX_PIXELS:
+        raise ValueError(f"image exceeds the safety limit of {MAX_PIXELS} pixels")
     return data, {"path": str(path), "format": mime.split("/")[1].upper(), "bytes": len(data),
                   "width": size.get("w"), "height": size.get("h")}
 

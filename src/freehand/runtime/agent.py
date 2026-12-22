@@ -7,6 +7,7 @@ A run lives in a session directory, $FREEHAND_SESSION (default /freehand):
   config.json       runtime settings; loaded at startup, with optional tools refreshed between user turns
   task.md           the task statement (first user message)
   todos.json        the optional session plan, kept across compaction and rewinds
+  checkpoints.json  named memory blocks, included in context on explicit checkpoint compaction
   transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
                     transcript before the next call (reverted, with the error shown, if the API rejects it)
   src/              this code when the runtime is copied into a container; edits are not reloaded
@@ -45,11 +46,15 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.agent
+    from . import attachments as _attachments
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import bash_jobs as _bash_jobs
+    from . import checkpoint_store as _checkpoint_store
+    from . import checkpoint_summaries as _checkpoint_summaries
     from . import checkpointtool as _checkpointtool
     from . import content as _content
+    from . import context_updates as _context_updates
     from . import errors as _errors
     from . import filelock as _filelock
     from . import filetools as _filetools
@@ -58,11 +63,15 @@ try:                                   # imported as freehand.runtime.agent
     from . import prompt_cache as _prompt_cache
     from . import legacy as _legacy
     from . import loop as _loop
+    from . import manual_images as _manual_images
+    from . import message_ids as _message_ids
     from . import model_pricing as _model_pricing
     from . import providers as _providers
+    from . import rolling as _rolling
     from . import routes as _routes
     from . import compaction as _compaction
     from . import progress as _progress
+    from . import session_history as _session_history
     from . import shellenv as _shellenv
     from . import winshell as _winshell
     from . import calltrace as _trace
@@ -75,11 +84,15 @@ try:                                   # imported as freehand.runtime.agent
     from . import user_origins as _user_origins
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import attachments as _attachments
     import atomicfile as _atomicfile  # noqa: E402
     import auth as _auth  # noqa: E402
     import bash_jobs as _bash_jobs
+    import checkpoint_store as _checkpoint_store
+    import checkpoint_summaries as _checkpoint_summaries
     import checkpointtool as _checkpointtool
     import content as _content
+    import context_updates as _context_updates
     import errors as _errors
     import filelock as _filelock  # noqa: E402
     import filetools as _filetools
@@ -88,11 +101,15 @@ except ImportError:                    # run as a script (container mode): its o
     import prompt_cache as _prompt_cache  # noqa: E402
     import legacy as _legacy
     import loop as _loop
+    import manual_images as _manual_images
+    import message_ids as _message_ids
     import model_pricing as _model_pricing
     import providers as _providers  # noqa: E402
+    import rolling as _rolling
     import routes as _routes
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
+    import session_history as _session_history
     import shellenv as _shellenv  # noqa: E402
     import winshell as _winshell  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -176,6 +193,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "file_tools": dict(_filetools.DEFAULTS),
     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
     "todo_tool": dict(_todotool.DEFAULTS),
+    "session_history": dict(_session_history.DEFAULTS),
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -226,6 +244,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
         "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
         "todo_tool": "enable a persistent plan for this session (default true)",
+        "session_history": "enable read-only searches and original message retrieval in this session (default true)",
     },
 }
 
@@ -251,8 +270,12 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def json_bytes(data: Any) -> bytes:
+    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def write_json(path: Path, data: Any, *, expected_sha: str | None = None) -> bytes:
-    raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    raw = json_bytes(data)
     if expected_sha is not None and sha(path.read_bytes()) != expected_sha:
         raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
     _atomicfile.write_bytes(path, raw)
@@ -376,6 +399,7 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
 def validate_session_config(data: dict[str, Any]) -> None:
     """Validate shared settings before migration and when loading a session snapshot."""
     _compaction.validate(data.get("compaction"))
+    _imagetool.limits(data)
     if data.get("command_shell", "bash") not in ("bash", *_winshell.WINDOWS_COMMAND_SHELLS):
         raise ValueError("unknown command_shell")
     if "progress_updates" in data and type(data["progress_updates"]) is not bool:
@@ -408,12 +432,14 @@ class Agent:
         self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
                                     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
                                     "todo_tool": dict(_todotool.DEFAULTS),
+                                    "session_history": dict(_session_history.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
         apply_vanilla(self.cfg)
         self._stored_route = ""
         self._stored_flags = _session_flags(DEFAULT_CONFIG)
         self._config_stamp: tuple[int, int, int] | None = None
         self._config_loaded = False
+        self._settings_models: str | None = None
         self._base_prompt = ""
         self._prompt_prefix = ""
         self.prompt: str = ""
@@ -430,7 +456,7 @@ class Agent:
         # * A delegated session's directory UUID also identifies its metadata after an interrupted first turn.
         child_id = re.fullmatch(r"[0-9a-f]{32}", root.name) and (root / "session.json").is_file()
         self.meta: dict[str, Any] = {
-            "user_origins": {"version": 1, "complete": True, "digests": []},
+            "user_origins": _user_origins.empty(complete=True),
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
@@ -445,7 +471,7 @@ class Agent:
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock()
-        self._journal_lock = threading.Lock()
+        self._journal_lock = threading.RLock()
         self._meta_lock = threading.Lock()
         self._delegations = _subagent_usage.Ledger(self.log_dir / "journal.jsonl")
         # * The provider ID and planned log belong only to the thread executing this tool call.
@@ -467,7 +493,8 @@ class Agent:
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
-        self._inbox_meta: list[dict[str, str]] = []
+        self._inbox_meta: list[dict[str, Any]] = []
+        self._returned_inbox: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -514,7 +541,13 @@ class Agent:
             file_tools=self.cfg["file_tools"]["enabled"],
             checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
             todo_tool=self.todo_enabled,
+            session_history=self.history_enabled,
         )
+
+    @property
+    def history_enabled(self) -> bool:
+        return (self.cfg["session_history"]["enabled"] and not _subagent.tools_disabled()
+                and not _shellenv.vanilla_enabled())
 
     @property
     def todo_enabled(self) -> bool:
@@ -626,34 +659,156 @@ class Agent:
             raise Cancelled()
 
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
-                      meta: dict[str, str] | None = None) -> None:
+                      meta: dict[str, Any] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         self.keepalive.invalidate()
-        origin = message_origin(meta.get("display"), meta.get("source")) if meta else {}
+        origin = {k: v for k, v in (meta or {}).items()
+                  if k in ("display", "source", "preamble", "context_only") and v is not None}
         with self._inbox_lock:
             self._inbox.append((text, list(images or [])))
             self._inbox_meta.append(origin)
             # Do not let a later text steer overtake an image waiting for the next call.
             steer = self._steer if not any(parts for _, parts in self._inbox) else None
         if steer is not None:
-            steer(text)
+            if origin:
+                steer(text, meta=origin)
+            else:
+                steer(text)
 
-    def _human_message(self, text: str, images: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def steer_head(self, consumed: int, text: str, meta: dict[str, Any]) -> bool:
+        """A late callback cannot overtake input already waiting for a full request."""
+        with self._inbox_lock:
+            return (consumed < len(self._inbox) and self._inbox[consumed] == (text, [])
+                    and self._inbox_meta[consumed] == meta)
+
+    def preview_steer(self, text: str, meta: dict[str, Any],
+                      previous: dict[str, Any] | None) -> _context_updates.Delivery | None:
+        """Prepare the actual WebSocket input without advancing the session until the service consumes it."""
+        if meta.get("context_only"):
+            return _context_updates.Delivery()
+        if not _shellenv.vanilla_enabled():
+            # * A continuation inherits the original response.create tools. Only a full request can
+            # * advertise a changed route, alias or default before the model starts calling it.
+            try:
+                data = read_json(self.h / "config.json", None)
+                if not isinstance(data, dict):
+                    return None
+                if data.get("subagent_source") == "settings":
+                    local = _subagent.merge_config(data.get("subagent"))
+                    resolved, models = self._resolve_subagent(data, local)
+                    if resolved != self.cfg["subagent"] or models != self._settings_models:
+                        return None
+                elif self._settings_models is not None:
+                    return None
+            except (OSError, ValueError, RuntimeError, RecursionError):
+                return None
+        preamble = meta.get("preamble")
+        if preamble is None:
+            preamble = _context_updates.recover(text, meta.get("display", meta.get("source")))
+        return _context_updates.prepare(self, text, preamble, previous=previous)
+
+    def _deliver_prompt(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                        steering: list[dict[str, Any]] | None = None, preamble: dict[str, Any] | None = None,
+                        preview: _context_updates.Delivery | None = None, **fields: Any) -> None:
+        """Publish a prompt and its updates together, including in a pending edit's rollback."""
+        changes = _context_updates.Delivery()
+        if not fields.get("context_only"):
+            if preamble is None:
+                preamble = _context_updates.recover(text, fields.get("display", fields.get("source")))
+            if fields.get("queued") and not fields.get("steered") and not _shellenv.vanilla_enabled():
+                self._refresh_optional_tools(only="subagent")
+            changes = preview or _context_updates.prepare(self, text, preamble)
+            if not fields.get("steered"):
+                changes.routes(self._settings_models)
+        saved = changes if fields.get("context_only") else _context_updates.rollback(self, changes, text, preamble)
+        updates = changes.items(self.provider)
+        rollback = updates if saved is changes else saved.items(self.provider)
+        item = self._deliver_user(text, images, steering=steering, updates=rollback, **fields)
+        target = self.items if steering is None else steering
+        target.append(item)
+        target.extend(updates)
+        changes.commit(self.meta["user_origins"])
+        if self.edited_pending:
+            saved.commit(self.meta["rollback_user_origins"])
+
+    def _deliver_user(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                      steering: list[dict[str, Any]] | None = None, updates: list[dict[str, Any]] | None = None,
+                      **fields: Any) -> dict[str, Any]:
+        """Assign identity at delivery so queued, withdrawn and later repeated inputs stay distinct."""
+        if "display" not in fields and "source" not in fields:
+            fields["verbatim"] = True
+        if images is not None:
+            fields["images"] = len(images)
+        if not self.edited_pending and not images and (not fields.get("queued") or fields.get("steered")):
+            msg_id = _message_ids.new_id()
+            self.journal("user", msg_id=msg_id, text=text, **fields)
+            return self._human_message(text, msg_id=msg_id, steering=steering, fields=fields)
+        try:
+            with _attachments.Delivery(self) as delivery:
+                # * A text-only queue entry can precede an attachment in the same detached suffix.
+                parts, refs = delivery.prepare(images) if images else ([], [])
+                item = self.provider.user([{"type": "input_text", "text": text}, *parts])
+                entry = _user_origins.original(item, self.provider.name, delivery.msg_id)
+                entry["visible_proof"] = _user_origins.visible_proof(fields)
+                if refs:
+                    fields["attachments"] = entry["attachments"] = refs
+                if "image_order" in entry:
+                    fields["external_images"] = len(parts) - len(entry["images"])
+                    fields["image_proof"] = _user_origins.image_proof(entry, text)
+                rollback = self._prepare_human(item, updates)
+                try:
+                    delivery.publish("user", text=text, **fields)
+                except (OSError, ValueError, RuntimeError):
+                    if rollback is not None:
+                        try:
+                            write_json(self._last_good, rollback)
+                        except OSError as exc:
+                            raise _attachments.UncertainDelivery(
+                                f"Cannot restore rollback history. Check the session before resending: {exc}"
+                            ) from exc
+                    raise
+        except _attachments.DeliveryError:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise _attachments.DeliveryError(f"Could not deliver the message: {exc}") from exc
+        return self._register_human(text, item, entry, steering, rollback)
+
+    def _human_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                       msg_id: str | None = None, steering: list[dict[str, Any]] | None = None,
+                       fields: dict[str, Any] | None = None) -> dict[str, Any]:
         """Register only at delivery. A pending edit's rollback must keep subsequent human input too."""
         item = self.provider.user([{"type": "input_text", "text": text}, *(images or [])])
-        digest = user_digest(item, self.provider.name)
-        if self.edited_pending:
-            self._snapshot_origins()
+        entry = _user_origins.original(item, self.provider.name, msg_id)
+        if fields is not None:
+            entry["visible_proof"] = _user_origins.visible_proof(fields)
+        return self._register_human(text, item, entry, steering, self._prepare_human(item))
+
+    def _prepare_human(self, item: dict[str, Any],
+                       updates: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+        """Keep the original baseline available until the journal confirms delivery."""
+        if not self.edited_pending:
+            return None
+        self._snapshot_origins()
         rollback = self._pending_rollback()
+        if (not isinstance(rollback, dict) or not isinstance(rollback.get("items"), list)
+                or not all(isinstance(previous, dict) for previous in rollback["items"])):
+            raise ValueError("Cannot preserve delivery in the saved rollback transcript.")
+        write_json(self._last_good, {**rollback, "items": [*rollback["items"], item, *(updates or [])]})
+        return rollback
+
+    def _register_human(self, text: str, item: dict[str, Any], entry: dict[str, Any],
+                        steering: list[dict[str, Any]] | None, rollback: dict[str, Any] | None) -> dict[str, Any]:
         if rollback is not None:
-            rollback["items"].append(item)
-            write_json(self._last_good, rollback)
-            if "rollback_user_origins" in self.meta:
-                self.meta["rollback_user_origins"]["digests"].append(digest)
-        self.meta["user_origins"]["digests"].append(digest)
+            _user_origins.delivered(self.meta["rollback_user_origins"], copy.deepcopy(entry),
+                                    rollback["items"], self.provider.name, text,
+                                    manual_images=bool(self.meta.get("rollback_manual_images")))
+        history = self.items + steering if steering else self.items
+        _user_origins.delivered(self.meta["user_origins"], entry, history, self.provider.name, text,
+                                manual_images=bool(self.meta.get("manual_images")))
         return item
 
-    def steered(self, texts: list[str]) -> list[dict[str, Any]]:
+    def steered(self, texts: list[str], output: list[dict[str, Any]] | None = None,
+                previews: list[_context_updates.Delivery] | None = None) -> list[dict[str, Any]]:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         delivered = []
         with self._inbox_lock:
@@ -666,33 +821,59 @@ class Agent:
                     del self._inbox[index]
                     delivered.append((text, self._inbox_meta.pop(index)))
         items = []
-        for text, meta in delivered:
-            items.append(self._human_message(text))
-            self.journal("user", text=text, queued=True, steered=True, **meta)
+        cursor = 0
+        for number, (text, meta) in enumerate(delivered):
+            start = len(items)
+            preview = previews[number] if isinstance(previews, list) and number < len(previews) else None
+            if not isinstance(preview, _context_updates.Delivery):
+                preview = None
+            self._deliver_prompt(text, steering=items, preview=preview, queued=True, steered=True, **meta)
+            if output is not None:
+                # * The WebSocket adapter interleaves confirmed steering with assistant output. Preserve that order.
+                for i in range(cursor, len(output)):
+                    if output[i] == items[start]:
+                        output[i + 1:i + 1] = items[start + 1:]
+                        cursor = i + len(items) - start
+                        break
             self.observe("delivered", text=text, steered=True)
         return items
 
     def _snapshot_origins(self) -> None:
         """Keep the accepted registry independent of all subsequent draft mutations."""
         self.meta.setdefault("rollback_user_origins", copy.deepcopy(self.meta["user_origins"]))
+        self.meta.setdefault("rollback_manual_images", self.meta.get("manual_images", []))
+
+    def _restore_origins(self) -> None:
+        if "rollback_cards" in self.meta:
+            # * A cold reader can encounter an invalid draft while another client owns this session.
+            owned = self._foreground_owner == threading.get_ident()
+            with contextlib.nullcontext() if owned else self._session_lock():
+                _checkpoint_store.restore_cards(self.h, self.meta)
+        self.meta["user_origins"] = self.meta.pop("rollback_user_origins", self.meta["user_origins"])
+        _manual_images.rollback(self.meta)
+
+    def _discard_card_backup(self) -> None:
+        try:
+            _checkpoint_store.discard_backup(self.h)
+        except OSError:
+            # * An unused backup has no authority after the committed metadata drops its binding.
+            self.log("Cannot remove the previous checkpoint card backup.")
 
     def _strip_images(self) -> int:
         """Rekey only occurrences that actually lost a rejected attachment."""
         provider = self.provider.name
         items = [item for item in self.items if isinstance(item, dict)]
-        users = [(item, user_digest(item, provider)) for item in items
-                 if item.get("role") == "user" and _sendable_items([item], provider)]
+        registry = self.meta["user_origins"]
+        positions = _user_origins.positions(registry, items, provider)
+        manual = _manual_images.positions(self.meta.get("manual_images", []), items, provider)
         removed = self.provider.strip_images(items)
         if removed:
             if self.edited_pending:
                 self._snapshot_origins()
-            changes: dict[str, list[str]] = {}
-            for item, old in users:
-                new = user_digest(item, provider)
-                if old != new:
-                    changes.setdefault(old, []).append(new)
-            registry = self.meta["user_origins"]
-            registry["digests"] = [changes[d].pop() if changes.get(d) else d for d in registry["digests"]]
+            _manual_images.install(self.meta, _manual_images.project(items, provider, manual))
+            for index, number in positions.items():
+                _user_origins.transition(registry, number, items[index], provider)
+            _user_origins.rebind_copies(registry, items, provider, positions)
         return removed
 
     def unqueue(self, text: str) -> bool:
@@ -713,18 +894,50 @@ class Agent:
         return [(text, images) for text, images, _ in self.take_pending_with_meta(limit)]
 
     def take_pending_with_meta(
-        self, limit: int | None = None,
-    ) -> list[tuple[str, list[dict[str, Any]], dict[str, str]]]:
+        self, limit: int | None = None, *, for_delivery: bool = False,
+    ) -> list[tuple[str, list[dict[str, Any]], dict[str, Any]]]:
         """Take each message together with its own origin, even for identical expanded text."""
         with self._inbox_lock:
+            returned = [] if for_delivery else self._returned_inbox[:limit]
+            del self._returned_inbox[:len(returned)]
+            if limit is not None:
+                limit -= len(returned)
             taken = [(text, images, self._inbox_meta[i]) for i, (text, images) in enumerate(self._inbox[:limit])]
             del self._inbox[:limit]
             del self._inbox_meta[:limit]
-            return taken
+            return returned + taken
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
         return [text for text, _ in self.take_pending()]
+
+    def _deliver_pending(self) -> str | None:
+        """Return an unaccepted suffix to the inbox ahead of arrivals during image preparation."""
+        pending = self.take_pending_with_meta(for_delivery=True)
+        error = None
+        for index, (text, images, meta) in enumerate(pending):
+            try:
+                self._deliver_prompt(text, images, queued=True, **meta)
+            except _attachments.DeliveryError as exc:
+                with self._inbox_lock:
+                    if isinstance(exc, _attachments.UncertainDelivery):
+                        # * Only an explicit take (including returning the composer draft) can recover these inputs.
+                        self._returned_inbox.extend(pending[index:])
+                    else:
+                        self._inbox[:0] = [(t, parts) for t, parts, _ in pending[index:]]
+                        self._inbox_meta[:0] = [origin for _, _, origin in pending[index:]]
+                if not index:
+                    return str(exc)
+                error = str(exc)
+                break
+            refs = self.meta["user_origins"]["entries"][-1].get("attachments", [])
+            self.observe("delivered", text=text, images=images, pictures=[Path(r["path"]).name for r in refs])
+        if pending:
+            # * A route read can fail at the inbox boundary, after the loop has flushed earlier notes.
+            self.flush_notes()
+            self.save_transcript()
+            self.save_meta()
+        return error
 
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
@@ -742,9 +955,16 @@ class Agent:
         self.observe("stream", event=kind, data=data)
 
     def journal(self, kind: str, **fields: Any) -> int:
+        if _message_ids.is_message(kind, fields) and "msg_id" not in fields:
+            fields["msg_id"] = _message_ids.new_id()
+        if kind == "assistant" and isinstance(fields.get("text"), str):
+            # * The active reply can be absent when a later checkpoint requests the original by ID.
+            fields["text_sha256"] = sha(fields["text"].encode("utf-8"))
         with self._journal_lock:
             rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-            with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
+            path = self.log_dir / "journal.jsonl"
+            _message_ids.prepare_append(path)
+            with open(path, "a", encoding="utf-8") as f:
                 offset = f.tell()
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if kind == "subagent_job" and fields.get("state") == "terminal":
@@ -800,6 +1020,7 @@ class Agent:
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
                     "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
                     "todo_tool": self._optional_settings(data, "todo_tool", _todotool.settings),
+                    "session_history": self._optional_settings(data, "session_history", _session_history.settings),
                     "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
         self._config_stamp = stamp if stamp is not None else self._config_version()
         self._config_loaded = True
@@ -822,8 +1043,9 @@ class Agent:
             return self.cfg[name]
 
     def _effective_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+        self._settings_models = None
         try:
-            resolved = self._resolve_subagent(session, local)
+            resolved, self._settings_models = self._resolve_subagent(session, local)
         except (OSError, ValueError, RecursionError):
             self._subagent_config_note("home")
             resolved = self.cfg["subagent"] if self._config_loaded else local
@@ -831,14 +1053,15 @@ class Agent:
             return {**resolved, "auto_background": False}
         return resolved
 
-    def _resolve_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_subagent(self, session: dict[str, Any], local: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Read the candidate without installing it or publishing a settings digest."""
         source = session.get("subagent_source")
         raw = session.get("subagent")
         if source == "session" or ("subagent" in session and (source == "settings" or raw is None)):
-            return local
-        home = _auth.home()
+            return local, None
+        home = _auth.home_path()
         if self.h.parent.resolve() != (home / "sessions").resolve() or not (self.h / "session.json").is_file():
-            return local
+            return local, None
         settings = read_json(home / "config.json", {})
         if not isinstance(settings, dict):
             raise ValueError("config.json must be a JSON object")
@@ -846,8 +1069,13 @@ class Agent:
             # * Only matching stored objects establish that a legacy section was copied from home settings.
             snapshot = settings.get(_subagent.LEGACY_SNAPSHOT)
             if not isinstance(snapshot, str) or snapshot != _subagent.snapshot_digest(raw):
-                return local
-        return _subagent.merge_config(settings.get("subagent"))
+                return local, None
+        resolved = _subagent.merge_config(settings.get("subagent"))
+        if source == "settings":
+            # * JSON escapes can encode a lone surrogate that would make the next request impossible to send.
+            json.dumps(resolved["models"], ensure_ascii=False).encode("utf-8")
+            return resolved, _subagent.snapshot_digest(resolved["models"])
+        return resolved, None
 
     def _subagent_config_note(self, source: str) -> None:
         self.notes.append(f"[harness] Subagent settings in the {source} config.json could not be read or validated. "
@@ -868,7 +1096,8 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings),
-                                   ("checkpoint_tool", _checkpointtool.settings), ("todo_tool", _todotool.settings)):
+                                   ("checkpoint_tool", _checkpointtool.settings), ("todo_tool", _todotool.settings),
+                                   ("session_history", _session_history.settings)):
                 if only is not None and name != only:
                     continue
                 effective_settings = self._optional_settings(data, name, validate)
@@ -879,7 +1108,7 @@ class Agent:
                         self._refresh_todo_prompt(publish=only is None)
                     else:
                         self._apply_prompt_notes()
-            if only is not None:
+            if only is not None and (only != "subagent" or data.get("subagent_source") != "settings"):
                 return
             local = _subagent.merge_config(data.get("subagent"))
         except (OSError, ValueError, RecursionError):
@@ -889,6 +1118,7 @@ class Agent:
         if effective != self.cfg["subagent"]:
             was_available = _subagent.available(self)
             self.cfg["subagent"] = effective
+            self.request_ends = []
             if was_available != _subagent.available(self):
                 self._apply_prompt_notes()
 
@@ -950,6 +1180,7 @@ class Agent:
 
     def _prepare_route(self, disk: dict[str, Any], *, replace_route: bool = True) -> Agent:
         # * Check the target adapter and the format-dependent prompt before publishing any file or live state.
+        _imagetool.limits(disk)
         target = copy.copy(self)
         target.cfg = self.cfg.copy()
         if replace_route:
@@ -1114,18 +1345,19 @@ class Agent:
     def append_note(self, text: str) -> None:
         """Add a developer message for Responses or a user message for Chat Completions."""
         self.provider.add_note(self, text)
+        _user_origins.note(self.meta["user_origins"], text)
 
     def _pending_rollback(self) -> dict[str, Any] | None:
         return read_json(self._last_good, None) if self.edited_pending else None
 
-    def save_job_note(self, text: str) -> None:
+    def save_job_note(self, text: str, *, rollback_text: str | None = None) -> None:
         """Persist a background delivery in both possible histories before acknowledging the jobs."""
         self.append_note(text)
         self.save_transcript()
         # * An unvalidated edit can outlive the turn and process. Only the generated note belongs in both histories.
         rollback = self._pending_rollback()
         if rollback is not None:
-            self.save_job_rollback(rollback, [text])
+            self.save_job_rollback(rollback, [rollback_text if rollback_text is not None else text])
 
     def save_job_rollback(self, rollback: dict[str, Any], notes: list[str]) -> None:
         """Append provider-native notices without adding unpaired tool outputs to the rollback transcript."""
@@ -1133,6 +1365,9 @@ class Agent:
         for text in notes:
             self.provider.add_note(context, text)
         write_json(self._last_good, rollback)
+        if "rollback_user_origins" in self.meta:
+            for text in notes:
+                _user_origins.note(self.meta["rollback_user_origins"], text)
 
     def flush_notes(self) -> None:
         if self.notes:
@@ -1146,12 +1381,15 @@ class Agent:
             yield
             return
         original = self.items
+        origins = self.meta["user_origins"]
+        self.meta["user_origins"] = copy.deepcopy(origins)
         self.items = original.copy()
         try:
             self._deliver_edit_report(self.meta["pending_edit_report"])
             yield
         except BaseException:
             self.items = original
+            self.meta["user_origins"] = origins
             raise
         self.meta.pop("pending_edit_report", None)
 
@@ -1170,9 +1408,14 @@ class Agent:
                 state = images[key].pop() if images.get(key) else "excluded"
                 added.append({**info, "status": state})
             lines.extend(_image_report(added, report["total"]))
-        status, _ = _origin_status(self.meta["user_origins"], self.items, self.provider.name)
+        status, _ = self._edit_origin_status(self.provider.name)
         lines.append(status if lines else "[harness] " + status)
         self.append_note("\n".join(lines))
+
+    def _edit_origin_status(self, provider: str) -> tuple[str, dict[str, Any]]:
+        # * A newly encoded replacement cannot prove a human delivery, even if it encodes identically.
+        edited = _manual_images.owners(self.meta.get("manual_images", []), self.items, provider)
+        return _origin_status(self.meta["user_origins"], self.items, provider, edited_images=edited)
 
     def repair_tool_pairs(self) -> int:
         """Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid."""
@@ -1260,42 +1503,93 @@ class Agent:
             return False
         before = self.saved_len
         old = self.items[:before]
-        self.trace.edit(self.meta["turn"], when, old, items)
-        self.items = items + tail
-        self.transcript_sha = sha(raw)
-        self._snapshot_origins()
-        self.edited_pending = True
-        self.meta["transcript_edits"] += 1
-        self.saved_len = len(items)
+        provider = self._transcript_provider()
+        if (self._foreground_owner != threading.get_ident()
+                and (self.meta.get("manual_images") or any(_image_parts(items, provider)))):
+            # * A cold reader must not race a foreground writer when accepting image files.
+            with self._session_lock():
+                disk = read_json(self.state_dir / "meta.json", {}) or {}
+                if disk.get("transcript_sha") and disk["transcript_sha"] != self.meta.get("transcript_sha"):
+                    raise SessionConfigError("The saved conversation changed. Reload it before adopting the edit.")
+                return self.load_transcript_if_edited(when, baseline=baseline)
+        # * Telemetry describes the source edit. Only the delivery keys follow the WebP substitutions.
+        _manual_images.check_sizes(old, items, provider)
+        size_before, size_after = text_size(old, provider), text_size(items, provider)
+        added, keys = _added_images(old, items, provider)
+        viewed = viewed_images(old, items) if when != "between turns" else None
+        # * A new PNG can normalize to an existing human WebP. Only carry proofs present in the raw edit.
+        proven = _user_origins.positions(self.meta["user_origins"], items + tail, provider) if added else {}
+        revision = sha(f"{self.transcript_sha}:{sha(raw)}:{self.meta['transcript_edits']}".encode())
+        try:
+            bindings, new_images = _manual_images.adopt(self, old, items, provider, keys, revision,
+                                                        from_rollback=bool(baseline))
+        except (OSError, ValueError, RecursionError) as exc:
+            # * Failure of an edit or tool during a running turn must never undo the initiating user message.
+            raise SessionConfigError("Cannot accept the edited transcript images. Check the session files.") from exc
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        provider = self._transcript_provider()
-        size_before, size_after = text_size(old, provider), text_size(items, provider)
         t1, i0, i1 = estimate_from_sizes(t0, size_before, size_after)
         if t1 is None:
             t1 = (size_after[0] + 3) // 4 + i1 * IMAGE_TOKENS_EST
-        self.context_est = t1
-        _, fields = _origin_status(self.meta["user_origins"], self.items, provider)
-        added, keys = _added_images(old, items, provider)
         lines = [f"[harness] loaded your edited transcript.json ({baseline}items {before} -> {len(items)}, "
                  f"images {i0} -> {i1}, estimated ~{t1:,} input tokens for edited history)."]
         if tail:
             lines.append(f"Appended {len(tail)} unsaved items after edited history, excluded from the estimate.")
-        self.meta.setdefault("pending_edit_report", []).append({
-            "lines": lines, "images": added[:4], "keys": keys[:4], "total": len(added),
-        })
-        # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
-        viewed = viewed_images(old, items) if when != "between turns" else None
+        report = {"lines": lines, "images": added[:4], "keys": keys[:4], "total": len(added)}
+        bytes_before = self.saved_bytes
+        self._install_edit(raw, items, tail, report, bindings, new_images, proven)
+        self.context_est = t1
+        self.trace.edit(self.meta["turn"], when, old, items)
+        _, fields = self._edit_origin_status(provider)
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      chars_before=size_before[0], chars_after=size_after[0],
-                     bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
+                     bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields)
-        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
+        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=bytes_before,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed, added_images=added, tail=len(tail), **fields)
-        self.saved_bytes = len(raw)
         return True
+
+    def _install_edit(self, raw: bytes, items: list[dict[str, Any]], tail: list[dict[str, Any]],
+                      report: dict[str, Any], bindings: list[dict[str, Any]], new_images: tuple[str, ...],
+                      proven: dict[int, int]) -> None:
+        """Publish the normalized draft under the session lease without replacing the accepted history."""
+        previous = self.items, self.transcript_sha, self.saved_bytes, self.saved_len, self.edited_pending
+        meta = self.meta.copy()
+        self.items = items + tail
+        self.transcript_sha, self.saved_bytes, self.saved_len = sha(raw), len(raw), len(items)
+        self._snapshot_origins()
+        _manual_images.install(self.meta, bindings, new_images)
+        self.edited_pending = True
+        self.meta["transcript_edits"] += 1
+        self.meta["pending_edit_report"] = [*self.meta.get("pending_edit_report", ()), report]
+        if not new_images:
+            return
+        try:
+            if proven:
+                provider = self._transcript_provider()
+                registry = self.meta["user_origins"] = copy.deepcopy(self.meta["user_origins"])
+                valid = {i: n for i, n in proven.items()
+                         if _user_origins.user_digest(self.items[i], provider) == registry["digests"][n]}
+                _user_origins.rebind_copies(registry, self.items, provider, valid)
+            self.save_transcript(good=False, checkpoint=True)
+            try:
+                self.save_meta()
+            except (OSError, ValueError, RecursionError):
+                # * A failed close may still have published both files. Only undo our own exact replacement.
+                if read_json(self.state_dir / "meta.json", None) == self.meta:
+                    self._saved_origins = copy.deepcopy(self.meta["user_origins"])
+                    return
+                path = self.h / "transcript.json"
+                if sha(path.read_bytes()) == self.transcript_sha:
+                    _atomicfile.write_bytes(path, raw)
+                raise
+        except BaseException:
+            self.items, self.transcript_sha, self.saved_bytes, self.saved_len, self.edited_pending = previous
+            self.meta.clear()
+            self.meta.update(meta)
+            raise
 
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
@@ -1376,19 +1670,33 @@ class Agent:
                     self._saved_origins = copy.deepcopy(self.meta["user_origins"])
             return totals
 
-    def _write_meta_locked(self, meta: dict[str, Any]) -> None:
-        path = self.state_dir / "meta.json"
-        disk = read_json(path, None)
+    def _prepare_meta_locked(self, meta: dict[str, Any], disk: Any) -> None:
         if isinstance(disk, dict) and disk.get("user_origins") not in (self._saved_origins, meta["user_origins"]):
             raise SessionConfigError("Another client changed the conversation. Reload it before saving.")
         meta["session_id"] = self._saved_session_id(disk)
         meta["elapsed_s"] = round(now() - meta["t0"], 1)
         meta.update(self._delegations.snapshot())
+
+    def _write_meta_locked(self, meta: dict[str, Any]) -> None:
+        path = self.state_dir / "meta.json"
+        disk = read_json(path, None)
+        self._prepare_meta_locked(meta, disk)
         write_json(path, meta)
+        if isinstance(disk, dict) and "rollback_cards" in disk and "rollback_cards" not in meta:
+            self._discard_card_backup()
 
     def save_meta(self) -> None:
         with self._meta_lock:
             self._write_meta_locked(self.meta)
+            self._saved_origins = copy.deepcopy(self.meta["user_origins"])
+
+    def _save_checkpoint_meta(self) -> None:
+        """A failed close after the exact draft became durable must not restore only part of the checkpoint."""
+        try:
+            self.save_meta()
+        except (OSError, ValueError, RecursionError):
+            if read_json(self.state_dir / "meta.json", None) != self.meta:
+                raise
             self._saved_origins = copy.deepcopy(self.meta["user_origins"])
 
     def load_state(self) -> bool:
@@ -1398,11 +1706,29 @@ class Agent:
             return False
         self._saved_origins = meta.get("user_origins")
         self.meta.pop("pending_edit_report", None)
+        for key in ("manual_images", "pending_manual_images", "rollback_manual_images", "rollback_cards"):
+            self.meta.pop(key, None)
         self.meta.update(meta, session_id=self._saved_session_id(meta))
-        self.meta["user_origins"] = user_origins(meta)
-        self.meta.pop("rollback_user_origins", None)
-        if "rollback_user_origins" in meta:
-            self.meta["rollback_user_origins"] = user_origins({"user_origins": meta["rollback_user_origins"]})
+        try:
+            _manual_images.check_pending(self)
+            self.meta["user_origins"] = user_origins(meta)
+            self.meta.pop("rollback_user_origins", None)
+            if "rollback_user_origins" in meta:
+                self.meta["rollback_user_origins"] = user_origins({"user_origins": meta["rollback_user_origins"]})
+        except (OSError, ValueError, RecursionError) as exc:
+            raise SessionConfigError("Cannot verify saved message or image bindings. Check the session files.") from exc
+        for key in ("user_origins", "rollback_user_origins"):
+            if key in self.meta:
+                try:
+                    registry = self.meta[key]
+                    journal = self.log_dir / "journal.jsonl"
+                    _user_origins.bind_legacy(registry, journal)
+                    if (registry["entries"] and not _shellenv.vanilla_enabled()
+                            and "files" not in _context_updates.baseline(registry)):
+                        _context_updates.inherit(registry, _message_ids.visible_users(journal))
+                except (OSError, ValueError, RecursionError):
+                    # * Unreadable legacy journals cannot prove an ID. Digest checks still apply.
+                    self.log("Cannot verify legacy user message IDs against the journal.")
         self.subagent_totals()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self.context_est = None
@@ -1415,7 +1741,11 @@ class Agent:
                 self.transcript_sha = meta["transcript_sha"]
                 self.saved_len, self.saved_bytes = len(self.items), len(good)
                 baseline = "compared with last accepted history: " if sha(good) != self.transcript_sha else ""
-                self.load_transcript_if_edited(when="between turns", baseline=baseline)
+                if not self.load_transcript_if_edited(when="between turns", baseline=baseline):
+                    # * A malformed replacement leaves the accepted items in use, including their representation.
+                    self._restore_origins()
+                    self.edited_pending = self.meta["transcript_edit_pending"] = False
+                    self.meta.pop("pending_edit_report", None)
                 return True
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -1425,10 +1755,13 @@ class Agent:
                 self.transcript_sha = sha(raw)
             except Exception:  # noqa: BLE001
                 self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
+                self._restore_origins()
+                self.edited_pending = self.meta["transcript_edit_pending"] = False
+                self.meta.pop("pending_edit_report", None)
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
             self.saved_bytes = len(raw)
-            _, fields = _origin_status(self.meta["user_origins"], self.items, self._transcript_provider())
+            _, fields = self._edit_origin_status(self._transcript_provider())
             if fields["original_users_missing"] or not fields["original_users_complete"]:
                 self.meta.setdefault("pending_edit_report", [])
                 self.journal("user_origin_check", **fields)
@@ -1622,6 +1955,8 @@ class Agent:
             self.meta["auth"] = kind
             try:
                 return self._send_request(token, kind)
+            except _imagetool.ImageLimitError as exc:
+                raise ModelError(0, str(exc)) from exc
             except json.JSONDecodeError as exc:
                 self._check_cancel()
                 unreadable += 1
@@ -1840,12 +2175,19 @@ class Agent:
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        # * Intermediate WebSocket responses can be accounted before the main request commits its draft.
+        committed = not self._compacting and not self.edited_pending
+        accepted = m.get("pending_manual_images") if committed else None
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     **({"accepted_images": accepted} if accepted else {}),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        if committed:
+            m.pop("pending_manual_images", None)
+            m.pop("rollback_manual_images", None)
         if not self._compacting:
             self.observe("usage")
 
@@ -1861,8 +2203,27 @@ class Agent:
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
         if not force and (limit is None or before <= limit):
             return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+        registry = self.meta["user_origins"]
+        journal = self.log_dir / "journal.jsonl"
+        try:
+            with self._journal_lock:
+                prior = _rolling.locate(self.items, registry, self.provider.name, journal, cutting=True)
+                prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"],
+                                               use_previous=prior is not None and prior.index == 0)
+                if prepared is not None and prior and prior.index >= prepared["cut"]:
+                    # * A manual move left the previous summary in the native suffix.
+                    return False
+        except (OSError, ValueError, RecursionError):
+            self.compaction_event("compaction_failed", error="cannot identify the previous summary")
+            return False
         if prepared is None:
+            return False
+        anchors = _checkpoint_summaries.rolling_anchors(self, prepared["cut"])
+        if prior:
+            anchors.discard(prior.index)
+        elif _compaction.wrapper_text(self.items[0]):
+            anchors.add(0)
+        if len(anchors) == prepared["cut"]:
             return False
         self._check_cancel()
         self.keepalive.invalidate()
@@ -1926,8 +2287,9 @@ class Agent:
             self.load_transcript_if_edited()
             self._refresh_todo_prompt()
         self._check_cancel()
-        replacement = [self.provider.user([{"type": "input_text", "text":
-                                           _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
+        wrapped = _compaction.PREFIX + summary + _compaction.SUFFIX
+        wrapper = self.provider.user([{"type": "input_text", "text": wrapped}])
+        replacement = [wrapper, *(original[i] for i in sorted(anchors)), *prepared["kept"]]
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
@@ -1936,6 +2298,9 @@ class Agent:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
         try:
+            with self._journal_lock:
+                binding = _rolling.bind(journal, registry, original, self.provider.name,
+                                        prepared["cut"], prior, wrapped)
             self.bash_jobs.confirm_before_conversion()
         except (OSError, ValueError, RecursionError) as exc:
             self.compaction_event("compaction_failed", error=str(exc))
@@ -1945,8 +2310,16 @@ class Agent:
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
         self.items = replacement
         self._snapshot_origins()
+        _manual_images.retain(self.meta, original, replacement, self.provider.name)
         self.meta["user_origins"] = user_origins(self.meta, prepared["kept"], provider=self.provider.name,
-                                                 before_compaction=original)
+                                                 before_compaction=original, retained_anchors=anchors)
+        updated = self.meta["user_origins"]
+        updated["rolling_summary"] = binding
+        if user_digest(wrapper, self.provider.name) in updated["digests"]:
+            # * Inserting a service wrapper can shift the rank of an identical literal already in the suffix.
+            matches = _user_origins.positions(updated, replacement[1:], self.provider.name)
+            shifted = {i + 1: n for i, n in matches.items()}
+            _user_origins.rebind_copies(updated, replacement, self.provider.name, shifted)
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
@@ -2145,11 +2518,12 @@ class Agent:
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool=tool_name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile), call_id=call_id or str(k))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        result = (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        self.journal("tool_result", tool=tool_name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                     chars=len(text), output=str(outfile), call_id=call_id or str(k), text=result)
+        return result
 
     def _retain_session(self) -> None:
         # * The last child can outlive its submitting thread. Keep the same OS lock across that handoff.
@@ -2285,9 +2659,66 @@ class Agent:
         self.provider = _providers.get(self.cfg.get("provider"))
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
+        if resumed and self._foreground_owner is None and self.items and _context_updates.baseline(
+                self.meta["user_origins"]):
+            try:
+                self.resume_context()
+            except SessionBusy:
+                # * A second controller may only observe the current owner. Its next submit checks again.
+                pass
         return resumed
 
-    def run(self, on_cancel: Callable[[], None] | None = None) -> int:
+    def resume_context(self) -> None:
+        """A session can resume without delivering another prompt. Only a lease holder can publish its updates."""
+        if self.read_only or not self.items or _shellenv.vanilla_enabled():
+            return
+        if self._foreground_owner != threading.get_ident():
+            with self.configuring():
+                self.resume_context()
+            return
+        registry = self.meta["user_origins"]
+        if not registry["entries"] or not self.transcript_sha:
+            return
+        if self.meta.get("transcript_sha"):
+            if self.meta["transcript_sha"] != self.transcript_sha:
+                return
+        elif (not registry["complete"] or not any(e.get("preamble", {}).get("base") for e in registry["entries"])
+              or len(_user_origins.positions(registry, self.items, self.provider.name)) != len(registry["entries"])):
+            # * A legacy snapshot can lack a file revision. Require the full bound sequence in that case.
+            return
+        changes = _context_updates.prepare(self)
+        changes.routes(self._settings_models)
+        saved = _context_updates.rollback(self, changes)
+        if not changes.notices and not saved.notices:
+            backup = self.meta.get("rollback_user_origins")
+            if (changes.state != _context_updates.baseline(registry)
+                    or backup and saved.state != _context_updates.baseline(backup)):
+                changes.commit(registry)
+                if backup:
+                    saved.commit(backup)
+                self.save_meta()
+            return
+        # * Do not replace a competing transcript edit or insert a user message inside an unfinished tool group.
+        if (self.provider.open_calls(self.items)
+                or sha((self.h / "transcript.json").read_bytes()) != self.transcript_sha):
+            return
+        updates = changes.items(self.provider)
+        if self.edited_pending:
+            self._snapshot_origins()
+            rollback = self._pending_rollback()
+            if (not isinstance(rollback, dict) or not isinstance(rollback.get("items"), list)
+                    or not all(isinstance(item, dict) for item in rollback["items"])):
+                raise SessionConfigError("Cannot preserve context updates in the saved rollback history.")
+            write_json(self._last_good, {**rollback, "items": [*rollback["items"], *saved.items(self.provider)]})
+            saved.commit(self.meta["rollback_user_origins"])
+        self.keepalive.invalidate()
+        self.items.extend(updates)
+        changes.commit(self.meta["user_origins"])
+        self.save_transcript()
+        self.save_meta()
+
+    def run(self, on_cancel: Callable[[], None] | None = None, *, task_display: str | None = None,
+            preamble: dict[str, Any] | None = None) -> int:
         """Run task.md. An optional cancellation handler owns cleanup of the active turn under its lease."""
         with self._session_lock():
             resumed = self.start()
@@ -2297,13 +2728,15 @@ class Agent:
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
-                self.items = [self._human_message(task)]
+                self.items = []
+                self._deliver_prompt(task, preamble=preamble, **message_origin(task_display, None))
                 self.save_transcript()
                 self.save_meta()
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
             else:
                 self.repair_tool_pairs()
+                self.resume_context()
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             # * Only the initialized turn belongs to this caller. Never retry a partially completed finish.
             try:
@@ -2322,14 +2755,14 @@ class Agent:
         with self._session_lock():
             self.sync()
             self.load_transcript_if_edited(when="between turns")
-            self.items.append(self._human_message(text))
-            self.journal("user", text=text, context_only=True)
+            self.items.append(self._deliver_user(text, context_only=True))
             self.save_transcript()
             self.save_meta()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False,
-               interactive: bool = True, display: str | None = None, source: str | None = None) -> tuple[str, str]:
+               interactive: bool = True, display: str | None = None, source: str | None = None,
+               preamble: dict[str, Any] | None = None, context_only: bool = False) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -2345,13 +2778,22 @@ class Agent:
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
-                self._refresh_optional_tools()
-                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                if not context_only:
+                    self._refresh_optional_tools()
+                try:
+                    self.load_transcript_if_edited(when="between turns")
+                except (OSError, ValueError, RecursionError) as exc:
+                    if not images:
+                        raise
+                    # * No receipt for this input exists yet, even if adoption of an earlier edit failed.
+                    raise _attachments.DeliveryError("Cannot accept the edited transcript before delivery.") from exc
                 self.repair_tool_pairs()
                 self.flush_notes()
-                self.items.append(self._human_message(text, images))
+                fields: dict[str, Any] = message_origin(display, source)
+                if context_only:
+                    fields["context_only"] = True
+                self._deliver_prompt(text, images or [], preamble=preamble, **fields)
                 turn_started = True
-                self.journal("user", text=text, images=len(images or []), **message_origin(display, source))
                 self.meta["status"] = "running"
                 self.save_transcript()
                 self.save_meta()
@@ -2419,8 +2861,8 @@ class Agent:
     def _turn_notes(self, *, checkpoint: bool = False) -> None:
         _tool_dispatch.turn_notes(self, checkpoint=checkpoint)
 
-    def _apply_checkpoint(self, plan: _Checkpoint) -> bool:
-        return _tool_dispatch.apply_checkpoint(self, plan, self._tool_deps())
+    def _apply_checkpoint(self, plan: _Checkpoint, before: int) -> bool:
+        return _tool_dispatch.apply_checkpoint(self, plan, before, self._tool_deps())
 
     def _run_todo_tool(self, call: _ToolCall) -> None:
         _tool_dispatch.run_todo_tool(self, call, self._tool_deps())
@@ -2443,11 +2885,8 @@ class Agent:
             session_busy=SessionBusy,
             invalid_arguments=invalid_arguments,
             truncate_middle=truncate_middle,
-            image_part=image_part,
             sha=sha,
             write_json=write_json,
-            user_digest=user_digest,
-            user_counts=_user_counts,
         )
 
     def _loop_deps(self) -> _loop.LoopDependencies:

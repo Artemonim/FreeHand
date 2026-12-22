@@ -37,7 +37,7 @@ from freehand.api.http import BODY_MAX, IMAGE_MAX, SETTINGS, ApiError, _api_part
 from freehand.api.sse import PING_S
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers, shellenv, subagent
+from freehand.runtime import attachments, auth, providers, shellenv, subagent
 from freehand.runtime.agent import plan_signs
 
 # Compatibility re-exports: callers keep importing these names from `freehand.server`.
@@ -68,7 +68,6 @@ TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 FILES_MAX = 20000              # files looked through for an @ mention
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
-PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy",
                  "skills", "login", "settings", "help", "pin", "archive")
@@ -776,21 +775,22 @@ class Hub:
         return [{k: cmd[k] for k in ("name", "description", "kind")}
                 for cmd in usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)]
 
-    def expand(self, c: Controller, text: str, prompt: str | None = None) -> str:
+    def expand(self, c: Controller, text: str, prompt: str | None = None, *,
+               preamble: dict[str, Any] | None = None) -> str:
         """Expand leading message commands and skills anywhere in the session's request."""
         if "/" not in text:
             return text
         project = c.agent.cfg.get("project_instructions", True) is not False
-        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS, mentions=prompt) or text
+        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS, mentions=prompt, preamble=preamble) or text
 
     def pictures(self, c: Controller, names: Any) -> list[tuple[str, bytes]]:
         """Images kept with the session, by name, to send again (a message tried again or edited)."""
         found = []
         for name in (names if isinstance(names, list) else [])[:IMAGES_MAX]:
-            path = c.dir / "images" / str(name)
-            if not PICTURE.fullmatch(str(name)) or not path.is_file():
-                raise ApiError(404, "An image of that message is no longer there.")
-            found.append((str(name), path.read_bytes()))
+            try:
+                found.append((str(name), attachments.stored_picture(c.dir, str(name))))
+            except (OSError, ValueError):
+                raise ApiError(404, "An image of that message is no longer there.") from None
         return found
 
     def create(self, cwd: Path | None, worktree: Any = None) -> Controller:

@@ -1,8 +1,7 @@
 """A session's history from its journal, for the resume replay and the HTML export.
 
-The journal records everything that happened, including what the model later cut from its own context. Attached
-images are stored in the session's images/ directory in the order they were sent; each user entry says how many it
-carried.
+The journal records everything that happened, including what the model later cut from its own context.
+New image files are bound to journal events. Only legacy entries depend on the original file ordering.
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import __version__, session, usercommands
-from freehand.runtime import filetools, legacy, subagent_usage
+from freehand.runtime import attachments, filetools, imagetool, legacy, subagent_usage
 from freehand.runtime.agent import COMMAND_TOOLS, image_mime
 from freehand.textutil import compaction_note, edit_note, viewed_note
 
@@ -142,10 +141,17 @@ def _bind_command(ev: dict[str, Any], result: dict[str, Any] | None,
                 parent["bash_job"] = ev
 
 
+def _image_count(event: dict[str, Any]) -> int:
+    try:
+        return max(0, int(event.get("images") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _bind_pictures(users: list[dict[str, Any]], files: list[Path]) -> None:
     stored = iter(files)
     for user in users:
-        user["pictures"] = [p.name for p in islice(stored, int(user["images"]))]
+        user["pictures"] = [p.name for p in islice(stored, min(_image_count(user), len(files)))]
 
 
 def paired_journal(d: Path, *, pictures: bool = False
@@ -158,7 +164,7 @@ def paired_journal(d: Path, *, pictures: bool = False
     image_users = []
     files = None
     for ev, result in _paired_tools(d):
-        if ev.get("kind") == "legacy_images":
+        if ev.get("kind") in ("legacy_images", "image_storage"):
             last = ev.get("last")
             if pictures and type(last) is int and last >= 0:
                 inherited_files, uploads = [], []
@@ -169,12 +175,15 @@ def paired_journal(d: Path, *, pictures: bool = False
                         inherited_files.append(path)
                 _bind_pictures(image_users, inherited_files)
                 image_users.clear()
-                files = uploads
+                # * After the storage boundary every file is either explicitly bound or an incomplete write.
+                files = uploads if ev["kind"] == "legacy_images" else []
             continue
         # * Keep slots even for messages removed by rewind. The file boundary follows the legacy messages.
         if pictures and ev.get("kind") == "user":
             ev["pictures"] = []
-            if int(ev.get("images") or 0) > 0:
+            if "attachments" in ev:
+                ev["pictures"] = attachments.picture_names(d, ev)
+            elif _image_count(ev) > 0:
                 image_users.append(ev)
         if ev.get("kind") == "fork":
             # * The source owns any unfinished workers. A copy cannot receive their future updates.
@@ -275,7 +284,8 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
                                        and ev.get("tool") not in ("subagent", "subagent_jobs", "bash_jobs")):
             i = pending.get(key) if key is not None else legacy
             if i is not None and batch[i][0].get("tool") == ev.get("tool"):
-                if kind == "tool_result" or ev.get("tool") in (*filetools.NAMES, "view_image", "checkpoint", "todo"):
+                if (kind == "tool_result"
+                        or ev.get("tool") in (*filetools.NAMES, "view_image", "checkpoint", "todo", "session_history")):
                     call, _ = batch[i]
                     batch[i] = (call, dict(ev, ok=False) if kind == "tool_error" and ev["tool"] == "view_image" else ev)
                 if key is not None:
@@ -321,7 +331,7 @@ def _timeline(d: Path, *, for_rewind: bool = False, pictures: bool = False) -> I
             else:
                 display = ev.get("display")
                 entry = {"kind": "user", "text": display if isinstance(display, str) else user_text(text),
-                         "queued": bool(ev.get("queued")), "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                         "queued": bool(ev.get("queued")), "images": _image_count(ev), "ts": ev.get("ts")}
                 if pictures:
                     entry["pictures"] = ev["pictures"]
                 if isinstance(ev.get("source"), str):
@@ -977,18 +987,9 @@ def image_suffix(data: bytes) -> str:
 
 
 def store_image(d: Path, data: bytes) -> Path:
-    folder = d / "images"
-    folder.mkdir(parents=True, exist_ok=True)
-    ext = image_suffix(data)
-    number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
-    while True:
-        path = folder / f"{number:04d}{ext}"
-        try:
-            with path.open("xb") as stream:
-                stream.write(data)
-            return path
-        except FileExistsError:                         # another writer may have chosen this number meanwhile
-            number += 1
+    """Encode a standalone asset. Agent deliveries also bind each file to its journal event."""
+    from freehand.images import webp
+    return attachments.store_file(d, webp(data))
 
 
 # ---- HTML -------------------------------------------------------------------------------------------------------- #
@@ -1059,12 +1060,10 @@ def _md(text: str) -> str:
 
 def _img(path: Path) -> str:
     try:
-        data = path.read_bytes()
-    except OSError:
+        data, _ = imagetool.read(path, imagetool.MAX_FILE_BYTES)
+    except (OSError, ValueError):
         return ""
     mime = image_mime(data)
-    if not mime or len(data) > 8_000_000:
-        return ""
     return f'<img class="att" alt="{html.escape(path.name)}" src="data:{mime};base64,{base64.b64encode(data).decode()}">'
 
 
@@ -1148,9 +1147,12 @@ def export_html(d: Path) -> str:
             r = e.get("result") or {}
             path = Path(str(r.get("path") or e["args"].get("path") or ""))
             ok = r.get("ok") is True
-            body = _img(path) if ok else html.escape(str(r.get("error") or ""))
+            if ok and ("attachments" in r or "caption" in r):
+                body = "".join(_img(d / "images" / name) for name in attachments.picture_names(d, r))
+            else:
+                body = _img(path) if ok else html.escape(str(r.get("error") or ""))
             out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", body) + "</div>")
-        elif k == "checkpoint":
+        elif k in ("checkpoint", "session_history"):
             r = e.get("result") or {}
             body = f'<pre class="out">{html.escape(str(r.get("summary") or ""))}</pre>'
             out.append(_tool("" if r.get("ok") else "bad", k, "", str(r.get("status") or "incomplete"), body))

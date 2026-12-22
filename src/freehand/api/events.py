@@ -176,7 +176,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "tool", "name": k, "args": e["args"], "done": bool(result),
                         "at": (result or {}).get("ts"), **_tool_history_state(e),
                         **export.jobs_view(e["args"], result, stopped=bool(e.get("stopped")))})
-        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image", "checkpoint", "todo"):
+        elif k in (*COMMAND_TOOLS, "apply_patch", "view_image", "checkpoint", "todo", "session_history"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -190,7 +190,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             elif k == "view_image" and r:
                 ok = r.get("ok") is True
                 entry.update(ok=ok, status="" if ok else "failed", output=clip(str(r.get("error") or r.get("path"))))
-            elif k in ("checkpoint", "todo") and r:
+            elif k in ("checkpoint", "todo", "session_history") and r:
                 entry.update(ok=r.get("ok") is True, status=r.get("status"), output=clip(str(r.get("summary") or "")))
             elif k in COMMAND_TOOLS and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from edit_helpers import expected_webp
 from fake_providers import FakeChat
 from fakes import load_runtime, make_session, meta, transcript
 from freehand.runtime import providers
@@ -17,6 +19,9 @@ from freehand.runtime import providers
 DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII="
 URL = "data:image/png;base64," + DATA
 NATIVE = {"type": "image_url", "image_url": {"url": URL}}
+WEBP_DATA = base64.b64encode(expected_webp(base64.b64decode(DATA))).decode("ascii")
+WEBP_URL = "data:image/webp;base64," + WEBP_DATA
+EDITED = {"type": "image_url", "image_url": {"url": WEBP_URL}}
 MISSING_URL = "Failed to deserialize the JSON body into the target type: messages[1].content: missing field `url`"
 UNAVAILABLE = "[harness] image not sent: missing or invalid image URL or source."
 FORMS = [
@@ -142,12 +147,16 @@ def test_openrouter_cache_marking_follows_normalization_without_changing_items()
 @pytest.mark.parametrize("edited", [False, True], ids=["resumed", "edited"])
 def test_strict_gateway_accepts_images_and_continue_after_restart(tmp_path, block, edited):
     additions = messages(copy.deepcopy(block))
+    expected = EDITED if edited else NATIVE
+    # * Newly added payloads change encoding. The editable wrapper remains exactly as supplied.
+    saved = (json.loads(json.dumps(block).replace(DATA, WEBP_DATA).replace("image/png", "image/webp"))
+             if edited else block)
 
     def strict(request):
         for p in parts(request["messages"]):
             if p.get("type") not in ("text", "image_url"):
                 return "error", 422, {"error": {"message": MISSING_URL}}
-            if p.get("type") == "image_url" and p.get("image_url") != {"url": URL}:
+            if p.get("type") == "image_url" and p.get("image_url") != expected["image_url"]:
                 return "error", 422, {"error": {"message": MISSING_URL}}
         return {"content": "accepted"}
 
@@ -172,12 +181,12 @@ def test_strict_gateway_accepts_images_and_continue_after_restart(tmp_path, bloc
         srv.close()
     assert len(srv.requests) == (4 if edited else 3)
     assert meta(h)["status"] == "idle"
-    assert block in parts(transcript(h))
+    assert saved in parts(transcript(h))
     assert not [e for e in journal(h) if e["kind"] in ("image_strip", "transcript_revert")]
     for request in srv.requests[1 if edited else 0:]:
         sent = parts(request["messages"])
         assert {"type": "text", "text": "Keep the investigation."} in sent
-        assert (NATIVE if block.get("image_url") or block.get("source") else
+        assert (expected if block.get("image_url") or block.get("source") else
                 {"type": "text", "text": UNAVAILABLE}) in sent
 
 
@@ -269,7 +278,7 @@ def test_422_recovery_is_bounded_and_unrelated_errors_do_not_revert(tmp_path, me
     finally:
         srv.close()
     assert len(srv.requests) == (3 if reverted else 2)
-    assert (NATIVE in parts(transcript(h))) == (not reverted)
+    assert (EDITED in parts(transcript(h))) == (not reverted)
     assert len([e for e in journal(h) if e["kind"] == "transcript_revert"]) == int(reverted)
     assert not any(e["kind"] == "image_strip" for e in journal(h))
 

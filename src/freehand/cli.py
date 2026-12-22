@@ -362,7 +362,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         agent = runtime.Agent(sdir)
         agent.log_to_stderr = False
         agent.stream_listener = lambda kind, data: events.update([kind])
-        rc = agent.run()
+        rc = agent.run(task_display=CHECK_TASK)
         meta = json.loads((sdir / ".state" / "meta.json").read_text(encoding="utf-8"))
         items = json.loads((sdir / "transcript.json").read_text(encoding="utf-8"))["items"]
 
@@ -514,10 +514,13 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             if sys.platform == "win32":
                 problem = "Credentials are not configured. " + _windows_auth_hint(agent.cfg, problem)
             return _headless_error(problem, as_json=as_json)
-        task = usercommands.expand_headless(cwd, task.strip(), trusted)
-        context = session.context_block(cwd, project=trusted, model=agent.cfg.get("model"))
+        original = task.strip()
+        preamble = {}
+        task = usercommands.expand_headless(cwd, original, trusted, preamble=preamble)
+        context = session.context_block(cwd, project=trusted, model=agent.cfg.get("model"), preamble=preamble)
         (d / "task.md").write_text(context + task + "\n", encoding="utf-8")
-        rc, summary = headless.run_headless(d, stderr=sys.stderr, json_out=json_out)
+        rc, summary = headless.run_headless(d, stderr=sys.stderr, json_out=json_out, task_display=original,
+                                            preamble=preamble)
     if summary:
         # * Shell pipelines consume the answer, while errors always go to stderr.
         out = sys.stdout if rc == 0 else sys.stderr
@@ -958,8 +961,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not offer or run the subagent tool in this process")
     parser.add_argument("--no-tools", action="store_true",
                         help="do not offer or run tools in this process, including subagent")
-    vanilla_help = ("disable file tools, background commands, checkpoints, todo and automatic subagent handoff "
-                    "for this run")
+    vanilla_help = ("disable file tools, background commands, checkpoints, todo, session history lookup "
+                    "and automatic subagent handoff for this run")
     parser.add_argument("--vanilla", action="store_true", help=vanilla_help)
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Sign in with ChatGPT or save an API key for OpenAI, OpenRouter or Kimi Coding")

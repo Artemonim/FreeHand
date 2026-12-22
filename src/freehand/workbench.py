@@ -238,6 +238,12 @@ def validate_advanced(values: dict) -> None:
         if key == "compaction":
             from freehand.runtime.compaction import validate
             validate(value)
+        elif key == "image_limits":
+            from freehand.runtime.imagetool import validate_limits
+            try:
+                validate_limits(value)
+            except ValueError as exc:
+                raise WorkbenchError(str(exc)) from exc
         elif key == "api_base":
             endpoint(value)
         elif key == "provider":
@@ -255,7 +261,8 @@ def validate_advanced(values: dict) -> None:
             require(type(value) is int and 1 <= value <= 100_000_000, f"Invalid {key} token limit.")
         elif key == "model_options":
             require(isinstance(value, dict) and len(value) <= 200, "Model options must be an object of model IDs.")
-            allowed = {"context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier"}
+            allowed = {"context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier",
+                       "image_limits"}
             for model, options in value.items():
                 require(isinstance(model, str) and 0 < len(model) <= 1000 and isinstance(options, dict)
                         and set(options) <= allowed, "Invalid model options.")

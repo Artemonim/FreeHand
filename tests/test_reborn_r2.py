@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from edit_helpers import expected_webp
 from fake_providers import FakeChat
 from fakes import FakeResponses, say, send_json
 from freehand import cli, connections, session
@@ -556,7 +557,7 @@ def anthropic_image_items(absolute_image: str) -> list[dict]:
 def test_continued_legacy_uploads_keep_separate_picture_bindings_across_rewind(tmp_path, legacy_case):
     """R2-C01: new uploads never fill missing legacy image slots; history and HTML agree before and after rewind."""
     old_url = f"data:image/png;base64,{PNG_B64}"
-    new_url = f"data:image/png;base64,{SECOND_PNG_B64}"
+    new_url = "data:image/webp;base64," + base64.b64encode(expected_webp(SECOND_PNG)).decode("ascii")
     if legacy_case == "inline-without-journal-or-files":
         items = [
             {"role": "user", "content": [
@@ -622,7 +623,7 @@ def test_continued_legacy_uploads_keep_separate_picture_bindings_across_rewind(t
                 "text": new_text, "images": [{"name": "fresh.png", "data": SECOND_PNG_B64}]})
             assert (status, body) == (200, {"result": "started"}), body
             wait_until(lambda: any(e.get("type") == "idle" for e in seen), what="the uploaded turn to end")
-            assert len(srv.requests) == 1 and SECOND_PNG_B64 in json.dumps(srv.requests[0])
+            assert len(srv.requests) == 1 and new_url in json.dumps(srv.requests[0])
         finally:
             client.close()
 
@@ -672,7 +673,7 @@ def test_continued_legacy_uploads_keep_separate_picture_bindings_across_rewind(t
     before = observed["before_rewind_history"]
     assert before[:len(legacy_users)] == legacy_users
     assert [text for text, _ in before] == [text for text, _ in legacy_users] + [new_text]
-    assert observed["new_pictures_served"] == [("image/png", SECOND_PNG)]
+    assert observed["new_pictures_served"] == [("image/webp", expected_webp(SECOND_PNG))]
     new_name = before[-1][1][0]
     assert new_name not in {name for _, names in legacy_users for name in names}
     assert observed["before_rewind_html"] == legacy_urls + [(new_text, [new_url])]
@@ -877,7 +878,9 @@ def test_continuation_survives_restart_and_cli_refuses_interactive_resume(tmp_pa
         continued_id = made["id"]
         new_meta = json.loads((session.sessions_dir() / continued_id / ".state" / "meta.json")
                               .read_text(encoding="utf-8"))
-        assert new_meta["user_origins"] == origins
+        migrated = new_meta["user_origins"]
+        assert migrated["version"] == 2 and migrated["complete"] == origins["complete"]
+        assert migrated["digests"] == origins["digests"]
     finally:
         client.close()
     assert session.settings_path().read_bytes() == before_settings

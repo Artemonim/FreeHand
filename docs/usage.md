@@ -191,6 +191,21 @@ git root if available), your own
 (`CLAUDE.md` where a directory has no `AGENTS.md`), and one line per skill. The system prompt is
 [`src/freehand/prompt.md`](../src/freehand/prompt.md): seven lines.
 
+When you send another message or resume the session, Freehand checks those instructions, the skill catalog
+and files for skills you have invoked. A queued message counts when delivered. A withdrawn message, a shell
+command and an ordinary model step do not trigger a check. There is no file watcher.
+
+An external change appends a `<context_update>` with the path and current instructions or a removal notice.
+An invoked skill's update includes its description and body. Other front matter stays out of the update.
+Closing tags in file content are escaped inside the update. Freehand compares SHA-256 digests after trimming
+surrounding whitespace. It remembers what this session wrote through `edit_file` or `write_file`, so those
+edits are not echoed back. A further edit from outside the session is still reported. An unreadable file
+keeps its last verified baseline for the next check. Project files follow the session's trust setting.
+
+This leaves earlier messages intact for prompt caching. The model can explicitly
+[refresh the initial context or drop expanded skills](config.md#model-requested-checkpoints).
+`--vanilla` suppresses change notifications.
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` that opens with its name and description (the
@@ -363,7 +378,7 @@ you do not trust, run Freehand in a container or a VM ([container.md](container.
 
 Web and Desktop ask whether you trust a new folder. The answer is kept per repository under `projects`
 in `~/.freehand/config.json`. Trust decides one thing: whether the folder's `AGENTS.md` (or `CLAUDE.md`) and its
-project skills (`.agents/skills/`, `.freehand/skills/`) go into the first message of a session. A folder you have
+project skills (`.agents/skills/`, `.freehand/skills/`) enter the session's context and its updates. A folder you have
 not trusted cannot add instructions to the model that way. It does not limit what commands can do.
 
 What still keeps a mistake small:
@@ -427,6 +442,17 @@ then goes with the command's output, as before. `"mid_turn_steering": false` in 
 The model can inspect a local file with `view_image(path)`. The result gives the path, format, dimensions when known
 and byte count. The next request includes the image after all results from that batch of calls. To show an image in
 the browser or desktop app, the model includes it in a Markdown reply.
+
+New attachments and viewed images are saved with the conversation as WebP. A checkpoint keeps recent images
+inline and replaces older ones with references to the saved files. Existing sessions can still display PNG and
+JPEG attachments. See [image configuration](config.md#image-input) for upload and destination limits.
+New inline images added through `transcript.json` follow the same rules. The edit report describes the
+source images. A rejected draft restores the previous conversation and its image bindings.
+
+Ask the model to find a previous requirement, inspect the messages around it or reopen a screenshot.
+The [session_history tool](config.md#session-history-lookup) can recover the original from this conversation
+even after a checkpoint. It also reads full subagent and panel reports. It cannot search other conversations
+or recover turns removed by a conversation rewind.
 
 For advanced context management, the model can edit `transcript.json` directly. Edited items replace saved history.
 Freehand then appends the current assistant calls, results and other unsaved items. Preserve original user messages

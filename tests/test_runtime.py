@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import freehand
+from edit_helpers import make_png
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, developer_texts, expected_prompt, load_runtime,
                    make_session, meta, run_runner, say, send_sse, transcript)
 
@@ -496,15 +497,16 @@ def test_a_reply_cut_off_by_the_output_limit_does_not_end_the_run(tmp_path):
 
 def test_view_image_is_a_builtin_tool_with_metadata_and_ordered_image(tmp_path):
     srv = FakeResponses([[call("view_image", 1, path="img.png")], [say("ok")]])
+    png = make_png(2, 3)
     try:
         h = make_session(tmp_path, srv.url)
-        (tmp_path / "work" / "img.png").write_bytes(PNG_VIEW_2X3)
+        (tmp_path / "work" / "img.png").write_bytes(png)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert outs[0].startswith("Image: img.png") and "Format: PNG" in outs[0]
-    assert "Dimensions: 2x3" in outs[0] and f"Size: {len(PNG_VIEW_2X3)} bytes" in outs[0]
+    assert "Dimensions: 2x3" in outs[0] and f"Size: {len(png)} bytes" in outs[0]
     assert "This image is included in the next request as an image input." in outs[0]
     items = transcript(h)
     call_index = next(i for i, item in enumerate(items) if item.get("name") == "view_image")

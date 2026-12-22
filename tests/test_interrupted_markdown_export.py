@@ -7,6 +7,7 @@ import re
 import pytest
 from markdown_it import MarkdownIt
 
+from edit_helpers import make_png
 from fakes import FakeResponses, call, say
 from freehand import export, session
 from freehand.runtime.agent import Agent, image_part
@@ -38,8 +39,7 @@ def test_html_export_has_messages_commands_output_and_images(tmp_path):
         d = session.create(tmp_path, interactive=True)
         agent = Agent(d)
         agent.start()
-        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
-        export.store_image(d, png)
+        png = make_png()
         agent.submit("what is <here>?", [image_part(png)])
     finally:
         srv.close()
@@ -48,7 +48,7 @@ def test_html_export_has_messages_commands_output_and_images(tmp_path):
     assert "Let me check." in page and "<strong>good</strong>" in page
     assert "echo from-the-command" in page and "from-the-command\n" not in page.split("<code>")[0]
     assert re.search(r"<pre class=\"out\">from-the-command</pre>", page)
-    assert "data:image/png;base64," in page and "Model calls" in page
+    assert "data:image/webp;base64," in page and "Model calls" in page
 
 
 def test_replay_keeps_long_replies_and_pasted_context_tags(tmp_path):

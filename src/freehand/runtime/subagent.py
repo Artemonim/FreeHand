@@ -7,6 +7,7 @@ An integrity audit reports what it could see in the working directory. It is not
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -534,6 +535,7 @@ class _Call:
         self.duration_s = 0.0
         self.usage = _usage.normalize()
         self.call_dir: Path | None = None
+        self.output_sha256: str | None = None
         self.audit_mode = "auto"
         self.audit_timeout_s: float | None = None
         self.audit: _AuditGroup | None = None
@@ -603,16 +605,23 @@ def _safe_id(call_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", call_id).strip("._")[:96] or "call"
 
 
-def _write_text(path: Path, text: str) -> None:
-    # * Keep embedded CR/LF untouched and avoid a second answer-sized buffer during UTF-8 encoding.
-    with path.open("w", encoding="utf-8", newline="") as output:
+def _write_text(path: Path, text: str) -> str:
+    # * Bind exactly the original UTF-8 bytes, including CR/LF, without another answer-sized buffer.
+    digest = hashlib.sha256()
+    with path.open("wb") as output:
         for start in range(0, len(text), 65536):
-            output.write(text[start:start + 65536])
+            chunk = text[start:start + 65536].encode("utf-8")
+            output.write(chunk)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _json_bytes(data: Any) -> bytes:
+    return (json.dumps(data, indent=1, ensure_ascii=True) + "\n").encode("utf-8")
 
 
 def _write_json(path: Path, data: Any) -> None:
-    raw = (json.dumps(data, indent=1, ensure_ascii=True) + "\n").encode("utf-8")
-    _atomicfile.write_bytes(path, raw)
+    _atomicfile.write_bytes(path, _json_bytes(data))
 
 
 # * Resume bindings and usage baselines live in subagent_catalog. Names stay on this facade.
@@ -1569,7 +1578,7 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
     if output is not None:
         try:
             # * Save the full output untouched. Only the delivered summary applies the safeguard.
-            _write_text(output, output_text)
+            state.output_sha256 = _write_text(output, output_text)
         except (OSError, UnicodeError) as exc:
             write_error = exc
         else:
@@ -1594,6 +1603,9 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         result.update(job_id=state.job_id, index=state.index)
         if state.batch_id:
             result["batch_id"] = state.batch_id
+    elif state.job_id and agent.history_enabled:
+        # * A synchronous answer has no later job notice from which to learn its lookup ID.
+        result["job_id"] = state.job_id
     if status != underlying:
         result["underlying_status"] = underlying
     if underlying == "timed_out":

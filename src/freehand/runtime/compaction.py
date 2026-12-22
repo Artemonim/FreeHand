@@ -172,9 +172,24 @@ def user_start(item: dict[str, Any]) -> bool:
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 
-def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
-    previous = text(items[0].get("content")) if items else ""
-    start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
+def wrapper_text(item: dict[str, Any]) -> str:
+    """A truncated or multimodal message is never a generated rolling summary."""
+    if item.get("role") != "user":
+        return ""
+    content = item.get("content")
+    body = text(content)
+    if not body.startswith(PREFIX) or not body.endswith(SUFFIX):
+        return ""
+    if isinstance(content, str) or all(
+            isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")
+            and "inlineData" not in p and "inline_data" not in p for p in content):
+        return body
+    return ""
+
+
+def prepare(items: list[dict[str, Any]], keep_tokens: int, *, use_previous: bool = True) -> dict[str, Any] | None:
+    previous = wrapper_text(items[0]) if items and use_previous else ""
+    start = int(bool(previous))
     previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
     pending: set[str] = set()
     protected_from = None
@@ -188,7 +203,7 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
         if assistant:
             protected_from = None
         elif (protected_from is None and item.get("role") == "user" and isinstance(item.get("content"), list)
-              and text(item["content"]).startswith("[harness] view_image ")
+              and text(item["content"]).startswith(("[harness] view_image ", "[harness] session_history "))
               and any(isinstance(p, dict) and p.get("type") in ("input_image", "image_url", "image")
                       for p in item["content"])):
             protected_from = i

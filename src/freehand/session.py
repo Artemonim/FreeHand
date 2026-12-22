@@ -18,10 +18,13 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import auth, checkpointtool, filetools, legacy, prompt_cache, providers, routes, subagent
+from freehand.runtime import auth, checkpointtool, filetools, legacy, manual_images, prompt_cache, providers, routes
+from freehand.runtime import checkpoint_store, checkpoint_summaries, context_files, message_ids, subagent
+from freehand.runtime import user_origins as origins
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
                                     user_origins)
 from freehand.sessions import context as _context
+from freehand.sessions import history_cut, rewind
 from freehand.sessions import model_catalog as _model_catalog
 from freehand.sessions import settings as _settings
 from freehand.sessions import store as _store
@@ -54,7 +57,7 @@ USER_SETTINGS = ("bash_timeout_s", "shell_environment_policy", "retry_budget_s",
                  "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
-                 "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool")
+                 "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool", "session_history")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = routes.PROVIDER_SETTINGS
 CONNECTION_SETTINGS = routes.CONNECTION_SETTINGS
@@ -70,7 +73,7 @@ SERVICES: dict[str, dict[str, Any]] = {
 CONTEXT_WINDOWS = _model_catalog.CONTEXT_WINDOWS
 MODELS_TTL_S = _model_catalog.MODELS_TTL_S
 MODEL_DATE_SUFFIX = _model_catalog.MODEL_DATE_SUFFIX
-INHERITED_MODEL_OPTIONS = ("context_window", "max_output_tokens", "reasoning_effort", "service_tier")
+INHERITED_MODEL_OPTIONS = ("context_window", "max_output_tokens", "reasoning_effort", "service_tier", "image_limits")
 
 
 def sessions_dir() -> Path:
@@ -464,7 +467,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         not target or target != _normalized_api_base(profile.get("api_base") or prov.api_base))
     switched = not same or changed_base
     if switched:
-        for key in ("request_extra", "context_window", "max_output_tokens", "service_tier"):
+        for key in ("request_extra", "context_window", "max_output_tokens", "service_tier", "image_limits"):
             config.pop(key, None)
         config["model_options"] = {}
         if overrides.get("provider") and not overrides.get("connection_id") and "model_options" not in overrides:
@@ -549,30 +552,21 @@ def check_rewind(agent: Agent) -> None:
         raise ValueError("This conversation changed. Review it before rewinding.")
 
 
-def history_boundary(meta: dict[str, Any], items: list[dict[str, Any]], provider: str) -> None:
-    """Make the explicitly selected history the rollback baseline for subsequent edits."""
-    meta["user_origins"] = user_origins(meta, items, provider=provider)
-    meta["transcript_edit_pending"] = False
-    meta.pop("rollback_user_origins", None)
-    meta.pop("pending_edit_report", None)
-
-
-def save_rewind_meta(agent: Agent, *, conversation: bool) -> dict[str, Any] | None:
+def save_file_rewind_meta(agent: Agent) -> dict[str, Any] | None:
     """Keep the notice through a restart without appending a plan or a reminder to the transcript."""
     state = agent.todo_state()
-    if state["todos"]:
-        agent.meta["todos_preserved"] = True
-    elif not conversation:
+    if not state["todos"]:
         return None
+    agent.meta["todos_preserved"] = True
     agent.save_meta()
-    if not conversation:
-        # * Wake other lease holders without marking any conversation history as discarded.
-        agent.journal("todos_preserved")
-        return {**state, "todos_preserved": True}
-    return None
+    # * Wake other lease holders without marking any conversation history as discarded.
+    agent.journal("todos_preserved")
+    return {**state, "todos_preserved": True}
 
 
-def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True) -> None:
+def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: bool = True,
+                        selection: history_cut.Cut | None = None,
+                        records: list[dict[str, Any]] | None = None) -> None:
     """Remove pending notifications by their launch position, not the time they completed."""
     from freehand import export
 
@@ -580,6 +574,8 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
     with agent._session_lock() if acquire_lock else contextlib.nullcontext():
         if acquire_lock:
             check_rewind(agent)
+        if selection is None or acquire_lock:
+            selection = history_cut.plan(agent.h, agent.meta, agent.items, agent.provider.name, cut, users)
         agent.subagent_jobs.reconcile(emit=False)
         discarded = set()
         commands = set()
@@ -591,18 +587,23 @@ def rewind_conversation(agent: Agent, cut: int, users: int, *, acquire_lock: boo
                 discarded.update(job["job_id"] for job in entry["jobs"] if job.get("background"))
             elif seen > users and entry["kind"] in COMMAND_TOOLS and entry.get("bash_job"):
                 commands.add(entry["bash_job"]["job_id"])
-        agent.subagent_jobs.forget(discarded)
-        agent.bash_jobs.forget(commands)
-        agent.items = agent.items[:cut]
-        history_boundary(agent.meta, agent.items, agent.provider.name)
-        agent.edited_pending = False
-        agent.context_est = None
-        agent.save_transcript()
-        agent.journal("rewind", users=users)
-        save_rewind_meta(agent, conversation=True)
+        rewind.commit(agent, selection, users, discarded, commands, records)
 
 
 copy_journal = _store.copy_journal
+
+
+def copy_memory(d: Path, new: Path, memory: checkpoint_summaries.MemoryCut | None) -> None:
+    """Full copies preserve the file exactly. A partial copy never publishes the discarded card bodies."""
+    import shutil
+
+    source = d / checkpoint_store.FILENAME
+    if memory is not None and checkpoint_store.read(d) != memory.before:
+        raise ValueError("Checkpoint memory changed before copying the conversation.")
+    if memory is not None and memory.before != memory.after:
+        checkpoint_store.write(new, memory.after)
+    elif source.exists():
+        shutil.copy2(source, new / checkpoint_store.FILENAME)
 
 
 def continue_legacy(d: Path, cid: str, *, web: bool = False) -> Path:
@@ -645,7 +646,7 @@ def continue_legacy(d: Path, cid: str, *, web: bool = False) -> Path:
         # * Staging outside sessions keeps partial copies invisible to all clients, including prefix lookup.
         with tempfile.TemporaryDirectory(dir=auth.home(), prefix="continue-") as staging:
             new = _create(Path(staging), cwd, True, None, project is not None, worktree, web, selected)
-            for name in ("messages.json", "snapshots.json", "todos.json"):
+            for name in ("messages.json", "snapshots.json", "todos.json", "checkpoints.json"):
                 if (d / name).is_file():
                     shutil.copy2(d / name, new / name)
             for name in ("images", "snapshots.git"):
@@ -678,28 +679,72 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         return _fork_locked(d, items, messages, rewind_users)
 
 
+def _fork_boundary(d: Path, meta: dict[str, Any], original: list[dict[str, Any]], cut: int,
+                   provider: str) -> tuple[int, int]:
+    """Bind the first excluded item to a journal turn, including turns retired by rolling compaction."""
+    path = d / "log" / "journal.jsonl"
+    registry = user_origins(meta)
+    origins.bind_legacy(registry, path)
+    matched, _, _ = origins.protected(registry, original, provider, path)
+    if cut not in matched:
+        raise ValueError("A partial fork must end immediately before a verified user turn.")
+    checkpointtool.validate_pairs(original[:cut])
+    ref = registry["entries"][matched[cut]]["msg_id"]
+    users = message_ids.visible_records(path, ("user",), strict_rewinds=True)
+    turns = [e["msg_id"] for e in users if not e.get("queued") and not e.get("context_only")]
+    if ref not in turns:
+        raise ValueError("Cannot verify the selected turn in the journal.")
+    return turns.index(ref), len(turns)
+
+
 def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict[str, Any]] | None,
                  rewind_users: int | None) -> Path:
     import shutil
 
     routes.recover(d)
+    original = _transcript_items(d)
     if items is None:
-        items = _transcript_items(d)
+        items = original
+    elif items != original[:len(items)]:
+        raise ValueError("The selected history is no longer a prefix of the saved conversation.")
+    meta = {}
+    try:
+        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except ValueError:
+        if rewind_users is not None:
+            raise
+    partial = len(items) < len(original)
+    selection = None
+    if partial or rewind_users is not None:
+        provider = meta.get("transcript_provider")
+        if not provider and (partial or meta.get("manual_images")):
+            provider = json.loads((d / "config.json").read_text(encoding="utf-8")).get("provider")
+        if partial:
+            keep, total = _fork_boundary(d, meta, original, len(items), provider or providers.RESPONSES)
+            if rewind_users is not None and (type(rewind_users) is not int or rewind_users != keep):
+                raise ValueError("The selected transcript and journal boundaries disagree.")
+            rewind_users = keep
+            selection = history_cut.plan(d, meta, original, provider or providers.RESPONSES, len(items), keep)
+            items, meta = selection.items, selection.meta
+        else:
+            users = message_ids.visible_records(d / "log" / "journal.jsonl", ("user",), strict_rewinds=True)
+            total = sum(1 for e in users if not e.get("queued") and not e.get("context_only"))
+            if type(rewind_users) is not int or rewind_users != total:
+                raise ValueError("A full transcript requires the entire visible journal.")
+            manual_images.check_cut(d, meta, original, provider or providers.RESPONSES, len(items), rewind_users)
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
+    copy_memory(d, new, selection.memory if selection else None)
     for name in ("config.json", "prompt.md", "snapshots.json", "todos.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
     for name in ("images", "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
-    copy_journal(d, new)
-    meta = {}
-    try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        pass
+    copy_journal(d, new, rewind_users=rewind_users)
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
         with open(new / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "turn": meta.get("turn", 0), "kind": "rewind",
@@ -709,11 +754,15 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
             messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             messages = []
-    _atomic_write_json(new / "messages.json", messages)
+        if partial:
+            # * Snapshot records align with the most recent turns when earlier records are missing.
+            messages = messages[:max(0, len(messages) - (total - keep))]
+    _atomic_write_json(new / "messages.json", selection.records(messages) if selection else messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
-    history_boundary(meta, items, meta.get("transcript_provider") or copy._transcript_provider())
+    if not selection:
+        meta = history_cut.baseline(meta, original, meta.get("transcript_provider") or copy._transcript_provider())
     _atomic_write_json(new / ".state" / "meta.json", meta)
     copy.log_to_stderr = False
     copy.start()
@@ -823,8 +872,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             elif ev.get("tool") in filetools.NAMES:
                 out += export.file_markdown(ev["tool"], args, result, bool(ev.get("stopped")))
-            elif ev.get("tool") == "checkpoint":
-                out += ["### checkpoint", "", *export._fenced(str((result or {}).get("summary") or "incomplete")), ""]
+            elif ev.get("tool") in ("checkpoint", "session_history"):
+                receipt = str((result or {}).get("summary") or "incomplete")
+                out += [f"### {ev['tool']}", "", *export._fenced(receipt), ""]
             elif ev.get("tool") == "subagent":
                 out += export.subagent_markdown_call(args)
                 if result is None:
@@ -924,22 +974,14 @@ skills = _context.skills
 _model_invocation = _context._model_invocation
 
 
-def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, model: str | None = None) -> str:
+def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, model: str | None = None, *,
+                  preamble: dict[str, Any] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's and where the skills are. *project* is False in a folder the person does not trust,
     whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
-    parts = [f"<environment>\n{environment(cwd, model=model)}\n</environment>"]
-    mine = user_file()
-    for f, tag in ([(mine, "user_instructions")] if mine else []) + [
-            (f, "project_instructions") for f in (project_files(cwd) if project else [])]:
-        text = f.read_text(encoding="utf-8", errors="replace")
-        if len(text) > max_chars:
-            text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
-        parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
-    listed = [s for s in skills(cwd, project) if s["model_invocation"]]
-    if listed:
-        rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
-        parts.append("<skills>\nAvailable skills. Explicit invocations include the full instructions "
-                     f"in the request.\n{rows}\n</skills>")
-    return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
+    snapshot = context_files.read(cwd, project, strict=False)
+    block = snapshot.render(environment(cwd, model=model), max_chars)
+    if preamble is not None:
+        preamble.update(base=block, files=snapshot.baseline())
+    return block

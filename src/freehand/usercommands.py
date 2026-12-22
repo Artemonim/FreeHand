@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import session
-from freehand.runtime import auth
+from freehand.runtime import auth, context_files
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 SKILL_START = r"""(?:^|(?<=[\s([{'“‘«"]))/"""
@@ -104,13 +104,14 @@ def skill_prefix_end(text: str) -> int:
     return blocks[-1][1] if blocks else 0
 
 
-def skill_request_start(text: str, start: int = 0) -> int:
+def skill_request_start(text: str, start: int = 0, *, mentions: str | None = None) -> int:
     """Match the longest leading sequence of blocks to distinct calls in request order."""
     blocks = _skill_prefix(text, start)
     if not blocks:
         return 0
     # * A pasted example can follow generated blocks but precede their calls in the request.
-    calls = _skill_names(text, blocks[-1][1], loose=True)
+    calls = (_skill_names(text, blocks[-1][1], loose=True) if mentions is None
+             else iter(dict.fromkeys(_skill_names(mentions))))
     offset = 0
     for name, end in blocks:
         if name not in calls:
@@ -147,7 +148,8 @@ def _skill_names(source: str, start: int = 0, *, loose: bool = False) -> Iterato
             yield key
 
 
-def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions: str | None = None) -> str | None:
+def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions: str | None = None, *,
+           preamble: dict[str, Any] | None = None) -> str | None:
     """Expand a leading command and prepend skills mentioned by the user, excluding attached text."""
     if "/" not in text:
         return None
@@ -174,6 +176,7 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions
 
     source = mentions if mentions is not None else text
     blocks = []
+    invoked = {}
     for key in dict.fromkeys(_skill_names(source)):
         skill = commands.get(key)
         if not skill or skill["kind"] != "skill":
@@ -182,27 +185,24 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), mentions
             markdown = Path(skill["path"]).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
-        description = session.front_matter(markdown).get("description", "")
-        body = _without_front_matter(markdown)
-        content = f'Path: {skill["path"]}\nDescription: {description}\nInstructions:\n{body}'
+        instructions = context_files.skill_instructions(markdown)
+        content = f'Path: {skill["path"]}\n{instructions}'
         blocks.append(f'<invoked_skill name="{key}" chars="{len(content)}">\n{content}\n</invoked_skill>')
+        invoked[skill["path"]] = context_files.skill_digest(instructions)
     if not blocks:
         return result
-    return "\n\n".join([*blocks, result if result is not None else text.strip()])
+    prefix = "\n\n".join(blocks) + "\n\n"
+    if preamble is not None:
+        preamble.update(skills=prefix, invoked=invoked)
+    return prefix + (result if result is not None else text.strip())
 
 
-def expand_headless(cwd: Path, text: str, trusted: bool) -> str:
+def expand_headless(cwd: Path, text: str, trusted: bool, *, preamble: dict[str, Any] | None = None) -> str:
     """Apply the same command and skill rules on the first task and subsequent messages."""
-    return expand(cwd, text, project=trusted, taken=HEADLESS_RESERVED) or text
+    return expand(cwd, text, project=trusted, taken=HEADLESS_RESERVED, preamble=preamble) or text
 
 
-def _without_front_matter(text: str) -> str:
-    lines = text.splitlines(keepends=True)
-    if lines and lines[0].strip() == "---":
-        for i, line in enumerate(lines[1:], 1):
-            if line.rstrip() == "---":
-                return "".join(lines[i + 1:])
-    return text
+_without_front_matter = context_files.without_front_matter
 
 
 def _first_line(text: str) -> str:

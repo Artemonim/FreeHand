@@ -10,6 +10,7 @@ try:
     from . import checkpointtool as _checkpointtool
     from . import filetools as _filetools
     from . import imagetool as _imagetool
+    from . import session_history as _session_history
     from . import shellenv as _shellenv
     from . import subagent as _subagent
     from . import todotool as _todotool
@@ -19,6 +20,7 @@ except ImportError:
     import checkpointtool as _checkpointtool
     import filetools as _filetools
     import imagetool as _imagetool
+    import session_history as _session_history
     import shellenv as _shellenv
     import subagent as _subagent
     import todotool as _todotool
@@ -30,6 +32,7 @@ VANILLA_TOOLS = {
     "bash_jobs": {"enabled": False, "auto_background": False},
     "checkpoint_tool": {"enabled": False},
     "todo_tool": {"enabled": False},
+    "session_history": {"enabled": False},
 }
 
 
@@ -122,7 +125,7 @@ REQUIRED_ARGS["subagent"] = ("description", "prompt")
 REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
-REQUIRED_ARGS["checkpoint"] = ("summary",)
+REQUIRED_ARGS["checkpoint"] = ()
 REQUIRED_ARGS["todo"] = ("action",)
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
@@ -156,6 +159,11 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     if name == "checkpoint":
         try:
             _checkpointtool.validate_arguments(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
+    if name == "session_history":
+        try:
+            _session_history.validate_arguments(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
     if name == "todo":
@@ -198,6 +206,7 @@ def compose_session_tools(
     file_tools: bool,
     checkpoint_tool: bool,
     todo_tool: bool,
+    session_history: bool,
 ) -> list[dict[str, Any]]:
     """Compose one session's tool list in wire order from explicit availability."""
     specs = tool_specs(user, command_shell, background_capable=background_capable)
@@ -211,4 +220,6 @@ def compose_session_tools(
         specs.append(_checkpointtool.tool_spec())
     if todo_tool:
         specs.append(_todotool.tool_spec())
+    if session_history:
+        specs.append(_session_history.tool_spec())
     return specs

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, image_data_url,
+from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, expected_webp, image_data_url,
                           image_blocks, journal_records, make_png, read_transcript, request_notes, user_item)
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, meta, say
@@ -56,7 +56,7 @@ def test_duplicate_originals_are_tracked_by_multiplicity_without_auto_restore(tm
         assert agent.submit("same") == ("replied", "one")
         assert agent.submit("same") == ("replied", "two")
         origins = meta(h)["user_origins"]
-        assert origins["version"] == 1 and origins["complete"] is True
+        assert origins["version"] == 2 and origins["complete"] is True
         assert len(origins["digests"]) == 2 and origins["digests"][0] == origins["digests"][1]
 
         def remove_one(items):
@@ -264,7 +264,7 @@ def test_equivalent_provider_and_wrapper_shapes_keep_originals_preserved(tmp_pat
     if case == "chat-output-text":
         assert "hello" in json.dumps(request["messages"])
     else:
-        assert png in decoded_image_bytes(image_blocks(request, provider))
+        assert expected_webp(png) in decoded_image_bytes(image_blocks(request, provider))
     event = journal_records(h, "transcript_edit")[0]
     assert event["added_images"] == [] and event["chars_after"] > 0
     assert (event["original_users_tracked"], event["original_users_present"],
@@ -303,7 +303,7 @@ def test_switch_api_reuses_registry_and_inline_image_bytes_stay_preserved(
     report = report_text(request, dest)
     assert "Original user messages: preserved (2/2)" in report
     assert "WARNING:" not in report and "missing or changed" not in report
-    assert png in decoded_image_bytes(image_blocks(request, dest))
+    assert expected_webp(png) in decoded_image_bytes(image_blocks(request, dest))
 
 
 @pytest.mark.parametrize("remote", ["https://example.invalid/pic.png", "/tmp/local-pic.png"],
@@ -376,7 +376,7 @@ def test_switch_api_text_only_and_image_only_payloads_stay_preserved(
     assert "Original user messages: preserved (2/2)" in report
     assert "WARNING:" not in report and "missing or changed" not in report
     if has_image:
-        assert png in decoded_image_bytes(image_blocks(request, dest))
+        assert expected_webp(png) in decoded_image_bytes(image_blocks(request, dest))
     else:
         assert "text only" in json.dumps(request)
 
@@ -398,8 +398,8 @@ def test_chat_inline_images_are_preserved_and_remote_path_edits_are_unconfirmed(
         assert "WARNING:" not in first_report
         assert f"PNG 3x5, {len(png_b)} bytes" in first_report
         assert first_report.count("included in this request as an image input") == 1
-        assert png_a in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
-        assert png_b in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
+        assert expected_webp(png_a) in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
+        assert expected_webp(png_b) in decoded_image_bytes(image_blocks(srv.requests[1], CHAT))
 
         remote_items = [
             {"role": "user", "content": [
@@ -446,7 +446,7 @@ def test_cold_legacy_state_is_unverified_without_backfill_and_tracks_new_message
     try:
         agent = Agent(h)
         assert agent.start() is True
-        assert agent.meta["user_origins"] == {"version": 1, "complete": False, "digests": []}
+        assert agent.meta["user_origins"] == {"version": 2, "complete": False, "digests": [], "entries": []}
         checks = journal_records(h, "user_origin_check")
         assert len(checks) == 1
         assert checks[0]["original_users_complete"] is False
@@ -543,7 +543,7 @@ def test_cold_load_uses_configured_provider_for_chat_image_sendability(tmp_path)
     assert f"PNG 5x4, {len(png_b)} bytes" in report
     assert "included in this request as an image input" in report
     sent = decoded_image_bytes(image_blocks(request, CHAT))
-    assert png_a in sent and png_b in sent
+    assert expected_webp(png_a) in sent and expected_webp(png_b) in sent
     estimate, chars_before, _, chars_after, _ = expected_edit_estimate(1000, baseline, edited, CHAT)
     event = journal_records(h, "transcript_edit")[0]
     assert (event["when"], event["tail"], event["items_before"], event["items_after"]) == (

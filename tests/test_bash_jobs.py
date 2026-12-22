@@ -1244,7 +1244,7 @@ def test_enabled_to_disabled_does_not_duplicate_delivered_result(tmp_path, make_
     assert agent.submit("disabled turn") == ("replied", "disabled turn")
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert [tool_item.get("function", tool_item)["name"] for tool_item in srv.requests[3]["tools"]] == [
-        tool, "view_image", "write_file", "edit_file", "checkpoint", "todo"]
+        tool, "view_image", "write_file", "edit_file", "checkpoint", "todo", "session_history"]
     assert "background" not in srv.requests[3]["tools"][0]["parameters"]["properties"]
     assert len(request_note_texts(srv.requests[3])) == 1
     assert agent.submit("again") == ("replied", "again")

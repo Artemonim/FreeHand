@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from freehand.runtime import atomicfile, auth, filelock, legacy, shellenv
+from freehand.runtime import atomicfile, auth, filelock, history_reports, legacy, message_ids, shellenv
 
 TRASHED_AT = ".trashed-at"
 
@@ -293,7 +293,8 @@ def write_title(d: Path, title: str, *, automatic: bool) -> bool:
         return True
 
 
-def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | None = None) -> None:
+def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | None = None,
+                 rewind_users: int | None = None) -> None:
     """Mark a branch boundary so unfinished children remain owned only by the source."""
     from freehand import export
 
@@ -302,7 +303,7 @@ def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | Non
     if legacy_items is not None and next(export.recorded_journal(d), None) is None:
         with target.open("w", encoding="utf-8") as stream:
             for event in legacy.journal(legacy_items):
-                stream.write(json.dumps(event) + "\n")
+                stream.write(json.dumps(dict(event, msg_id=message_ids.new_id())) + "\n")
     elif source.exists():
         shutil.copy2(source, target)
     else:
@@ -316,4 +317,11 @@ def copy_journal(d: Path, new: Path, *, legacy_items: list[dict[str, Any]] | Non
             # * Inline legacy images can have no file, even when their journal counts are nonzero.
             last = max((int(p.stem) for p in export.stored_images(new) if p.stem.isdecimal()), default=0)
             stream.write(json.dumps({"kind": "legacy_images", "last": last}).encode() + b"\n")
-        stream.write(b'{"kind":"fork"}\n')
+        marker: dict[str, Any] = {"kind": "fork"}
+        if owner := history_reports.session_owner(d):
+            marker["session_id"] = owner
+        if (d / "subagents").is_dir():
+            stream.flush()
+            if reports := history_reports.copy_reports(d, new, rewind_users):
+                marker["reports"] = reports
+        stream.write(json.dumps(marker, separators=(",", ":")).encode() + b"\n")

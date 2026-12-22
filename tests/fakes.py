@@ -26,12 +26,13 @@ BASE_TOOL_SETTINGS = {
     "bash_jobs": {"enabled": False, "auto_background": False},
     "checkpoint_tool": {"enabled": False},
     "todo_tool": {"enabled": False},
+    "session_history": {"enabled": False},
 }
 
 
 def default_tool_names(command="bash"):
     """Expected wire order for a session without optional delegation."""
-    return [command, "view_image", "bash_jobs", "write_file", "edit_file", "checkpoint", "todo"]
+    return [command, "view_image", "bash_jobs", "write_file", "edit_file", "checkpoint", "todo", "session_history"]
 
 
 def load_runtime(session: Path):

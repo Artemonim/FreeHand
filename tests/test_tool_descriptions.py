@@ -13,6 +13,19 @@ from freehand.runtime import shellenv, todotool
 from freehand.runtime.agent import tool_specs
 
 
+def assert_checkpoint_schema(schema: dict) -> None:
+    assert schema["type"] == "object"
+    assert schema["required"] == []
+    assert schema["additionalProperties"] is False
+    properties = schema["properties"]
+    assert set(properties) == {"action", "id", "ids", "title", "content", "summary", "keep_recent_turns",
+                               "summarize", "fold_users", "drop_cards", "refresh_context", "drop_skills"}
+    assert set(properties["action"]["enum"]) == {"add", "update", "merge", "drop", "compact"}
+    assert properties["summary"]["type"] == "string"
+    assert properties["keep_recent_turns"]["type"] == "integer"
+    assert properties["keep_recent_turns"]["minimum"] == 0
+
+
 def test_tool_protocol_always_requires_description_and_returns_fresh_specs():
     specs = tool_specs("someone")
     params = specs[0]["parameters"]
@@ -87,8 +100,20 @@ def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_prov
         assert jobs_schema["properties"]["tail_lines"]["minimum"] == 1
         assert jobs_schema["properties"]["tail_lines"]["maximum"] == 500
         assert "background" not in jobs_schema["properties"]
+        checkpoint_spec, checkpoint = tools["checkpoint"]
+        assert_checkpoint_schema(checkpoint["parameters"])
+        history_spec, history = tools["session_history"]
+        lookup = history["parameters"]
+        assert lookup["type"] == "object" and lookup["additionalProperties"] is False
+        assert lookup["required"] == []
+        assert set(lookup["properties"]) == {"query", "msg_id", "job_id", "batch_id", "offset", "window"}
+        assert lookup["properties"]["query"]["type"] == "string"
+        assert lookup["properties"]["offset"]["minimum"] == 0
+        assert lookup["properties"]["window"]["minimum"] == 0
         if provider == "openai-responses":
             assert command_spec.get("strict") is False and jobs_spec.get("strict") is False
+            assert checkpoint_spec.get("strict") is False
+            assert history_spec.get("strict") is False
     finally:
         srv.close()
 

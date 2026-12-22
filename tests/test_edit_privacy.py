@@ -5,7 +5,8 @@ import base64
 import json
 import re
 
-from edit_helpers import (edit_transcript, journal_records, make_png, request_notes, user_item, write_transcript)
+from edit_helpers import (edit_transcript, expected_webp, journal_records, make_png, request_notes, user_item,
+                          write_transcript)
 from fakes import FakeResponses, make_session, say
 from freehand import textutil
 from freehand.runtime import providers
@@ -24,6 +25,7 @@ def test_harness_events_notes_and_meta_do_not_leak_user_content_images_or_digest
     png_a = make_png(2, 3, b"unique-original-image-bytes-A")
     png_b = make_png(4, 5, b"unique-added-image-bytes-B")
     b64_a = base64.b64encode(png_a).decode()
+    sent_a = base64.b64encode(expected_webp(png_a)).decode()
     b64_b = base64.b64encode(png_b).decode()
     image_a = {"type": "input_image", "image_url": "data:image/png;base64," + b64_a}
     srv = FakeResponses([
@@ -59,12 +61,12 @@ def test_harness_events_notes_and_meta_do_not_leak_user_content_images_or_digest
 
     saved_meta = meta_json(h)
     origins = saved_meta["user_origins"]
-    assert set(origins) == {"version", "complete", "digests"}
-    assert origins["version"] == 1 and origins["complete"] is True
+    assert set(origins) == {"version", "complete", "digests", "entries"}
+    assert origins["version"] == 2 and origins["complete"] is True
     assert origins["digests"] and all(re.fullmatch("[0-9a-f]{64}", digest) for digest in origins["digests"])
     all_digests = set(digests_seen + origins["digests"])
     meta_text = (h / ".state" / "meta.json").read_text(encoding="utf-8")
-    assert marker not in meta_text and b64_a not in meta_text and b64_b not in meta_text
+    assert marker not in meta_text and b64_a not in meta_text and b64_b not in meta_text and sent_a not in meta_text
     assert marker not in json.dumps(saved_meta, ensure_ascii=False)
 
     legacy = make_session(tmp_path / "legacy", "http://127.0.0.1:1")
@@ -81,7 +83,7 @@ def test_harness_events_notes_and_meta_do_not_leak_user_content_images_or_digest
     assert len(legacy_records) == 1
     kinds = {record["kind"] for record in main_records + legacy_records}
     assert {"transcript_edit", "transcript_revert", "image_strip", "user_origin_check"} <= kinds
-    forbidden = [marker, b64_a, b64_b, b64_a[24:72], b64_b[24:72], *all_digests]
+    forbidden = [marker, b64_a, b64_b, sent_a, b64_a[24:72], b64_b[24:72], sent_a[24:72], *all_digests]
     for record in main_records + legacy_records:
         text = json.dumps(record, ensure_ascii=False)
         assert not any(value in text for value in forbidden), record["kind"]

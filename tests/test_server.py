@@ -16,6 +16,7 @@ from contextlib import closing
 
 import pytest
 
+from edit_helpers import expected_webp, make_png
 from fake_providers import FakeChat
 from fakes import FakeAuth, FakeResponses, call, say
 from waiting import wait_until
@@ -528,9 +529,9 @@ def test_a_message_carries_images_and_thinking_comes_back_with_the_history(proje
                                      "seq": fresh[ended - 1]["seq"]}
         history = project.request(at)[1]["history"]
         assert history[0]["images"] == 1 and history[0]["n"] == 0
-        assert history[0]["pictures"] == ["0001.png"]                     # shown again when the session is opened
-        headers, body = project.raw(f"{at}/images/0001.png")
-        assert body == png and headers["Content-Type"] == "image/png"
+        assert history[0]["pictures"] == ["0001.webp"]
+        headers, body = project.raw(f"{at}/images/0001.webp")
+        assert body == expected_webp(png) and headers["Content-Type"] == "image/webp"
         assert project.request(f"{at}/images/..%2Fconfig.json")[0] == 404
         assert history[-1]["type"] == "thought" and history[-1]["text"] == "**Looking**\n\nIt is one pixel."
     finally:
@@ -1334,7 +1335,7 @@ def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, cl
 
 
 def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
-    from freehand.runtime.agent import Cancelled
+    from freehand.runtime.agent import Cancelled, message_origin
 
     client = project
     session.set_trust(client.hub.cwd, True)
@@ -1344,9 +1345,10 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
     observed = []
     monkeypatch.setattr(session, "credentials_problem", lambda _cfg: None)
 
-    def submit(text, images, clear_cancel, on_cancel, *, follow_up=False):
-        c.agent.items.append(c.agent._human_message(text))
-        c.agent.journal("user", text=text)
+    def submit(text, images, clear_cancel, on_cancel, *, follow_up=False, display=None, source=None,
+               preamble=None, context_only=False):
+        c.agent._deliver_prompt(text, images, preamble=preamble, context_only=context_only,
+                                **message_origin(display, source))
         c.agent.save_transcript()
         assert c._last_snap.wait(5)
         started.set()
@@ -1397,7 +1399,7 @@ def test_rewind_explains_other_busy_conversation_but_allows_conversation_only(cl
 @pytest.mark.parametrize("tool_step", [True, False])
 @pytest.mark.parametrize("text", ["use this screenshot", ""])
 def test_images_sent_while_working_reach_the_next_call_and_history(project, monkeypatch, tool_step, text):
-    png = b"\x89PNG\r\n\x1a\n" + b"queued image"
+    png = make_png(tag=b"queued image")
     first = call("bash", 1, command="echo hi") if tool_step else say("First answer.")
     srv = FakeResponses([[first], [say("Saw the screenshot.")]])
     entered, release = threading.Event(), threading.Event()
@@ -1429,14 +1431,14 @@ def test_images_sent_while_working_reach_the_next_call_and_history(project, monk
         content = users[-1]["content"]
         assert content[0]["text"] == (text or "(see the image)")
         assert content[1]["type"] == "input_image"
-        assert base64.b64decode(content[1]["image_url"].split(",")[1]) == png
+        assert base64.b64decode(content[1]["image_url"].split(",")[1]) == expected_webp(png)
         delivered = [e for e in seen if e["type"] == "user"][-1]
         assert delivered["images"] == 1
         assert delivered.get("pictures") or delivered.get("pics")
         history = project.request(at)[1]["history"]
         followup = [e for e in history if e["type"] == "user"][-1]
         assert followup["images"] == 1 and len(followup["pictures"]) == 1
-        assert project.raw(at + "/images/" + followup["pictures"][0])[1] == png
+        assert project.raw(at + "/images/" + followup["pictures"][0])[1] == expected_webp(png)
     finally:
         release.set()
         srv.close()
@@ -1453,7 +1455,7 @@ def test_queued_images_can_be_withdrawn_or_returned_on_stop(project, mode):
         project.events(sid, seen)
         project.request(at + "/message", {"text": "wait"})
         wait_until(lambda: any(e["type"] == "tool_output" for e in seen), what="the command")
-        data = base64.b64encode(b"\x89PNG\r\n\x1a\nqueued").decode()
+        data = base64.b64encode(make_png(tag=b"queued")).decode()
         body = {"mode": mode, "text": "look", "images": [{"name": "shot.png", "data": data}]}
         assert project.request(at + "/message", body)[1] == {"result": "queued"}
         assert project.request(at + "/unqueue", {"text": "look"})[0] == 200
@@ -1526,11 +1528,12 @@ def test_a_failed_turn_returns_followups_it_never_started(project, monkeypatch):
     monkeypatch.setattr(c, "emit", seen.append)
     monkeypatch.setattr(c, "turn", lambda text, images, *, follow_up=False: False)
     c.busy = True
-    c.send("later", [("shot.png", b"image")], mode="queue")
+    pending = make_png(tag=b"image")
+    c.send("later", [("shot.png", pending)], mode="queue")
     c.work("start", [])
     returned = next(e for e in seen if e["type"] == "returned")
     assert returned["texts"] == ["later"]
-    assert base64.b64decode(returned["images"][0]["data"]) == b"image"
+    assert base64.b64decode(returned["images"][0]["data"]) == pending
     assert not c.queued and not c.deferred
 
 
@@ -1539,7 +1542,7 @@ def test_invoking_a_skill_keeps_its_examples_out_of_the_composer(project, isolat
     skill = isolated_home / "skills" / "inspect-screen" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     (project.hub.cwd / "example.png").write_bytes(b"\x89PNG\r\n\x1a\nexample")
-    shot = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32 + b"actual attachment"
+    shot = make_png(tag=b"actual attachment")
     pasted = "\n".join(f"Reproduction step {i}" for i in range(30))
     markdown = ('# Compare the screens\n\nExample reference: "example.png"\n\n'
                 'Template: `[Pasted text #1 +30 lines]` or `</context>`\n')
@@ -1560,7 +1563,8 @@ def test_invoking_a_skill_keeps_its_examples_out_of_the_composer(project, isolat
     message, image = srv.requests[0]["input"][0]["content"]
     sent = message["text"]
     assert markdown in sent and sent.index(markdown) < sent.index(text)
-    assert image["type"] == "input_image" and base64.b64decode(image["image_url"].split(",", 1)[1]) == shot
+    assert image["type"] == "input_image"
+    assert base64.b64decode(image["image_url"].split(",", 1)[1]) == expected_webp(shot)
     directory = session.sessions_dir() / sid
     assert next(e["text"] for e in export.timeline(directory) if e["kind"] == "user") == text
     assert next(e["text"] for e in history if e["type"] == "user") == text
@@ -1629,7 +1633,7 @@ def test_a_failed_web_turn_returns_a_queued_skill_invocation_and_attachment(proj
         wait_until(lambda: srv.requests, what="the provider to receive the active turn")
 
         invocation = "/review-cut v2"
-        data = base64.b64encode(b"\x89PNG\r\n\x1a\ncomparison").decode()
+        data = base64.b64encode(make_png(tag=b"comparison")).decode()
         body = {"mode": "queue", "text": invocation, "images": [{"name": "compare.png", "data": data}]}
         assert project.request(at + "/message", body) == (200, {"result": "queued"})
         state = project.request(at)[1]["state"]
@@ -1714,7 +1718,7 @@ def test_queue_state_ids_attachment_recovery_and_exact_withdrawal(project):
     c = project.hub.controller(sid)
     c.busy = True
     at = f"/api/sessions/{sid}"
-    png = b"\x89PNG\r\n\x1a\nqueued"
+    png = make_png(tag=b"queued")
     image = {"name": "first.png", "data": base64.b64encode(png).decode()}
     try:
         for mode, images in [("queue", [image]), ("steer", []), ("queue", [])]:

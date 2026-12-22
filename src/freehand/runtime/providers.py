@@ -208,6 +208,14 @@ def stall_timeout(agent: Any) -> float:
     return response_timeout(agent) * KEEPALIVE_GRACE
 
 
+def _fit_images(items: list[dict[str, Any]], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    if __package__:
+        from . import imagetool
+    else:
+        import imagetool
+    return imagetool.fit_request(items, cfg)
+
+
 def image_mime(data: bytes) -> str:
     """Supported image MIME sniffed from the leading bytes, or "" when the payload is not one.
 
@@ -379,7 +387,7 @@ class Responses:
         tools = []
         for spec in agent.tools:
             if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file",
-                                     "checkpoint", "todo")
+                                     "checkpoint", "todo", "session_history")
                     or spec.get("name") in ("bash", "powershell", "cmd")
                     and "background" in spec.get("parameters", {}).get("properties", {})):
                 # * Strict mode would require every property and drop the optional ones.
@@ -388,7 +396,7 @@ class Responses:
                 tools.append(spec)
         body: dict[str, Any] = {
             "model": cfg["model"],
-            "instructions": agent.prompt, "input": items, "tools": tools,
+            "instructions": agent.prompt, "input": _fit_images(items, cfg), "tools": tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
@@ -475,27 +483,42 @@ class Responses:
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
             lock = threading.Lock()
-            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
+            state: dict[str, Any] = {"current": None, "pending": None, "accepted": False, "early": None, "open": True}
+            consumed: list[tuple[str, Any]] = []
 
-            def send_steer(text: str) -> bool:        # with the lock held
+            def send_steer(text: str, meta: dict[str, Any]) -> bool:
+                # * A live continuation can be the last response. Include updates in the steer itself, but
+                # * commit their digests only if the service actually starts the continuation.
+                previous = next((preview.state for _, preview in reversed(consumed)
+                                 if preview.state is not None), None)
                 try:
-                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
-                except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
+                    preview = agent.preview_steer(text, meta, previous)
+                    if preview is None:
+                        state["open"] = False
+                        return False
+                    wire = "\n\n".join([text, *(note for _, note in preview.notices)])
+                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": wire})
+                except Exception:
+                    # * An uncertain send cannot authorize a second steer ahead of the first one.
+                    state["open"] = False
                     return False
-                state["pending"].append(text)
+                state["pending"] = text, preview
                 return True
 
-            def steer(text: str) -> bool:
+            def steer(text: str, *, meta: dict[str, Any] | None = None) -> bool:
                 with lock:
                     if not state["open"]:
                         return False
-                    if state["current"] is None:      # before the response has an id: sent as soon as it has one
-                        state["early"].append(text)
+                    # * An ACK alone is not delivery. Only response.created advances the context snapshot.
+                    if state["early"] or state["pending"] or not agent.steer_head(len(consumed), text, meta or {}):
+                        state["open"] = False
+                        return False
+                    if state["current"] is None:
+                        state["early"] = text, meta or {}
                         return True
-                    return send_steer(text)
+                    return send_steer(text, meta or {})
 
             output: list[dict[str, Any]] = []
-            consumed: list[str] = []
             items: list[tuple[int, dict[str, Any]]] = []
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
@@ -520,23 +543,22 @@ class Responses:
                     if kind == "response.steer.accepted":
                         with lock:
                             if state["pending"]:
-                                state["accepted"].append(state["pending"].pop(0))
+                                state["accepted"] = True
                     elif kind == "response.steer.failed":
                         with lock:
-                            if state["pending"]:
-                                state["pending"].pop(0)
+                            state.update(pending=None, accepted=False, open=False)
                     else:
                         if kind == "response.created":
                             with lock:
-                                if state["current"] is not None:      # a continuation: it carries what was steered in
-                                    output.extend(self.user([{"type": "input_text", "text": t}])
-                                                  for t in state["accepted"])
-                                    consumed.extend(state["accepted"])
-                                    state["accepted"] = []
+                                if state["accepted"]:
+                                    text, preview = state["pending"]
+                                    output.append(self.user([{"type": "input_text", "text": text}]))
+                                    consumed.append((text, preview))
+                                    state.update(pending=None, accepted=False)
                                 state["current"] = (d.get("response") or {}).get("id")
-                                early, state["early"] = state["early"], []
-                                for text in early:
-                                    send_steer(text)
+                                early, state["early"] = state["early"], None
+                                if early:
+                                    send_steer(*early)
                             items, streaming = [], True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
@@ -558,7 +580,7 @@ class Responses:
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
-                            if calls or not (state["pending"] or state["accepted"]):
+                            if calls or not state["pending"]:
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
@@ -571,7 +593,8 @@ class Responses:
                 ws.close()
         result = dict(last or {})
         result["output"] = output
-        result["_steered"] = consumed
+        result["_steered"] = [text for text, _ in consumed]
+        result["_steer_context"] = [preview for _, preview in consumed]
         return result
 
 
@@ -1189,7 +1212,8 @@ def _dsml_calls(block: str) -> list[dict[str, Any]]:
             return []
         pos = invoke.end()
         arguments = {}
-        todo_fields = []
+        fields = []
+        preserve_keys = invoke[1] in ("todo", "checkpoint", "session_history")
         while parameter := _DSML_PARAMETER.match(block, pos):
             marker = _DSML_MARKER.search(block, parameter.end())
             end = marker and _DSML_PARAMETER_END.match(block, marker.start())
@@ -1206,10 +1230,10 @@ def _dsml_calls(block: str) -> list[dict[str, Any]]:
                     value = decoded
                 except (ValueError, RecursionError):
                     pass  # * A non-JSON argument retains its original text.
-            if invoke[1] == "todo":
+            if preserve_keys:
                 # * Preserve repeated parameters and nested keys for the agent's duplicate-field check.
                 field = raw_json if raw_json is not None else json.dumps(value)
-                todo_fields.append(f"{json.dumps(parameter[1])}: {field}")
+                fields.append(f"{json.dumps(parameter[1])}: {field}")
             else:
                 arguments[parameter[1]] = value
             pos = end.end()
@@ -1218,7 +1242,7 @@ def _dsml_calls(block: str) -> list[dict[str, Any]]:
             return []
         pos = close.end()
         try:
-            encoded = "{" + ", ".join(todo_fields) + "}" if invoke[1] == "todo" else json.dumps(arguments)
+            encoded = "{" + ", ".join(fields) + "}" if preserve_keys else json.dumps(arguments)
         except (ValueError, RecursionError):
             return []
         calls.append({"id": None, "type": "function", "function": {"name": invoke[1], "arguments": encoded}})
@@ -1459,7 +1483,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(self.sendable(agent.items)):
+        for it in _fit_images(self.normalize_parts(self.sendable(agent.items)), cfg):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1717,10 +1741,22 @@ def _responses_parts(blocks: list[Any]) -> list[dict[str, Any]]:
         elif t == "image_url":
             raw_url = b.get("image_url")
             url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if not url and isinstance(raw_url, dict):
+                # * Nested Chat wrappers can hold adopted inline images. Never resolve an external reference.
+                normalized = Chat.normalize_parts([{"content": [b]}])[0]["content"][0]
+                nested = normalized.get("image_url", {}).get("url")
+                if isinstance(nested, str) and nested.startswith("data:image/webp;base64,"):
+                    url = nested
             if url:
                 out.append({"type": "input_image", "image_url": str(url)})
         elif t == "input_image" and b.get("image_url"):
-            out.append({"type": "input_image", "image_url": str(b["image_url"])})
+            url = b["image_url"]
+            if isinstance(url, dict):
+                normalized = Chat.normalize_parts([{"content": [b]}])[0]["content"][0]
+                inline = normalized.get("image_url", {}).get("url")
+                if isinstance(inline, str) and inline.startswith("data:image/webp;base64,"):
+                    url = inline
+            out.append({"type": "input_image", "image_url": str(url)})
     return out
 
 

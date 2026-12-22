@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 from freehand import connections, export, model_catalog, session
 from freehand.runtime import auth, legacy, providers
@@ -148,19 +148,48 @@ def _destination(settings: dict) -> tuple | None:
     return cid, model, _record(settings, cid)
 
 
-class _TitleAgent(Agent):
-    """Use the normal provider wire format without tracing the prompt or retrying a rejected request."""
+def service_config(settings: dict, selection: dict | None, current: dict | None, cwd: Path) -> dict:
+    """Resolve a single text service without inheriting another route's credentials or message overrides."""
+    if selection is not None:
+        cfg = _fixed(settings, selection, cwd)
+    else:
+        require(isinstance(current, dict) and not legacy.unsupported(current), "Unavailable session route.")
+        cfg = connections.validate(connections.config_of(current))
+        cfg.setdefault("api_base", providers.get(cfg["provider"]).api_base)
+        cfg.update({k: current[k] for k in ("stream", "stream_idle_timeout_ms", "send_reasoning") if k in current})
+    extra = cfg.get("request_extra") or {}
+    if selection is None and cfg["provider"] == providers.CHAT and "model" in extra:
+        cfg["model"] = extra["model"]
+    require(cfg.get("api_base") and _valid_model(cfg.get("model")) and not session.credentials_problem(cfg),
+            "Unavailable service route.")
+    cfg["request_extra"] = {k: v for k, v in extra.items() if k in EXTRAS}
+    return cfg
+
+
+class TextRequest(Agent):
+    """One tool-free provider request without a transcript, traces, retries or interactive steering."""
 
     title_only = True
 
-    def __init__(self, root: Path, settings: dict, cfg: dict) -> None:
+    def __init__(self, root: Path, cfg: dict, prompt: str, guard: Callable[[], None], *,
+                 fixed: bool, parent: Agent | None = None) -> None:
         super().__init__(root)
         self.sent = False
-        self.destination = _destination(settings)
+        self.guard = guard
+        self.fixed = fixed
+        self.parent = parent
+        if parent is not None:
+            self._cancel = parent._cancel
         self.log_to_stderr = False
         self.cfg.update({**cfg, "workdir": str(root), "api_key_env": cfg.get("api_key_env"), "reasoning_effort": "low"})
         self.provider = providers.get(cfg["provider"])
-        self.prompt = session.TITLE_PROMPT
+        self.prompt = prompt
+
+    def _set_abort(self, fn: Callable[[], None] | None) -> None:
+        if self.parent is not None:
+            self.parent._set_abort(fn)
+        else:
+            super()._set_abort(fn)
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -169,23 +198,22 @@ class _TitleAgent(Agent):
     def sending(self, body: dict, key: str) -> None:
         # * Chat can otherwise retry a rejected stream_options field inside provider.send itself.
         if self.sent:
-            raise ValueError("The title request has already been sent.")
+            raise ValueError("The service request has already been sent.")
         self.sent = True
 
     def before_dispatch(self, sending: bool) -> None:
         # * Guarded requests also refuse redirects to a different credential or prompt destination.
         if sending:
-            latest = session.read_settings()
-            if latest.get("session_titles") == "off" or _destination(latest) != self.destination:
-                raise ValueError("The title destination changed.")
+            self._check_cancel()
+            self.guard()
             # * Connect can outlive a local logout or key rotation. Never refresh from the dispatch hook.
             token, kind = self.binding
             if kind == "api_key" and providers.api_key(providers.key_env(self.cfg, self.provider)) != token:
-                raise ValueError("The title credential changed.")
+                raise ValueError("The service credential changed.")
             if kind == "chatgpt":
                 account = auth.Store().active()
                 if not account or not account.get("refresh_token") or account.get("access_token") != token:
-                    raise ValueError("The title credential changed.")
+                    raise ValueError("The service credential changed.")
 
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         # * Streamed reasoning stays out of the call trace.
@@ -197,16 +225,23 @@ class _TitleAgent(Agent):
             self.binding = self.credentials()
             token, kind = self.binding
             # * A keyless local session can already have replied. A fixed route must retain its own credentials.
-            if self.destination and kind == "none" and self.cfg["auth"] != "none" and self.cfg["api_key_env"]:
+            if (kind == "none" and self.cfg["auth"] != "none"
+                    and (self.fixed and self.cfg["api_key_env"] or self.parent and self.cfg["auth"] == "api_key")):
                 return None
             response = self.provider.send(self, token, kind)
-            if response.get("refusal") or response.get("status") != "completed":
+            output = response.get("output")
+            if (response.get("refusal") or response.get("status") != "completed"
+                    or response.get("stop_reason") == "refusal"
+                    or isinstance(output, dict) and (output.get("refusal") or output.get("function_call"))
+                    or isinstance(output, list) and any(
+                        p.get("type") == "refusal" for item in output for p in item.get("content") or []
+                        if isinstance(p, dict))):
                 return None
             _, calls, reply = self.provider.digest(response, False)
         except Exception:
-            # * Transport failures and provider diagnostics can include private input. Leave the name alone.
+            # * Transport failures and provider diagnostics can include private input.
             return None
-        return None if calls else session.clean_title(reply)
+        return None if calls else reply
 
 
 def generate(d: Path, config: dict | None) -> str | None:
@@ -226,22 +261,17 @@ def generate(d: Path, config: dict | None) -> str | None:
     if not asked or not asked.strip():
         return None
     text = f"The person wrote:\n{asked}" + (f"\n\nThe reply began:\n{said}" if said else "")
+    destination = _destination(settings)
+
+    def guard() -> None:
+        latest = session.read_settings()
+        if latest.get("session_titles") == "off" or _destination(latest) != destination:
+            raise ValueError("The title destination changed.")
+
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
-        fixed = "title_model" in settings
-        if fixed:
-            cfg = _fixed(settings, settings["title_model"], Path(td))
-        else:
-            if config is None:
-                config = json.loads((d / "config.json").read_text("utf-8"))
-            if not isinstance(config, dict) or legacy.unsupported(config):
-                return None
-            cfg = connections.validate(connections.config_of(config))
-            cfg.setdefault("api_base", providers.get(cfg["provider"]).api_base)
-            cfg.update({k: config[k] for k in ("stream", "stream_idle_timeout_ms", "send_reasoning") if k in config})
-        extra = cfg.get("request_extra") or {}
-        if not fixed and cfg["provider"] == providers.CHAT and "model" in extra:
-            cfg["model"] = extra["model"]
-        if not cfg.get("api_base") or not _valid_model(cfg.get("model")) or session.credentials_problem(cfg):
-            return None
-        cfg["request_extra"] = {k: v for k, v in extra.items() if k in EXTRAS}
-        return _TitleAgent(Path(td) / "title", settings, cfg).request(text)
+        if destination is None and config is None:
+            config = json.loads((d / "config.json").read_text("utf-8"))
+        cfg = service_config(settings, settings.get("title_model"), config, Path(td))
+        request = TextRequest(Path(td) / "title", cfg, session.TITLE_PROMPT, guard, fixed=destination is not None)
+        reply = request.request(text)
+        return session.clean_title(reply) if reply else None

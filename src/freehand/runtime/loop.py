@@ -71,14 +71,8 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         agent._check_cancel()
         agent.load_transcript_if_edited()
         agent.flush_notes()
-        pending = agent.take_pending_with_meta()
-        for text, images, meta in pending:
-            agent.items.append(agent._human_message(text, images))
-            agent.journal("user", text=text, queued=True, images=len(images), **meta)
-            agent.observe("delivered", text=text, images=images)
-        if pending:
-            agent.save_transcript()
-            agent.save_meta()
+        if problem := agent._deliver_pending():
+            return "error", problem
         m["turn"] += 1
         # * Budget the same system prefix that the main request uses, even after a tool or a lease handoff.
         agent._refresh_todo_prompt()
@@ -117,7 +111,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 if agent.load_transcript_if_edited(when="mid-turn"):
                     continue
                 agent.items = json.loads(agent._last_good.read_text(encoding="utf-8"))["items"]
-                agent.meta["user_origins"] = m.pop("rollback_user_origins", m["user_origins"])
+                agent._restore_origins()
                 m.pop("pending_edit_report", None)
                 agent.context_est = None
                 reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
@@ -171,7 +165,9 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         accepted_edit = agent.edited_pending
         agent.edited_pending = False      # the API accepted what we sent
         m.pop("rollback_user_origins", None)
-        steering = agent.steered(list(resp["_steered"])) if resp.get("_steered") else []
+        m.pop("rollback_cards", None)
+        steering = (agent.steered(list(resp["_steered"]), resp.get("output"), resp.get("_steer_context"))
+                    if resp.get("_steered") else [])
         if accepted_edit or steering:
             # * A tool can edit history before the next save. Unfinished calls never belong in rollback.
             deps.write_json(agent._last_good, {"items": [*agent.items, *steering]})
@@ -207,23 +203,26 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         empty_replies = 0
         if progress is not None:
             progress.observe(reply)
+        reply_start = len(agent.items)
         agent.items.extend(new_items)
         if resp.get("status") == "incomplete":
             agent.notes.append(f"[harness] the model response was cut off: "
                                f"{json.dumps(resp.get('incomplete_details'))}")
         if reply:
-            agent.journal("assistant", text=reply)
+            incomplete = {"incomplete": True} if resp.get("status") == "incomplete" else {}
+            agent.journal("assistant", text=reply, **incomplete)
         if calls or resp.get("status") != "incomplete":
             agent._retain_keepalive(resp, "tools" if calls else "idle")
         with (progress.tool_work(agent.has_background_jobs) if progress is not None
               else contextlib.nullcontext()):
             plan = agent._run_tools(calls)
-        if plan is None or not agent._apply_checkpoint(plan):
+        block_edit = plan is not None and plan.block_edit
+        if plan is None or block_edit or not agent._apply_checkpoint(plan, reply_start):
             agent.load_transcript_if_edited(when="mid-turn")
             agent._turn_notes()
             # * A rejected or empty checkpoint stays in the unsaved tail until the next normal save.
             # * Accepted steering and other tools still require their ordinary durable delivery.
-            if steering or len(calls) != 1 or calls[0].get("name") != "checkpoint":
+            if block_edit or steering or len(calls) != 1 or calls[0].get("name") != "checkpoint":
                 agent.save_transcript()
                 agent.save_meta()
         agent.log(agent.status_line()[10:] + f" | {len(calls)} tool calls | {len(agent.items)} items")

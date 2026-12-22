@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from freehand.runtime import providers
 
@@ -13,10 +17,18 @@ IMAGE_TYPES = ("input_image", "image", "image_url")
 
 
 def make_png(width: int = 2, height: int = 3, tag: bytes = b"") -> bytes:
-    """A sniffable PNG with explicit IHDR dimensions; *tag* makes otherwise equal images distinct."""
-    header = (b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
-              + width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x06\x00\x00\x00")
-    return header.ljust(33, b"\x00") + tag
+    """Produce distinct decodable fixtures, retaining padding for large manual-edit payloads."""
+    data = io.BytesIO()
+    Image.new("RGB", (width, height), tuple(hashlib.sha256(tag).digest()[:3])).save(data, "PNG")
+    return data.getvalue() + tag
+
+
+def expected_webp(png: bytes) -> bytes:
+    """Reference encoding of a single-frame PNG fixture without provider limits."""
+    data = io.BytesIO()
+    with Image.open(io.BytesIO(png)) as image:
+        image.save(data, "WEBP", quality=85)
+    return data.getvalue()
 
 
 def image_data_url(data: bytes) -> str:

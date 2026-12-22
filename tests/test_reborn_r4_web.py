@@ -1,12 +1,14 @@
 """R.4 Reborn real-browser contracts: open-chat connection picker, dialect conversion and Settings wizard safety."""
 from __future__ import annotations
 
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
 import ssl
 import threading
 
+from edit_helpers import expected_webp
 from fakes import FakeResponses, call, say, send_json, signed_in_store
 from freehand import session
 from freehand.runtime import auth, providers
@@ -139,7 +141,8 @@ def test_browser_open_picker_switches_responses_openrouter_kimi_preserving_histo
         user_text = user_parts[0]["text"]
         assert user_text.endswith("hello with image")
         image_url = user_parts[1]["image_url"]
-        assert image_url == "data:image/png;base64," + PNG_B64
+        encoded = base64.b64encode(expected_webp(base64.b64decode(PNG_B64))).decode()
+        assert image_url == "data:image/webp;base64," + encoded
         tool_call = next(item for item in before if item.get("type") == "function_call")
         tool_output = next(item for item in before if item.get("type") == "function_call_output")
         final_item = next(item for item in before if item.get("type") == "message"

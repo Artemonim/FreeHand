@@ -129,9 +129,16 @@ or `null`, any legacy session with its own object keeps that local configuration
 default values. To inherit, remove the local `subagent` section and any `"subagent_source": "session"` entry.
 To pin a legacy session to its own section, set `"subagent_source": "session"` in that session's file.
 
-The runtime applies changes when it starts or begins a user turn. A message steered or delivered into an active
-turn uses that turn's settings. If the relevant file is unreadable or invalid during a session, Freehand keeps
-the last valid settings and reports a configuration error.
+The runtime applies settings on startup and at the start of a user turn. For sessions with
+`"subagent_source": "settings"` and no local override, a delivered follow-up also checks the routes.
+When `subagent.models` changes, the next full request uses the updated tool schema and dispatch table. The model
+gets a short notice. Only a digest of the routes is kept for comparison. A model step alone does not cause a
+reload. If the configuration becomes unreadable or invalid during a session, Freehand keeps the last valid
+settings and reports a configuration error. `--vanilla` suppresses change notices.
+
+A live WebSocket continuation uses the tools and routes of its original request. If the settings have
+changed or cannot be verified, the message waits for a full request. Only one steer can await confirmation
+at a time. Later messages wait in order, as they do when a steer fails.
 
 `freehand --no-subagent` disables delegation for that process; `freehand --no-tools` disables all model tools.
 `FREEHAND_DISABLE_SUBAGENT=1` also blocks the tool. `max_depth` defaults to `1`; the tool is hidden at that
@@ -165,8 +172,9 @@ gaps shorter than five minutes. Leave the idle field empty to disable this limit
 
 Automatic handoff defaults to `true` on every provider. Delegation itself stays off until you enable
 `subagent.enabled`. For one run, `freehand --vanilla` or `freehand web --vanilla` disables automatic handoff,
-file tools, background shell commands and checkpoints. The flag leaves routes and explicit background
-delegation available. Child Freehand sessions inherit the flag. `--no-tools` blocks delegation as well.
+file tools, background shell commands, checkpoints, task plans and session history lookup. The flag leaves routes
+and explicit background delegation available. Child Freehand sessions inherit the flag. `--no-tools` blocks
+delegation as well.
 
 With `subagent.auto_background: true`, a foreground call reaching its **inherited** limit moves to
 the background only if Freehand has observed progress within the route's idle window, or within
@@ -217,6 +225,18 @@ parallel, wait, background-notification and reopen delivery pass each child's co
 produced under that single per-result safeguard; they do not split a shared budget between children.
 When AgentRelay exposes the raw provider logs, Freehand also copies them here. The terminal, Web/Desktop
 activity, and exports show the call and its result without requiring the raw logs.
+
+With [session history lookup](config.md#session-history-lookup) enabled, a synchronous answer also returns
+a `job_id`. Use that ID to read the complete report, or use a panel member's `batch_id` to read all completed
+members. A resumed call has a fresh job ID. Each answer belongs to the turn that started the job, even when
+it finishes during a later turn. Lookup leaves pending notifications and job controls untouched.
+
+Only successful terminal records with verified local output can supply report text. The journal binds the
+queued job, its session, parent call, route, child index and SHA-256 of the complete UTF-8 answer. Older
+reports require matching local metadata and an exact match to the saved answer or the relay's final answer
+for a truncated preview. Failed, missing or mismatched reports cannot supply progress or diagnostic text.
+Fork and branch copy recoverable reports into local `subagents/JOB_ID.txt` files and bind their digests at
+the journal boundary. They inherit no workers, future completions, prompts, raw logs or resume catalog.
 
 The parent session's `meta.json` tracks completed jobs (`subagents_count`) and sums their worker time
 (`subagents_duration_s`), including overlapping work. The `subagents_cost_known` and `subagents_tokens_known`

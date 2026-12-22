@@ -1,6 +1,7 @@
 """Withdrawing a queued follow-up must preserve messages with identical text and their images."""
 from __future__ import annotations
 
+from edit_helpers import make_png
 from freehand import session
 import test_server as api
 
@@ -12,7 +13,7 @@ def test_withdraw_a_deferred_message_by_id_keeps_its_identical_neighbor(client):
     sid = client.request("/api/sessions", {})[1]["id"]
     c = client.hub.controller(sid)
     c.busy = True
-    first, second = b"first picture", b"second picture"
+    first, second = make_png(tag=b"first picture"), make_png(tag=b"second picture")
     try:
         c.send("same", [("first.png", first)], mode="queue")
         c.send("same", [("second.png", second)], mode="queue")

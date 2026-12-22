@@ -55,7 +55,7 @@ def _timeline_variants() -> list[dict[str, Any]]:
     """Every timeline event shape emitted by `api.events.history`."""
     tool_state = _tool_state_props()
     file_names = ["write_file", "edit_file"]
-    command_names = ["bash", "powershell", "cmd", "apply_patch", "view_image", "checkpoint", "todo"]
+    command_names = ["bash", "powershell", "cmd", "apply_patch", "view_image", "checkpoint", "todo", "session_history"]
     return [
         {
             "type": "object",

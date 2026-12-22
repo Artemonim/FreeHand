@@ -55,7 +55,8 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "call_id": data.get("call_id"),
                        "result": view["summary"], **view})
         elif kind == "tool_end":
-            self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"]),
+            result = data["summary"] if data["name"] == "session_history" else data["result"]
+            self.emit({"type": "tool_end", "name": data["name"], "result": str(result),
                        "call_id": data.get("call_id")})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
@@ -340,7 +341,7 @@ class PlainEvents:
                 if not ok and status:
                     lines.append(status)
             else:
-                text = data["summary"] if name == "todo" else result
+                text = data["summary"] if name in ("todo", "session_history") else result
                 lines = clean(text).splitlines()[:4 if name in ("view_image", "checkpoint", "todo") else 3]
             self._write("\n".join(INDENT + line for line in lines), gap=False)
 
@@ -409,7 +410,8 @@ class PlainEvents:
 
 
 def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None = None,
-                 message: str | None = None, overrides: dict[str, Any] | None = None) -> tuple[int, str]:
+                 message: str | None = None, overrides: dict[str, Any] | None = None,
+                 task_display: str | None = None, preamble: dict[str, Any] | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
@@ -439,7 +441,7 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
         workdir = Path(agent.cfg.get("workdir") or Path.cwd())
         hooks.attach(agent, session_dir, workdir)
         if message is None:
-            rc = agent.run(on_cancel=stopped)
+            rc = agent.run(on_cancel=stopped, task_display=task_display, preamble=preamble)
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             with agent.submission(cold_start=True):
@@ -451,9 +453,10 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
                     raise SessionConfigError(problem)
                 trusted = agent.cfg.get("project_instructions", True) is not False
                 original = message
-                message = usercommands.expand_headless(workdir, message, trusted)
+                preamble = {}
+                message = usercommands.expand_headless(workdir, message, trusted, preamble=preamble)
                 status, summary = agent.submit(message, on_cancel=stopped, interactive=False,
-                                               display=original, source=original)
+                                               display=original, source=original, preamble=preamble)
             if status == "done":
                 status = "replied"
             rc = 1 if status in ("error", "stopped_usage_limit") else 0

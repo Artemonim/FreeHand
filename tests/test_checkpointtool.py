@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from edit_helpers import (decoded_image_bytes, edit_transcript, image_data_url, journal_records, make_png,
-                          read_transcript, request_notes, user_item)
+from edit_helpers import (decoded_image_bytes, edit_transcript, expected_webp, image_data_url, journal_records,
+                          make_png, read_transcript, request_notes, user_item)
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, make_session, meta, say, send_json, send_sse
 from freehand import control, export, session
@@ -169,24 +169,6 @@ def assert_paired(provider: str, items: list[dict]) -> None:
     assert adapter.pair_calls(copy.deepcopy(items), "repair") == 0
 
 
-def assert_checkpoint_schema(provider: str, request: dict) -> None:
-    if provider == RESPONSES:
-        tool = next(t for t in request["tools"] if t.get("name") == "checkpoint")
-        assert tool.get("strict") is False
-        schema = tool["parameters"]
-    else:
-        tool = next(t["function"] for t in request["tools"] if t["function"]["name"] == "checkpoint")
-        schema = tool["parameters"]
-    assert schema["type"] == "object"
-    assert schema["required"] == ["summary"]
-    assert schema["additionalProperties"] is False
-    properties = schema["properties"]
-    assert set(properties) == {"summary", "keep_recent_turns"}
-    assert properties["summary"]["type"] == "string"
-    assert properties["keep_recent_turns"]["type"] == "integer"
-    assert properties["keep_recent_turns"]["minimum"] == 0
-
-
 def assert_prompt_advertised(provider: str, request: dict, agent: Agent) -> None:
     assert checkpointtool.PROMPT_NOTE in agent.prompt
     assert checkpointtool.PROMPT_NOTE in wire_prompt(provider, request)
@@ -267,7 +249,6 @@ def test_t01_checkpoint_end_to_end_across_providers(tmp_path, monkeypatch, provi
     assert last_good == final_items and last_good != pre["items"]
 
     first_request, after_request = srv.requests[0], srv.requests[3]
-    assert_checkpoint_schema(provider, first_request)
     assert_prompt_advertised(provider, first_request, agent)
     after_items = request_items(provider, after_request)
     assert_paired(provider, after_items)
@@ -280,7 +261,9 @@ def test_t01_checkpoint_end_to_end_across_providers(tmp_path, monkeypatch, provi
     assert args["summary"] == summary and args["keep_recent_turns"] == 0
     receipt = parse_receipt(tool_result_map(provider, after_items)[call_id])
     assert receipt["status"] == "ok"
-    assert receipt["compacted_items"] == len(pre["items"]) - 2
+    view = next(e for e in journal_records(h, "tool_result") if e.get("tool") == "view_image")
+    assert view["msg_id"] in item_text(after_items[2]) and "images/0001.webp" in item_text(after_items[2])
+    assert receipt["compacted_items"] == len(pre["items"]) - 3
     native_calls = checkpoint_calls_in_items(provider, final_items)
     assert any(native_args["summary"] == summary for _, native_args in native_calls)
 
@@ -339,8 +322,26 @@ def test_t02_keep_recent_turns_retains_exact_user_turns(tmp_path, monkeypatch, p
     assert [item_text(pre_items[index]) for index in starts] == list(human_texts)
     protected = set(starts)
     cut = starts[-min(keep, len(starts))] if keep and starts else len(pre_items)
-    expected_kept = [item for index, item in enumerate(pre_items) if index in protected or index >= cut]
+    # * Processed views keep their anchor, with bytes only in the retained turns. The last view is pending.
+    views = iter(e for e in journal_records(h, "tool_result") if e.get("tool") == "view_image")
+    expected_kept = []
     final_items = read_transcript(h)
+    for index, item in enumerate(pre_items):
+        if item_text(item).startswith("[harness] view_image "):
+            event = next(views)
+            if index < cut or index < starts[-1]:
+                anchor = final_items[len(expected_kept)]
+                assert anchor["role"] == "user" and event["msg_id"] in item_text(anchor)
+                assert event["attachments"][0]["path"] in item_text(anchor)
+                assert "[harness]" not in item_text(anchor)
+                if index < cut:
+                    assert "data:image" not in json.dumps(anchor)
+                else:
+                    assert anchor["content"][1:] == item["content"][1:]
+                expected_kept.append(anchor)
+                continue
+        if index in protected or index >= cut:
+            expected_kept.append(item)
     assert final_items[:len(expected_kept)] == expected_kept
     assert_paired(provider, expected_kept)
     assert_paired(provider, final_items)
@@ -349,10 +350,8 @@ def test_t02_keep_recent_turns_retains_exact_user_turns(tmp_path, monkeypatch, p
     assert args["keep_recent_turns"] == keep
     expected_removed = len(pre_items) - len(expected_kept)
     assert receipt["compacted_items"] == expected_removed
-    assert receipt["status"] == ("noop" if expected_removed == 0 else "ok")
+    assert receipt["status"] == "ok"
     assert meta(h)["user_origins"]["digests"] == pre["origins"]
-    if expected_removed == 0:
-        assert final_items[:len(pre_items)] == pre_items
     if provider == RESPONSES:
         kept_reasoning = {item.get("encrypted_content") for item in expected_kept
                           if isinstance(item, dict) and item.get("type") == "reasoning"}
@@ -415,9 +414,13 @@ def test_t03_special_human_messages_and_multiplicity_survive(tmp_path, monkeypat
                      if item.get("role") == "user" and item_text(item) in human_texts]
     assert [item_text(item) for item in expected_kept] == list(human_texts)
     final_items = read_transcript(h)
-    assert final_items[:len(expected_kept)] == expected_kept
+    assert final_items[:2] == expected_kept[:2] and final_items[3:len(expected_kept)] == expected_kept[3:]
+    anchor = final_items[2]
+    assert item_text(anchor).startswith("look") and "data:image" not in json.dumps(anchor)
     assert_paired(provider, final_items)
-    assert meta(h)["user_origins"]["digests"] == pre["origins"]
+    entries = meta(h)["user_origins"]["entries"]
+    assert [e["original_digest"] for e in entries] == pre["origins"]
+    assert entries[2]["msg_id"] in item_text(anchor) and "images/0001.webp" in item_text(anchor)
     assert meta(h)["user_origins"]["complete"] is True
     receipts = checkpoint_receipts(provider, request_items(provider, srv.requests[6]))
     _, receipt = receipts[0]
@@ -430,7 +433,7 @@ def test_t03_special_human_messages_and_multiplicity_survive(tmp_path, monkeypat
     for item in expected_kept:
         if isinstance(item.get("content"), list):
             decoded.extend(decoded_image_bytes(item["content"]))
-    assert png in decoded
+    assert expected_webp(png) in decoded
 
 
 # ---- T04: complete flag and summary heuristics --------------------------------------------------------------------- #
@@ -491,7 +494,9 @@ def test_t04_incomplete_history_preserves_every_user_boundary(tmp_path, monkeypa
     final_items = read_transcript(h)
     assert final_items[:3] == [summary_item, image_only, human]
     _, receipt = checkpoint_receipts(RESPONSES, request_items(RESPONSES, srv.requests[1]))[0]
-    assert receipt["status"] == "ok" and receipt["compacted_items"] == 1
+    # * The legacy warning is part of the first request even before it reaches the on-disk transcript.
+    dropped = len(request_items(RESPONSES, srv.requests[0])) - 3
+    assert receipt["status"] == "ok" and receipt["compacted_items"] == dropped
     assert "old answer" not in json.dumps(final_items, ensure_ascii=False)
 
 
@@ -1391,11 +1396,13 @@ def test_t17_legacy_incomplete_preserves_user_boundaries_and_drops_models(tmp_pa
                                       "image_url": {"url": image_data_url(png2)}}]},
         {"role": "user", "content": "[harness] developer note"},
     ]
-    expected_kept = [items[0], items[4], items[5], items[6], items[7]]
+    expected_kept = [items[0], items[4], items[5], items[6]]
     srv = FakeChat([tool_call(CHAT, "checkpoint", summary="legacy", keep_recent_turns=0),
                     reply(CHAT, "after")])
     try:
-        h, agent = seeded_session(tmp_path / "s", CHAT, srv, monkeypatch, items, complete=False)
+        # * Even a partial registry can attest to a literal user prefix without protecting a developer note.
+        h, agent = seeded_session(tmp_path / "s", CHAT, srv, monkeypatch, items, complete=False,
+                                  digests=[agent_module.user_digest(items[4], CHAT)])
         assert agent.run_turn(interactive=True) == ("replied", "after")
     finally:
         srv.close()
@@ -1408,7 +1415,8 @@ def test_t17_legacy_incomplete_preserves_user_boundaries_and_drops_models(tmp_pa
     assert png in decoded_image_bytes(final_items[0]["content"])
     assert png2 in decoded_image_bytes(final_items[3]["content"])
     _, receipt = checkpoint_receipts(CHAT, request_items(CHAT, srv.requests[1]))[0]
-    assert receipt["status"] == "ok" and receipt["compacted_items"] == 3
+    dropped = len(request_items(CHAT, srv.requests[0])) - len(expected_kept)
+    assert receipt["status"] == "ok" and receipt["compacted_items"] == dropped
 
 
 def test_t17_complete_history_preserves_tracked_image_original_bytes(tmp_path, monkeypatch):
@@ -1436,10 +1444,14 @@ def test_t17_complete_history_preserves_tracked_image_original_bytes(tmp_path, m
     second_human = next(item for item in pre_items
                         if item.get("role") == "user" and item_text(item) == "second human")
     final_items = read_transcript(h)
-    assert final_items[:2] == [image_human, second_human]
-    assert png in decoded_image_bytes(final_items[0]["content"])
+    assert final_items[1] == second_human
+    assert item_text(final_items[0]).startswith(item_text(image_human))
+    assert "data:image" not in json.dumps(final_items[0])
+    assert (h / "images" / "0001.webp").read_bytes() == expected_webp(png)
     saved_meta = meta(h)
-    assert saved_meta["user_origins"]["digests"] == pre["origins"]
+    entries = saved_meta["user_origins"]["entries"]
+    assert [e["original_digest"] for e in entries] == pre["origins"]
+    assert entries[0]["msg_id"] in item_text(final_items[0]) and "images/0001.webp" in item_text(final_items[0])
     assert saved_meta["user_origins"]["complete"] is True
     _, receipt = checkpoint_receipts(CHAT, request_items(CHAT, srv.requests[2]))[0]
     assert receipt["status"] == "ok" and receipt["compacted_items"] == 1

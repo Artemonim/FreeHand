@@ -76,12 +76,12 @@ def _flat_default(data: dict, flat: dict) -> str:
         current = data.get("active_connection")
         return current if current in matches else matches[0]
     _require_slot(profiles)
-    # * A read-only preview must use the eventual ID without reconnecting a missing title destination.
-    title = data.get("title_model")
-    reserved = title.get("connection_id") if isinstance(title, dict) else None
+    # * A migration must not reconnect an unavailable service destination to a different endpoint.
+    reserved = [choice.get("connection_id") for choice in (data.get("title_model"), data.get("context_summarizer"))
+                if isinstance(choice, dict)]
     cid = "current"
     index = 0
-    while cid in profiles or cid == reserved:
+    while cid in profiles or cid in reserved:
         index += 1
         cid = f"current_{index}"
     profiles[cid] = {"name": label(flat), "config": flat}
@@ -147,7 +147,7 @@ def check_session_route(config: dict, source: dict, overrides: dict) -> None:
             "Use an HTTP(S) API address without credentials, query parameters or fragments.")
     require((config.get("model") or "").strip(), "Choose a model with --model or set a connection default.")
     validate_advanced({key: config.get(key) for key in ("api_key_env", "request_extra", "context_window",
-                                                        "max_output_tokens", "service_tier")})
+                                                        "max_output_tokens", "service_tier", "image_limits")})
     # * A built-in destination can implicitly select the very same variable that the address change cleared.
     key = config.get("api_key_env")
     if (key and "api_key_env" not in overrides and config.get("auth") in ("auto", "api_key")

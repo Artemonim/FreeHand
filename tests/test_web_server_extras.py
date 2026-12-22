@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from edit_helpers import expected_webp
 from fakes import FakeResponses, say, send_sse, stream_events
 from waiting import wait_until
 from test_server import Client
@@ -136,13 +137,13 @@ def test_images_of_a_message_come_back_with_a_rewind_and_are_sent_again(tmp_path
                                          "images": [{"name": "dot.png", "data": base64.b64encode(PNG).decode()}]})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn")
         status, back = client.request(at + "/rewind", {"n": 0, "what": "conversation"})
-        assert status == 200 and back["pictures"] == ["0001.png"] and back["text"] == "what is this?"
+        assert status == 200 and back["pictures"] == ["0001.webp"] and back["text"] == "what is this?"
         assert client.request(at + "/message", {"text": "x", "pictures": ["../config.json"]})[0] == 404
         assert client.request(at + "/message", {"text": back["text"], "pictures": back["pictures"]})[0] == 200
         wait_until(lambda: len([e for e in seen if e["type"] == "idle"]) >= 2, what="the turn again")
         history = client.request(at)[1]["history"]
         assert len([e for e in history if e["type"] == "user"]) == 1
-        assert client.raw(f"{at}/images/{history[0]['pictures'][0]}")[1] == PNG
+        assert client.raw(f"{at}/images/{history[0]['pictures'][0]}")[1] == expected_webp(PNG)
     finally:
         client.close()
         srv.close()

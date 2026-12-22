@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -60,10 +61,15 @@ BUNDLE_CASES = (
     "test_prepare_chrome_leaves_native_paths_unchanged",
     "test_chrome_entrypoint_exports_prepared_path_before_browser_health_check",
 )
+PIP_AUDIT_EXCEPTION_DEADLINE = datetime(2026, 12, 29, 16, 36, tzinfo=timezone.utc)
+PIP_AUDIT_EXCEPTION_PACKAGE = "pillow"
+PIP_AUDIT_EXCEPTION_VERSION = "13.0.0"
+PIP_AUDIT_EXCEPTION_ID = "CVE-2026-137940"
+PIP_AUDIT_EXCEPTION_ALIAS = "GHSA-rr9w-vmjp-9cg9"
 
 
-def run(command, *, cwd=ROOT, env=None, capture=False, silent=False) -> str:
-    """Stream tool output except where stdout itself is part of the contract."""
+def _invoke(command, *, cwd=ROOT, env=None, capture=False, silent=False):
+    """Execute one command and print both streams without enforcing a status."""
     args = [str(item) for item in command]
     print(f"[{cwd.relative_to(ROOT)}] {subprocess.list2cmdline(args)}", flush=True)
     result = subprocess.run(
@@ -77,6 +83,13 @@ def run(command, *, cwd=ROOT, env=None, capture=False, silent=False) -> str:
     for output in (result.stdout, result.stderr):
         if output:
             print(output.decode("utf-8", "replace"), end="", flush=True)
+    return result
+
+
+def run(command, *, cwd=ROOT, env=None, capture=False, silent=False) -> str:
+    """Stream tool output except where stdout itself is part of the contract."""
+    args = [str(item) for item in command]
+    result = _invoke(command, cwd=cwd, env=env, capture=capture, silent=silent)
     if result.returncode:
         raise RuntimeError(
             f"{subprocess.list2cmdline(args[:5])} exited {result.returncode}"
@@ -411,7 +424,98 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
     )
 
 
-def audit_python(scratch: Path) -> int:
+def utc_now() -> datetime:
+    """Read the audit exception clock through one seam that tests can replace."""
+    return datetime.now(timezone.utc)
+
+
+def evaluate_pip_audit(output: str, returncode: int, expected: set, now: datetime):
+    """Verify a pip-audit report and permit only the dated Pillow advisory."""
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    if returncode not in (0, 1):
+        raise RuntimeError(f"pip-audit exited {returncode}")
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid pip-audit JSON report") from exc
+    if not isinstance(payload, dict) or not isinstance(
+        payload.get("dependencies"), list
+    ):
+        raise ValueError("Invalid pip-audit JSON report")
+    if "fixes" in payload and payload["fixes"] != []:
+        raise RuntimeError("pip-audit report contains proposed fixes")
+    audited = set()
+    names = set()
+    approved = 0
+    for dependency in payload["dependencies"]:
+        if not isinstance(dependency, dict):
+            raise ValueError("Invalid pip-audit dependency entry")
+        raw_name = dependency.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            raise ValueError("Invalid pip-audit dependency name")
+        name = canonicalize_name(raw_name)
+        if name in names:
+            raise ValueError(f"Duplicate audited dependency: {name}")
+        names.add(name)
+        raw_version = dependency.get("version")
+        if not isinstance(raw_version, str):
+            raise ValueError(f"Invalid audited version for {name}")
+        version = Version(raw_version)
+        if "skip_reason" in dependency:
+            raise RuntimeError(f"Incomplete or vulnerable dependency: {name}")
+        vulns = dependency.get("vulns")
+        if not isinstance(vulns, list):
+            raise RuntimeError(f"Incomplete or vulnerable dependency: {name}")
+        for vuln in vulns:
+            if not (
+                isinstance(vuln, dict)
+                and name == PIP_AUDIT_EXCEPTION_PACKAGE
+                and raw_version == PIP_AUDIT_EXCEPTION_VERSION
+                and vuln.get("id") == PIP_AUDIT_EXCEPTION_ID
+                and vuln.get("aliases") == [PIP_AUDIT_EXCEPTION_ALIAS]
+                and "fix_versions" in vuln
+                and vuln["fix_versions"] == []
+            ):
+                detail = vuln.get("id") if isinstance(vuln, dict) else vuln
+                raise RuntimeError(
+                    f"Unapproved vulnerability for {name}=={raw_version}: {detail}"
+                )
+            approved += 1
+        audited.add((name, version))
+    if expected != audited:
+        raise RuntimeError("pip-audit results do not match all applicable locked pins")
+    if approved:
+        if approved != 1:
+            raise RuntimeError("Duplicate approved pip-audit advisory")
+        if returncode != 1:
+            raise RuntimeError("Vulnerable pip-audit report did not exit 1")
+        if "fixes" not in payload:
+            raise RuntimeError("pip-audit report omitted empty fixes")
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("pip-audit exception clock must be timezone-aware UTC")
+        expires = PIP_AUDIT_EXCEPTION_DEADLINE.isoformat().replace("+00:00", "Z")
+        if now >= PIP_AUDIT_EXCEPTION_DEADLINE:
+            raise RuntimeError(
+                f"{PIP_AUDIT_EXCEPTION_ID} for {PIP_AUDIT_EXCEPTION_PACKAGE}=="
+                f"{PIP_AUDIT_EXCEPTION_VERSION} expired at {expires}"
+            )
+        return len(audited), {
+            "package": PIP_AUDIT_EXCEPTION_PACKAGE,
+            "version": PIP_AUDIT_EXCEPTION_VERSION,
+            "id": PIP_AUDIT_EXCEPTION_ID,
+            "alias": PIP_AUDIT_EXCEPTION_ALIAS,
+            "expires_at_utc": expires,
+        }
+    if returncode != 0:
+        raise RuntimeError(
+            f"pip-audit exited {returncode} without an approved advisory"
+        )
+    return len(audited), None
+
+
+def audit_python(scratch: Path) -> tuple[int, dict | None]:
     """Audit the locked environment installed for CI without a second dependency resolution."""
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
@@ -447,7 +551,7 @@ def audit_python(scratch: Path) -> int:
                 expected.add((canonicalize_name(req.name), Version(pin.version)))
     if not expected:
         raise ValueError("No locked dependencies exported")
-    output = run(
+    result = _invoke(
         [
             *UV,
             "pip-audit",
@@ -465,18 +569,9 @@ def audit_python(scratch: Path) -> int:
         ],
         capture=True,
     )
-    audited = set()
-    for dependency in json.loads(output)["dependencies"]:
-        if dependency.get("vulns") != [] or "skip_reason" in dependency:
-            raise RuntimeError(
-                f"Incomplete or vulnerable dependency: {dependency.get('name')}"
-            )
-        audited.add(
-            (canonicalize_name(dependency["name"]), Version(dependency["version"]))
-        )
-    if expected != audited:
-        raise RuntimeError("pip-audit results do not match all applicable locked pins")
-    return len(audited)
+    return evaluate_pip_audit(
+        result.stdout.decode("utf-8"), result.returncode, expected, utc_now()
+    )
 
 
 def security(scratch: Path) -> dict:
@@ -505,12 +600,22 @@ def security(scratch: Path) -> dict:
     except (OSError, RuntimeError, ValueError) as exc:
         errors.append(f"npm audit: {exc}")
     try:
-        count = audit_python(scratch)
+        count, exception = audit_python(scratch)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"pip-audit: {exc}")
     if errors:
         raise RuntimeError(" | ".join(errors))
-    return outcome(f"npm policy passed, {count} locked Python dependencies audited")
+    note = f"npm policy passed, {count} locked Python dependencies audited"
+    if exception:
+        return outcome(
+            f"{note}; temporary exception {exception['package']}=="
+            f"{exception['version']} {exception['id']} ({exception['alias']}) "
+            f"until {exception['expires_at_utc']}",
+            status="warn",
+            rule="pip_audit_exception",
+            details={"pip_audit_exception": exception},
+        )
+    return outcome(note)
 
 
 def build() -> dict:

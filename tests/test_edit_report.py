@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, image_data_url,
+from edit_helpers import (decoded_image_bytes, edit_transcript, expected_edit_estimate, expected_webp, image_data_url,
                           image_blocks, journal_records, make_png, read_transcript, request_notes, user_item,
                           write_transcript)
 from fake_providers import FakeChat
@@ -47,7 +47,7 @@ def test_between_turn_edit_reports_counts_added_png_metadata_and_origins(tmp_pat
     assert f"PNG 2x3, {len(png)} bytes" in report
     assert "Original user messages: preserved (2/2)" in report
     assert "WARNING:" not in report and "missing or changed" not in report
-    assert png in decoded_image_bytes(image_blocks(request, RESPONSES))
+    assert expected_webp(png) in decoded_image_bytes(image_blocks(request, RESPONSES))
 
     estimate, chars_before, images_before, chars_after, images_after = expected_edit_estimate(
         1000, baseline, after, RESPONSES)
@@ -98,7 +98,7 @@ def test_mid_turn_edit_reports_appended_tail_and_its_estimate_excludes_the_tail(
     assert "included in this request as an image input" in report
     assert "Original user messages: preserved (1/1)" in report
     assert "WARNING:" not in report
-    assert png in decoded_image_bytes(image_blocks(request, RESPONSES))
+    assert expected_webp(png) in decoded_image_bytes(image_blocks(request, RESPONSES))
 
     old = [read_user_message(task)]
     edited = [read_user_message(task), user_item(RESPONSES, "from the tool", [png])]
@@ -358,7 +358,7 @@ def test_chat_sendable_image_with_empty_text_block_is_confirmed(tmp_path, cold):
     assert "included in this request as an image input" in report
     assert "unresolved" not in report and "not included" not in report
     sent_images = decoded_image_bytes(image_blocks(request, CHAT))
-    assert png_a in sent_images and png_b in sent_images
+    assert expected_webp(png_a) in sent_images and expected_webp(png_b) in sent_images
 
     event = journal_records(h, "transcript_edit")[0]
     assert event["images_before"] == 1 and event["images_after"] == 2
@@ -389,7 +389,11 @@ def test_added_images_use_multiset_diff_and_truncate_long_lists(tmp_path):
         assert agent.submit("first", images=[{"type": "input_image", "image_url": image_data_url(pngs[0])}]) == (
             "replied", "first")
         baseline = read_transcript(h)
-        after = edit_transcript(h, lambda items: [*items, user_item(RESPONSES, "more", pngs)])
+        # * The first addition must repeat the delivered bytes so the diff exercises multiplicity.
+        repeated = expected_webp(pngs[0])
+        more = user_item(RESPONSES, "more", pngs)
+        more["content"][1]["image_url"] = "data:image/webp;base64," + base64.b64encode(repeated).decode()
+        after = edit_transcript(h, lambda items: [*items, more])
         assert agent.submit("second") == ("replied", "second")
     finally:
         srv.close()
@@ -399,19 +403,21 @@ def test_added_images_use_multiset_diff_and_truncate_long_lists(tmp_path):
     assert "images 1 -> 6" in report
     assert report.count("Added image:") == 4
     assert report.count("included in this request as an image input") == 4
-    for png, (width, height) in zip(pngs[:4], [(2, 3), (4, 5), (6, 7), (8, 9)]):
+    assert f"WEBP 2x3, {len(repeated)} bytes" in report
+    for png, (width, height) in zip(pngs[1:4], [(4, 5), (6, 7), (8, 9)]):
         assert f"PNG {width}x{height}, {len(png)} bytes" in report
     assert "+1 more; total 5 added images." in report
     assert "PNG 10x11" not in report
 
-    expected = [{"format": "PNG", "bytes": len(png), "status": "inline", "w": width, "h": height}
-                for png, (width, height) in zip(pngs, [(2, 3), (4, 5), (6, 7), (8, 9), (10, 11)])]
+    expected = [{"format": "WEBP", "bytes": len(repeated), "status": "inline", "w": 2, "h": 3}]
+    expected.extend({"format": "PNG", "bytes": len(png), "status": "inline", "w": width, "h": height}
+                    for png, (width, height) in zip(pngs[1:], [(4, 5), (6, 7), (8, 9), (10, 11)]))
     event = journal_records(h, "transcript_edit")[0]
     assert event["added_images"] == expected
     assert (event["items_before"], event["items_after"], event["tail"]) == (len(baseline), len(after), 0)
     assert (event["images_before"], event["images_after"]) == (1, 6)
     sent_images = decoded_image_bytes(image_blocks(request, RESPONSES))
-    assert len(sent_images) == 6 and all(png in sent_images for png in pngs)
+    assert sent_images == [repeated, repeated, *map(expected_webp, pngs[1:])]
 
 
 def test_unresolved_and_excluded_added_images_get_no_inclusion_confirmation(tmp_path):

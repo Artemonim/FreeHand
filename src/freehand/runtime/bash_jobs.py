@@ -199,10 +199,14 @@ class _Index:
         for key in remove:
             pending.pop(key, None)
             index["receipts"].pop(key, None)
+        self.exclude(index, forget)
+        atomicfile.write_bytes(self.path, _encode(index))
+
+    @staticmethod
+    def exclude(index: dict[str, Any], forget: Iterable[str]) -> None:
         for key in forget:
             for name in ("pending", "recent", "active", "receipts"):
                 index[name].pop(key, None)
-        atomicfile.write_bytes(self.path, _encode(index))
 
     def event(self, key: str, owner: str) -> dict[str, Any]:
         if not JOB_ID.fullmatch(key):
@@ -662,20 +666,22 @@ class Manager:
                         self.staged.pop(key, None)
                 self._trim()
 
-    def forget(self, job_ids: set[str]) -> None:
-        if not job_ids:
-            return
+    def rewind_index(self, job_ids: set[str]) -> bytes:
+        """Prepare the index under the foreground lease. Notifications remain live until journal commit."""
         with self.collecting:
             with self.changed:
                 if any(not job.settled for key, job in self.jobs.items() if key in job_ids):
                     raise ValueError("Cannot rewind a running command")
-            if self.pending.path.exists():
-                self.pending.update(forget=job_ids)
-            with self.changed:
-                for key in job_ids:
-                    self.jobs.pop(key, None)
-                    self._owned.discard(key)
-                    self.staged.pop(key, None)
+            index = self.pending.read()
+            self.pending.exclude(index, job_ids)
+            return _encode(index)
+
+    def forget_committed(self, job_ids: set[str]) -> None:
+        with self.collecting, self.changed:
+            for key in job_ids:
+                self.jobs.pop(key, None)
+                self._owned.discard(key)
+                self.staged.pop(key, None)
 
     def _uncollected(self, job: _Job) -> bool:
         return not job.delivered and job.id not in self.staged

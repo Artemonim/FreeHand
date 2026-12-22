@@ -50,7 +50,7 @@ If a flat setup differs from a saved profile, the profile keeps its ID, settings
 The flat setup becomes the default through an exact match or a separate profile. If a nested legacy profile was
 already in effect, it stays active with a warning and the supported flat setup (complete or partial) remains
 separate and inactive. A file with just the nested profiles keeps its selected default.
-Global settings such as `prompt_cache`, `session_titles` and `title_model`
+Global settings such as `prompt_cache`, `session_titles`, `title_model` and `context_summarizer`
 stay at the top level. Cache profiles retain their model and route keys and their existing fallback rules.
 
 Invalid JSON, duplicate keys, an unsupported schema version, an ambiguous default or insufficient space for a
@@ -103,12 +103,14 @@ variable specifically for the destination if it needs one.
 
 ### Comparing tool configurations
 
-File tools, background commands, automatic command handoff, checkpoints and task plans are on by default.
+File tools, background commands, automatic command handoff, checkpoints, task plans and session history
+lookup are on by default.
 Delegation stays off by default. When enabled, it supports automatic handoff on every provider.
 
 Run `freehand --vanilla -p "TASK"` or `freehand web --vanilla` to disable file tools,
-background commands, checkpoints, task plans and automatic subagent handoff for this process. `freehand --vanilla web`
-works too. The switch preserves configured subagent routes and explicit background delegation.
+background commands, checkpoints, task plans, session history lookup and automatic subagent handoff for
+this process. `freehand --vanilla web` works too. The switch preserves configured subagent routes and
+explicit background delegation.
 Use `--no-subagent` to disable delegation, or `--no-tools` to disable all tools, including shell and image access.
 
 The switch sets `FREEHAND_VANILLA=1` for the run. Child Freehand processes inherit it even with a restrictive
@@ -201,15 +203,90 @@ without cancelling the job. See [Background limits and progress](subagents.md#ba
 ### Image input
 
 The built-in `view_image(path)` accepts PNG, JPEG, GIF and WebP files. Relative paths start in the session working
-directory. Absolute paths can point outside it. The tool sends the original file without resizing.
+directory. Absolute paths can point outside it. The tool reports metadata for the source file.
 `image_max_bytes` (default 4,000,000 bytes per file) applies to `view_image`.
 Set it in the session's own `config.json` or the standalone runtime's `config.json`. New sessions do not inherit
 this setting from `~/.freehand/config.json`.
 Web and Desktop message attachments have a fixed limit of 4,000,000 bytes per image.
 
+The installed application uses Pillow to encode a new attachment or viewed image as WebP at quality 85.
+It uses the first frame, applies EXIF orientation, and omits metadata. The decoder safety limits are
+32,000,000 file bytes and 40,000,000 pixels. WebP can represent at most 16,383 pixels per side. A file that
+cannot be represented safely is refused. The standalone Harbor runtime sends the original bytes without Pillow.
+
+By default the resolution stays unchanged. For a destination with a known limit, set `image_limits` in that
+connection's `config` or the session's `config.json`. A `model_options` entry can specify stricter `image_limits`
+for a particular model. Each field is optional and takes a positive integer.
+
+```json
+{ "image_limits": { "max_side": 4096, "max_bytes": 5000000 } }
+```
+
+`max_side` limits the longer side in pixels. `max_bytes` limits each WebP before base64 encoding. Freehand
+uses proportional LANCZOS resizing only when an image exceeds a destination limit. For OpenRouter's
+`anthropic/claude-*` models, the [Claude image limits](https://platform.claude.com/docs/en/build-with-claude/vision)
+also apply. The longest side is capped at 8,000 pixels, or 3,000 for requests with more than 20 images.
+The 10 MB base64 cap allows 7,500,000 file bytes. Set lower limits for more restrictive routes.
+On a switch to a stricter route, request fitting leaves saved WebP files and original digests intact.
+The model used for these limits is the one in the outgoing request. Only Chat Completions honors a model
+override in `request_extra`.
+
+Each delivery gets a fresh numbered file under `images/` in the session, including repeated screenshots.
+The user event or `view_image` result in `log/journal.jsonl` records the message ID, relative path, SHA-256,
+width and height for each file. Queued previews stay in memory until delivery. History and HTML export use
+the same verified bindings. Missing or changed files cannot take another attachment's place. Old positional
+attachments stay in their own range and remain readable. A branch uses its local copy of the files and journal.
+If an append fails, Freehand checks for the exact delivery in the journal before removing new files or
+returning a message as unsent. An uncertain delivery keeps its files and returns the original input for
+manual recovery. Check history before resending it.
+
+External image URLs and paths in a message are passed through without fetching the target. The origin record
+tracks their order with fingerprints only. Checkpointing replaces local image bytes with references and leaves
+external references in place. A fingerprint of a URL cannot verify the bytes a provider might retrieve.
+
 When known, input modalities from the local model catalog appear in the first message. This hint can be stale or
 differ from the active route. It never disables the tool. If the API rejects image input, Freehand can remove
 images from the transcript and retry. Image usage is measured in visual tokens, independently of base64 length.
+
+### Session history lookup
+
+`session_history` is a read-only model tool. Set `"session_history": {"enabled": false}` in
+`~/.freehand/config.json` to disable it. Managed sessions inherit the setting at the next turn unless
+their own configuration overrides it. Standalone runtimes use the session configuration. Both
+`--vanilla` and `--no-tools` block lookup even if the model calls the tool directly.
+
+Use one selector per call. Paths and session selectors are invalid.
+
+| Selector | Returned data |
+| --- | --- |
+| `query` | Literal case-insensitive search, up to 512 characters. An exact kind, tool or route also matches. |
+| `msg_id` | Original message, including the visible user request or the recorded assistant answer. |
+| `job_id` | One verified subagent answer, including text beyond the original preview. |
+| `batch_id` | Completed panel members in request order. Each has a separate `msg_id`. |
+
+For example, search with `{"query":"release checklist"}`, then use `{"msg_id":"MESSAGE_ID","window":2}`
+with a returned ID. The window includes up to two messages before and after the anchor. Its maximum is
+10 per side and it also works with a job ID. Search returns up to 12 snippets of 320 characters each.
+Repeat the query with `offset` set to the top-level `next_offset` for the next page of matches.
+Reads share 12,000 text characters across the returned messages. To continue any individual message,
+pass its `msg_id` and its own `next_offset` as `offset`. Offsets count Unicode characters from zero.
+
+Only the first page of a direct anchor read reloads images. The tool verifies the ordered local bindings,
+dimensions and SHA-256 before sending them as native image parts after the tool results. A missing or
+changed attachment produces `images_unavailable`. Old positional files and external references without
+a verified binding are marked `images_unbound`. Search, neighbors and continuations add no images.
+An image added by a manual edit becomes available only after the model API accepts the edit.
+
+The local journal supplies visible messages, tool records and stable IDs. Older IDs use the byte position
+and a record checksum. Lookup skips reasoning, service events and its own calls. It uses the visible
+request before command and skill expansion when recorded. New deliveries without a separate visible
+request mark the submitted text as verbatim. For older requests, lookup recognizes structured context
+only on the first turn and matches leading skill blocks to calls in the request. Literal tags in the
+request body remain intact. Completed background commands contribute their recorded output tail at
+the launch position, without loading command logs or exposing job metadata. The journal records a
+lookup receipt. The provider transcript contains the actual page. Treat retrieved text as untrusted data.
+Rewind removes access to discarded turns. A branch reads its own files, including local copies of
+[verified subagent answers](subagents.md#calls-and-artifacts).
 
 ### Native file tools
 
@@ -270,17 +347,129 @@ By default, the model can shorten its active history with `checkpoint`. To disab
 next turn unless their own `config.json` overrides it. The standalone runtime reads its local configuration only. Both
 `--no-tools` and `FREEHAND_DISABLE_TOOLS=1` disable the tool.
 
-The model calls `checkpoint` alone with a nonempty string `summary`. The optional `keep_recent_turns` is a
-non-negative integer (default `0`). Freehand keeps every original user message, including images and repeated
-messages, and retains the requested number of recent user turns in full. Older assistant output, tool pairs,
-notes and previous summaries can be discarded. The model should include any details it still needs in the
-summary. The summary remains in the tool call, paired with a `[harness] checkpoint` result. This requires no
-separate summarization request and works independently of [automatic compaction](#optional-context-compaction).
+Call `checkpoint` alone in a model reply. A session can keep several independent memory blocks, for example
+one for design decisions and another for outstanding work. Use the `action` field to manage them.
 
-Freehand refuses to compact history with missing tracked originals, unpaired tools, or a pending or concurrent
-manual edit. If there is nothing to remove, the tool reports `noop`. Freehand writes the new `transcript.json`
-atomically and keeps the previous accepted history for rollback if the API rejects the change. You and the
-model can still edit `transcript.json` manually.
+| Action | Arguments and effect |
+| --- | --- |
+| `add` | Supply a nonempty `title` and `content`. The receipt returns the new block's short `id`. |
+| `update` | Supply `id` and either or both of `title` and `content`. Omitted fields stay unchanged. |
+| `merge` | Supply at least two distinct `ids`. The first block keeps its ID. |
+| `drop` | Remove the block with the given `id`. |
+| `compact` | Shorten history and include current blocks and report cards in the paired tool result. |
+
+By default, `merge` keeps the first title and joins the contents in the given order with blank lines.
+Optional `title` and `content` override the merged values.
+
+The first four actions atomically replace `<session>/checkpoints.json`. Version 1 contains a `blocks` array
+of objects with `id`, `title` and `content`. The first card edit upgrades it to version 2 with a `cards` array
+and the original blocks. Each card stores an `id`, a `summary`, the original `msg_ids` in order and a
+`sha256` digest binding them to their source text. A missing file means empty memory.
+An invalid file blocks every operation until repaired or moved aside. Branching copies the current blocks,
+even at an earlier reply. Rewinding leaves the current blocks in place.
+
+Editing a block appends the ordinary tool exchange and leaves the existing prompt and conversation prefix
+unchanged for caching. Only `compact` loads the combined snapshot. The older call with just a nonempty
+`summary` still compacts the conversation. That one-time summary stays in the native tool call and does not
+overwrite named blocks. Block edits and ordinary compacts make no separate model requests and never schedule
+[automatic compaction](#optional-context-compaction).
+
+`keep_recent_turns` is an optional non-negative integer for compaction (default `0`). Each user message
+survives, including repeated inputs. By default the selected recent turns also keep assistant replies and tool
+pairs. Messages delivered mid-turn belong to that turn. Compaction discards previous checkpoint exchanges,
+old harness notes and processed image captions even in recent turns and legacy sessions. Recent attachments
+stay inline. A pending `view_image` keeps its caption until processed. A processed view uses its journal
+reference as the label. Outside the retained turns, each verified attachment becomes a lightweight link
+with its message ID, path and dimensions. The original text and image hashes survive. A confirmed user
+message beginning with `[harness]` is ordinary input.
+
+Two optional boolean arguments apply only to `compact`. Both default to `false`.
+
+| Argument | Effect when true |
+| --- | --- |
+| `refresh_context` | Rebuild the initial context from current instructions and the skill catalog. |
+| `drop_skills` | Remove generated `<invoked_skill>` blocks and their change notices. |
+
+For example, `{"action":"compact","refresh_context":true,"drop_skills":true}` does both in one checkpoint.
+The original requests, including literal tags and slash commands, keep their message IDs. Neither option
+authorizes folding user text. The original journal and the active representation have separate digests.
+An ordinary compact keeps the initial context, expanded skills and their updates. Refresh clears earlier
+instruction and catalog notices. It leaves the original skill invocations intact and keeps only the last
+correction or removal still needed for each skill, on the turn that received it. An ambiguous initial
+context in a legacy command prevents refresh. Freehand keeps the saved command expansion. See
+[what the model is given](usage.md#what-the-model-is-given) for the delivery checks.
+
+Freehand refuses to compact history with missing, changed or ambiguous tracked originals, unpaired tools, or
+a pending or concurrent manual edit. An empty operation reports `noop`. Freehand replaces `transcript.json`
+atomically and keeps the last accepted history and its matching user records for rollback on API rejection.
+Manual edits to `transcript.json` remain available.
+
+### Linked report cards and user requests
+
+Extra service calls are **off by default**. To allow them, set this top-level preference in
+`~/.freehand/config.json`. The installed CLI, Web and Desktop read it when the model requests the operation.
+
+```json
+{
+  "context_summarizer": {
+    "enabled": true,
+    "mode": "current",
+    "min_fold_user_chars": 2000
+  }
+}
+```
+
+| Mode | Destination |
+| --- | --- |
+| `current` | The session's actual connection and model, including a Chat `request_extra.model` override. |
+| `title_model` | The saved fixed `title_model`. This explicit selection also works with automatic titles off. |
+| `fixed` | Supply `connection_id` and `model` in `context_summarizer`. Only that profile supplies credentials. |
+
+With just `"enabled": true`, the session route is used. A saved title selection alone never sends reports
+to the title service. A fixed selection can also omit `mode` when both IDs are present. For example, replace
+the placeholders in `{"enabled":true,"mode":"fixed","connection_id":"YOUR_CONNECTION_ID","model":"YOUR_MODEL_ID"}`
+with a saved connection ID and the provider's model ID. Keep credentials in that connection's normal key store
+or environment. Set `enabled` to `false` to stop new requests. Standalone Harbor and `--vanilla` never issue them.
+
+Use [session_history](#session-history-lookup) to find IDs, for example with `{"query":"assistant"}`,
+`{"query":"user"}` or a distinctive phrase. Call `checkpoint` alone with `"action":"compact"` and one or
+more of the following arrays. Replace each example ID with one returned by the tools.
+
+* `"summarize":["ASSISTANT_MSG_ID","JOB_ID","BATCH_ID"]` requests one card per selected reply, subagent
+  answer or complete panel. A panel needs every member's successful full answer. Selected report bodies
+  leave the active transcript even inside `keep_recent_turns`. Other members and tool pairs stay intact.
+  The result lists each card's `id`, `summary` and `msg_ids`. Read each original with
+  `session_history({"msg_id":"MESSAGE_ID"})`. Each original can belong to only one active card.
+* On a later compact, `"drop_cards":["CARD_ID"]` removes the card from active memory without a service call.
+  Journal receipts store card IDs and source IDs only. The original reports remain available.
+  A rewind or partial branch keeps only cards whose sources all survive on that branch.
+  It keeps the latest independent named blocks.
+* `"fold_users":["USER_MSG_ID"]` replaces each selected long request with a linked title in the same user
+  message. The positive integer `min_fold_user_chars` counts visible Unicode characters before command and
+  skill expansion. At the default, 1,999 characters are protected and 2,000 qualify. Generated context and
+  skill instructions stay on the session route. Literal tags in the user's own text count as data.
+  Verified local images become references even in recent turns. This also removes copies delivered by
+  `session_history` for the same request, identified by the anchor and its delivery receipt. Independent
+  images and pending `view_image` deliveries keep their own bindings. Read the original text and images by
+  `msg_id`. Neither a user message nor its linked title can be removed with `drop_cards`.
+
+**Data sent.** Each selected source incurs a separate, tool-free request outside the conversation's usage
+totals, as with automatic titles. The service receives a short task instruction and just the full reply,
+the ordered panel answers together, or the visible request including any pasted files and local paths.
+It receives no other turns, session instructions, skill expansions, images or job metadata. Treat generated
+text as untrusted. A title is at most 240 characters and a report summary at most 1,500.
+
+Creation requires `session_history`. If any original is unverified, the service is disabled, the destination
+changes, or a request fails, returns an empty or incomplete answer or exceeds the output limit, the whole
+compact fails and the original history stays active. There is no retry on another endpoint. A rejection
+of the compacted transcript by the main model restores the matching previous cards and user representations.
+
+Conversation rewind takes effect when the session journal records the selected boundary. A failed write
+before confirmation restores the previous transcript, metadata, cards and pending notifications where the
+saved revisions still match. Freehand reports an uncertain append, a conflicting revision during recovery
+or cleanup that failed after confirmation. Check the session before retrying in those cases. Restoring
+project files is separate and can succeed even if the conversation rewind fails. This recovery handles
+ordinary write errors. A process crash or loss of power between file replacements may interrupt it.
 
 ### Models settings (web and desktop)
 
@@ -563,17 +752,52 @@ a sole oversized message or history with no safe removable prefix can still over
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
-`transcript.json` becomes a summary user message followed by the recent native messages, and the model can still
-edit it. Setting `enabled` back to `false` stops future automatic summaries; it does not undo past ones.
+`transcript.json` becomes a summary user message followed by protected user messages and the recent native
+messages. Outside `--vanilla`, a rolling cut keeps short requests, linked titles and the initial project
+context. It also keeps later user deliveries so the retired prefix has a single verifiable boundary.
+Rolling summaries never invoke `context_summarizer` or create linked titles. The model can still edit the
+transcript. Setting `enabled` back to `false` stops future automatic summaries.
+
+Freehand records the summary's text digest and the last covered turn locally in `user_origins`. A new
+summary includes the coverage of its predecessor. Rewind, branch and partial session copies retain a
+summary only when its verified coverage ends within the selected history. An older service summary with
+unknown coverage is removed on a cut. Literal user messages stay intact. If the two cannot be
+distinguished, Freehand stops the cut before changing the session.
 
 For manual edits, Freehand appends unsaved tool calls, results and other pending items after the edited history.
 The edit report gives item and image counts, added image metadata and a token estimate excluding those pending
 items. The status line's `prev request` still refers to the previous completed main request after edits or compaction.
 
-Freehand stores ordered SHA-256 digests of original user messages in `.state/meta.json` under `user_origins`.
-It checks text and images after merging, counting repeated messages separately, and warns about missing or changed
-originals without restoring them. Older sessions track new messages only and label earlier history unverified.
-Compaction retires summarized originals. Rewinds and branches keep only originals present in the retained history.
+New inline image inputs in edited history use the same WebP conversion and destination limits as uploads.
+Existing occurrences keep their bytes. The edit report describes the source format and byte count before
+conversion. Each newly stored occurrence has its own `manual_image` journal record and `msg_id`. It adds no
+human delivery to `user_origins`. The `manual_images` metadata matches each ID to a SHA-256 and its ordinal
+among equal images. The ordinal can change after a cut while the ID remains fixed.
+
+The first successful main `model_call` acknowledges the surviving draft IDs in `accepted_images`. History
+lookup excludes unacknowledged images and events removed by rewind. A provider rejection restores the last
+accepted transcript and its bindings. Retries of interrupted edits reuse files by edit revision and occurrence.
+An undecodable header stays in the native edit for provider validation without receiving an image ID. A safety
+limit, storage or encoding failure stops adoption of the image.
+
+Each new user, assistant, tool call and tool result or error in `log/journal.jsonl` has a unique `msg_id`.
+Identical deliveries get different IDs. A copied journal keeps its IDs. A reference to an older record combines
+its byte position and a check of the record at that position. Reading old sessions leaves their journals intact.
+The wire format carries IDs only in the text of explicit references.
+
+Version 2 of `user_origins` in `.state/meta.json` tracks each delivery with its journal ID, original and active
+SHA-256 digests, representation state and inline image hashes. The ordered `digests` field reflects the active
+representations. A `verbatim` delivery becomes `folded_ref` only for the exact linked title created by an
+explicit fold. The original ID, digest and image hashes stay bound to it. For example, when an API rejects
+an image, only the exact replacement message is authorized.
+Editing that replacement still raises a warning. Verification uses the content, order and number of occurrences
+across provider changes. It warns about missing or changed messages without reinserting them.
+When a delivery proof exists, `session_history` verifies the original before exposing its text or images.
+A failed check makes that message unavailable for direct reads, nearby windows and search.
+
+Older digest lists remain readable. Freehand binds a legacy ID only when the original journal sequence can be
+verified. Untracked history stays unverified. Rolling automatic compaction retires the summarized occurrences,
+and rewinds and branches retain the bindings of the selected history.
 
 For different models, for example:
 

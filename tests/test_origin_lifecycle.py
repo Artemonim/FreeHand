@@ -5,7 +5,7 @@ import base64
 import copy
 import json
 
-from edit_helpers import (decoded_image_bytes, edit_transcript, image_blocks, journal_records, make_png,
+from edit_helpers import (decoded_image_bytes, edit_transcript, expected_webp, image_blocks, journal_records, make_png,
                           read_transcript, request_notes, user_item)
 from fakes import FakeResponses, make_session, say
 from freehand import session
@@ -340,7 +340,7 @@ def test_image_strip_then_schema_rejection_rolls_back_to_matching_origins(tmp_pa
         assert agent.submit("after") == ("replied", "recovered")
         assert agent.edited_pending is False
         restored = read_transcript(h)
-        assert png in decoded_image_bytes(image_blocks({"input": restored}, RESPONSES))
+        assert expected_webp(png) in decoded_image_bytes(image_blocks({"input": restored}, RESPONSES))
         assert len(meta_json(h)["user_origins"]["digests"]) == 2
         assert "rollback_user_origins" not in meta_json(h)
         assert "pending_edit_report" not in meta_json(h)

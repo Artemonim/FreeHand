@@ -6,29 +6,44 @@ import json
 import os
 import threading
 import uuid
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 try:
+    from . import attachments as _attachments
     from . import atomicfile as _atomicfile
     from . import bash_jobs as _bash_jobs
+    from . import checkpoint_store as _checkpoint_store
+    from . import checkpoint_summaries as _checkpoint_summaries
     from . import checkpointtool as _checkpointtool
     from . import compaction as _compaction
+    from . import context_updates as _context_updates
     from . import filetools as _filetools
     from . import imagetool as _imagetool
+    from . import manual_images as _manual_images
+    from . import rolling as _rolling
+    from . import session_history as _session_history
     from . import subagent as _subagent
     from . import todotool as _todotool
+    from . import user_origins as _user_origins
 except ImportError:
+    import attachments as _attachments
     import atomicfile as _atomicfile
     import bash_jobs as _bash_jobs
+    import checkpoint_store as _checkpoint_store
+    import checkpoint_summaries as _checkpoint_summaries
     import checkpointtool as _checkpointtool
     import compaction as _compaction
+    import context_updates as _context_updates
     import filetools as _filetools
     import imagetool as _imagetool
+    import manual_images as _manual_images
+    import rolling as _rolling
+    import session_history as _session_history
     import subagent as _subagent
     import todotool as _todotool
+    import user_origins as _user_origins
 
 
 @dataclass(frozen=True)
@@ -39,11 +54,8 @@ class ToolDependencies:
     session_busy: type[Exception]
     invalid_arguments: Callable[..., str | None]
     truncate_middle: Callable[[str, int, str | None], str]
-    image_part: Callable[[bytes], dict[str, Any] | None]
     sha: Callable[[bytes], str]
     write_json: Callable[..., bytes]
-    user_digest: Callable[[dict[str, Any], str | None], str]
-    user_counts: Callable[[list[dict[str, Any]], str | None], Counter]
 
 
 @dataclass
@@ -58,6 +70,10 @@ class _ToolCall:
 
     @property
     def display_args(self) -> dict[str, Any]:
+        if self.name == "session_history":
+            if self.error:
+                return {}
+            return {"action": "search"} if "query" in self.args else self.args
         if self.name == "view_image" and self.error:
             return {}
         if self.name in _filetools.NAMES:
@@ -67,9 +83,13 @@ class _ToolCall:
             action = self.args.get("action") if isinstance(self.args, dict) else None
             return {"action": action} if action in _todotool.ACTIONS else {}
         if self.name == "checkpoint":
-            # * The full summary belongs only in the native call, outside the journal and display events.
+            # * A failed proposal must not appear as committed memory in the display.
             keep = self.args.get("keep_recent_turns") if isinstance(self.args, dict) else None
-            return {"keep_recent_turns": keep} if type(keep) is int else {}
+            action = self.args.get("action") if isinstance(self.args, dict) else None
+            visible = {"keep_recent_turns": keep} if type(keep) is int else {}
+            if action in _checkpointtool.ACTIONS:
+                visible["action"] = action
+            return visible
         return self.args if isinstance(self.args, dict) else {}
 
     @property
@@ -80,14 +100,15 @@ class _ToolCall:
 @dataclass
 class _Checkpoint:
     call: _ToolCall
-    prefix: list[dict[str, Any]]
+    block_edit: bool
 
 
 def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDependencies) -> _ToolCall:
     name = call.get("name")
     try:
+        reject_duplicates = name in ("todo", "checkpoint", "session_history")
         args = json.loads(call.get("arguments") or "{}",
-                          object_pairs_hook=_todotool.unique_fields if name == "todo" else None)
+                          object_pairs_hook=_todotool.unique_fields if reject_duplicates else None)
     except (ValueError, TypeError, RecursionError) as exc:
         args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
     else:
@@ -113,8 +134,14 @@ def parallel_subagent(agent: Any, call: _ToolCall) -> bool:
 def tool_start(agent: Any, call: _ToolCall) -> None:
     agent.meta["tool_calls"] += 1
     args = call.display_args
-    logged = args if call.name in (*_filetools.NAMES, "view_image", "checkpoint", "todo") else call.args
-    agent.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id)
+    private = (*_filetools.NAMES, "view_image", "checkpoint", "todo", "session_history")
+    logged = args if call.name in private else call.args
+    # * Keep the original checkpoint proposal available after a later merge or drop, outside display arguments.
+    original = {}
+    if call.name == "checkpoint" and not call.error:
+        original["text"] = json.dumps(call.args, ensure_ascii=False)
+    agent.journal("tool_call", tool=call.name, args=json.dumps(logged, ensure_ascii=False), call_id=call.call_id,
+                  **original)
     output = None
     if call.name == agent.command_tool and call.error is None:
         output = str(call.job.log_path if call.job else agent.out_path(call.number))
@@ -170,11 +197,19 @@ def run_image_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
             path = call.args["path"]
             limit = int(agent.cfg.get("image_max_bytes") or 4_000_000)
             data, metadata = _imagetool.read(Path(cwd) / path, limit)
-            part = deps.image_part(data)
-            if part is None:
-                raise ValueError("unsupported image format")
-            image = agent.provider.user([{"type": "input_text", "text": f"[harness] view_image {path}"}, part])
-            result = _imagetool.summary(path, metadata)
+            with _attachments.Delivery(agent) as delivery:
+                parts, refs = delivery.prepare([data])
+                caption = f"[harness] view_image {path}"
+                image = agent.provider.user([{"type": "input_text", "text": caption}, *parts])
+                result = _imagetool.summary(path, metadata)
+                if refs:
+                    metadata.update(attachments=refs, caption=caption)
+                    result += _attachments.reference(refs[0])
+                delivery.publish("tool_result", tool=call.name, ok=True, call_id=call.call_id, text=result,
+                                 **metadata)
+        except _attachments.UncertainDelivery as exc:
+            # * The initiating user message was already delivered. It must not be returned to the composer.
+            raise RuntimeError(str(exc)) from exc
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             error = f"view_image: {exc}"
     if error:
@@ -182,8 +217,46 @@ def run_image_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
         agent._tool_end(call, error, ok=False)
         return
     agent._insert_result(agent.provider.tool_result(call.provider_id, result), image)
-    agent.journal("tool_result", tool=call.name, ok=True, call_id=call.call_id, **metadata)
+    _user_origins.tool_image(agent.meta["user_origins"], image, agent.provider.name)
     agent._tool_end(call, result, append_result=False, ok=True)
+
+
+def run_history_tool(agent: Any, call: _ToolCall) -> None:
+    error = call.error if agent.history_enabled else "session_history is disabled"
+    parts = []
+    if not error:
+        try:
+            result, parts = _session_history.run(agent.h, call.args, journal_lock=agent._journal_lock)
+            response = json.dumps({"status": "ok", **result}, ensure_ascii=False, separators=(",", ":"))
+            response.encode("utf-8")
+        except _session_history.HistoryError as exc:
+            error = str(exc)
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+            error = "session history is damaged or unavailable"
+    image = None
+    binding = {}
+    if error:
+        receipt = {"status": "error", "error": error[:500]}
+        response = json.dumps(receipt, ensure_ascii=False)
+    else:
+        receipt = {"status": "ok", "count": len(result["messages"]), "images": len(parts)}
+        unavailable = result.get("unavailable", 0) + sum(
+            1 for row in result["messages"] if row.get("unavailable") or row.get("images_unavailable"))
+        if unavailable:
+            receipt["unavailable"] = unavailable
+        if parts:
+            # * The native caption associates this delivery with its own tool result even for repeated reads.
+            anchor, reference = call.args["msg_id"], uuid.uuid4().hex
+            caption = _attachments.replay_caption(anchor, reference)
+            image = agent.provider.user([{"type": "input_text", "text": caption}, *parts])
+            binding = {"msg_id": reference, "anchor": anchor}
+    # * Keep a receipt in the journal. Indexing the lookup's text again would replay stale copies recursively.
+    details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
+    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **binding, **details)
+    agent._insert_result(agent.provider.tool_result(call.provider_id, response), image)
+    if image is not None:
+        _user_origins.tool_image(agent.meta["user_origins"], image, agent.provider.name)
+    agent._tool_end(call, response, append_result=False, **details)
 
 
 def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseException | None:
@@ -202,7 +275,8 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
             agent._check_cancel()
             cwd = agent.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
             with agent.subagent_activity(Path(cwd) / call.args["path"]):
-                details = _filetools.run(call.name, call.args, Path(cwd), agent._check_cancel)
+                details = _filetools.run(call.name, call.args, Path(cwd), agent._check_cancel,
+                                         written=lambda path, data: _context_updates.written(agent, path, data))
         except (deps.cancelled, KeyboardInterrupt) as exc:
             error, stop = f"{call.name}: interrupted", exc
         except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
@@ -231,7 +305,9 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
 
 def checkpoint_end(agent: Any, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
     ok = details["status"] != "error"
-    agent.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **details)
+    logged = details.pop("journal_summary", details["summary"])
+    journal = {**details, "summary": logged}
+    agent.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **journal)
     agent._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
 
 
@@ -239,27 +315,20 @@ def run_checkpoint_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> 
     error = call.error
     if _subagent.tools_disabled() or not agent.cfg["checkpoint_tool"]["enabled"]:
         error = "checkpoint is disabled"
-    elif agent.edited_pending:
+    elif agent.edited_pending and not error and call.args.get("action", "compact") == "compact":
         error = "the API must accept the pending transcript edit before checkpointing"
     if not error:
         try:
-            provider = agent.provider.name
-            origins = agent.meta["user_origins"]
-            needed = Counter(origins["digests"])
-            # * A steered user message can already be registered while still in the unsaved tail.
-            if needed - deps.user_counts(agent.items, provider):
-                raise ValueError("original user messages are missing or changed")
-            prefix = _checkpointtool.build_prefix(
-                agent.items[:agent.saved_len], call.args.get("keep_recent_turns", 0),
-                complete=origins["complete"],
-                is_original=lambda item: deps.user_digest(item, provider) in needed)
-            tail = agent.items[agent.saved_len:]
-            _checkpointtool.validate_pairs([*tail, agent.provider.tool_result(call.provider_id, "")])
-            if needed - deps.user_counts(prefix + tail, provider):
-                raise ValueError("checkpoint would lose original user messages")
-            return _Checkpoint(call, prefix)
-        except (ValueError, TypeError, RecursionError) as exc:
+            if call.args.get("action", "compact") == "compact":
+                return _Checkpoint(call, block_edit=False)
+            owned = agent._foreground_owner == threading.get_ident()
+            with contextlib.nullcontext() if owned else agent._session_lock():
+                saved = _checkpoint_store.edit(agent.h, call.args)
+        except (OSError, ValueError, RecursionError, deps.session_busy) as exc:
             error = str(exc)
+        else:
+            agent._checkpoint_end(call, _checkpointtool.receipt(**saved))
+            return _Checkpoint(call, block_edit=True)
     agent._checkpoint_end(call, _checkpointtool.receipt(error=error))
     return None
 
@@ -268,50 +337,121 @@ def turn_notes(agent: Any, *, checkpoint: bool = False) -> None:
     agent.flush_notes()
     if checkpoint:
         agent.context_est = _compaction.context_tokens(agent)
-    if agent.cfg.get("status_line", True):
+    elif agent.cfg.get("status_line", True):
         agent.append_note(agent.status_line())
 
 
-def apply_checkpoint(agent: Any, plan: _Checkpoint, deps: ToolDependencies) -> bool:
+def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDependencies) -> bool:
     """Publish the shorter history and the current pair together, or leave the saved prefix intact."""
-    before = agent.saved_len
-    removed = before - len(plan.prefix)
     try:
+        provider = agent.provider.name
+        origins = agent.meta["user_origins"]
+        if plan.call.args.get("refresh_context") and any(e.get("ambiguous_context") for e in origins["entries"]):
+            raise ValueError("cannot verify the initial context boundary of this legacy request")
+        memory = _checkpoint_store.read(agent.h)
+        # * Include unsaved edit reports and earlier noop pairs. Keep the current reply and its steering intact.
+        history = agent.items[:before]
+        with agent._journal_lock:
+            matched, protected, continuations = _user_origins.protected(
+                origins, agent.items, provider, agent.log_dir / "journal.jsonl")
+            images = _attachments.CheckpointImages.collect(agent, history, matched, protected)
+            replays = _attachments.folded_replays(agent, history, protected.union(images.manual),
+                                                   plan.call.args.get("fold_users", []))
+            summary = _rolling.locate(agent.items, origins, provider, agent.log_dir / "journal.jsonl")
+        updates = _context_updates.notices(origins, agent.items, protected)
+        selected = _checkpointtool.build_prefix(
+            history, plan.call.args.get("keep_recent_turns", 0),
+            complete=origins["complete"], originals=protected, continuations=continuations.union(updates),
+            images=images, summary_index=summary.index if summary else None)
+        for index in replays:
+            selected.pop(index, None)
+        tail = agent.items[before:]
+        _checkpointtool.validate_pairs([*tail, agent.provider.tool_result(plan.call.provider_id, "")])
+        if (plan.call.args.keys() & {"summarize", "fold_users"}
+                and deps.sha((agent.h / "transcript.json").read_bytes()) != agent.transcript_sha):
+            raise ValueError("checkpoint aborted because a manual edit to transcript.json took priority")
+        changes = _checkpoint_summaries.prepare(agent, plan.call.args, memory, history, selected, matched)
+        cards_changed = changes.cards != memory.get("cards", [])
+        changed_images = images.users.keys() | images.views.keys() | images.manual.keys()
+        updated = {i for i, item in selected.items() if item is not history[i] and i in changed_images}
+        # * A WebSocket continuation can invoke checkpoint in the very reply that consumed the steer.
+        selected.update(enumerate(tail, before))
+        keep = set(selected)
+        draft = _user_origins.subset(origins, agent.items, provider, keep, keep_missing=True, matched=matched)
+        rewritten, context_receipt = _context_updates.compact(
+            agent, plan.call.args, selected, matched, draft, updates)
+        keep = set(selected)
+        prefix = [item for i, item in selected.items() if i < before]
+        tail = [item for i, item in selected.items() if i >= before]
+        _checkpointtool.validate_pairs(prefix)
+        if "rolling_summary" in origins and (not summary or summary.index in keep):
+            draft["rolling_summary"] = origins["rolling_summary"]
+        for index in updated | changes.folded | rewritten:
+            if index in matched:
+                state = "folded_ref" if index in changes.folded else None
+                _user_origins.transition(draft, matched[index], selected[index], provider, state=state)
+        if updated or changes.folded or rewritten or updates:
+            retained = {j: matched[i] for j, i in enumerate(sorted(keep)) if i in matched}
+            _user_origins.rebind_copies(draft, prefix + tail, provider, retained)
+        if (len(draft["entries"]) != len(origins["entries"])
+                or len(_user_origins.positions(draft, prefix + tail, provider)) != len(origins["entries"])):
+            raise ValueError("checkpoint would lose original user messages")
+        removed = len(agent.items) - len(keep)
         # * Check the actual bytes before replacement. The normal edit loader adopts a competing edit on failure.
         raw = (agent.h / "transcript.json").read_bytes()
         if deps.sha(raw) != agent.transcript_sha or agent.edited_pending:
             raise ValueError("checkpoint aborted because a concurrent manual edit to transcript.json took priority")
-        if removed:
+        if changes.folded and not cards_changed and _checkpoint_store.read(agent.h) != memory:
+            raise ValueError("checkpoint memory changed during compaction")
+        details = _checkpointtool.receipt(removed, blocks=memory["blocks"], **changes.receipt(), **context_receipt,
+                                          **({"updated_images": len(updated)} if updated else {}))
+        if details["status"] == "ok":
             agent.bash_jobs.confirm_before_conversion()
             if not agent._last_good.exists():
                 deps.write_json(agent._last_good, {"items": agent.items[:before]})
-    except (OSError, ValueError, RecursionError) as exc:
+            agent._check_cancel()
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         agent._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
         return False
-    details = _checkpointtool.receipt(removed)
-    if not removed:
+    if details["status"] == "noop":
         agent._checkpoint_end(plan.call, details)
         return False
     agent.keepalive.invalidate()
     original, notes, estimate = agent.items, agent.notes, agent.context_est
-    agent.items = plan.prefix + original[before:]
+    old_length, old_sha = agent.saved_len, agent.transcript_sha
+    usage = agent.meta.pop("compaction_usage", None)
+    agent.items = prefix + tail
     agent._insert_result(agent.provider.tool_result(plan.call.provider_id, details["summary"]))
     agent.edited_pending = True
     agent._snapshot_origins()
+    agent.meta["user_origins"] = draft
     try:
+        _manual_images.retain(agent.meta, original, agent.items, provider)
         agent._turn_notes(checkpoint=True)
         agent.save_transcript(good=False, checkpoint=True)
+        if cards_changed:
+            _checkpoint_store.stage_cards(agent.h, agent.meta, memory, changes.cards, changes.jobs)
+        agent._save_checkpoint_meta()
     except (OSError, ValueError, RecursionError) as exc:
         # * A failed atomic replacement must not leak the draft into a later ordinary save.
         agent.items, agent.notes, agent.context_est = original, notes, estimate
         agent.edited_pending = agent.meta["transcript_edit_pending"] = False
-        agent.meta.pop("rollback_user_origins", None)
+        agent._restore_origins()
+        if cards_changed and agent.transcript_sha != old_sha:
+            agent._discard_card_backup()
+        if usage is not None:
+            agent.meta["compaction_usage"] = usage
+        if agent.transcript_sha != old_sha:
+            # * Metadata failed after publication. Restore only our own revision, never a newer manual edit.
+            path = agent.h / "transcript.json"
+            if deps.sha(path.read_bytes()) == agent.transcript_sha:
+                _atomicfile.write_bytes(path, raw)
+            agent.saved_len, agent.saved_bytes = old_length, len(raw)
+            agent.meta["transcript_sha"] = agent.transcript_sha = old_sha
         agent._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
         return False
     agent.request_ends = []
-    agent.meta.pop("compaction_usage", None)
-    agent.save_meta()
-    agent.trace.edit(agent.meta["turn"], "checkpoint", original[:before], plan.prefix)
+    agent.trace.edit(agent.meta["turn"], "checkpoint", original[:before], prefix)
     agent._checkpoint_end(plan.call, details, append_result=False)
     return True
 
@@ -339,12 +479,17 @@ def run_todo_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
             agent._refresh_todo_prompt(committed=todos, publish=True)
             result = receipt
     details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
-    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
-    agent._tool_end(call, json.dumps(result, ensure_ascii=False), **details)
+    response = json.dumps(result, ensure_ascii=False)
+    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id,
+                  text=response, **details)
+    agent._tool_end(call, response, **details)
 
 
 def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseException | _Checkpoint | None:
     agent._tool_start(call)
+    if call.name == "session_history":
+        run_history_tool(agent, call)
+        return None
     if call.name == "todo":
         agent._run_todo_tool(call)
         return None

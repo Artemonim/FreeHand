@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import atomicfile
+    from . import atomicfile, context_files
 else:
     import atomicfile
+    import context_files
 
 
 DEFAULTS = {"enabled": True}
@@ -187,7 +188,8 @@ def _diff(path: str, before: str, after: str) -> tuple[int, int, str]:
     return added, removed, "".join(output)
 
 
-def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[], None]) -> dict[str, Any]:
+def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[], None], *,
+        written: Callable[[Path, bytes], None] | None = None) -> dict[str, Any]:
     """Execute a validated call after the snapshot gate opens."""
     label = args["path"]
     path = workdir / label
@@ -201,17 +203,28 @@ def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[
         info = None
     if info is not None and not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{label} is not a regular file")
+    if not any(path.name.casefold() == n.casefold() for n in (*context_files.PROJECT_FILES, "SKILL.md")):
+        written = None
     if name == "write_file":
         mode = args.get("mode", "overwrite")
         raw = args["content"].encode("utf-8")
         lines = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
         check_cancel()
         path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = b""
         if mode == "append":
+            if written and info is not None:
+                try:
+                    prefix = path.read_bytes()
+                except OSError:
+                    # * Append permission alone cannot prove the resulting contents.
+                    written = None
             with path.open("ab") as stream:
                 stream.write(raw)
         else:
             atomicfile.write_bytes(path, raw, preserve_mode=True)
+        if written and (mode != "append" or raw):
+            written(path, prefix + raw)
         action = "created" if info is None else "appended" if mode == "append" else "overwritten"
         summary = f"{label}: {action} ({mode}), {len(raw)} bytes, {lines} lines"
         return dict(path=label, mode=mode, created=info is None, bytes=len(raw), lines=lines, summary=summary,
@@ -236,4 +249,6 @@ def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[
         encoded = after.encode("utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8")
         check_cancel()
         atomicfile.write_bytes(path, encoded, preserve_mode=True)
+        if written:
+            written(path, encoded)
     return dict(path=label, edit_count=count, summary=summary, added=added, removed=removed, diff=diff, status="ok")

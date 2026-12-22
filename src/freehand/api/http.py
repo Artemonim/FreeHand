@@ -21,7 +21,7 @@ from freehand import __version__, connections, export, model_catalog, modelicons
 from freehand.api import mux, schemas, sse
 from freehand.api.events import ControlError, IMAGES_MAX
 from freehand.html_preview import HTML_FILES
-from freehand.runtime import bash_jobs
+from freehand.runtime import attachments, bash_jobs
 from freehand.runtime.agent import SessionBusy
 
 BODY_MAX = 64_000_000          # a message may carry a few images
@@ -308,10 +308,13 @@ def get(host: Any, path: str, query: dict[str, str]) -> None:
                                 if (data := entry.get("_previews", {}).get(parts[4]))), None)
             folder = folder / ".state" / "queue"
         path = folder / "images" / parts[4]
-        if preview is None and not path.is_file():
-            raise ApiError(404, "No such image.")
+        try:
+            if preview is None:
+                preview = attachments.stored_picture(folder, parts[4])
+        except (OSError, ValueError):
+            raise ApiError(404, "No such image.") from None
         kind = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-        host.reply(200, preview or path.read_bytes(), kind[path.suffix[1:]],
+        host.reply(200, preview, kind[path.suffix[1:]],
                    {"Cache-Control": "private, max-age=86400"})
     elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "file":
         data, kind = hub.controller(parts[2]).image_file(query.get("path", ""))
@@ -556,9 +559,15 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True}
         if action == "message":
             images = []
-            for img in (data.get("images") or [])[:IMAGES_MAX]:
+            uploads = data.get("images") or []
+            if not isinstance(uploads, list):
+                raise ApiError(400, "Expected a list of images.")
+            for img in uploads[:IMAGES_MAX]:
                 try:
-                    raw = base64.b64decode(str(img.get("data") or ""), validate=True)
+                    encoded = str(img.get("data") or "")
+                    if len(encoded) > 4 * ((IMAGE_MAX + 2) // 3):
+                        raise ApiError(413, "An image is larger than 4 MB.")
+                    raw = base64.b64decode(encoded, validate=True)
                 except (binascii.Error, ValueError, AttributeError):
                     raise ApiError(400, "An image could not be read.") from None
                 if len(raw) > IMAGE_MAX:
@@ -570,8 +579,10 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
                 raise ApiError(400, "Message mode must be steer or queue.")
             text = str(data.get("text") or "")
             prompt = data.get("prompt") if isinstance(data.get("prompt"), str) else None
-            expanded = hub.expand(c, text, prompt)
-            return {"result": c.send(expanded, images[:IMAGES_MAX], mode=mode, display=text, source=prompt)}
+            preamble = {}
+            expanded = hub.expand(c, text, prompt, preamble=preamble)
+            return {"result": c.send(expanded, images[:IMAGES_MAX], mode=mode, display=text, source=prompt,
+                                     preamble=preamble)}
         if action == "shell":
             return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
         if action == "revert-files":

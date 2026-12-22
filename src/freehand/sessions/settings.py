@@ -12,8 +12,8 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache, subagent,
-                              todotool)
+from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache,
+                              session_history, subagent, todotool)
 from freehand.runtime.agent import validate_session_config
 
 CONFIG_NAME = "config.json"
@@ -87,6 +87,8 @@ def _normalize_settings(data: dict) -> dict:
             checkpointtool.settings(data["checkpoint_tool"])
         if "todo_tool" in data:
             todotool.settings(data["todo_tool"])
+        if "session_history" in data:
+            session_history.settings(data["session_history"])
         if "bash_jobs" in data:
             bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:

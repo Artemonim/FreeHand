@@ -18,7 +18,7 @@ else:
 
 
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
-                     "max_output_tokens", "model_options", "service_tier")
+                     "max_output_tokens", "model_options", "service_tier", "image_limits")
 CONNECTION_SETTINGS = ("provider", "reasoning_effort", *PROVIDER_SETTINGS)
 SESSION_FIELDS = (*CONNECTION_SETTINGS, "connection_id", "model_defaults")
 

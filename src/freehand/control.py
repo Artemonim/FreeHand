@@ -10,6 +10,7 @@ import base64
 import codecs
 import contextlib
 import json
+import math
 import shutil
 import threading
 import time
@@ -19,9 +20,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand import connections, export, hooks, model_catalog, session, textutil, user_shell
-from freehand.runtime import filetools, legacy, routes, subagent_usage
+from freehand.runtime import attachments, filetools, legacy, message_ids, rolling, routes, subagent_usage
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     image_part, message_origin, plan_signs, sha)
+from freehand.sessions import history_cut, rewind
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 from freehand.api.events import (IMAGES_MAX, OUTPUT_MAX, TAIL_EVERY_S, WATCH_EVERY_S, ControlError, ContextSavings,
@@ -459,16 +461,42 @@ class Controller:
             self._consume_journal(local=True, rewound=rewound)
             self._journal_jobs = active
 
-    def _journal_since(self, size: int) -> tuple[int, list[dict[str, Any]], bool] | None:
+    @staticmethod
+    def _rewind_tail(raw: bytes) -> dict[str, Any] | None:
+        """Only a complete marker from the rewind commit can survive a failed final LF write."""
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(row, dict) or row.keys() != {"kind", "rewind_id", "turn", "users", "ts"}
+                or row["kind"] != "rewind" or not message_ids.valid(row["rewind_id"])
+                or row["rewind_id"].startswith("legacy-")
+                or any(type(row[k]) is not int or row[k] < 0 for k in ("turn", "users"))
+                or type(row["ts"]) not in (int, float) or row["ts"] < 0
+                or isinstance(row["ts"], float) and not math.isfinite(row["ts"])):
+            return None
+        return row
+
+    def _journal_since(self, size: int) -> tuple[int, list[dict[str, Any]], bool, dict[str, Any] | None] | None:
         if size <= self.journal_size:
-            return size, [], size == self.journal_size
+            return size, [], size == self.journal_size, None
         try:
             with (self.dir / "log" / "journal.jsonl").open("rb") as journal:
                 journal.seek(self.journal_size)
                 data = journal.read(size - self.journal_size)
+                if self.journal_size and data.startswith(b"\n"):
+                    # * The next append can supply just the delimiter of an already consumed marker.
+                    journal.seek(self.journal_size - 1)
+                    if journal.read(1) != b"\n":
+                        self.journal_size += 1
+                        data = data[1:]
             # * A partial final record must not delay an earlier complete rewind.
-            data = data[:data.rfind(b"\n") + 1]
-            if not data:
+            boundary = data.rfind(b"\n") + 1
+            tail = None
+            if boundary < len(data) and len(data) == size - self.journal_size:
+                tail = self._rewind_tail(data[boundary:])
+            data = data[:boundary]
+            if not data and tail is None:
                 return None
         except OSError:
             return None
@@ -484,7 +512,7 @@ class Controller:
                 rows.append(row)
         end = self.journal_size + len(data)
         # * A skipped or unfinished row can hide a history change even when all decoded rows are usage records.
-        return end, rows, end == size and len(rows) == len(lines)
+        return end, rows, end == size and len(rows) == len(lines), tail
 
     def _consume_journal(self, *, local: bool = False, rewound: bool = False, notify: bool = True) -> None:
         """Under the controller lock, consume only the byte range inspected for history changes."""
@@ -496,7 +524,13 @@ class Controller:
             return
         batch = self._journal_since(size)
         # * A partial row must not hold up a lease handoff. Retry it from the same offset on the next pass.
-        size, rows, complete = batch if batch is not None else (self.journal_size, [], False)
+        end, rows, complete, tail = batch if batch is not None else (self.journal_size, [], False, None)
+        # * A writer can still be between the JSON and its delimiter. Leave the marker for the lease handoff.
+        now = self.locked_elsewhere(between_turns=True) if tail is not None else None
+        if tail is not None and not now:
+            rows.append(tail)
+            end = size
+        size = end
         rewind = rewound or any(row.get("kind") == "rewind" for row in rows)
         if local and not was and not rewind:
             # * Another writer can finish a job after submit releases the lease but before the worker goes idle.
@@ -509,7 +543,8 @@ class Controller:
                 self.journal_size = size
                 return
         # * A local worker can be between leases even while the controller is busy.
-        now = self.locked_elsewhere(between_turns=True)
+        if now is None:
+            now = self.locked_elsewhere(between_turns=True)
         if size == self.journal_size and now == was and not rewind and (now or not config_changed):
             return
         metrics_changed = self.agent.keepalive.sync_ledger(rows)
@@ -539,6 +574,8 @@ class Controller:
             shown = history(self.dir)
         except (OSError, ValueError, RecursionError):
             # * Retry the same handoff and byte range if the history or saved metadata is unreadable.
+            if rewound:
+                raise
             return
         if now and any(row.get("kind") == "user" for row in rows):
             self.agent.refresh_todo_tool()
@@ -548,6 +585,8 @@ class Controller:
             self.agent.keepalive.invalidate()
         self.elsewhere = now
         if rewind:
+            if not now:
+                self.fresh = not self.agent.items
             self._invalidate_replay()
         asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
         self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
@@ -634,7 +673,7 @@ class Controller:
                     output, ok, status = export.bash_parts(output)
                 elif data["name"] == "view_image" and not data.get("ok"):
                     ok, status = False, "failed"
-                elif data["name"] in ("checkpoint", "todo"):
+                elif data["name"] in ("checkpoint", "todo", "session_history"):
                     output = data.get("summary", output)
                     ok, status = data.get("ok") is True, data.get("status")
                 self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
@@ -649,8 +688,7 @@ class Controller:
             text = str(data.get("text", ""))
             with self.lock:
                 entry = self.forget_waiting(text, "steer")
-                pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
-                            for p in data.get("images", [])]
+                pictures = data.get("pictures", [])
             self.emit({"type": "user", "text": _waiting_text(entry, text), "queued": True,
                        "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
         elif kind == "retry":
@@ -695,7 +733,8 @@ class Controller:
             raise ControlError(legacy.CONTINUE)
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
-             display: str | None = None, source: str | None = None) -> str:
+             display: str | None = None, source: str | None = None, *,
+             preamble: dict[str, Any] | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         self._require_writable()
@@ -704,8 +743,17 @@ class Controller:
         text = text.strip()
         if not text and not images:
             raise ControlError("The message is empty.")
+        if images:
+            from freehand.images import validate
+            try:
+                for _, data in images:
+                    validate(data)
+            except ValueError as exc:
+                raise ApiError(400, f"Invalid image: {exc}") from None
         text = text or "(see the image)"
-        origin = message_origin(display, source)
+        origin: dict[str, Any] = message_origin(display, source)
+        if preamble is not None:
+            origin["preamble"] = preamble
         with self.lock:
             if self.closed:
                 raise ControlError("This conversation is closed.")
@@ -846,7 +894,7 @@ class Controller:
         else:
             self.emit({"type": "returned", "texts": typed, "images": images})
 
-    def work(self, text: str, images: list[tuple[str, bytes]], origin: dict[str, str] | None = None) -> None:
+    def work(self, text: str, images: list[tuple[str, bytes]], origin: dict[str, Any] | None = None) -> None:
         completed = False
         follow_up = False
         try:
@@ -865,8 +913,8 @@ class Controller:
                         self._pending_problem = self.apply_pending()
                         if self._pending_problem:
                             break
-                    leftovers = self.agent.take_pending(limit=1)
-                    message, parts = leftovers[0] if leftovers else (None, [])
+                    leftovers = self.agent.take_pending_with_meta(limit=1)
+                    message, parts, pending_origin = leftovers[0] if leftovers else (None, [], None)
                     mode = "steer"
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
                     if message is None and self.deferred:
@@ -876,7 +924,7 @@ class Controller:
                         parts = [p for p in parts if p]
                     if message:
                         entry = self.forget_waiting(message, mode)
-                        origin = entry.get("_origin") if entry else None
+                        origin = entry.get("_origin") if entry else pending_origin
                         self.emit({"type": "user", "text": _display_text(message, origin), "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
                                    "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
@@ -943,23 +991,28 @@ class Controller:
         return None
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False,
-             display: str | None = None, source: str | None = None) -> bool:
+             display: str | None = None, source: str | None = None, preamble: dict[str, Any] | None = None,
+             context_only: bool = False) -> bool:
         asked = display if display is not None else export.without_skills(text)
         try:
             with self.agent.submission():
-                completed = self._turn_locked(text, images, asked, follow_up, display, source)
+                completed = self._turn_locked(text, images, asked, follow_up, display, source, preamble, context_only)
                 with self.lock:
                     self._pending_problem = self.apply_pending(leased=True)
                     return completed and not self._pending_problem
         except (SessionBusy, SessionConfigError) as exc:
             # * The optimistic send can lose to another process before the worker takes the lease.
             self.elsewhere = isinstance(exc, SessionBusy)
+            returned = [{"name": name, "url": part["image_url"], "data": part["image_url"].split(",", 1)[1]}
+                        for name, data in images if (part := image_part(data))]
             self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
+                       **({"returned_images": returned} if returned else {}),
                        "summary": f"{exc}. Your message was not sent."})
             return False
 
     def _turn_locked(self, text: str, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
-                     display: str | None, source: str | None) -> bool:
+                     display: str | None, source: str | None, preamble: dict[str, Any] | None,
+                     context_only: bool) -> bool:
         with self.lock:
             self._consume_journal(local=True)
             if problem := session.credentials_problem(self.agent.cfg):
@@ -971,25 +1024,26 @@ class Controller:
         at, sent = len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
         self._turn_tools = 0
+        fresh = self.fresh
 
         def record(commit: str | None) -> None:
             snap["commit"] = commit
+            snap["record"] = {"items": at, "commit": commit, "text": asked[:4000], "time": sent}
             with self.lock:
                 try:
-                    self.save_messages(self.messages()
-                                       + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+                    self.save_messages(self.messages() + [snap["record"]])
                 except (OSError, ValueError) as exc:
                     self._snapshot_error = f"Could not save the message checkpoint: {exc}"
                 else:
                     self._snapshot_error = None
 
-        parts = []
-        for _, data in images:
-            export.store_image(self.dir, data)
-            parts.append(image_part(data))
+        parts = [image_part(data) for _, data in images]
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model")) + text
+            display = asked
+            preamble = dict(preamble or {})
+            text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model"),
+                                         preamble=preamble) + text
             self.fresh = False
         ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
         self._last_snap = self.agent.tools_gate = ready
@@ -1005,7 +1059,7 @@ class Controller:
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = textutil.said_item(self.agent.provider.name, cut) if cut else None
             if kept:
-                self.agent.journal("assistant", text=cut)
+                self.agent.journal("assistant", text=cut, incomplete=True)
             self.agent.interrupted()
             if kept:
                 self.agent.items.append(kept)
@@ -1014,7 +1068,28 @@ class Controller:
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
-                                                follow_up=follow_up, **message_origin(display, source))
+                                                follow_up=follow_up, preamble=preamble, context_only=context_only,
+                                                **message_origin(display, source))
+        except attachments.DeliveryError as exc:
+            ready.wait()
+            returned = [{"name": name, "url": part["image_url"], "data": part["image_url"].split(",", 1)[1]}
+                        for (name, _), part in zip(images, parts) if part]
+            if isinstance(exc, attachments.UncertainDelivery):
+                self.emit({"type": "turn_end", "status": "error", "summary": str(exc)})
+                self.emit({"type": "returned", "texts": [asked], "images": returned})
+                return False
+            # * Only proven absence permits removing this message's optimistic rewind checkpoint.
+            with self.lock:
+                self.fresh = fresh
+                records = self.messages()
+                if records and records[-1] == snap.get("record"):
+                    try:
+                        self.save_messages(records[:-1])
+                    except (OSError, ValueError) as failure:
+                        self._snapshot_error = f"Could not restore the message checkpoints: {failure}"
+            self.emit({"type": "turn_end", "status": "error", "summary": str(exc), "not_sent": [asked],
+                       "give_back": [asked], "returned_images": returned})
+            return False
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
@@ -1145,7 +1220,7 @@ class Controller:
                 if self.closed:
                     share = False
                 elif self.busy:
-                    self.agent.queue_message(shared)
+                    self.agent.queue_message(shared, meta={"context_only": True})
                 else:
                     self._consume_journal()
                     try:
@@ -1220,13 +1295,26 @@ class Controller:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
         origins = getattr(self.agent, "meta", {}).get("user_origins") or {}
         provider = getattr(self.agent, "provider", None)
+        summary = None
+        if users is not None:
+            # * Older sessions use snippet matches. A quotation in the summary must not consume a user ordinal.
+            try:
+                summary = rolling.locate(self.agent.items, origins, provider.name,
+                                         self.dir / "log" / "journal.jsonl", cutting=True)
+            except (OSError, ValueError, RecursionError):
+                return None
         return textutil.rewind_cut_point(self.agent.items, record, text, nth, origins=origins, users=users,
-                                         provider=provider.name if provider else None)
+                                         provider=provider.name if provider else None,
+                                         summary_index=summary.index if summary else None)
 
     def _turn_cut(self, record: dict[str, Any] | None, shown: list[dict[str, Any]], n: int) -> int | None:
         text, nth = textutil.rewind_match(shown, n)
         snippet = text.strip()[:200]
-        users = [event for event, _ in export.paired_journal(self.dir) if event.get("kind") == "user"]
+        try:
+            users = message_ids.visible_users(self.dir / "log" / "journal.jsonl")
+        except (OSError, ValueError, RecursionError):
+            # * A malformed boundary cannot authorize removal of any conversation history.
+            return None
         # * Delivered messages also occupy user items but have no checkpoint. Count their actual expansions.
         turns = 0
         for event in users:
@@ -1234,10 +1322,23 @@ class Controller:
                 if snippet in export.user_text(str(event.get("text", ""))):
                     nth += 1
             elif turns == n:
+                origins = self.agent.meta["user_origins"]
+                refs = {entry["msg_id"] for entry in origins.get("entries", ())}
+                if event["msg_id"] in refs or (origins.get("complete") and refs and None not in refs):
+                    return textutil.bound_cut_point(self.agent.items, record, event, users, origins,
+                                                    self.agent.provider.name)
                 break
             else:
                 turns += 1
+        else:
+            return None
         return self.cut_point(record, text, nth, users=users)
+
+    def _check_cut(self, cut: int, users: int) -> history_cut.Cut:
+        try:
+            return history_cut.plan(self.dir, self.agent.meta, self.agent.items, self.agent.provider.name, cut, users)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ControlError(str(exc)) from None
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
@@ -1289,6 +1390,7 @@ class Controller:
         text = shown[n]["text"]
         cut = self._turn_cut(record, shown, n)
         code, talk = what in ("code", "both"), what in ("conversation", "both")
+        selection = self._check_cut(cut, n) if talk and cut is not None else None
         changes: list[tuple[str, str]] = []
         if code and (self.snaps.disabled or not record or not record.get("commit")):
             raise ControlError(self.snaps.disabled or "No saved file checkpoint for this message.")
@@ -1302,8 +1404,9 @@ class Controller:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
-        self.invalidate_suggestion()
-        self.agent.keepalive.invalidate()
+        if code and changes:
+            self.invalidate_suggestion()
+            self.agent.keepalive.invalidate()
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
         overwritten: list[str] = []
@@ -1316,21 +1419,32 @@ class Controller:
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
         if talk and cut is not None:
+            restored = "Project files were already restored separately. " if code and changes else ""
             with self.lock:
-                self.idle()
+                problem = None
                 try:
-                    session.rewind_conversation(self.agent, cut, n, acquire_lock=False)
-                except (OSError, ValueError) as exc:
-                    raise ControlError(f"The conversation could not be rewound: {exc}") from None
-                self.mine(rewound=True)
-            self.save_messages(records[:max(n - offset, 0)])
-            self.fresh = self.fresh or cut == 0
+                    self.idle()
+                    session.rewind_conversation(self.agent, cut, n, acquire_lock=False, selection=selection,
+                                                records=records[:max(n - offset, 0)])
+                except rewind.CommittedError as exc:
+                    problem = str(exc)
+                except (OSError, ValueError, RecursionError, ControlError) as exc:
+                    raise ControlError(f"{restored}Conversation rewind failed. {exc}") from None
+                self.fresh = not self.agent.items
+                try:
+                    if not (code and changes):
+                        self.invalidate_suggestion()
+                    self.mine(rewound=True)
+                except Exception as exc:
+                    problem = f"{problem or 'The conversation was rewound.'} Could not refresh the session. {exc}"
+                if problem:
+                    raise ControlError(restored + problem)
             if not code and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
                                         f"the files kept the changes made after it: {listing}.")
         elif code and changes:
             with self.lock:
-                if state := session.save_rewind_meta(self.agent, conversation=False):
+                if state := session.save_file_rewind_meta(self.agent):
                     self._consume_journal(local=True)
                     self.agent.observe("todos", **state)
             first = (text.strip().splitlines() or [""])[0]
@@ -1378,6 +1492,7 @@ class Controller:
         records = self.messages()
         offset = len(shown) - len(records)                 # records line up with the newest messages
         items, kept = list(self.agent.items), records[:max(n + 1 - offset, 0)]
+        selection = None
         if n + 1 < len(shown):                             # a reply before the last: cut before the next message
             nxt = n + 1
             record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
@@ -1385,23 +1500,25 @@ class Controller:
             if cut is None:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
-            items = items[:cut]
+            selection = self._check_cut(cut, nxt)
+            items, kept = selection.items, selection.records(kept)
+        meta = selection.meta if selection else history_cut.baseline(self.agent.meta, items, self.agent.provider.name)
         d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
+        session.copy_memory(self.dir, d, selection.memory if selection else None)
         for name in ("config.json", "prompt.md", "snapshots.json", "todos.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
         for name in ("images", "snapshots.git"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)
-        session.copy_journal(self.dir, d)
+        session.copy_journal(self.dir, d, rewind_users=n + 1 if n + 1 < len(shown) else None)
         if n + 1 < len(shown):                             # what came after, taken back as a rewind takes it back
             with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),
                                     "kind": "rewind", "users": n + 1}) + "\n")
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
-        meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        session.history_boundary(meta, items, self.agent.provider.name)
+        meta = {**meta, "status": "idle", "finish_summary": None}
         session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False

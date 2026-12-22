@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from edit_helpers import expected_webp, make_png as png_bytes
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, default_tool_names, load_runtime, make_session, meta, say, transcript
 from freehand import control, export, headless, session, textutil
@@ -29,7 +30,7 @@ INCLUDED = "This image is included in the next request as an image input."
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
-def png_bytes(width=7, height=5):
+def png_header(width=7, height=5):
     return (PNG_SIG + b"\x00\x00\x00\rIHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
             + b"\x08\x06\x00\x00\x00" + b"\x00\x00\x00\x00")
 
@@ -225,8 +226,8 @@ def test_view_image_e2e_metadata_order_and_journal(tmp_path, outside):
     image_item = items[call_index + 2]
     caption, part = image_item["content"]
     assert caption == {"type": "input_text", "text": f"[harness] view_image {arg}"}
-    encoded = base64.b64encode(data).decode()
-    assert part["type"] == "input_image" and part["image_url"] == "data:image/png;base64," + encoded
+    encoded = base64.b64encode(expected_webp(data)).decode()
+    assert part["type"] == "input_image" and part["image_url"] == "data:image/webp;base64," + encoded
     result = output["output"]
     for fact in (f"Image: {arg}", "Format: PNG", "Dimensions: 7x5", f"Size: {len(data)} bytes", INCLUDED):
         assert fact in result
@@ -237,7 +238,7 @@ def test_view_image_e2e_metadata_order_and_journal(tmp_path, outside):
     pictures = [i for i, item in enumerate(sent) if item.get("role") == "user" and image_parts(item)]
     assert out == fc + 1 and pictures == [fc + 2]
     assert sent[pictures[0]]["content"][0]["text"] == f"[harness] view_image {arg}"
-    assert sent[pictures[0]]["content"][1]["image_url"] == "data:image/png;base64," + encoded
+    assert sent[pictures[0]]["content"][1]["image_url"] == "data:image/webp;base64," + encoded
 
     raw = (h / "log" / "journal.jsonl").read_text()
     records = [json.loads(line) for line in raw.splitlines()]
@@ -348,7 +349,7 @@ def test_view_image_is_hidden_and_rejected_when_tools_are_disabled(tmp_path, mon
 # ---- header bounds and metadata --------------------------------------------------------------------- #
 VALID_HEADERS = [
     ("png", png_bytes(640, 480), {"w": 640, "h": 480}),
-    ("png-max-bound", png_bytes(2**31 - 1, 1), {"w": 2**31 - 1, "h": 1}),
+    ("png-max-bound", png_header(2**31 - 1, 1), {"w": 2**31 - 1, "h": 1}),
     ("gif", gif_bytes(320, 200), {"w": 320, "h": 200}),
     ("jpeg-nf1", jpeg_bytes(10, 20, nf=1), {"w": 10, "h": 20}),
     ("jpeg-nf3", jpeg_bytes(7, 5, nf=3), {"w": 7, "h": 5}),
@@ -362,10 +363,10 @@ VALID_HEADERS = [
 
 BROKEN_HEADERS = [
     ("png-sig-plus-0x01", PNG_SIG + b"\x01" + b"\x00" * 40),
-    ("png-truncated", png_bytes()[:32]),
-    ("png-zero-width", png_bytes(0, 5)),
-    ("png-zero-height", png_bytes(5, 0)),
-    ("png-too-wide", png_bytes(2**31, 5)),
+    ("png-truncated", png_header()[:32]),
+    ("png-zero-width", png_header(0, 5)),
+    ("png-zero-height", png_header(5, 0)),
+    ("png-too-wide", png_header(2**31, 5)),
     ("png-bad-ihdr-length", PNG_SIG + b"\x00\x00\x00\x0cIHDR" + b"\x00" * 40),
     ("png-bad-ihdr-type", PNG_SIG + b"\x00\x00\x00\rXHDR" + b"\x00" * 40),
     ("gif89atest", b"GIF89atest"),
@@ -477,12 +478,12 @@ def test_view_image_wire_order_across_provider_formats(tmp_path, scenario, call_
         "view-and-write": [("one.png", one)],
         "error-middle": [("one.png", one), ("two.png", two)],
     }
-    expected_images = [(f"[harness] view_image {path}", data)
+    expected_images = [(f"[harness] view_image {path}", expected_webp(data))
                        for path, data in expected_by_scenario[scenario]]
     assert len(expected_images) == image_count
     for item, (caption, data) in zip(pictures, expected_images):
         assert item["content"][0]["text"] == caption
-        assert item["content"][1]["image_url"] == "data:image/png;base64," + base64.b64encode(data).decode()
+        assert item["content"][1]["image_url"] == "data:image/webp;base64," + base64.b64encode(data).decode()
 
     # Chat Completions conversion: assistant tool_calls, every tool result, then the image messages.
     chat = providers.convert(items, providers.RESPONSES, providers.CHAT)
@@ -500,7 +501,7 @@ def test_view_image_wire_order_across_provider_formats(tmp_path, scenario, call_
     for (_, message), (caption, data) in zip(chat_images, expected_images):
         assert message["content"][0] == {"type": "text", "text": caption}
         assert message["content"][1] == {
-            "type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}
+            "type": "image_url", "image_url": {"url": "data:image/webp;base64," + base64.b64encode(data).decode()}}
 
     # chat_to_responses keeps the same barrier and image captions.
     back = providers.chat_to_responses(chat)
@@ -516,7 +517,7 @@ def test_view_image_wire_order_for_chat_server(tmp_path):
     work.mkdir(parents=True, exist_ok=True)
     data = png_bytes(7, 5)
     (work / "one.png").write_bytes(data)
-    encoded = base64.b64encode(data).decode()
+    encoded = base64.b64encode(expected_webp(data)).decode()
     srv = FakeChat([{"tool_calls": [("view_image", {"path": "one.png"}),
                                     ("view_image", {"path": "missing.png"})]}, {"content": "done"}])
     config = {"provider": "openai-chat", "model": "some/model"}
@@ -547,7 +548,7 @@ def test_view_image_wire_order_for_chat_server(tmp_path):
     image = messages[image_indices[0]]
     assert image["content"][0] == {"type": "text", "text": "[harness] view_image one.png"}
     assert image["content"][1] == {"type": "image_url",
-                                   "image_url": {"url": "data:image/png;base64," + encoded}}
+                                   "image_url": {"url": "data:image/webp;base64," + encoded}}
 
 
 # ---- P0: UI, control and export --------------------------------------------------------------------- #
@@ -578,8 +579,8 @@ def test_control_history_and_html_export_render_view_image_success_and_failure(t
     assert "limit" in too_big["output"] and bad_path in missing["output"]
 
     document = export.export_html(h)
-    encoded = base64.b64encode(data).decode()
-    assert f'src="data:image/png;base64,{encoded}"' in document
+    encoded = base64.b64encode(expected_webp(data)).decode()
+    assert f'src="data:image/webp;base64,{encoded}"' in document
     assert base64.b64encode(big).decode() not in document
     blocks = re.findall(r'<details class="tool bad">.*?</details>', document, re.S)
     assert len(blocks) == 2
@@ -1009,7 +1010,8 @@ def test_write_file_manual_transcript_edit_keeps_image_and_viewed_journal(tmp_pa
     finally:
         srv.close()
     sent = srv.requests[1]["input"]
-    assert any(part.get("type") == "input_image" and part["image_url"].endswith(image)
+    payload = base64.b64encode(expected_webp(png)).decode() if "w" in expected[0] else image
+    assert any(part.get("type") == "input_image" and part["image_url"].endswith(payload)
                for item in sent for part in image_parts(item))
     assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
     edits = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()
@@ -1409,7 +1411,7 @@ def test_image_rejection_is_stripped_and_retried(tmp_path, status):
         h = make_session(tmp_path, srv.url, auth="none", max_turns=5)
         agent = load_runtime(h).Agent(h)
         agent.start()
-        image = {"type": "input_image", "image_url": "data:image/png;base64,invalid-payload"}
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png_bytes()).decode()}
         assert agent.submit("inspect", images=[image]) == ("replied", "recovered")
     finally:
         srv.close()

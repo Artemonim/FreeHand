@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -86,6 +88,14 @@ LEAK_FRAGMENTS = (
     "sig0",
     "abcdef1234567890",
 )
+# * Minimal advisory shape measured from pip-audit 2.10.1, not a vulnerability claim.
+PILLOW_AUDIT_ADVISORY = {
+    "id": "CVE-2026-137940",
+    "fix_versions": [],
+    "aliases": ["GHSA-rr9w-vmjp-9cg9"],
+}
+PILLOW_AUDIT_NOW = datetime(2026, 12, 22, 16, 36, tzinfo=timezone.utc)
+PILLOW_AUDIT_DEADLINE = datetime(2026, 12, 29, 16, 36, tzinfo=timezone.utc)
 
 
 def _csharp_compiler():
@@ -225,6 +235,34 @@ def run_coverage(args):
     raise SystemExit("fake uv: unsupported coverage command " + command)
 
 
+def run_build(args):
+    clock = os.environ.get("FAKE_UV_BUILD_CLOCK")
+    if not clock:
+        return run_tool([sys.executable, "-u", *args])
+    # * Only the approved clock seam changes; the real build entry point still executes.
+    program = """
+import os
+import runpy
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.argv = sys.argv[1:]
+script = Path(sys.argv[0]).resolve()
+sys.path.insert(0, str(script.parent))
+namespace = runpy.run_path(str(script))
+
+
+def fixed_now():
+    return datetime.fromisoformat(os.environ["FAKE_UV_BUILD_CLOCK"])
+
+
+namespace["main"].__globals__["utc_now"] = fixed_now
+raise SystemExit(namespace["main"]())
+"""
+    return run_tool([sys.executable, "-u", "-c", program, *args])
+
+
 def run_pip_audit(args):
     mode = os.environ.get("FAKE_UV_PIP_AUDIT_MODE", "ok")
     if mode == "network":
@@ -240,6 +278,10 @@ def run_pip_audit(args):
     capture = os.environ.get("FAKE_UV_AUDIT_REQUIREMENTS")
     if capture:
         Path(capture).write_text(text, encoding="utf-8")
+    report = os.environ.get("FAKE_UV_PIP_AUDIT_REPORT")
+    if report:
+        sys.stdout.write(Path(report).read_text(encoding="utf-8"))
+        return int(os.environ.get("FAKE_UV_PIP_AUDIT_EXIT", "0"))
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
     dependencies = []
@@ -347,7 +389,7 @@ def main():
     if argv[:3] == ["run", "--no-sync", "python"]:
         rest = argv[3:]
         if rest[:2] == ["-u", "tools/ci/build.py"]:
-            return run_tool([sys.executable, "-u", *rest[1:]])
+            return run_build(rest[1:])
         if rest[:2] in (["-m", "py_compile"], ["-m", "compileall"]):
             return run_tool([sys.executable, *rest])
         if rest[:1] in (
@@ -840,7 +882,10 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
         "FAKE_UV_COVERAGE_PERCENT",
         "FAKE_UV_COVERAGE_STATEMENTS",
         "FAKE_UV_PIP_AUDIT_MODE",
+        "FAKE_UV_PIP_AUDIT_REPORT",
+        "FAKE_UV_PIP_AUDIT_EXIT",
         "FAKE_UV_AUDIT_REQUIREMENTS",
+        "FAKE_UV_BUILD_CLOCK",
         "FAKE_UV_SYNC_CHECK_STALE",
         "FAKE_UV_SYNC_WRITE_MARKER",
         "FAKE_NPM_LOG",
@@ -1053,6 +1098,126 @@ def _applicable_pins(path: Path) -> set[tuple[str, Version]]:
         assert pin.operator == "==", line
         pins.add((canonicalize_name(requirement.name), Version(pin.version)))
     return pins
+
+
+def _export_locked_requirements(root: Path, env: dict[str, str], output: Path) -> None:
+    result = subprocess.run(
+        [
+            REAL_UV,
+            "export",
+            "--frozen",
+            "--no-default-groups",
+            "--extra",
+            "dev",
+            "--group",
+            "ci",
+            "--no-hashes",
+            "--no-emit-project",
+            "--no-header",
+            "--no-annotate",
+            "--output-file",
+            str(output),
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _write_pillow_audit_report(
+    path: Path, requirements: Path, *, fix_versions: list[str] | None = None
+) -> None:
+    pins = sorted(_applicable_pins(requirements), key=lambda pin: (pin[0], str(pin[1])))
+    dependencies = [
+        {"name": name, "version": str(version), "vulns": []} for name, version in pins
+    ]
+    pillow = [item for item in dependencies if item["name"] == "pillow"]
+    assert len(pillow) == 1
+    assert pillow[0]["version"] == "13.0.0"
+    advisory = copy.deepcopy(PILLOW_AUDIT_ADVISORY)
+    if fix_versions is not None:
+        advisory["fix_versions"] = list(fix_versions)
+    pillow[0]["vulns"] = [advisory]
+    payload = {"dependencies": dependencies, "fixes": []}
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+
+def _pillow_security_env(
+    root: Path,
+    tmp_path: Path,
+    ci_shims: dict,
+    moment: datetime,
+    *,
+    fix_versions: list[str] | None = None,
+) -> tuple[dict[str, str], Path, Path, Path]:
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    captured = tmp_path / "audited-requirements.txt"
+    oracle = tmp_path / "oracle-requirements.txt"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_AUDIT_REQUIREMENTS=str(captured),
+    )
+    _export_locked_requirements(root, env, oracle)
+    audit_report = tmp_path / "pip-audit-report.json"
+    _write_pillow_audit_report(audit_report, oracle, fix_versions=fix_versions)
+    env.update(
+        FAKE_UV_PIP_AUDIT_REPORT=str(audit_report),
+        FAKE_UV_PIP_AUDIT_EXIT="1",
+        FAKE_UV_BUILD_CLOCK=moment.isoformat(),
+    )
+    return env, uv_log, captured, oracle
+
+
+def _uv_pip_audit_calls(path: Path) -> list[list[str]]:
+    if not path.is_file():
+        return []
+    calls = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        argv = json.loads(line)
+        if argv[:3] == ["run", "--no-sync", "pip-audit"]:
+            calls.append(argv)
+    return calls
+
+
+def _approved_pillow_unit_report() -> dict:
+    return {
+        "dependencies": [
+            {
+                "name": "pillow",
+                "version": "13.0.0",
+                "vulns": [copy.deepcopy(PILLOW_AUDIT_ADVISORY)],
+            },
+            {"name": "example", "version": "1.0", "vulns": []},
+        ],
+        "fixes": [],
+    }
+
+
+def _approved_pillow_unit_pins() -> set[tuple[str, Version]]:
+    return {("pillow", Version("13.0.0")), ("example", Version("1.0"))}
+
+
+@pytest.fixture
+def ci_build_module(monkeypatch):
+    tools = ROOT / "tools" / "ci"
+    monkeypatch.syspath_prepend(str(tools))
+    for name in ("inputs", "windows_headless"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    name = "_freehand_local_ci_build_under_test"
+    spec = importlib.util.spec_from_file_location(name, tools / "build.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
 
 
 @requires_pwsh
@@ -1592,6 +1757,220 @@ def test_security_audits_locked_dev_and_ci_pins(tmp_path, ci_shims):
     assert audited, "pip-audit received no pins"
     missing = expected - audited
     assert not missing, f"security audit omitted locked dev/ci pins: {sorted(missing)}"
+
+
+@requires_ci
+def test_security_pillow_exception_report_is_visible_and_never_cached(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path, lock=True)
+    just_before = PILLOW_AUDIT_DEADLINE - timedelta(microseconds=1)
+    env, uv_log, captured, oracle = _pillow_security_env(
+        root, tmp_path, ci_shims, just_before
+    )
+    args = ("-SkipLaunch", "-SkipBrowser", "-SkipBuild", "-SkipCoverage")
+
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "warn" and report["ci"]["passed"] is True
+    stage = _stages(report)["security"]
+    assert stage["status"] == "warn"
+    expected_exception = {
+        "package": "pillow",
+        "version": "13.0.0",
+        "id": "CVE-2026-137940",
+        "alias": "GHSA-rr9w-vmjp-9cg9",
+        "expires_at_utc": "2026-12-29T16:36:00Z",
+    }
+    assert stage["details"]["pip_audit_exception"] == expected_exception
+    assert [
+        (issue["rule"], issue["tool"], issue["count"]) for issue in report["issues"]
+    ] == [("pip_audit_exception", "security", 1)]
+    visible = (
+        "pillow",
+        "13.0.0",
+        "CVE-2026-137940",
+        "GHSA-rr9w-vmjp-9cg9",
+        "2026-12-29T16:36:00Z",
+    )
+    for value in visible:
+        assert value in stage["note"]
+    assert "[warn] security" in first.stdout
+    security_log = (root / ".ci_cache/logs/security_last.log").read_text(
+        encoding="utf-8"
+    )
+    for value in visible:
+        assert value in security_log
+
+    cache = root / ".ci_cache"
+    for extension in ("trusted", "sha256", "meta.json"):
+        assert not (cache / f"security.{extension}").exists()
+    assert _applicable_pins(captured) == _applicable_pins(oracle)
+    calls = _uv_pip_audit_calls(uv_log)
+    assert len(calls) == 1
+    call = calls[0]
+    assert not any(
+        argument == "--ignore" or argument.startswith("--ignore=") for argument in call
+    )
+    assert not any(
+        argument == "--ignore-vuln" or argument.startswith("--ignore-vuln=")
+        for argument in call
+    )
+    assert call.count("--requirement") == 1
+    assert call.count("--cache-dir") == 1
+    assert "--strict" in call and "--no-deps" in call and "--disable-pip" in call
+    assert call[call.index("--format") + 1] == "json"
+    first_cache = Path(call[call.index("--cache-dir") + 1])
+    assert first_cache.name == "audit-cache"
+
+    second = _run_ci(root, env, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    report2 = _load_report(root)
+    _validate_report(report2)
+    assert report2["status"] == "warn"
+    stage2 = _stages(report2)["security"]
+    assert stage2["status"] == "warn"
+    assert stage2["details"]["pip_audit_exception"] == expected_exception
+    for extension in ("trusted", "sha256", "meta.json"):
+        assert not (cache / f"security.{extension}").exists()
+    assert _applicable_pins(captured) == _applicable_pins(oracle)
+    calls = _uv_pip_audit_calls(uv_log)
+    assert len(calls) == 2
+    second_call = calls[1]
+    second_cache = Path(second_call[second_call.index("--cache-dir") + 1])
+    assert first_cache != second_cache
+    assert first_cache.parent != second_cache.parent
+    assert _uv_stage_count(uv_log, "security") == 2
+
+
+@requires_ci
+@pytest.mark.parametrize(
+    ("moment", "fix_versions"),
+    [
+        (PILLOW_AUDIT_DEADLINE, None),
+        (datetime(2027, 12, 22, 16, 36, tzinfo=timezone.utc), None),
+        (PILLOW_AUDIT_NOW, ["13.0.1"]),
+    ],
+    ids=("at_deadline", "after_deadline", "published_fix_before_deadline"),
+)
+def test_security_pillow_exception_fail_closed_for_deadline_and_published_fix(
+    tmp_path, ci_shims, moment, fix_versions
+):
+    root = _make_fixture(tmp_path, lock=True)
+    env, uv_log, _, _ = _pillow_security_env(
+        root, tmp_path, ci_shims, moment, fix_versions=fix_versions
+    )
+    args = ("-SkipLaunch", "-SkipBrowser", "-SkipBuild", "-SkipCoverage")
+    result = _run_ci(root, env, *args)
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["status"] == "fail" and report["ci"]["passed"] is False
+    stage = _stages(report)["security"]
+    assert stage["status"] == "fail"
+    assert "CVE-2026-137940" in stage["note"]
+    assert any(issue["tool"] == "security" for issue in report["issues"])
+    for extension in ("trusted", "sha256", "meta.json"):
+        assert not (root / f".ci_cache/security.{extension}").exists()
+    assert len(_uv_pip_audit_calls(uv_log)) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "second_advisory",
+        "canonical_duplicate",
+        "duplicate_advisory",
+        "package_mismatch",
+        "version_mismatch",
+        "id_mismatch",
+        "alias_mismatch",
+        "missing_aliases",
+        "extra_alias",
+        "missing_fix_versions",
+        "missing_fixes",
+        "nonempty_fixes",
+        "wrong_success_exit",
+        "wrong_error_exit",
+        "clean_report_exit_one",
+        "missing_pin",
+        "unexpected_pin",
+        "pin_version_mismatch",
+        "skip_reason",
+        "missing_vulns",
+        "malformed_json",
+        "wrong_schema",
+    ],
+)
+def test_pillow_exception_dense_fail_closed_matrix(ci_build_module, case):
+    payload = _approved_pillow_unit_report()
+    expected = _approved_pillow_unit_pins()
+    returncode = 1
+    output = None
+    vulnerability = payload["dependencies"][0]["vulns"][0]
+    if case == "second_advisory":
+        payload["dependencies"][1]["vulns"].append(
+            {"id": "CVE-2026-999999", "fix_versions": [], "aliases": []}
+        )
+    elif case == "canonical_duplicate":
+        duplicate = copy.deepcopy(payload["dependencies"][0])
+        duplicate["name"] = "Pillow"
+        duplicate["vulns"] = []
+        payload["dependencies"].append(duplicate)
+    elif case == "duplicate_advisory":
+        payload["dependencies"][0]["vulns"].append(copy.deepcopy(vulnerability))
+    elif case == "package_mismatch":
+        payload["dependencies"][0]["name"] = "pillow-fork"
+        expected = {("pillow-fork", Version("13.0.0")), ("example", Version("1.0"))}
+    elif case == "version_mismatch":
+        payload["dependencies"][0]["version"] = "13.0.1"
+        expected = {("pillow", Version("13.0.1")), ("example", Version("1.0"))}
+    elif case == "id_mismatch":
+        vulnerability["id"] = "CVE-2026-000000"
+    elif case == "alias_mismatch":
+        vulnerability["aliases"] = ["GHSA-xxxx-xxxx-xxxx"]
+    elif case == "missing_aliases":
+        del vulnerability["aliases"]
+    elif case == "extra_alias":
+        vulnerability["aliases"].append("GHSA-aaaa-bbbb-cccc")
+    elif case == "missing_fix_versions":
+        del vulnerability["fix_versions"]
+    elif case == "missing_fixes":
+        del payload["fixes"]
+    elif case == "nonempty_fixes":
+        payload["fixes"] = [{"name": "pillow", "version": "13.0.1"}]
+    elif case == "wrong_success_exit":
+        returncode = 0
+    elif case == "wrong_error_exit":
+        returncode = 2
+    elif case == "clean_report_exit_one":
+        for dependency in payload["dependencies"]:
+            dependency["vulns"] = []
+    elif case == "missing_pin":
+        payload["dependencies"].pop()
+    elif case == "unexpected_pin":
+        payload["dependencies"].append({"name": "extra", "version": "1.0", "vulns": []})
+    elif case == "pin_version_mismatch":
+        payload["dependencies"][1]["version"] = "1.0.1"
+    elif case == "skip_reason":
+        payload["dependencies"][1]["skip_reason"] = "network unavailable"
+    elif case == "missing_vulns":
+        del payload["dependencies"][1]["vulns"]
+    elif case == "malformed_json":
+        output = '{"dependencies":['
+    elif case == "wrong_schema":
+        output = "[]"
+    else:
+        raise AssertionError(f"Unhandled audit matrix case: {case}")
+    if output is None:
+        output = json.dumps(payload)
+
+    with pytest.raises((RuntimeError, ValueError, KeyError, TypeError)):
+        ci_build_module.evaluate_pip_audit(
+            output, returncode, expected, PILLOW_AUDIT_NOW
+        )
 
 
 @requires_ci

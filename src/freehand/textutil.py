@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from typing import Any
 
-from freehand.runtime import providers, subagent_usage
+from freehand.runtime import providers, subagent_usage, user_origins
 from freehand.runtime.agent import IMAGE_TYPES, Agent, user_digest
 
 ESCAPES = re.compile(r"\x1b\[[0-9;:?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]"
@@ -220,9 +220,37 @@ def _unpaired_image_text(content: Any, users: list[dict[str, Any]]) -> str | Non
     return originals.pop() if len(originals) == 1 else None
 
 
+def bound_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, target: dict[str, Any],
+                    users: list[dict[str, Any]], origins: dict[str, Any], provider: str) -> int | None:
+    """Resolve a journal turn to its verified active representation, independent of provider item offsets."""
+    from freehand.export import user_text
+
+    matches = user_origins.positions(origins, items, provider)
+    by_id = {origins["entries"][number]["msg_id"]: (i, origins["entries"][number])
+             for i, number in matches.items()}
+    snippet = user_text(str(target.get("text", "")))[:200]
+    for event in users:
+        pair = by_id.get(event["msg_id"])
+        if event["msg_id"] == target["msg_id"]:
+            if not pair or not user_origins.verified_original(pair[1], event):
+                return None
+            index = pair[0]
+            at = int(record.get("items") or 0) if record is not None else -1
+            # * A saved checkpoint can move over generated notes only, never over a confirmed human copy.
+            if 0 <= at <= index < at + 3 and all(
+                    i not in matches and _is_harness_note(items[i]) for i in range(at, index)):
+                return at
+            return index
+        if (origins["complete"] and snippet and snippet in user_text(str(event.get("text", "")))
+                and (not pair or not user_origins.verified_original(pair[1], event))):
+            # * A prior matching turn missing after a manual edit or rolling summary remains a cut barrier.
+            return None
+    return None
+
+
 def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None, text: str, nth: int, *,
                      origins: dict[str, Any] | None = None, provider: str | None = None,
-                     users: list[dict[str, Any]] | None = None) -> int | None:
+                     users: list[dict[str, Any]] | None = None, summary_index: int | None = None) -> int | None:
     # * Export imports the shared formatting helpers from this module.
     from freehand.export import user_text
 
@@ -240,6 +268,8 @@ def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None,
     marker_hits = {}
     projected = {}
     for i, item in enumerate(items):
+        if i == summary_index:
+            continue
         if _is_harness_note(item):
             notes.add(i)
         raw = user_item_text(item)
@@ -318,11 +348,17 @@ def rewind_cut_point(items: list[dict[str, Any]], record: dict[str, Any] | None,
     elif found and origins is None:
         # * Legacy callers without an origin registry use the last surviving match after a context edit.
         return found[-1]
-    elif not complete and not found and nth == 0 and 0 <= at < len(items) and user_item_text(items[at]).strip() == text:
+    elif (not complete and not found and nth == 0 and at != summary_index
+          and 0 <= at < len(items) and user_item_text(items[at]).strip() == text):
         # * Only a full text match at the recorded index identifies a literal copy of an image caption.
         target = at
     else:
         return None
+    if users is not None and origins and origins.get("version") == 2:
+        # * A legacy ordinal must not take a later ID-bound message for a missing unbound occurrence.
+        bound = user_origins.positions(origins, items, provider)
+        if target in bound and origins["entries"][bound[target]]["msg_id"]:
+            return None
     # * Conversion can shift a checkpoint into a previous reply or onto a later copy of the request.
     cut = at if 0 <= at <= target < at + 3 and all(i in notes for i in range(at, target)) else target
     if any(first <= target <= last or first <= cut <= last for first, last in conflicts):

@@ -9,12 +9,11 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Iterator
 
-from freehand.runtime import auth, shellenv
+from freehand.runtime import context_files, shellenv
 from freehand.sessions import settings as _settings
 
-PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # * per directory, the first that exists
+PROJECT_FILES = context_files.PROJECT_FILES
 # * Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
 # * (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code from it.
 GIT = ("git", "-c", "core.fsmonitor=false")
@@ -143,80 +142,9 @@ def trust(cwd: Path) -> bool | None:
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 
 
-def project_files(cwd: Path) -> list[Path]:
-    """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first."""
-    cwd = cwd.resolve()
-    root = git_root(cwd) or cwd
-    dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
-    found = []
-    for d in reversed(dirs):
-        for name in PROJECT_FILES:
-            if (d / name).is_file():
-                found.append(d / name)
-                break
-    return found
-
-
-def user_file() -> Path | None:
-    """The person's own instructions for every session: AGENTS.md in $FREEHAND_HOME."""
-    f = auth.home() / "AGENTS.md"
-    return f if f.is_file() else None
-
-
-def front_matter(text: str | Iterator[str]) -> dict[str, str]:
-    """The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
-    indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only."""
-    lines = iter(text.splitlines()) if isinstance(text, str) else text
-    if next(lines, "").strip() != "---":
-        return {}
-    out: dict[str, str] = {}
-    key = None
-    for line in lines:
-        if line.rstrip() == "---":
-            break
-        if key and line[:1] in (" ", "\t"):
-            out[key] = (out[key] + " " + line.strip()).strip()
-            continue
-        name, sep, value = line.partition(":")
-        if not sep or not name.strip() or name.lstrip().startswith("#"):
-            continue
-        key, value = name.strip(), value.strip()
-        if value in (">", "|", ">-", "|-"):
-            value = ""
-        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-            value = value[1:-1]
-        out[key] = value
-    return out
-
-
-def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
-    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [Path.home() / ".agents" / "skills", auth.home().absolute() / "skills"]
-    if project:
-        cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
-            dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
-    return dirs
-
-
-def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
-    """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
-    description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
-    found: dict[str, dict[str, str]] = {}
-    for root in skill_dirs(cwd, project):
-        for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
-            try:
-                with f.open(encoding="utf-8-sig", errors="replace") as source:
-                    meta = front_matter(source)
-            except OSError:
-                continue
-            name = meta.get("name") or f.parent.name
-            found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
-    return list(found.values())
-
-
-def _model_invocation(value: str | None) -> bool:
-    """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
-    frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
-    return (value or "").strip().lower() not in ("true", "yes", "1")
+project_files = context_files.project_files
+user_file = context_files.user_file
+front_matter = context_files.front_matter
+skill_dirs = context_files.skill_dirs
+skills = context_files.skills
+_model_invocation = context_files._model_invocation
