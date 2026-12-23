@@ -524,6 +524,10 @@
     } catch { return null; }
   }
 
+  function isKimiCodingBase(raw) {
+    return normalizeApiBase(raw) === "https://api.kimi.ai/coding/v1";
+  }
+
   const panels = {
     async files(body, sid) {
       // where the list was, per conversation: back from a file, or the tab opened again, it is there still
@@ -1364,13 +1368,17 @@
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.auth === "chatgpt" || serviceOf(p)?.id === "chatgpt";
+      const signs = (p) => !p.repair && (p.config.auth === "chatgpt" || serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.warning ? ["warn", tr("Read-only connection", "只读连接")]
         : p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
-        await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
+        let config = { ...p.config, ...(p.repair?.config || {}), ...change };
+        if (isKimiCodingBase(config.api_base) && config.api_key_env === "") {
+          config = { ...config, api_key_env: null };
+        }
+        await post("connection", { id: p.id, name: p.name, config, key });
         await loadOverview();
         if (!view.session) { view.models = null; drawModel(); }
         data = await request("connections");
@@ -1464,7 +1472,9 @@
           c.classList.add("conn-sub"); return c; };
         if (p.warning) return [sub(tr("Read-only connection", "只读连接"), p.warning)];
         const keyRow = () => {
-          if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          if (!p.repair && p.config.auth === "none") {
+            return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          }
           if (signs(p)) {
             if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
               "已用你的 ChatGPT 订阅登录。"));
@@ -1478,16 +1488,19 @@
           const keep = button(tr("Save key", "保存密钥"), async () => {
             if (!box.value.trim()) { box.focus(); return; }
             await save(p, {}, box.value.trim());
-            toast(tr("Key saved", "密钥已保存"));
+            toast(p.repair ? tr("Key saved and Kimi Coding profile updated", "密钥已保存，Kimi 配置已更新")
+              : tr("Key saved", "密钥已保存"));
           }, "ink");
           const where = { environment: tr("From your environment.", "来自环境变量。"),
             saved: tr("Saved on this computer.", "已保存在本机。") }[p.credential?.source];
+          const detail = p.repair?.message
+            ? tr("Saving will update this Kimi Coding profile. ", "保存时将更新此 Kimi Coding 配置。") + p.repair.message
+            : where || tr("Paste the key from your account with this service.", "粘贴你在这个服务上的账户密钥。");
           if (where && !modelsView.replacing) {
             const change = button(tr("Replace", "更换"), () => { modelsView.replacing = true; draw(); });
-            return sub(tr("API key", "API 密钥"), where, change);
+            return sub(tr("API key", "API 密钥"), detail, change);
           }
-          const r = sub(tr("API key", "API 密钥"), where || tr("Paste the key from your account with this service.",
-            "粘贴你在这个服务上的账户密钥。"), box, keep);
+          const r = sub(tr("API key", "API 密钥"), detail, box, keep);
           r.classList.add("key-entry");
           box.addEventListener("keydown", (event) => { if (event.key === "Enter") keep.click(); });
           if (!where) setTimeout(() => box.isConnected && box.focus());
@@ -1519,6 +1532,7 @@
         custom.setAttribute("aria-label", tr("Model ID", "模型 ID"));
         custom.hidden = true;
         const choose = async (model) => {
+          const repaired = Boolean(p.repair);
           await save(p, { model });
           if (model && modelsView.pendingDefault === p.id) {
             modelsView.pendingDefault = null;
@@ -1527,9 +1541,15 @@
             if (!view.session) { view.models = null; drawModel(); }
             data = await request("connections");
             if (active(body)) draw();
-            toast(tr(`New conversations will use ${modelLabel(model)}; another can be chosen here`,
-              `新会话将使用 ${modelLabel(model)}，可在这里更换`));
-          } else toast(tr("Model saved", "模型已保存"));
+            toast(repaired
+              ? tr(`Kimi Coding profile updated. New conversations will use ${modelLabel(model)}`,
+                `Kimi 配置已更新，新会话将使用 ${modelLabel(model)}`)
+              : tr(`New conversations will use ${modelLabel(model)}; another can be chosen here`,
+                `新会话将使用 ${modelLabel(model)}，可在这里更换`));
+          } else {
+            toast(repaired ? tr("Model saved and Kimi Coding profile updated", "模型已保存，Kimi 配置已更新")
+              : tr("Model saved", "模型已保存"));
+          }
         };
         picker.addEventListener("change", guard(async () => {
           if (picker.value === "\u0000other") { custom.hidden = false; custom.focus(); return; }
@@ -1705,8 +1725,9 @@
         if (effortNow && !efforts.some(([v]) => v === effortNow)) efforts.push([effortNow, effortNow]);
         rows.push(sub(tr("Thinking", "思考强度"), tr("How hard the model thinks before it answers.",
           "模型回答前思考的深度。"), seg(efforts, effortNow, guard(async (v) => {
+          const repaired = Boolean(p.repair);
           await save(p, { reasoning_effort: v || null });
-          toast(tr("Saved", "已保存"));
+          toast(repaired ? tr("Saved and Kimi Coding profile updated", "已保存，Kimi 配置已更新") : tr("Saved", "已保存"));
         }))));
         const more = el("div", "card conn-sub conn-links");
         const advanced = button(tr("Advanced settings", "高级设置"), () => {
@@ -1812,7 +1833,7 @@
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
-          const unfinished = preset.id !== "custom" && data.items.find((p) => !p.credential?.ready
+          const unfinished = preset.id !== "custom" && data.items.find((p) => !p.repair && !p.credential?.ready
             && matchesService(p, config) && (!p.config.api_key_env || p.config.api_key_env === config.api_key_env));
           // a local server or a custom endpoint has no model anyone could name in advance: it is saved first, and
           // made the default once a model is chosen from what it lists
@@ -2076,10 +2097,22 @@
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
-      const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
+      const kimiAuthChoices = [
+        ["auto", tr("Automatic", "自动")],
+        ["api_key", tr("API key", "API 密钥")],
+      ];
+      const authChoices = isKimiCodingBase(values.api_base) ? kimiAuthChoices : [
+        ...kimiAuthChoices,
         ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")],
-        ["none", tr("No authentication", "无需认证")]],
-      values.auth || "auto");
+        ["none", tr("No authentication", "无需认证")],
+      ];
+      const validAuth = new Set(authChoices.map(([mode]) => mode));
+      const initialAuth = values.auth ?? "auto";
+      const authKnown = typeof initialAuth === "string" && validAuth.has(initialAuth);
+      const authentication = select(
+        authKnown ? authChoices : [["", tr("Choose authentication", "选择认证方式")], ...authChoices],
+        authKnown ? initialAuth : "",
+      );
       authentication.setAttribute("aria-label", "Authentication");
       const fields = {};
       const numbers = new Set(["bash_timeout_s", "retry_budget_s", "request_max_retries", "stream_max_retries",
@@ -2394,6 +2427,14 @@
           "The connection changed. Review its limits and save again.", "连接已更改，请确认限额后重新保存。"));
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
           "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
+        if (isKimiCodingBase(fields.api_base?.value ?? values.api_base)
+            && !kimiAuthChoices.some(([mode]) => mode === authentication.value)) {
+          throw new Error(tr("Kimi Coding requires API-key authentication (auto or api_key).",
+            "Kimi Coding 需要 API 密钥认证（auto 或 api_key）。"));
+        }
+        if (!validAuth.has(authentication.value)) {
+          throw new Error(tr("Choose an authentication mode before saving.", "保存前请选择认证方式。"));
+        }
         const next = { provider: provider.value, auth: authentication.value };
         if (!modelOnly) next.unbounded_connection_retries = network;
         const overrides = Object.create(null);
@@ -2439,7 +2480,8 @@
           || normalizeApiBase(next.api_base || "") !== normalizeApiBase(values.api_base || "")
         )) next.api_key_env = null;
         const name = next.api_key_env || "OPENAI_API_KEY";
-        if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
+        const trimmedKey = key.value.trim();
+        if (trimmedKey && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
@@ -2460,11 +2502,11 @@
           let result;
           if (profile) {
             result = await post("connection", { id: profile.id || null, name: profileName.value,
-              config: next, key: key.value || null, remove_key: removeKey, default: makeDefault });
+              config: next, key: trimmedKey || null, remove_key: removeKey, default: makeDefault });
             key.value = "";
           } else await post("advanced", { values: next });
-          if (!profile && key.value) {
-            try { await post("endpoint-key", { name, key: key.value }); }
+          if (!profile && trimmedKey) {
+            try { await post("endpoint-key", { name, key: trimmedKey }); }
             catch (error) { throw new Error(tr("Defaults saved, but the key was not saved: ",
               "默认配置已保存，但密钥保存失败：") + error.message); }
             key.value = "";

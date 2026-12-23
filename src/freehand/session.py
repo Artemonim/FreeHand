@@ -255,10 +255,24 @@ def model_efforts(config: dict[str, Any], model: str | None = None, *,
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
+    api_base = config.get("api_base")
+    capabilities = {}
     if tables is None:
-        tables = [modelmetadata.clean_efforts(models_cache().get("efforts")), modelmetadata.bundled_efforts()]
-    found = modelmetadata.efforts(tables, _normalized_api_base(config.get("api_base")), name)
-    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+        cache = models_cache()
+        provider = config.get("provider")
+        capabilities = modelmetadata.scoped_capabilities(cache, provider or providers.RESPONSES, api_base, name)
+        if not capabilities and not provider:
+            capabilities = modelmetadata.scoped_capabilities(cache, None, api_base, name)
+        scoped = modelmetadata.scoped_efforts(capabilities)
+        if scoped is not None:
+            return scoped
+        tables = [modelmetadata.clean_efforts(cache.get("efforts")), modelmetadata.bundled_efforts()]
+    found = modelmetadata.efforts(tables, _normalized_api_base(api_base), name)
+    if found is None:
+        return list(modelmetadata.DEFAULT_EFFORTS)
+    if capabilities.get("thinking_type") == "only":
+        return [level for level in found if level != "none"]
+    return found
 
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
@@ -337,7 +351,7 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None, *,
     from freehand import connections
     try:
         with edit_settings() as data:
-            updated, dropped = connections.switch_provider(data, name, extra or {})
+            updated, dropped = connections.switch_provider(data, name, extra or {}, normalized=True)
             data.update(updated)
             if credential is not None:
                 auth.Store().set_api_key(*credential)

@@ -61,8 +61,11 @@ def same_destination(current: dict[str, Any], changes: dict[str, Any]) -> bool:
 
 def _apply_chat_effort(config: dict, extra: dict) -> None:
     effort = config["reasoning_effort"]
-    host, _, slug = providers._chat_target(normalized_api_base(config.get("api_base")), config["model"])
-    fields = providers.chat_effort_mapping(effort, host, slug)
+    base = normalized_api_base(config.get("api_base"))
+    model = str(extra.get("model") or config["model"])
+    host, _, slug = providers._chat_target(base, model)
+    fields = providers.chat_effort_mapping(effort, host, slug, api_base=base,
+                                           provider=config.get("provider") or providers.CHAT, model=model)
     reasoning = extra["reasoning"] if isinstance(extra.get("reasoning"), dict) else {}
     if fields is None and effort not in ("none", "off"):
         # * An unknown server may reject either spelling unless the profile explicitly uses it.

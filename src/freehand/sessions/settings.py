@@ -63,11 +63,11 @@ def _parse_settings(raw: bytes | None) -> tuple[dict, bool]:
         raise
     except (ValueError, RecursionError):
         raise SettingsError(f"{path} cannot be decoded as UTF-8 JSON.") from None
-    normalized = _normalize_settings(data)
+    normalized = _normalize_settings(data, repair_kimi_auth=True)
     return normalized, raw is not None and normalized != data
 
 
-def _normalize_settings(data: dict) -> dict:
+def _normalize_settings(data: dict, *, repair_kimi_auth: bool = False) -> dict:
     from freehand import connections
 
     path = settings_path()
@@ -93,7 +93,7 @@ def _normalize_settings(data: dict) -> dict:
             bash_jobs.settings(data["bash_jobs"])
         if "prompt_cache" in data:
             prompt_cache.profiles(data["prompt_cache"])
-        return connections.materialize(data)
+        return connections.materialize(data, repair_kimi_auth=repair_kimi_auth)
     except (RecursionError, UnicodeError):
         raise SettingsError(f"{path} cannot be saved as UTF-8 JSON.") from None
     except ValueError as exc:
@@ -140,9 +140,26 @@ def edit_settings(write_json: Callable[[Path, Any], None]) -> Iterator[dict[str,
         raw = _settings_bytes(locked=True)
         data, migration = _parse_settings(raw)
         original = json.dumps(data)
+        before = {cid: json.dumps(profile["config"], sort_keys=True) for cid, profile in data["connections"].items()}
+        active_before = data["active_connection"]
         yield data
         if json.dumps(data) != original:
-            data = _normalize_settings(data)
+            from freehand import connections
+
+            # * Unrelated edits must leave other profiles available for repair.
+            profiles = data.get("connections")
+            if isinstance(profiles, dict):
+                for cid, profile in profiles.items():
+                    if not isinstance(profile, dict):
+                        continue
+                    config = profile.get("config")
+                    activated = data.get("active_connection") == cid != active_before
+                    if activated or json.dumps(config, sort_keys=True) != before.get(cid):
+                        try:
+                            connections.check_route(config)
+                        except ValueError as exc:
+                            raise SettingsError(str(exc)) from None
+            data = _normalize_settings(data, repair_kimi_auth=True)
         elif not migration:
             return
         path = settings_path()

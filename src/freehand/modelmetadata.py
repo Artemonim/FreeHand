@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import Any
 import urllib.parse
 
+from freehand.runtime import model_caps, providers, routes
+
 LIMITS = ("context_window", "max_output_tokens")
-# Freehand's reasoning effort levels, in order; "none" turns thinking off where a model allows that.
-LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
-DEFAULT_EFFORTS = ("low", "medium", "high", "xhigh", "max")      # what a model without published levels is offered
+LEVELS = model_caps.LEVELS
+DEFAULT_EFFORTS = model_caps.DEFAULT_EFFORTS
 # * The bundled service names also cover catalog entries without an API address. Custom endpoints use their host.
 HOST_PROVIDERS = (("api.openai.com", "openai"), ("chatgpt.com", "openai"),
                   ("openrouter.ai", "openrouter"), ("api.kimi.ai", "kimi-coding"))
@@ -20,13 +21,41 @@ def clean(value: Any) -> dict[str, Any]:
     """Only public, well-formed capability fields may reach the connection editor."""
     if not isinstance(value, dict):
         return {}
-    result = {k: value[k] for k in LIMITS if type(value.get(k)) is int and 0 < value[k] <= 100_000_000}
-    modalities = value.get("input_modalities")
-    if isinstance(modalities, list) and modalities and all(isinstance(m, str) and m for m in modalities):
-        result["input_modalities"] = sorted(set(modalities))
-    if type(value.get("reasoning")) is bool:
-        result["reasoning"] = value["reasoning"]
+    result = {k: value[k] for k in LIMITS if model_caps.valid_limit(value.get(k)) is not None}
+    result.update(model_caps.clean(value))
     return result
+
+
+def scoped_source_key(provider: str | None, api_base: str | None, sources: dict | None = None) -> str:
+    """A base without a protocol identifies a discovery source only when there is exactly one match."""
+    if provider:
+        if not api_base and isinstance(provider, str) and provider in providers.PROVIDERS:
+            api_base = providers.get(provider).api_base
+        return model_caps.source_key(provider, api_base)
+    base = routes.normalized_api_base(api_base)
+    matches = [k for k in sources or {} if base and isinstance(k, str) and k.partition("|")[2] == base]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def scoped_capabilities(cache: dict[str, Any], provider: str | None, api_base: str | None,
+                        model: str) -> dict[str, Any]:
+    """Resolve an exact model ID in an existing models.json snapshot without consulting the flat catalog."""
+    sources = cache.get("sources") if isinstance(cache, dict) else None
+    if not isinstance(sources, dict) or not isinstance(model, str) or not model:
+        return {}
+    key = scoped_source_key(provider, api_base, sources)
+    return model_caps.clean(model_caps.source_models(sources, key).get(model))
+
+
+def scoped_efforts(capabilities: dict[str, Any]) -> list[str] | None:
+    """An absence of information allows fallback. An explicit empty list is authoritative."""
+    levels = capabilities.get("reasoning_efforts")
+    thinking = capabilities.get("thinking_type")
+    if isinstance(levels, list):
+        return [level for level in levels if thinking != "only" or level != "none"]
+    if thinking == "none" or capabilities.get("reasoning") is False:
+        return []
+    return None
 
 
 def capabilities(info: dict[str, Any]) -> dict[str, Any]:

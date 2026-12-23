@@ -11,7 +11,7 @@ from `~/.agents/skills/` even when `$FREEHAND_HOME` is set.
 | `skills/` | your skills (see [Skills](usage.md#skills)) |
 | `sessions/` | one directory per session |
 | `workspaces/` | persistent working directories for No project sessions; kept when conversations are deleted |
-| `models.json` | cached model list and context windows |
+| `models.json` | cached model list, discovered capabilities and context windows by endpoint |
 | `history` | what you typed, for the up arrow |
 
 ## `config.json`
@@ -90,8 +90,11 @@ The following settings stay at the top level.
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 
 See [Providers](usage.md#providers) for login commands and local server examples. Kimi Coding uses
-`openai-chat` at `https://api.kimi.ai/coding/v1` with `KIMI_CODE_API_KEY`. The `k3.1-pro` model requires
-thinking and accepts `low`, `high` or `max`. Other effort values fall back to `high`.
+`openai-chat` at `https://api.kimi.ai/coding/v1` with `KIMI_CODE_API_KEY`. Use a Kimi Coding ID such as
+`k3.1-pro` instead of the Moonshot ID `kimi-k3.1-pro`. Kimi Coding requires thinking by default. Freehand
+uses the effort levels advertised by `/models`. Without that information, the levels are
+`low`, `high` and `max` (default `high`). Unsupported standard levels map to the nearest available level.
+`off` and unknown values fall back to the default available when the effort is resolved, usually `high`.
 
 `--connection ID_OR_NAME` selects a saved profile for one new headless session. `--provider` overrides the API.
 `--auth auto|chatgpt|api_key` overrides the authentication mode. Only the official OpenAI Responses endpoint
@@ -647,10 +650,12 @@ use **Rewind** explicitly.
 
 ### Reasoning effort
 
-Except for Kimi Coding's required thinking mode, Freehand passes the selected effort through for models with
-an effort field. Unsupported levels can return a provider error. Models with only a thinking switch do not
-have a named effort control. For Chat Completions, `request_extra` can override request fields, but cannot
-disable thinking for Kimi Coding's `k3.1-pro`. With `--connection`, explicit `--model` and `--effort` take precedence
+Freehand uses capabilities from live model discovery first, then the cached catalog, then bundled defaults.
+Kimi Coding maps unsupported standard levels to the nearest offered level. For `off` or unknown values,
+it uses the available default (usually `high`). Other providers may reject unsupported levels.
+Models with only a thinking switch do not have a named
+effort control. For Chat Completions, `request_extra` can override request fields, but cannot disable mandatory
+thinking for Kimi Coding. With `--connection`, explicit `--model` and `--effort` take precedence
 over the profile's model and provider-specific effort fields in `request_extra`.
 
 ### Status line

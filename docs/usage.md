@@ -113,8 +113,9 @@ freehand --provider openai-chat --api-base https://api.kimi.ai/coding/v1 \
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model -p "Review this project"
 ```
 
-The Claude example uses OpenRouter. Kimi Coding requires a subscription key and always enables thinking
-for `k3.1-pro`. See [model settings](config.md#model-and-provider) for effort levels.
+The Claude example uses OpenRouter. Kimi Coding requires a subscription key. Thinking is always enabled
+in the Kimi example above. Freehand reads effort levels from the endpoint's `/models` response and falls
+back to `low`, `high` and `max` (default `high`). See [model settings](config.md#model-and-provider).
 
 Save custom keys with `freehand login --key-env NAME` and specify the same name with `--api-key-env NAME`.
 [Credential settings](config.md#credentials) explain how environment variables and saved keys interact.
@@ -421,7 +422,7 @@ edits made concurrently while the agent is working from the agent's own changes.
 | `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
 | `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
-| `~/.freehand/models.json` | cached model list and context windows |
+| `~/.freehand/models.json` | cached model list, discovered capabilities and context windows by endpoint |
 
 ## Prices
 
