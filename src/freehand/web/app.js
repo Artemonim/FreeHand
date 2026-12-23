@@ -791,6 +791,9 @@ function feed(p, delta) {
 
 // *now*: shown in full at once, as when a reply is stopped
 function closePaced(p, now = false) {
+  // * Re-rendering unchanged Markdown detaches the reader's text anchor between block and turn completion.
+  if (p.closed && !view.paced.has(p) && p.drawn === p.raw.length && p.shown === p.raw.length
+      && p.node.dataset.raw === p.raw) return;
   p.closed = true;
   if (now || view.replaying || calm()) {
     view.paced.delete(p);
@@ -1545,34 +1548,182 @@ function transportNotice(ev) {
 
 
 
-// A turn that ends settles instead of jumping: what the model said on the way folds into the turn's line, and what
-// stays in sight (the answer, a note under it) glides up to where it now is. Positions are taken before the change
-// and after it, and each is moved from the old to the new (the FLIP way).
-function settle(change) {
-  if (view.replaying || document.hidden || calm()) {
-    change();
-    return;
+// * Controls and metadata can change independently of the answer's text.
+function sayTextNodes(owner) {
+  const nodes = [];
+  const walker = document.createTreeWalker(owner, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.parentElement.closest(".copy-all, .foot, .note.changed, .code-bar, .file-more")) nodes.push(node);
   }
-  const kept = [...log.children].slice(-12).filter((n) => !n.matches(".you"));
-  const before = new Map(kept.map((n) => [n, n.getBoundingClientRect().top]));
-  change();
-  for (const [node, top] of before) {
-    if (node.parentNode !== log) continue;            // folded away into the turn's line
-    const dy = top - node.getBoundingClientRect().top;
-    if (Math.abs(dy) < 1) continue;
-    // the turn's line goes from the foot of the turn to its head: it fades in there, instead of sliding up past the
-    // answer; what stays in sight moves to its place
-    if (node.matches(".turn")) node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: "ease-out" });
-    else node.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }],
-                      { duration: 340, easing: "cubic-bezier(.2, .8, .2, 1)" });
+  return nodes;
+}
+
+// * A live Range follows DOM edits, so keep the character identity and fallback positions before any nodes move.
+function captureFoldAnchor() {
+  if (view.replaying) return null;
+  const stick = nearBottom();
+  if (stick) return { stick: true };
+  const unseen = view.unseenContent;
+  const bounds = log.getBoundingClientRect();
+  const position = readingPosition();
+  const siblings = [...log.children].map((node) => ({
+    node, top: node.getBoundingClientRect().top, isTurn: node.matches(".turn"),
+  }));
+  const range = position?.range;
+  const rangeRect = range?.getBoundingClientRect();
+  let textNode, textOffset, el, targetEl, savedTop;
+  if (rangeRect?.height > 0 && log.contains(range.startContainer)) {
+    textNode = range.startContainer;
+    textOffset = range.startOffset;
+    savedTop = rangeRect.top;
+    el = textNode.parentElement;
+  } else {
+    el = position?.element;
+    if (!el || !log.contains(el) || !el.getBoundingClientRect().height) {
+      el = siblings.find(({ node }) => {
+        const rect = node.getBoundingClientRect();
+        return rect.bottom > bounds.top + 4 && rect.height > 0;
+      })?.node;
+    }
+    if (!el) return { stick: false, unseen, siblings };
+    targetEl = el.matches("details.turn") ? el.querySelector(":scope > summary") || el : el;
+    savedTop = targetEl.getBoundingClientRect().top;
   }
+  const ownerIndex = siblings.findIndex(({ node }) => node === el || node.contains(el));
+  const owner = siblings[ownerIndex]?.node || (textNode ? null : el);
+  const ownerTop = owner?.getBoundingClientRect().top ?? null;
+  let ownerCharOffset, ownerCharContext, ownerCharLead;
+  if (textNode?.length > 0 && owner?.matches(".say") && owner.contains(textNode)) {
+    const nodes = sayTextNodes(owner);
+    const index = nodes.indexOf(textNode);
+    if (index >= 0) {
+      const at = Math.min(textOffset, textNode.length - 1);
+      ownerCharOffset = nodes.slice(0, index).reduce((offset, node) => offset + node.length, at);
+      ownerCharLead = Math.min(4, ownerCharOffset);
+      const prose = nodes.map((node) => node.data).join("");
+      ownerCharContext = prose.slice(ownerCharOffset - ownerCharLead, ownerCharOffset + 4);
+    }
+  }
+  const boxBefore = el?.closest("details.turn") || null;
+  return { stick: false, unseen, textNode, textOffset, el, targetEl, owner, ownerTop, ownerIndex,
+    ownerCharOffset, ownerCharContext, ownerCharLead, boxBefore, savedTop, siblings };
+}
+
+function restoreFoldAnchor(saved) {
+  if (!saved || view.replaying) return;
+  if (saved.stick) { toBottom(); return; }
+
+  function isVisible(node) {
+    if (!node?.isConnected || !log.contains(node)) return false;
+    // * An inner summary can itself be hidden by an outer disclosure.
+    let child = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    for (; child && child !== log; child = child.parentElement) {
+      if (child.parentElement.matches("details:not([open])") && !child.matches("summary")) return false;
+    }
+    return true;
+  }
+  // * An open turn can still clip a line inside its independently scrolling body.
+  function isClipped(node, rect) {
+    let child = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    for (; child && child !== log; child = child.parentElement) {
+      if (!child.matches(".body") || !child.parentElement?.matches("details.turn")) continue;
+      const bodyRect = child.getBoundingClientRect();
+      if (rect.bottom <= bodyRect.top + 1 || rect.top >= bodyRect.bottom - 1) return true;
+    }
+    return false;
+  }
+  function applyDelta(rectTop, desiredTop) {
+    log.scrollTop += rectTop - desiredTop;
+  }
+  function clampHeaderTop(desired, height) {
+    const bounds = log.getBoundingClientRect();
+    const maxTop = Math.max(bounds.top + 8, bounds.bottom - (height || 20) - 16);
+    return Math.min(Math.max(desired, bounds.top + 8), maxTop);
+  }
+  function align(target, top) {
+    const rect = target.getBoundingClientRect();
+    if (!rect.height) return false;
+    applyDelta(rect.top, top);
+    return true;
+  }
+  const header = (node) => node.matches("details.turn") ? node.querySelector(":scope > summary") || node : node;
+  function restorePosition() {
+    const { textNode, textOffset, targetEl, owner, el, boxBefore, savedTop, siblings } = saved;
+    let anchor = isVisible(targetEl) ? targetEl : null;
+    if (isVisible(textNode) && textNode.nodeType === Node.TEXT_NODE && textNode.length) {
+      const range = document.createRange();
+      const at = Math.min(textOffset, textNode.length - 1);
+      range.setStart(textNode, at);
+      range.setEnd(textNode, at + 1);
+      anchor = range;
+    }
+    const rect = anchor?.getBoundingClientRect();
+    if (rect?.height) {
+      if (!isClipped(textNode || targetEl, rect)) {
+        applyDelta(rect.top, savedTop);
+        return;
+      }
+    } else if (owner?.parentNode === log && isVisible(owner)) {
+      // * Markdown rendering can replace the text nodes and reflow earlier lines in the same answer.
+      if (saved.ownerCharOffset != null && owner.matches(".say")) {
+        const nodes = sayTextNodes(owner);
+        const prose = nodes.map((node) => node.data).join("");
+        const start = saved.ownerCharOffset - saved.ownerCharLead;
+        const matches = start >= 0
+          && prose.slice(start, start + saved.ownerCharContext.length) === saved.ownerCharContext;
+        if (matches) {
+          let local = saved.ownerCharOffset;
+          for (const node of nodes) {
+            if (local >= 0 && local < node.length) {
+              const range = document.createRange();
+              range.setStart(node, local);
+              range.setEnd(node, local + 1);
+              const mappedRect = range.getBoundingClientRect();
+              if (mappedRect.height > 0 && !isClipped(node, mappedRect)) {
+                applyDelta(mappedRect.top, savedTop);
+                return;
+              }
+              break;
+            }
+            local -= node.length;
+          }
+        }
+      }
+      if (align(header(owner), saved.ownerTop)) return;
+    }
+
+    // * Each queued segment folds into its own disclosure.
+    const box = (el?.isConnected && log.contains(el) && el.closest("details.turn"))
+      || (owner?.isConnected && log.contains(owner) && owner.closest("details.turn"))
+      || (boxBefore?.isConnected && log.contains(boxBefore) && boxBefore);
+    if (box) {
+      const rect = header(box).getBoundingClientRect();
+      if (rect.height) {
+        applyDelta(rect.top, clampHeaderTop(savedTop ?? rect.top, rect.height));
+        return;
+      }
+    }
+
+    // * Rollback and reply-only turns can remove the anchor entirely. Keep a surviving neighbor at its own height.
+    const index = saved.ownerIndex >= 0 ? saved.ownerIndex : siblings.length;
+    for (let d = index === siblings.length ? 1 : 0; d <= siblings.length; d++) {
+      for (const i of d ? [index + d, index - d] : [index]) {
+        const entry = siblings[i];
+        if (entry?.node.parentNode !== log) continue;
+        if (align(entry.isTurn ? header(entry.node) : entry.node, entry.top)) return;
+      }
+    }
+  }
+  restorePosition();
+  view.stuck = false;
+  view.unseenContent = saved.unseen;
+  lastScrollTop = log.scrollTop;
+  syncLatest();
 }
 
 // *end*: when the turn's last event happened.
-function foldTurn(end = view.clock) {
-  const stick = !view.replaying && nearBottom();
-  const anchor = view.replaying ? null : log.lastElementChild;
-  const top = anchor ? anchor.getBoundingClientRect().top : 0;
+function foldTurn(end = view.clock, saved = null) {
+  const anchor = view.replaying ? null : (saved || captureFoldAnchor());
   const finished = end;
   let nodes = [];
   let last = null;                                    // the nodes after the turn's last message from the person
@@ -1597,10 +1748,7 @@ function foldTurn(end = view.clock) {
       answer.querySelector(":scope > .foot").before(changed);
     }
   }
-  if (!view.replaying) {
-    if (stick) toBottom();
-    else if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - top;
-  }
+  if (!view.replaying) restoreFoldAnchor(anchor);
 }
 
 function setWorking(on) {
@@ -2453,6 +2601,7 @@ function showEvent(ev) {
       working("thinking");
       break;
     case "turn_end": {
+      const foldAnchor = view.replaying ? null : captureFoldAnchor();
       if (ev.state && !view.replaying) setState(ev.state);
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
@@ -2476,7 +2625,7 @@ function showEvent(ev) {
         });
       }
       syncOutbox();
-      settle(foldTurn);
+      foldTurn(view.clock, foldAnchor);
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
