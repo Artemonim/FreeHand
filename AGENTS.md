@@ -5,27 +5,27 @@ do the same.
 
 ## Commands
 
-```bash
-uv sync --extra dev                                # set up
-uv run pyflakes src tests .github/scripts tools/ci  # lint; must print nothing
-uv run pytest -q tests/test_runtime.py -k <name>   # targeted test (fast: run this while iterating)
-uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
-# Broad local core check (3 parallel shards, ~1.5-2 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
-uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
+Use local CI from the repository root for routine and final verification, including merge commits.
+The default agent command is `.\ci.ps1 -Fast -SkipLaunch` in PowerShell 7. Run individual tests or test files
+only to debug a failure or reproduce a defect. After a fix, rerun CI to verify the result.
+
+If the CI environment is missing, prepare it once from the repository root.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
+uv sync --locked --extra dev --group ci --python 3.13
 ```
 
-While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full
-browser suite to GitHub CI rather than running single-threaded `uv run pytest -q` after every edit.
+Fast omits coverage, browser tests, dependency audits and packaging. Use `.\ci.ps1 -SkipLaunch` for full local
+verification, including when changing `desktop/` so CI runs the dependency audit as well as both Desktop checks.
+Both commands skip the CLI smoke test. GitHub CI runs the full cross-platform and browser matrix.
 
-When changing `src/freehand/runtime/`, verify stdlib-only imports on the minimum Python version, without site
-packages (`winprocess` is Windows-only):
+CI checks stdlib-only runtime imports with its own interpreter. For changes to `src/freehand/runtime/`, also
+verify imports on the minimum version when CI uses a newer Python (`winprocess` is Windows-only).
 
 ```bash
 uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
 ```
-
-When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and
-`npm run test:updates` inside `desktop/`.
 
 ## Layout
 
@@ -95,10 +95,8 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   `.\run.ps1` with no arguments defaults to `update`—always pass `.\run.ps1 status` for read-only checks) or
   rebuilding/restarting Desktop are operator actions performed when FreeHand is idle; agents never run
   `.\run.ps1 update` against the active FreeHand instance serving their own session.
-- **No blind short kills on long suites:** when running long test suites or CI commands, stream/log progress or use
-  the sharded core command (`ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core` on POSIX, or the
-  Windows test slice from `.github/workflows/ci.yml` plus targeted tests on native Windows) rather than killing an
-  actively progressing run on a short wall-clock timer.
+- **No blind short kills on long suites:** monitor CI heartbeats and stage logs in `.ci_cache/logs/`.
+  Keep actively progressing runs alive. Check `.ci_cache/report.json` for the final result and stage scope.
 - **Threat-model boundary (local single-user tool):** FreeHand runs as a local single-user CLI/Desktop/Web tool. A
   local attacker with the same OS user's rights (replacing session, config, or log files with hardlinks or symlinks,
   or local filesystem TOCTOU races by that user) is out of scope: do not add hardlink/symlink/TOCTOU checks or

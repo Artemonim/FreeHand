@@ -66,14 +66,7 @@ disable-model-invocation: true
    - выполни `git -C "$devRoot" merge --no-commit --no-ff <branch>`;
    - конфликты разрешай осмысленно (сохраняя смысл обеих сторон, без слепого
      `ours`/`theirs`; неоднозначный продуктовый выбор уточни у пользователя);
-   - прогони проверки из `AGENTS.md` в `$devRoot` (с изолированным `FREEHAND_HOME`
-     для pytest, никогда не трогая `~/.freehand/`):
-     - `uv run --no-sync pyflakes src tests .github/scripts`
-     - `node --check` по затронутым JS-файлам (`src/freehand/web/*.js`,
-       `desktop/*.js`)
-     - Python 3.12 runtime import check из `AGENTS.md`
-     - целевой `uv run --no-sync pytest -q <релевантные тесты>`
-   - только при зелёных проверках проиндексируй разрешённые файлы и сделай
+   - после успешной проверки в `$devRoot` по правилам `AGENTS.md` проиндексируй разрешённые файлы и сделай
      `git -C "$devRoot" commit`.
 5. **Запрещено:** `git push`, `git reset`, `git checkout --force`,
    `git branch -D` без явного отдельного поручения пользователя.
