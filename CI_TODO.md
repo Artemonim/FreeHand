@@ -1,269 +1,899 @@
-# CI_TODO — FreeHand Local CI (Agent Enforcer 2)
+# CI_TODO — FreeHand Local CI Overhaul (Standard Zone)
 
-Local Quality Gate specification for **FreeHand**, following the
-[Agent Enforcer 2](https://github.com/Artemonim/AgentEnforcer2) three-layer local CI blueprint
-(`ci.ps1` -> `tools/ci/build.ps1` -> `tools/ci/build.py`).
+Routing: every item and section in this document belongs to the **Standard** routing zone. Isolation-guard
+and advisory-exception work is tracked separately in another file and is never part of Standard tasks.
 
-FreeHand already uses `run.ps1` / `build.ps1` for the operator harness (`status`, `update`, `build`,
-`autostart`), where a no-argument invocation defaults to the live `update` action. CI therefore has a
-separate entry point (`ci.ps1`); the harness scripts remain byte-for-byte unchanged.
+This document supersedes the initial local-CI bootstrap specification for all changed contracts. The bootstrap
+delivery (2026-12-18, commits `b98cd7d`, `289884b`, hardened later in `3337d11` and `70dd79c`) established the
+three-layer entry point (`ci.ps1` -> `tools/ci/build.ps1` -> `tools/ci/build.py`), headless `WindowGuard`,
+120-character line ratchet, scoped `fmt`, isolated `FREEHAND_HOME`, and AE2 report/Enforcer conventions.
 
-## Binding Decisions
+## Architect Oracle (Verbatim)
 
-1. **Separate entry point.** `.\ci.ps1` is the only public local-CI command. `run.ps1` and `build.ps1`
-   are not modified. The default profile is `Full`; `-Fast` is an explicit iteration profile.
-2. **Three layers, one orchestrator.** `ci.ps1` validates flags and forwards to
-   `tools/ci/build.ps1`. `tools/ci/build.ps1` is the only stage planner and owns cache, heartbeat,
-   timeouts, reports, and logs. `tools/ci/build.py` executes one requested stage at a time and returns
-   structured results; it does not plan or reorder stages.
-3. **Locked CI tools.** CI-only Python tools (`ruff`, `coverage`, `pip-audit`) live in the separate
-   `ci` dependency group in `pyproject.toml` and are locked in `uv.lock`. The project `dev` extra and
-   runtime dependencies remain unchanged. CI runs with `uv run --no-sync`; it never mutates the lock or
-   environment implicitly. The CI tools, CLI and copied runtime share a Python 3.12 minimum.
-4. **No mass formatting.** The upstream tree is not `ruff format`-clean (248 files would be reformatted)
-   and has 155 lines longer than 120 characters across 38 tracked files in the baseline.
-   Mass reformatting would obscure functional changes.
-   `fmt` is scoped to CI-owned Python files; `line-limits` is a 120-character ratchet that blocks new
-   violations while tolerating the existing baseline.
-5. **Coverage policy.** `coverage` always runs in `Full` and is skipped in `-Fast`. Target thresholds
-   are the AE2 defaults: `warn < 75%`, `fail < 60%`. A blocking 60% floor is enabled only after the
-   measured baseline on the repository's representative suite is recorded here; otherwise the stage is
-   `warn < 75%` with no fail floor and an explicit policy TODO.
-6. **Security policy.** `security` runs in `Full` and is skipped in `-Fast`. It runs the project's
-   existing `npm_audit.py` (including its reviewed advisory allowlist and expiry) plus pinned
-   `pip-audit` against the locked Python environment. Network or registry failure is a `fail` with no
-   trusted cache, never an `ok`. `bandit`, `mypy`/`ty`, and local `actionlint` are deferred because the
-   existing baseline is untriaged (118 bandit findings; no type checker configuration; actionlint is a
-   GitHub-CI-only pinned binary).
-7. **Platform-correct tests.** POSIX runs the full `--suite=core` through `.github/scripts/ci.py
-   parallel --shards <TestWorkers>`. Windows runs the Windows CI slice from `.github/workflows/ci.yml`
-   plus quality/workflow, harness, and local-CI contract tests. The full cross-OS matrix and the full
-   browser suite stay in GitHub CI; local CI must not pretend a partial slice is the full corpus.
-8. **Isolation and threat model.** Every test, coverage, browser, and launch process receives a fresh
-   temporary `FREEHAND_HOME` under `.ci_cache/temp/`; nothing touches the operator's `~/.freehand`.
-   `-Clean` deletes only CI-owned paths under `.ci_cache/` and preserves `.enforcer/Enforcer_stats.log`.
-   In scope: cache integrity, secret-free logs, atomic reports, ownership of spawned process trees,
-   network-audit honesty, and safe cleanup. Explicitly out of model: a same-OS-user attacker planting
-   symlinks/hardlinks or racing local files, a malicious repository owner, and multi-tenant remote CI.
-9. **Documentation boundary.** `AGENTS.md` and `TODO.md` are not edited by this task because `AGENTS.md`
-   is part of the model-visible first-message context. The recommended final-verification command is
-   documented here and offered to the architect as a manual follow-up.
+1. «Надо бы разобраться с [CI -fast / CI] в данном проекте. Референс: "G:\GitHub\NotArtemonim\CI_TODO.md"»
+2. «Работай как /techlead - берём всё. Мультипоточность и параллельность подбирайте экспериментально по правилу
+   "следующий шаг должен давать не менее +5% скорости". Сделать это как значение по умолчанию, а также опциональный
+   non-git конфиг, в котором можно будет указать количество воркеров для конкретного ПК.»
+3. «берём всё» подтверждает четыре этапа: (1) полный Windows-совместимый `core` и честные профили/штампы;
+   (2) `pytest-xdist`, планирование по длительностям, ускорение тестов раннера и калибровка параллелизма;
+   (3) селективный `test_impact` для `-Fast` с аудитом промахов; (4) `linux-posix` в Docker, изоляция записей
+   (отдельный контур), очередь CI (`ci_queue`) и `-UltraFast`.
 
-## Stage Matrix (All Agent Enforcer 2 Stages)
+## Advisor Panel Consensus (Binding Technical Authority)
 
-Every runtime stage emits one of `ok | warn | fail | cached | skip`; `not_applicable` is a matrix
-decision represented in `report.json` as `skip` with an explicit reason. All AE2 stages appear in every
-report so an aborted run still shows which planned checks were not reached.
+Panel run 2026-12-23, Standard zone. Valid votes (`status == ok`, `STATUS: complete` in full artifacts):
+- `Advisor` (Gemini): `PROCEED` (3 valid routes with non-OpenAI support; `Advisor (Kimi)` timed out at 900 s and
+  did not vote).
+- `Advisor (Astra)`: `TARGETED_FIX`.
+- `Advisor (DeepSeek)`: `TARGETED_FIX`.
 
-| # | Stage | Decision | Full | `-Fast` |
-|---|-------|----------|------|---------|
-| 0 | `self-check` | Implement | Run | Run |
-| 1 | `fmt` | Scoped | Run | Run |
-| 2 | `lint` | Implement | Run | Run |
-| 3 | `line-limits` | Ratchet | Run | Run |
-| 4 | `compile` | Implement | Run | Run |
-| 5 | `runtime-stdlib` | Implement | Run | Run |
-| 6 | `desktop` | Implement | Run | Run |
-| 7 | `test` | Implement | Run | Run |
-| 8 | `coverage` | Implement | Run | Skip |
-| 9 | `browser` | Implement | Run | Skip |
-| 10 | `security` | Implement | Run | Skip |
-| 11 | `build` | Implement | Run | Skip |
-| 12 | `launch` | Implement | Unless `-SkipLaunch` | Unless `-SkipLaunch` |
-| 13 | `archive` | Skip | Skip | Skip |
-| 14 | `e2e` | Skip | Skip | Skip |
-| 15 | `workspace-policy` | Skip | Skip | Skip |
-| 16 | `target-size` | Skip | Skip | Skip |
+Binding consensus (`TARGETED_FIX`, 2/3 majority, non-OpenAI supported; unanimous points marked unanimous):
+- `Full` runs core tests **once**: on `coverage` under `coverage run` (with worker-side coverage collection for
+  xdist), returning both `metrics.coverage` and `metrics.test_counts`; `test` gets `skip` (`Measured in coverage
+  stage`) unless `-SkipCoverage` is passed, in which case `test` runs full unmeasured and `coverage` is `skip`.
+  (unanimous — Variant B′; keeps `AGENTS.md` true without editing it)
+- `-Fast` skips `coverage`, `browser`, `security`, `build` (and `linux-posix` unless `-Linux` is passed), runs
+  `desktop` and `test`; `launch` is skipped only by `-SkipLaunch` (preserving `-Fast` without `-SkipLaunch`
+  running `launch`). (unanimous)
+- `linux-posix` is active by default in `Full` (full Linux `--suite=core` in Docker, no Linux test selection in
+  first delivery) and opt-in via `-Linux` in `-Fast`/`-UltraFast`. When active, missing/unavailable Docker or
+  non-Linux container engine is `fail` (like `browser` without Chrome), remedied by `-SkipLinux`. (unanimous)
+- `-UltraFast` default runs `self-check`, `fmt`, `lint`, `line-limits`, `compile`, `runtime-stdlib` (2/3 vote:
+  no `test` by default). Positive opt-in flags use `-Run*` names to avoid PowerShell prefix collision with
+  `-TestWorkers` (`-Test` would prefix-bind to `-TestWorkers`).
+- Queue is a per-checkout named mutex, never a machine-global mutex (unanimous Q1).
+- No general parallel stage DAG in `build.ps1` (unanimous rejection). Only `test`/`coverage` and `linux-posix`
+  overlap (`parallel_linux`) is experimentally eligible, enabled by default only if it meets `>= +5%`.
+- General non-goals (unanimous): never modify `AGENTS.md`, `.github/workflows/ci.yml`, `.github/scripts/ci.py`
+  (`parallel`, `scope`, `result`, `chrome`, `CHECKS`), `pyproject`/`ci` coverage thresholds (`warn_percent: 75.0`,
+  `fail_percent: null`), or `line_limit` (`120`) in this work.
 
-### Stage contracts
+## Protected Files and Contracts
 
-- `self-check` checks the PowerShell AST, PSScriptAnalyzer errors and warnings, Python CI scripts
-  (`py_compile` and `pyflakes`), the locked environment, JSON configuration and required tools.
-  Before any cache lookup, `uv sync --check --locked --offline --extra dev --group ci` checks
-  the installed packages without changing them.
-- `fmt` runs `ruff format --check` on Python files in `tools/ci/` and on `tests/test_local_ci.py`.
-  The scope protects the upstream formatting described in Binding Decision 4.
-- `lint` runs `uv run --no-sync pyflakes src tests .github/scripts tools/ci` and requires silent success.
-- `line-limits` reads `.py`, `.js` and `.ps1` files from `git ls-files --cached --others --exclude-standard`.
-  It excludes submodules listed in `.gitmodules`. Each 120-character exception uses the path, SHA-256 of
-  the line and its multiplicity. Moving a line within a file or deleting it is allowed. New violations fail.
-- `compile` runs `python -m compileall -q` with `PYTHONPYCACHEPREFIX` under `.ci_cache/pycache` and
-  `node --check` on each JavaScript file in the working-tree inventory.
-- `runtime-stdlib` runs the isolated import check from `AGENTS.md` with the CI interpreter (Python 3.12+).
-  It checks the copied runtime without site packages and includes `winprocess` only on Windows.
-- `desktop` uses stamps for `desktop/package-lock.json` and the installed tree: the cache stamp,
-  `desktop/node_modules/.ci-install.sha256`, and `.ci_cache/desktop_tree.sha256` over the hidden
-  npm install lock. Missing, stale, or partially pruned dependencies trigger `npm ci` with
-  `npm_config_include=dev` before `npm run test:build-deps` and `npm run test:updates`.
-  The live Desktop stays open.
-- `test` runs the platform suite from Binding Decision 7 through
-  `.github/scripts/ci.py parallel --shards <TestWorkers>`, including the harness and local CI contracts.
-- `coverage` uses the same suite with `coverage run --parallel-mode` per shard, followed by
-  `coverage combine`, `coverage json` and `coverage report`. Thresholds apply to `src/freehand`.
-- `browser` requires real Chrome unless explicitly skipped. POSIX runs the sharded
-  `--suite=browser --require-browser` suite. Windows runs the real terminal scenario from Windows CI.
-- `security` runs `npm_audit.py` and `pip-audit` on the applicable locked runtime, dev and CI pins.
-  The npm audit environment strips inherited `NPM_CONFIG_*`/`NODE_ENV` and forces online mode with
-  development dependencies, so an offline or production-mode empty report cannot become trusted.
-  Trust expires when either the UTC date or the local date used by npm exceptions changes.
-  Network errors and incomplete results fail the stage.
-- `build` runs `uv build --out-dir .ci_cache/dist` and checks for a fresh wheel and source distribution.
-  Desktop packaging and updates stay separate.
-- `launch` runs `freehand --version` and `freehand --help` with a temporary `FREEHAND_HOME`. It makes
-  no model, daemon, Desktop or network calls.
-- `archive` is reserved for the GitHub desktop and PyPI release workflows.
-- `e2e` is skipped because `browser` covers real browser scenarios and local tests use offline providers.
-- `workspace-policy` is skipped for this single project. The test stage covers workflows, releases,
-  versions and branding in `test_ci.py`, `test_release_workflows.py` and `test_brand_assets.py`.
-- `target-size` is skipped because no artifact budget is defined. The build stage records artifact sizes.
+- Never edit: `AGENTS.md`, `.github/workflows/**`, `.github/scripts/ci.py` behavior/`CHECKS`, `.ci/config.json`
+  coverage thresholds, `.ci/line_limits_baseline.json` (unless adding legitimate new lines is impossible —
+  new code must simply obey 120 chars), `run.ps1`/`build.ps1` harness scripts (root operator harness stays
+  byte-for-byte unchanged).
+- Team Work test authorship:
+  - SWE implements production/CI code, maintains existing tests under Protected Expectations, updates
+    `_make_fixture` copy lists and `ci_shims` boundary shims to reflect new external boundary files/tools.
+  - SWE never writes new behavioral or red tests. Fresh cross-vendor `Test Engineer` writes new behavioral
+    tests (strictly 0 edits to production/CI implementation files).
+  - Every pre-existing assertion edit is recorded in the `Edited Pre-Existing Assertions` section below.
+- `tools/ci/build.py` external command contract with `UV_SHIM` (`tests/test_local_ci.py:142-438`):
+  - `uv run --no-sync python` may only be used for: `-u tools/ci/build.py ...`, `.github/scripts/ci.py ...`,
+    `.github/scripts/npm_audit.py` (relative to `desktop/`), `-c ...`, `-m py_compile`, `-m compileall`.
+  - Never invoke a new helper `.py` script via `uv run --no-sync python path/to/script.py` — put code in
+    `build.py` or modules imported by `build.py` (or `build.py` sub-modes such as `--plan-tests` only when called
+    inside `build.py` or from `build.ps1` through `build.py`).
+  - `test`/`coverage`/`browser` pytest invocations use `uv run --no-sync pytest ... --junitxml=<one file>` (and
+    for `coverage` stage: `uv run --no-sync coverage run ... -m pytest ... --junitxml=<one file>`, followed by
+    `coverage combine`, `coverage json -o ...`, `coverage report`). Do not use `pytest --cov` or `python -m pytest`
+    through `uv` (the shim rejects `python -m pytest` and `coverage` JSON is produced by `coverage json`).
+  - New Python modules under `tools/ci/*.py` that `build.py` imports must also be added to `_make_fixture`'s
+    copied file list in `tests/test_local_ci.py` (SWE maintains fixture copy lists).
+  - Fixture repos created by `_make_fixture` run `git init` with **no commits** (no `HEAD`) and an **empty**
+    `tests/` directory, and do not copy `.gitignore`. Planner and config reader must handle all three safely.
 
-## Tool Matrix
+## Stage Matrix and Profiles
 
-| Tool | Version source | Stage(s) | Purpose |
-|------|----------------|----------|---------|
-| PowerShell | 7.6.11 local; scripts require >= 7.0 | all | Entry point and orchestrator. |
-| PSScriptAnalyzer | Highest installed (1.24.0/1.25.0) | `self-check` | `PSScriptAnalyzerSettings.psd1` |
-| `uv` | 0.13.5 local | all | Locked Python environment. |
-| Python | 3.12+ | all | Stage runner and isolated runtime checks |
-| `pyflakes` | `dev` extra (4.0.3) | `lint`, `self-check` | Unused names, imports and syntax. Must stay silent. |
-| `ruff` | `ci` dependency group / `uv.lock` | `fmt` | Format check for CI-owned Python only. |
-| `coverage` | `ci` dependency group / `uv.lock` | `coverage` | Per-shard line counts, combined data and JSON report. |
-| `pip-audit` | `ci` dependency group / `uv.lock` | `security` | Locked Python dependency vulnerability audit. |
-| Node.js / npm | 26.8.1 / 11.5.2 | `compile`, `desktop`, `security` | JS syntax, desktop tests and npm audit |
-| Chrome/Chromium | system install or `FREEHAND_CHROME` | `browser` | Real-browser smoke/full browser suite. |
+Stages (order fixed in `report.stages`; `STAGES` in `test_local_ci.py` updated once to match):
 
-Exact resolved versions of the `ci` group are recorded in `uv.lock` and echoed in `report.json`
-metrics. External tools (`pwsh`, PSScriptAnalyzer, Node/npm, Chrome) are prerequisites; CI validates
-they are available and fails with an actionable message when a required tool is missing.
+1. `self-check` (Full, Fast, UltraFast default)
+2. `fmt` (Full, Fast, UltraFast default)
+3. `lint` (Full, Fast, UltraFast default)
+4. `line-limits` (Full, Fast, UltraFast default)
+5. `compile` (Full, Fast, UltraFast default)
+6. `runtime-stdlib` (Full, Fast, UltraFast default)
+7. `desktop` (Full, Fast; UltraFast via `-RunDesktop`)
+8. `test` (Fast default; Full only when `-SkipCoverage` or coverage otherwise skipped and not covered by measured
+   run; UltraFast via `-RunTest`; UltraFast `-RunCoverage` runs measured `coverage` and skips `test`)
+9. `coverage` (Full default; Full `-SkipCoverage` -> `skip`; Fast -> `skip` (`Skipped by -Fast`); UltraFast via
+   `-RunCoverage`)
+10. `linux-posix` (Full default — full Linux `--suite=core`; `-SkipLinux` -> `skip`; Fast -> `skip` (`Skipped by
+    -Fast (pass -Linux to enable)`) unless `-Linux`; UltraFast -> `skip` unless `-Linux`)
+11. `browser` (Full default; Fast `skip`; UltraFast via `-RunBrowser`; on Windows runs the real terminal Chrome
+    smoke test as today; POSIX runs `--suite=browser --require-browser` as today)
+12. `security` (Full default; Fast `skip`; UltraFast via `-RunSecurity`)
+13. `build` (Full default; Fast `skip`; UltraFast via `-RunBuild`)
+14. `launch` (Full default unless `-SkipLaunch`; Fast unless `-SkipLaunch`; UltraFast `skip` unless `-RunLaunch`,
+    and `-RunLaunch` + `-SkipLaunch` is a flag conflict -> exit 2)
+15. `archive` (`skip` — release workflows)
+16. `e2e` (`skip` — `browser` covers browser scenarios; offline providers locally)
+17. `workspace-policy` (`skip` — single project; covered by `test_ci.py`/`test_release_workflows.py`)
+18. `target-size` (`skip` — no size budget)
 
-## Thresholds & Exit Rules
+Status rules and report fields:
+- `profile` is `"Full"`, `"Fast"` or `"UltraFast"`.
+- `status` (overall and stage status rules): any `fail` stops remaining stages (`not run: pipeline stopped after
+  <stage> fail`) and overall `status="fail"`, exit code `1`. `warn` without `fail` gives overall `warn` (or `ok`
+  from other stages preserved by current logic — current code sets `report.status="warn"` on any `warn` and
+  `fail` dominates), exit code `0`. Only `ok` stages get `.trusted` stamps; `warn`/`fail`/`skip`/`cached` do not
+  create new trust (and `cached` revalidates existing `ok` trust and signed `meta.json`).
+- `ci.passed` = `(report.status != "fail")` for **all** profiles (`Fast` and `UltraFast` keep `passed=true` on
+  green runs; exit code 0).
+- `ci.full_scope` (bool): `true` **only** when `profile == "Full"`, `status != "fail"`, and none of `-SkipCoverage`,
+  `-SkipBrowser`, `-SkipLinux`, `-SkipSecurity`, `-SkipBuild` were set (`-SkipLaunch` is allowed because `AGENTS.md`
+  explicitly documents `.\ci.ps1 -SkipLaunch` as full local verification). Otherwise `false`.
+- `-Fast` default selective behavior:
+  - `test` in `-Fast` is selective by default once the selector megacluster lands. Before selector lands (MC1),
+    it runs full Windows `core` (`--suite=core`), `cache_scope="full"`.
+  - `-SelectiveTests` (explicit true) is allowed only in `-Fast` (and `-UltraFast -RunTest` if supported;
+    default decision: allow `-SelectiveTests` only in `-Fast` — in `Full` or `-UltraFast` explicit
+    `-SelectiveTests` (true) is an exit-2 error: `Full` must always run full; `-SelectiveTests:$false` is accepted
+    in `-Fast` and is a no-op in `Full`/`-UltraFast` where runs are already full — simpler and friendlier: accept
+    `-SelectiveTests:$false` everywhere, require explicit `-SelectiveTests` (true) to be Fast-only).
+  - `-SelectiveTests:$false`, `-NoCache`, `-ForceAll`, `-Clean` force full `test` execution (selection disabled).
+  - Even when selective pytest is skipped (`no affected test files`), stage `test` status is `ok`, `note` names
+    `no affected tests`, `details.cache_scope = "partial"`, `metrics.test_selection.pytest_skipped = true`.
+  - Changing `notes.txt` (unknown root `.txt` file, not an allowlisted Markdown doc) is an unknown input ->
+    full `test` run (`status="ok"`, `cache_scope="full"`), preserving `test_fast_run` assertion unchanged.
 
-| Stage | `ok` | `warn` | `fail` |
-|-------|------|--------|--------|
-| `self-check` | All prerequisites and checks pass | — | Missing tools, invalid inputs or diagnostics |
-| `fmt` | `ruff format --check` clean on CI-owned Python | — | Any CI-owned file would be reformatted |
-| `lint` | `pyflakes` prints nothing, exit 0 | — | Any output or error |
-| `line-limits` | Within existing budgets | — | New fingerprints or extra occurrences |
-| `compile` | All Python and JS files compile | — | Missing runtime, syntax or compiler errors |
-| `runtime-stdlib` | Isolated imports exit 0 | — | Unsupported Python, non-zero exit or import failure |
-| `desktop` | Current lock stamp and both test scripts pass | — | Missing tools, bootstrap or test errors |
-| `test` | Selected suite exits 0 | — | Any test failure/timeout |
-| `coverage` | At least 75% | Below 75% and above or at any enabled floor | Test/collection error or below floor |
-| `browser` | Required Chrome tests pass | — | Missing browser, skipped required test or failure |
-| `security` | Both audits pass | — | Unaccepted advisory, expired exception, network/tool error or missing data |
-| `build` | `uv build` exits 0 and artifacts exist | — | Build failure or missing artifact |
-| `launch` | Both commands report results in isolation | — | Non-zero, empty output or live home use |
-| `archive`/`e2e`/`workspace-policy`/`target-size` | — | — | Always `skip` with the documented reason |
+## CLI Flags (`ci.ps1` and `tools/ci/build.ps1`)
 
-Overall: any `fail` stops the remaining stages and exits `1`; no `fail` and at least one `warn` exits
-`0` with overall `warn`; all `ok`/`cached`/`skip` exits `0` with overall `ok`. Invalid flags or invalid
-integer values exit `2` before any stage runs.
+Keep manual token parser in `ci.ps1` (never implicit `[CmdletBinding()]` binding on `ci.ps1` `$args`):
 
-## CLI Flags
+- Boolean switches (no value): `-Fast`, `-UltraFast`, `-SkipLaunch`, `-SkipBrowser`, `-SkipCoverage`,
+  `-SkipSecurity`, `-SkipBuild`, `-SkipLinux`, `-Linux`, `-NoCache`, `-ForceAll`, `-Clean`, `-NoQueue`,
+  `-RunTest`, `-RunCoverage`, `-RunDesktop`, `-RunBrowser`, `-RunSecurity`, `-RunBuild`, `-RunLaunch`.
+- Boolean option with optional explicit value: `-SelectiveTests` supports:
+  - `-SelectiveTests` alone -> `$true`;
+  - single token `-SelectiveTests:true` / `-SelectiveTests:false` (case-insensitive, optional literal `$`,
+    e.g. `-SelectiveTests:$false` from bash) -> bool;
+  - token `-SelectiveTests:` followed by typed `[bool]` or case-insensitive string `"true"`/`"false"` -> bool;
+  - token `-SelectiveTests` followed immediately by a **typed `[bool]`** (PowerShell passes `$false` as Boolean
+    when calling `& ci.ps1 -SelectiveTests:$false` or `pwsh -File ci.ps1 -SelectiveTests:$false`) -> bool.
+  - Never convert arbitrary strings via `[bool]"false"` (which is `$true`). Unknown string after colon ->
+    exit 2. A positional string `"false"` after `-SelectiveTests` (not typed bool from `:` syntax? Note Astra's
+    measurement: `& script.ps1 -SelectiveTests:$false` yields `'-SelectiveTests:'` then `[bool]$false`;
+    `pwsh -File ci.ps1 -SelectiveTests:$false` yields `'-SelectiveTests'` then `[bool]$false`. So typed `[bool]`
+    after `-SelectiveTests` is safe to accept; plain string `'False'` positional remains exit 2).
+- Numeric options: `-TestWorkers N` (`0..64`, default omitted = `0` auto; `0` means auto: non-git config then
+  calibrated default + resource caps; explicit `1..64` forces exact requested count), `-HeartbeatSec N`
+  (`>=1`, default `60`), `-StageTimeoutSec N` (`>=0`, default `1800`, `0` disables).
+- Conflicts and invalid inputs return **exit 2 before reading `.ci.local.json`, before checking venv
+  interpreter, before creating `.ci_cache`/`.enforcer`, and before any `uv` invocation**:
+  - unknown, positional, duplicate (after case-insensitive normalization and colon-form normalization) args;
+  - `-Fast` + `-UltraFast`;
+  - `-Linux` + `-SkipLinux`;
+  - any `-Run*` flag without `-UltraFast`;
+  - `-RunLaunch` + `-SkipLaunch`;
+  - explicit `-SelectiveTests` (true) outside `-Fast`;
+  - `-TestWorkers` outside `0..64`, missing value, non-digits (except `-StageTimeoutSec` allows `0`, negative
+    strings like `-1` rejected by regex `\A[0-9]+\z`).
+- `-Help`, `-h`, `-?` exit `0` without reading `.ci.local.json` or touching `.ci_cache`/`.enforcer`, and print
+  all flags and setup instructions.
 
-```powershell
-.\ci.ps1                                                # Full profile
-.\ci.ps1 -SkipLaunch                                    # Full local Quality Gate
-.\ci.ps1 -Fast -SkipLaunch                              # Fast agent feedback loop
-.\ci.ps1 -SkipLaunch -NoCache                           # Re-run ignoring cache hits, refresh ok cache
-.\ci.ps1 -SkipLaunch -ForceAll                          # Same plus clear stage trust/hash files first
-.\ci.ps1 -Clean -Fast -SkipLaunch                       # Clean CI-owned .ci_cache paths, then run
-.\ci.ps1 -Help                                          # Usage, exit 0
-```
+## Non-Git Per-PC Config (`.ci.local.json`)
 
-| Flag | Default | Meaning |
-|------|---------|---------|
-| `-Fast` | `false` | Skips `coverage`, `browser`, `security`, and `build`. Core `test` corpus is unchanged. |
-| `-SkipLaunch` | `false` | Skips the CLI smoke stage. |
-| `-SkipBrowser` | `false` | Skips `browser` explicitly (for hosts without Chrome). |
-| `-SkipCoverage` | `false` | Skips `coverage` explicitly. |
-| `-SkipSecurity` | `false` | Skips `security` explicitly. |
-| `-SkipBuild` | `false` | Skips `build`. |
-| `-NoCache` | `false` | Ignores cache hits; successful `ok` stages still refresh cache stamps. |
-| `-ForceAll` | `false` | Implies `-NoCache` and deletes existing stage `.sha256`/`.trusted` files before running. |
-| `-Clean` | `false` | Clear only CI-owned files under `.ci_cache`. Preserve `.enforcer/`. |
-| `-TestWorkers <N>` | `3` | Positive shard/worker count (1..16). |
-| `-HeartbeatSec <N>` | `60` | Positive heartbeat interval in seconds. |
-| `-StageTimeoutSec <N>` | `1800` | Hard limit per stage in seconds. Set to `0` to disable. |
-| `-Help`, `-h`, `-?` | — | Print usage and exit 0. |
+- Path: `<checkout>/.ci.local.json`. Added to root `.gitignore` as exact line `/.ci.local.json` AND explicitly
+  excluded by exact relative path in `tools/ci/inputs.py::files()` (so even fixture repos without `.gitignore`
+  never include it in `inventory.files`, cache hashes or dirty status).
+- JSON schema (`schema_version` required = `1`, all other keys optional, unknown keys forbidden):
+  ```json
+  {
+    "schema_version": 1,
+    "test_workers": 16,
+    "linux_test_workers": 12,
+    "linux_cpus": 12,
+    "parallel_linux": false
+  }
+  ```
+  - `test_workers`, `linux_test_workers`: integers (strict int, not bool) `1..64`.
+  - `linux_cpus`: integer `1..64`.
+  - `parallel_linux`: boolean (`true`/`false`).
+- Validation:
+  - Absent file -> defaults apply.
+  - Present and unreadable, invalid JSON, wrong `schema_version`, unknown key, wrong type, out-of-range value ->
+    clear stderr message and **exit 2** before `.ci_cache`/`.enforcer` creation and before mutex wait (implement
+    validation in a small shared PowerShell function invoked in `ci.ps1` and at the start of `build.ps1` so
+    direct `build.ps1` calls are equally protected).
+  - `-Help` bypasses reading `.ci.local.json`.
+- Precedence (per knob): explicit CLI (`-TestWorkers N` with `N >= 1` forces; `-TestWorkers 0` forces auto
+  ignoring `.ci.local.json` `test_workers` and using calibrated default) > `.ci.local.json` > built-in calibrated
+  default. Same rule for `linux_test_workers` (explicit override only via `.ci.local.json` or calibrated default;
+  no separate CLI flag needed for Linux workers, `-Linux`/`parallel_linux` come from config/default unless
+  calibrated default is enabled). `parallel_linux` from config overrides calibrated default.
+- Cache keys:
+  - Effective resolved `test` worker count (`selected`) and `cache_scope` mode/selection mode/policy version are
+    included in `Get-StageKey` `$identity` for `test`. Effective `linux_workers`/`linux_cpus`/`parallel_linux` are
+    included in `linux-posix` key (and `linux-posix` identity for overlap eligibility). Thus `.ci.local.json`
+    edits never dirty other stages (`lint`, `fmt`, `self-check`), and only invalidate test stages whose resolved
+    parallelism actually changed.
 
-Unknown parameters and harness-only flags (`Action`, `DryRun`, `NoRestart`, `Force`) are rejected.
-Every documented command includes the explicit `ci.ps1` entry point.
+## Cache Stamps and Integrity
 
-## Cache, Report, Logs, and Heartbeat
+Physical stamp prefixes under `.ci_cache/` (each with `.sha256`, `.meta.json`, `.trusted` where `.trusted` =
+`SHA256(key + serialized_meta_json)`):
+- `test-fast.*` — only `-Fast` `test` (holds `details.cache_scope` = `"partial"` or `"full"`).
+- `test.*` — only `Full` `test` (when `Full` runs unmeasured tests; always `cache_scope = "full"`).
+- `test-ultrafast.*` — only `-UltraFast` `test` (never read or overwritten by Fast/Full).
+- `coverage.*` — only `Full` `coverage` (`cache_scope = "full"`, `details.counts` and `metrics.test_counts` plus
+  `metrics.coverage`); `coverage` output JSON stays at `.ci_cache/coverage/coverage.json`.
+- `coverage-ultrafast.*` — `-UltraFast -RunCoverage` (`coverage` stage); UltraFast writes its coverage artifacts
+  under `.ci_cache/coverage-ultrafast/` so it never overwrites `.ci_cache/coverage/coverage.json` used by Full.
+- `linux-posix.*` — `linux-posix` stage (bound to Linux plan identity, Linux workers/cpus, export digest,
+  toolchain image tag; `cache_scope = "full"` in first delivery).
+- Other stages (`self-check`, `fmt`, etc.) use `<stage>.*` as today (keys include `profile` already).
 
-- **Cache:** `.ci_cache/<stage>.sha256` and `.ci_cache/<stage>.trusted`. Keys hash actual working-tree
-  file contents (tracked + untracked non-ignored, respecting `.gitmodules`), relevant flags/profile,
-  tool versions, platform, and both UTC and local dates for `security`. Windows test, browser and coverage keys also
-  include Bash, the MSYS runtime, `FREEHAND_TEST_MSYS2` and `FREEHAND_TEST_WIN_BASH`.
-  Before a real run the `.trusted` stamp is
-  removed; only `ok` writes both hash and trust. `warn`/`fail`/timeout never become trusted. `-NoCache`
-  skips reading hits but writes fresh `ok` trust; `-ForceAll` removes old stamps first and implies
-  `-NoCache`.
-- **Report:** `.ci_cache/report.json` follows AE2 schema v1 (`schema_version`, `started_at_utc`,
-  `finished_at_utc`, `duration_ms`, `status`, `stages[]`, `issues[]`, `metrics`), plus additive fields
-  `profile`, `ci` (`passed`, `flags`, git head/dirty), and stage details. Required fields and statuses
-  are validated before publication. Writes are atomic (temp file + replace); failure to write the
-  report is exit 1.
-- **Enforcer logs:** `.enforcer/Enforcer_last_check.log` is overwritten with the latest report/run
-  summary; `.enforcer/Enforcer_stats.log` is append-only (timestamp, profile, status, duration,
-  issues, coverage, stage summary) and never auto-rotated. `.ci_cache/logs/<stage>_last.log` holds the
-  complete stdout/stderr for the stage; console output is compact and points to the log.
-- **Heartbeat/timeout:** Long-running stages emit
-  `[heartbeat] <stage> alive t+HH:MM:SS last-out=<N>s pid=<pid> line='<snip>'`. On hard timeout the
-  spawned process tree is terminated (`taskkill /T /F` on Windows; process-group/child termination on
-  POSIX), the stage is `fail` with a timeout note, and the report is still written.
+Rules:
+- `Read-CachedStage` takes the profile-specific cache prefix and `requireFullScope: bool`:
+  - `-Fast` selective accepts `details.cache_scope` of `"partial"` or `"full"`.
+  - `-Fast` with `-SelectiveTests:$false` (or `-NoCache`/`-ForceAll`, which bypass cache anyway) requires
+    `"full"`. `Full` (`test` prefix) always requires `"full"`.
+  - `coverage` stamp additionally requires `Test-StageOutput` to verify `.ci_cache/coverage/coverage.json`
+    exists and matches `metrics.coverage.lines_percent` (existing check, keep it).
+  - When `test` is `skip` in `Full` because `coverage` measures tests, `test` is `skip` (never reads `test` or
+    `test-fast` cache and never writes `test.trusted`).
+  - Ordinary `skip` never deletes other modes' stamps. `-Clean` and `-ForceAll` delete stamps for **all**
+    known prefixes (`test`, `test-fast`, `test-ultrafast`, `coverage`, `coverage-ultrafast`, `linux-posix`, and
+    all other stage prefixes). `-Clean` also deletes selection baseline/audit/history files
+    (`.ci_cache/test_selection_*.json*`, `.ci_cache/test_impact/`) so `-Clean` resets selection to full, while
+    preserving `.ci_cache/venv313`, `.ci_cache/test_durations.json` and duration samples (duration history is not
+    trust state). `-Clean` still never deletes unrelated files or `.enforcer/Enforcer_stats.log`, and after a
+    run `.ci_cache/temp` must be empty/absent.
+- `Assert-StageResult` compatibility:
+  - Keep `metrics.coverage` strict shape `{status, lines_percent}` (exact two keys; `metric.status == result.status`
+    when present). Therefore when a measured run fails because of test failures (`test_counts.failed > 0`), omit
+    `metrics.coverage` from the failed stage result (still write combined `coverage.json` for debugging and
+    include `details.coverage_percent` + `details.counts`); when tests pass but coverage is below `warn`/`fail`
+    threshold, set `metrics.coverage = {status: <warn|fail|ok>, lines_percent}` matching stage status.
+  - Always include `metrics.test_counts` (`{total, passed, failed, skipped}` longs) for `test` and `coverage`
+    runs that produced JUnit (including failed runs so diagnostics show real counts; if JUnit missing/unreadable
+    or process failed before producing valid JUnit, return `status="fail"` with note explaining missing/invalid
+    JUnit). `test` stage on `pytest_skipped=true` has `details.cache_scope="partial"` and `details.selection`
+    explaining skip (no fabricated `test_counts` needed on skipped pytest; `test_fast_run` only checks
+    `test_counts` on its first run where pytest runs).
 
-## Measured Baseline
+## pytest-xdist, Duration History, and Coverage (MC2)
 
-- Baseline line-length debt is recorded in `.ci/line_limits_baseline.json` (path + line hash +
-  multiplicity). The baseline is data, not an auto-updated allowlist; updating it is an explicit
-  operator decision.
-- The first successful Full run measured **26.3602845%** line coverage (7,078 of 26,851 lines) on the
-  Windows headless, quality, harness and available CI contract slice. It recorded 251 passes and 6 skips
-  before the independent local CI tests were added. Full POSIX coverage has not been measured.
-  Keep `fail_percent: null` and `warn_percent: 75.0` (warn below 75%). Revisit the 60% floor after a
-  representative measurement reaches that threshold.
-- Windows nested collection excludes `test_fullscreen`, `test_terminal_startup_cleanup` and
-  `test_terminal_theme` because they require `fcntl` or `termios`. Four Linux/macOS Chrome fixture
-  cases require symlink privileges unavailable on this Windows host. See the test and coverage stage
-  details for the targets and exclusions.
-- The Windows browser smoke passed with Chrome for Testing 153.0.8010.12 via `FREEHAND_CHROME`.
-  System Chrome failed twice to create `DevToolsActivePort`. The browser check remains required.
-- `test_windows_integrated_terminal_input_resize_interrupt_and_close` intermittently lost the first
-  character of `printf` after a resize. It passed on reruns without source changes, including a Full
-  run with `-TestWorkers 1`. The test remains enabled.
+- Dependency: add `pytest-xdist` to `[dependency-groups] ci` in `pyproject.toml` (version range `>=3.8,<4` or
+  compatible current) and update `uv.lock` via `uv lock`. Keep project `dependencies` and `dev` extra unchanged.
+  Add `pytest-xdist` version to `inputs.py::tools()` (so tool upgrade invalidates stage keys) and to
+  `_missing_ci_prereqs()` in `tests/test_local_ci.py` (with fixture venv updated by `uv sync`). Note: fixture
+  runs check `_missing_ci_prereqs()` from the **outer** interpreter (`test_local_ci.py` runs inside CI venv where
+  xdist will be installed); `inputs.py::tools()` runs inside `.ci_cache/venv313` of the worktree (synced) and in
+  `test_local_ci` fixture runs `--inventory` runs `uv` fake which executes real `build.py --inventory` with
+  `sys.executable` of the outer test interpreter — so `pytest-xdist` must be installed in the outer test venv
+  too (it will be, since tests run from `.ci_cache/venv313`).
+- Local `test` and `coverage` on Windows run **all Windows-compatible `--suite=core`** (no `WINDOWS_TESTS`
+  10-file restriction). On POSIX local CI (non-Windows host running `ci.ps1` directly) keep `--suite=core` for
+  `test`/`coverage` and `--suite=browser` for `browser`.
+  - Replace top-level `import fcntl` in `tests/test_terminal_startup_cleanup.py` with import inside the test
+    (plus `posix_only` marker) so module collection succeeds on Windows and `tests/test_ci.py` nested
+    `pytest --collect-only` works without relying on inherited `PYTEST_ADDOPTS`.
+  - Remove `PYTEST_ADDOPTS` reliance on `--ignore=tests/test_terminal_startup_cleanup.py`; keep clearing
+    inherited `PYTEST_ADDOPTS` (`env.pop("PYTEST_ADDOPTS", None)`), never put `--junitxml`, `--shard` or `-n`
+    into `PYTEST_ADDOPTS` (would leak into nested pytest runs in tests).
+  - `conftest.py` `--suite=core` and `--shard` remain unchanged (GitHub CI and `test_ci.py` rely on them; do not
+    pass `--shard` locally when using xdist).
+- xdist invocation: `pytest -n <N> --dist worksteal ... -q --suite=core --junitxml=<scratch>/junit.xml
+  -o faulthandler_timeout=120 --durations=20` (plus duration-ordering plugin via `-p` once implemented and
+  verified). Keep `--require-browser` and Chrome resolution for `browser` (shards=1 for Windows browser smoke or
+  `-n 0`/`-n 1` — keep browser smoke 1 worker without `-n` or with `-n 1`, matching current behavior).
+  `test_counts` parses JUnit XML files found for the run (`junit.xml` or `shard-*.xml` fallback), requiring
+  `total > skipped` and summing `tests`, `failures + errors`, `skipped`. On non-zero pytest exit code, do not
+  throw before reading JUnit and combining coverage; produce structured `fail` result with counts and log.
+- Worker-side coverage measurement under xdist (mandatory verified contract):
+  - `coverage run --parallel-mode` alone only traces the xdist controller. Implement verified worker coverage:
+    write a small `sitecustomize.py` under `.ci_cache/coverage/startup/` (or `tools/ci/` helper) and a
+    `.coveragerc` with `[run]` `parallel=True`, `source=src/freehand`, and pass
+    `COVERAGE_PROCESS_START=<coveragerc>` and prepend the startup dir to child `PYTHONPATH` only for the measured
+    `coverage run` subprocess (and set `COVERAGE_FILE` to a per-run base path so stale `.coverage.*` from killed
+    runs never combine into a later run; clean `.ci_cache/coverage/.coverage*` before each real run). `sitecustomize`
+    calls `coverage.process_startup()` inside `try/except Exception: pass` (and ignores `freehand` non-test helper
+    issues). `coverage combine <data_dir>` merges all `.coverage.*` files. Verify empirically with a real xdist
+    run and a test that a line executed only in an xdist worker appears in combined coverage data.
+- Duration history and balanced ordering (`tools/ci/duration_plugin.py` or `tools/ci/` module loaded via
+  `-p` with `PYTHONPATH` entry — probe loadability in a child pytest before passing `-p`, like NotArtemonim):
+  - History files in `.ci_cache/`: `test_duration_samples.json` (`format` = `"freehand-test-duration-samples"`,
+    `version: 1`, up to 5 most recent observations per nodeid) and `test_durations.json` (`format` =
+    `"freehand-test-durations"`, `version: 1`, `durations: {nodeid: median_low_seconds}`). Corrupt/wrong-version
+    file treated as absent; unreadable file not overwritten; never part of stage cache keys.
+  - Plugin sums `setup + call + teardown` per nodeid on controller (and workers report via `workeroutput` or
+    controller `pytest_runtest_logreport` — controller already receives all phase reports in xdist, so recording
+    on controller only is simple and exact), tracks `setup` of first non-skipped test of each process
+    (`worker_start_setup`), subtracts it from recorded observation, and writes JSON report to a file path given
+    by CLI option/env outside checkout (or `.ci_cache/temp/...` cleaned by orchestrator; never leaves temp).
+  - Balanced ordering for `worksteal` with >= 2 workers: controller reads `test_durations.json` once and passes
+    its text (or snapshot path + digest) to workers via `pytest_configure_node` so all workers compute the same
+    permutation. Workers permute in `pytest_collection_modifyitems` (`trylast`) using xdist `worksteal` initial
+    chunk sizes `remaining // (workers - k)`: keep each chunk's item count unchanged, balance total estimated
+    duration across chunks (LPT into chunks with capacity, keeping tests sharing higher-scoped fixtures grouped
+    where practical without exploding chunk count), put heavier modules first within a chunk and keep
+    collection order within a module. Any error, missing history, `<2` workers, or non-`worksteal` dist -> keep
+    original collection order unchanged.
+  - Duration-based ordering and worker auto-sizing are **enabled by default only if they pass the `>= +5%` step
+    calibration** (see Calibration Protocol); flags/feature switches exist at top of `build.py` so defaults can
+    be set honestly from measurements (`DURATION_ORDERING_ENABLED`, etc.). Recording history always happens on
+    successful managed runs so data exists.
 
-## Commands and Verification
+## Experimental Calibration Protocol (`>= +5%` Rule)
 
-Use a separate CI environment to keep the development environment intact.
-When `UV_PROJECT_ENVIRONMENT` is unset, `ci.ps1` automatically selects
-`.ci_cache/venv313` if that prepared environment exists; an explicit
-`UV_PROJECT_ENVIRONMENT` always wins. Missing environment, including an explicit path without an
-interpreter, fails with exit 1 before any stage or cache mutation and prints the setup commands below.
-`-Clean` preserves the CI environment.
+Architect rule: next parallelism/concurrency step is accepted **only** if it gives `>= +5%` speedup; the accepted
+settings become defaults.
 
+- Metric formula: `speedup = median(T_prev) / median(T_new) - 1 >= 0.05` (speed ratio, not `(T_prev - T_new)/T_prev`).
+- Valid measurement conditions (all mandatory):
+  - Identical source tree, lockfile, platform filters, frozen duration-history snapshot across compared points,
+    `-NoCache` and selection disabled (`-SelectiveTests:$false`).
+  - Identical **set of executed nodeids** and `passed`/`skipped` counts across compared points (extract sorted
+    nodeid list from JUnit `testcase` elements — total counts alone are insufficient); `failed == 0`, `errors == 0`,
+    no `cached` stages, no worker crashes/OOM/timeouts. Save failed runs in raw log as rejected evidence, never
+    accept them.
+  - Primary metric: stage wall time (`stage.duration_ms` for `test` or `coverage`) after queue acquisition
+    (`queue_wait_ms` recorded separately); for overlap decisions compare whole-profile wall time
+    (`report.duration_ms` minus queue wait) of identical profiles.
+- Repetitions: 1 unrecorded warmup per new config; 3 measured runs per point, median (interleave `A,B,A,B,B,A` or
+  alternate adjacent pairs when drift suspected); if measured speedup falls in `[0.03, 0.07]` (borderline) or
+  spread `(max-min)/median > 0.10`, add 2 more runs and decide on median of 5.
+- Sequential knob tuning (each next step compares against last accepted point; stop increasing a knob at first
+  confirmed `< +5%` step and keep last accepted value):
+  1. Record reference of full Windows `core` on pre-xdist sharding (do not mix with the old 10-file 384 s baseline;
+     they have different corpora — record corpora sizes in the calibration table).
+  2. xdist `--dist worksteal` vs current sharded mode at comparable worker count.
+  3. Windows worker grid: `3 -> 6 -> 8 -> 12 -> 16 -> 20 -> 24 -> 28 -> 32` (capped by safe RAM/commit budget).
+  4. Duration-balanced ordering at the chosen `N` (enable `DURATION_ORDERING_ENABLED` by default iff `>= +5%`).
+  5. Linux container worker grid (`linux_test_workers` x `linux_cpus`) within Docker VM limits (23.5 GiB RAM):
+     e.g. workers `4 -> 6 -> 8 -> 12 -> 16` with cpus scaled sensibly; also test container memory budget so no OOM.
+  6. `parallel_linux` overlap (`coverage`/`test` and `linux-posix` running concurrently in `Full`): enable in
+     default only if `(T_win + T_linux) / T_overlap - 1 >= 0.05` on identical full profile with zero new failures.
+- RAM/commit guard on Windows (`GlobalMemoryStatusEx` via ctypes in `build.py`/`build.ps1` — use
+  `ullAvailPhys` for physical RAM and commit accounting carefully; `GetPerformanceInfo` or
+  `ullTotalPageFile - ullAvailPageFile` documented behavior — measure peak commit of a worker + its child `pwsh`
+  processes and set `PER_WORKER_COMMIT_GIB` from measured peak with headroom, reserve `4 GiB` physical RAM and
+  `8 GiB` commit):
+  `ram_cap = max(1, floor(min(avail_phys - 4GiB, avail_commit - 8GiB) / PER_WORKER_COMMIT_GIB))`.
+  - Default worker resolution: `max(1, min(CALIBRATED_DEFAULT_WORKERS, cpu_count, ram_cap))`.
+  - Explicit CLI `-TestWorkers 1..64` is **not** silently reduced by `ram_cap` (user explicit intent wins); write
+    a warning note/metric if above `ram_cap`.
+- Defaults recorded as constants near top of `build.py`/`build.ps1` (`CALIBRATED_DEFAULT_WORKERS`,
+  `CALIBRATED_LINUX_WORKERS`, `CALIBRATED_LINUX_CPUS`, `CALIBRATED_PARALLEL_LINUX`) with measured calibration
+  tables (N, median wall ms, speedup %, test count identity check, memory peaks) committed to `CI_TODO.md`.
+- `metrics.test_workers` = `{"requested": int, "selected": int, "source": "cli"|"config"|"default", "reason": str,
+  "cpu_count": int, "ram_cap": int}`; `ci.flags.TestWorkers` = requested value (`0` when omitted or `-TestWorkers 0`,
+  explicit `N` when `-TestWorkers N` given — keeps `test_fast_run` `flags.TestWorkers == 2` true).
+
+## Selective `test_impact` for `-Fast` (MC4)
+
+Design (stdlib-only, no application imports, ~800–1200 lines in `tools/ci/test_impact.py`, policy version constant):
+
+- Universe: Windows `core` test files (all `tests/test_*.py` that participate in `--suite=core`; mixed files
+  containing both core and browser tests are test files — pytest `--suite=core` deselects browser items inside
+  them). Selection chooses **test files** passed via sorted absolute paths in an `@argfile` (or explicit sorted
+  file arguments on command line; `@argfile` avoids Windows command-line length limits — verify pytest 9 `@file`
+  support with quoted/space-free or properly quoted absolute paths and `--suite=core`).
+- Snapshot & reference:
+  - Snapshot `S_pre` = `{path: sha256}` over `inputs.files()` captured **before** pytest starts (reuse inventory
+    file hashes computed at run start — note `build.py` runs after cache miss, so snapshot inside `build.py`
+    immediately before pytest; after pytest, re-hash or compare current inventory to verify tree did not change
+    during run: if changed during run, do not publish trusted stamp or advance `last_full`, and set
+    `details.inputs_changed_during_run = true` while still reporting real test outcome/status `ok` without
+    `.trusted`? Cleanest: mark stage `fail` or `warn`? Do not fail user tests due to concurrent edit — report
+    `status="ok"` but do not write `.trusted` (like `warn` without warn? Better: `status="ok"`, delete `.trusted`
+    by not writing it and note `"inputs changed during run; result not trusted for cache"`). Simplest and clean:
+    skip writing cache when `inputs_changed_during_run` is true).
+  - Single authoritative reference snapshot `.ci_cache/test_selection_last_full.json` (plus facts cache
+    `.ci_cache/test_impact/facts.json` keyed by `(path, sha256, policy_version)` — corrupted cache discarded
+    whole). Reference stores `schema_version`, `policy_version`, `captured_at_utc`, `files` (`path -> sha256`),
+    `baseline_graph` (or facts sufficient to compute reverse consumers from baseline graph too — store per-file
+    AST facts or forward dependencies in reference so deleted modules still select their old consumers!).
+  - Reference advances **only** after a full (`cache_scope == "full"`), `pytest_skipped == false`, `failed == 0`,
+    `inputs_changed_during_run == false` Windows `core` run (`Full` on `coverage` with 0 test failures or `test`
+    with 0 failures, or `Fast` full). Never advances on `UltraFast`, `browser` or failed runs.
+  - Self-healing periodic full: also run full when reference age >= 24 hours or `consecutive_selective_runs >= 20`
+    (persist counter in `.ci_cache/test_selection_state.json` or derive from history JSONL). On a failed full
+    run reference is not advanced, so subsequent runs keep planning against last green full reference.
+- AST facts per `.py` file (functions, methods, `try`/`except`, `TYPE_CHECKING` all included):
+  - Imports (`import a.b`, `from . import x`, `from a import b`) resolved against `src/` (`freehand.*`),
+    `tests/` (helpers `fakes`, `waiting`, etc.), `tools/` and `.github/scripts/` path layouts; include parent
+    `__init__.py` files of imported packages and `tests/conftest.py` as implicit dependency of all tests.
+  - Module strings: `importlib.import_module`, `__import__`, `importorskip`, `runpy.run_module`, first string
+    arg of `monkeypatch.setattr`/`delattr` (`"a.b.c"`), `unittest.mock.patch`/`mocker.patch` string targets,
+    `-m <module>` in `subprocess` argv or shell command strings, `pkg.mod:attr` literals.
+  - Path references: string literals that equal or resolve to repo-relative paths (including `.js`, `.json`,
+    `.ps1`, `.sh`, `.py`, `.md`, `.toml`, `.yml` files and nodeid literals `tests/x.py::test_name` cut at `::`);
+    symbolic `Path(__file__)` / `ROOT` / `.parent(s)` / `/` join / `.with_name()` constant folding sufficient to
+    resolve expressions like `ROOT / "desktop" / "main.js"` or `Path(__file__).with_name("desktop_x.js")`.
+  - Subtree / directory-reader dependencies: calls to `os.walk`, `os.listdir`, `os.scandir`, `Path.glob`,
+    `Path.rglob`, `Path.iterdir`, `glob.glob`, `Path.read_text` over globbed dirs, or subprocess `git ls-files` —
+    resolve static root argument to repo prefix (`tests/`, `src/`, `docs/`, `.github/`, `desktop/` or `.` for
+    unresolved) and add a membership edge from every file (and future added/removed file) under that prefix to
+    this reader. If root is unresolvable and file uses `rglob`/`os.walk` — treat as repo-root reader `.`.
+  - Uncertainty flags on a file: syntax error parsing it, calls to `eval`/`exec` with non-literal code, or
+    unresolved dynamic imports/patch targets -> file marked `opaque`; when an `opaque` test file is unchanged,
+    changing any file it might touch should widen (for `exec`/`eval` dynamic import uncertainty select `src/**`
+    dependents or full — be conservative: unresolved dynamic import/patch target in a test -> select full `core`
+    on uncertainty; rare in FreeHand).
+- Reverse reachability computed on **both** current facts graph and reference graph (so deleted/renamed modules
+  select tests that used to depend on them). Changed test file always selects itself.
+- Mandatory FULL fallback (`mode="full"`, `cache_scope="full"`):
+  - Missing/invalid reference or `policy_version` mismatch; periodic full due (`>=20` selective runs or `>=24h`);
+    `no changes` (empty delta vs reference when cache missed — operator or environment invalidated trust);
+  - Changed runner/harness/CI files: `ci.ps1`, `tools/ci/**`, `.ci/**`, `pyproject.toml`, `uv.lock`, `.gitignore`,
+    `tests/conftest.py`, `build.ps1`, `run.ps1`, `PSScriptAnalyzerSettings.psd1`, `.github/scripts/ci.py`;
+  - Removed file under `src/`, `tests/`, `desktop/`, `.github/` or removed documentation;
+  - Added/changed/removed file in executable zones (`src/`, `tests/`, `tools/`, `desktop/`, `.github/`, `.ci/`)
+    that has **zero** resolved test consumers or is an unknown file type (e.g. root `notes.txt` -> not in
+    documentation allowlist -> unknown input -> full);
+  - Any planner exception / `planning error` (never crash `build.py` into missing result — catch and fall back to
+    full with `reason_kind` recorded);
+  - Selected set covers all test files in universe (then report `mode="full"`, `cache_scope="full"`).
+- `pytest_skipped` (`no affected test files`, `cache_scope="partial"`): allowed **only** when all changed paths
+  are allowlisted documentation (`README*.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
+  `SECURITY.md`, `SUPPORT.md`, `docs/**/*.md`) or non-executable static assets outside executable zones, and none
+  are read by any test file or subtree reader. Baseline/reference is NOT advanced on `pytest_skipped` unless
+  also `test` full? Decision (conservative, follows single-reference design): `pytest_skipped` does not advance
+  reference (so docs changes remain pending vs reference until next code full run? If docs change stays pending,
+  next run computes delta vs reference still containing that docs change -> selection still excludes it -> still
+  `pytest_skipped`! That works cleanly and avoids re-running pytest for unchanged docs on every Fast run: first
+  docs edit -> `pytest_skipped` `ok` cached under new tree key; second identical Fast -> `cached` hit; then a code
+  edit -> delta vs reference = docs + code -> selects code's tests. Clean and sound!). Also write/refresh
+  reference's non-code docs hashes? Not needed — selection only reacts to consumers of changed files.
+- `metrics.test_selection` = `{"mode": "selective"|"full", "reason": str, "reason_kind": str, "cache_scope":
+  "partial"|"full", "pytest_skipped": bool, "selected_test_file_count": int, "total_test_file_count": int,
+  "changed_file_count": int, "planning_ms": int, "policy_version": int, "preview": [first 20 selected paths]}`.
+- Shadow selection audit on **every full** Windows `core` run (whenever reference `test_selection_last_full.json`
+  exists, whether pytest passes or fails — `coverage` in `Full` counts as full run too):
+  - Before pytest, compute `shadow_plan` = selector decision for delta `(reference -> S_pre)`.
+  - After pytest finishes, parse JUnit XML(s) for `<testcase>` with `<failure>` or `<error>` children, map each to
+    file via `file` attribute if present else `classname` (`tests.foo_bar` -> `tests/foo_bar.py`; fallback handle
+    `::`), plus `<testsuite>` collection errors (if present mark `incomplete` with reason).
+  - `escapes` = sorted set of failed file paths not in `shadow_plan.selected_files` (if `shadow_plan.mode ==
+    "full"` then `escapes = []` trivially; `escape_count = 0`).
+  - `metrics.test_selection_audit` = `{"status": "complete"|"no reference"|"incomplete", "reasons": [...],
+    "shadow_mode": str, "shadow_selected_count": int, "failed_count": int, "escape_count": int, "escapes": [...],
+    "uncertain": true}` (`uncertain=true` because failing tests are not re-run — cannot distinguish order/env
+    flakiness from selector miss; matches NotArtemonim honesty).
+  - Append one JSON line to `.ci_cache/test_selection_audit.jsonl` and one summary line per managed run to
+    `.ci_cache/test_selection_history.jsonl`; after each append keep at most 200 lines and <= 5 MiB (atomic
+    replace). Audit/history errors never change stage status, stamps or baseline.
+- Persisted `details.cache_scope` is inside signed `meta.json` (`details` object), so `SHA256(key + meta)`
+  authenticates it.
+
+## `linux-posix` Docker Stage (MC5)
+
+Goal: local Linux `core` verification on Windows via Docker Desktop before pushing, without mounting or
+modifying the host checkout, with network disabled during tests.
+
+- Dockerfile: `tools/ci/Dockerfile.linux-posix` (or generated/pinned Dockerfile in `tools/ci/` read by
+  `build.py`; keep everything in `tools/ci/`).
+  - Multi-stage: `FROM node:22-bookworm-slim` (or pinned `node:22.14.0-bookworm-slim` — pin exact tag and digest
+    after verifying pull) and `python:3.12-slim-bookworm` (pin digest after pull). Install system packages with
+    `apt-get update && apt-get install -y --no-install-recommends git bash procps ca-certificates libstdc++6 &&
+    rm -rf /var/lib/apt/lists/*` (`bash` is in Debian slim; explicitly ensure it). Copy `/usr/local/bin/node`
+    from node stage (`node` dynamic deps: ensure `libstdc++6` and `libatomic1` installed or copy needed libs —
+    verify `node --version` inside image). Copy `uv` from `ghcr.io/astral-sh/uv:0.13.5` (match host uv version or
+    pinned version; pin digest after verification).
+  - Install locked deps at build time (network allowed at build only) without installing stale project code into
+    site-packages:
+    `UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-install-project --extra dev --group ci --python /usr/local/bin/python`.
+    (`--frozen` inside Docker offline-friendly; verify flag combination works with uv 0.13.5 — `--frozen` or
+    `--locked` both supported by `uv sync`).
+  - Content-addressed image tag: `freehand-linux-posix:<first 24 hex of sha256(Dockerfile bytes +
+    pyproject.toml bytes + uv.lock bytes + policy string + base digests)>` (include `pyproject.toml` and
+    `uv.lock` in docker build context tar along with Dockerfile). Build if `docker image inspect <tag>` missing;
+    write label `freehand.ci.toolchain=<key>`. Concurrent builds of same tag safe via docker build tag atomicity
+    or build into pending tag then `docker tag`.
+- Source export (current working tree, dirty bytes respected, deletions respected):
+  - Enumerate via `git ls-files --cached --others --exclude-standard -z` (same as `inputs.files()`, excluding
+    `.ci_cache`, `.enforcer`, `desktop/node_modules`, submodules, and `.ci.local.json`).
+  - Explicitly refuse to export sensitive local files if present: `.env`, `.env.*` (except `.env.example`), root
+    `auth.json` or paths containing `.freehand/` credentials — never broaden to `*.pem` indiscriminately if
+    test fixtures use certs (check repo tracked files: no tracked `.env*` except possibly `.env.example` — check
+    and exclude only non-example `.env*` and `auth.json`).
+  - Build deterministic tar in host temp dir (outside checkout or `.ci_cache/temp/<run>` cleaned afterward) with
+    forward-slash relative paths, Unix modes (preserve executable bit for `.sh`/`run.sh`/`install.sh`, else
+    `0o644` regular files; `0o755` dirs), fixed uid/gid `10001`, sorted entries, plus `manifest.json` mapping
+    each path to `sha256` and `size`.
+- Container lifecycle (never lose tmpfs output after container exit — Astra fix):
+  1. `docker create` (pull/create once per run) with labels `--label freehand.ci.managed=1
+     --label freehand.ci.run=<run_guid>`:
+     `--network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges
+     --pids-limit 512 --cpus <linux_cpus> --memory <linux_memory_gib>g` (memory default e.g. `12g` or calibrated
+     to avoid OOM within Docker VM 23.5 GiB) `--tmpfs /tmp:rw,exec,nosuid,mode=1777,uid=10001,gid=10001,size=2g`
+     `--tmpfs /work:rw,exec,nosuid,mode=1777,uid=10001,gid=10001,size=6g`
+     `--tmpfs /out:rw,noexec,nosuid,mode=1777,uid=10001,gid=10001,size=64m`
+     `-e HOME=/tmp/home -e PYTHONPATH=/work/repo/src -e PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/tmp/bin`
+     `<toolchain_tag> python -c "import time,signal; signal.signal(signal.SIGTERM, lambda *_: exit(0)); time.sleep(86400)"`.
+  2. `docker start <cid>` (container stays alive under non-root `10001` supervisor).
+  3. Before running tests, remove stale `freehand.ci.managed=1` containers from earlier crashed runs **only** if
+     their label `run` != current run and container `Created` timestamp is older than this CI process start
+     (never touch active containers of concurrent runs or non-labelled containers).
+  4. Stream tar into container via `docker exec -i <cid> tar -x -C /work`? `/work` is writable by `10001`:
+     create `/work/repo` first via `docker exec <cid> mkdir -p /work/repo`, then
+     `docker exec -i <cid> tar -x -C /work/repo -f -` with tar bytes on stdin (use `subprocess.run(input=tar_bytes)`
+     — tar archive of FreeHand source is a few MB, verify size; streaming via `Popen(stdin=PIPE)` is fine).
+     Write `manifest.json` to `/out/manifest.json` via `docker exec -i <cid> sh -c "cat > /out/manifest.json"`
+     and run a verifier via `docker exec <cid> python -c "<manifest verifier code>"` checking every file's
+     SHA-256 and count matches inside `/work/repo` (proves exported tree is intact before testing).
+  5. Create `/tmp/bin/freehand` launcher (`exec /opt/venv/bin/python -m freehand "$@"`) in container if tests
+     need `freehand` on PATH (check `src/freehand/__main__.py` exists and calls `cli:main`; create via
+     `docker exec` writing script and `chmod +x`, in `/tmp` which is `exec` tmpfs).
+  6. Run pytest via `docker exec` (stream stdout/stderr so `build.ps1` heartbeat sees live progress and timeouts
+     kill child cleanly):
+     `/opt/venv/bin/python -m pytest -c /work/repo/pyproject.toml --rootdir=/work/repo --suite=core -n
+     <linux_workers> --dist worksteal -q -p no:cacheprovider --basetemp=/tmp/pytest
+     --junitxml=/out/junit.xml -o faulthandler_timeout=120 --durations=20`
+     plus selected test paths if selection is ever enabled (in first delivery full Linux `core`). Note `python -m
+     pytest` inside container runs inside Docker (`docker exec`), NOT through host `uv run` — `UV_SHIM` on host
+     intercepts `docker` instead (docker shim in `test_local_ci` must simulate `docker create/start/exec/rm/ps`).
+  7. Even on non-zero pytest exit code, container main process is still running -> fetch `/out/junit.xml` via
+     `docker exec <cid> cat /out/junit.xml` (works from tmpfs via stdout stream; never `docker cp` from tmpfs)
+     to a host file and parse `test_counts` (require valid JUnit and `total > skipped` for `ok`).
+  8. `finally`: `docker rm -f <cid>` (exact container ID owned by this run). Afterward verify
+     `docker ps -a --filter label=freehand.ci.run=<run_guid> -q` returns empty; if removal fails or owned
+     containers remain -> stage result `status="fail"` with issue `linux_cleanup_failed` (cleanup failure
+     never passes).
+- Stage result:
+  - `status="ok"` iff all docker steps succeeded, JUnit valid, `failed == 0`, `total > skipped`, and cleanup
+    verified. Emit `metrics.test_counts` for Linux? Keep separate `metrics.linux_test_counts` (so `metrics.
+    test_counts` continues to refer to Windows host tests and `Assert-StageResult`/`test_fast_run` contracts on
+    `metrics.test_counts` never get overwritten by Linux counts!). Include `details.linux_counts`,
+    `details.image_tag`, `details.duration_ms` inside stage `details` and `metrics.linux_test_counts` (assert
+    shape only validated if named `test_counts` — `Assert-StageResult` only validates `test_counts` key, so
+    `metrics.linux_test_counts` is free-form and safe).
+  - `browser` tests inside Linux: `--suite=core` excludes them automatically; document non-goal (Chrome not in
+    Linux container; full browser matrix runs in GitHub CI, local `browser` stage runs Windows Chrome smoke).
+- Parallel overlap (`parallel_linux`):
+  - Only when `linux-posix` and `coverage` (or `test` in `Full -SkipCoverage`) are both planned in `Full`, and
+    only if `parallel_linux` effective value is `true` (from calibrated default or `.ci.local.json`).
+  - Implemented with clean isolation: `linux-posix` writes separate log files (`linux-posix.out/.err` and stage
+    `linux-posix_last.log`), separate result JSON, separate stamp prefix `linux-posix.*`, never touches
+    `coverage/` or `test` cache files, never runs `npm` or mutates checkout.
+  - Commit frontier: results are committed to `report.stages`, `metrics`, `issues`, and `.trusted` stamps
+    **strictly in planned stage order** (`test`, `coverage`, then `linux-posix`), so report order and stop-on-fail
+    behave deterministically. If `coverage` fails fast on timeout, kill overlapping `linux-posix` process tree
+    (and `linux-posix` child cleanup handles container removal best-effort via label sweep) and mark later
+    stages `skip` per normal rules; if `linux-posix` fails, retain its failed result at its planned slot while
+    still recording `coverage` result at `coverage`'s slot (both ran; honest report of both outcomes — fail
+    overall if either failed). Document exact semantics in tests.
+
+## CI Queue (Per-Checkout Named Mutex)
+
+- Implemented in `tools/ci/build.ps1` (guards direct `build.ps1` and `ci.ps1` invocations), acquired **after**
+  parameter validation, flag-conflict checks and `.ci.local.json` validation, **before** `Initialize-CiStorage`
+  and before creating `.ci_cache`/`.enforcer`/any files.
+- Name: on Windows `Global\FreeHand.LocalCI.<sha256(normalized_full_root_lowercase)[0..15]>` (fallback to
+  `Local\` prefix on `UnauthorizedAccessException`); on POSIX use `fcntl.flock` on a lock file under
+  `%TEMP%`/`/tmp` keyed by the same hash (or Python/PowerShell — FreeHand local CI runs on Windows primarily,
+  keep POSIX path simple and non-throwing). Normalize root path via `[IO.Path]::GetFullPath($root).TrimEnd('\','/')`.
+- Re-entrancy: while held, set `$env:FREEHAND_CI_QUEUE_LEASE = <queue_key>`. If a nested `build.ps1` starts with
+  `$env:FREEHAND_CI_QUEUE_LEASE -eq $queue_key`, skip waiting (guest of own checkout's CI). Restore previous env
+  value in `finally` and call `ReleaseMutex()` only when this invocation acquired it. `AbandonedMutexException`
+  on `WaitOne` means lock acquired (OS released on owner death; treat cached `.trusted` integrity checks as
+  unchanged — they already validate SHA-256 of signed meta and stage output hashes).
+- Waiting: use `WaitOne(1000)` loop so a message is printed to **stderr** every 30 seconds:
+  `[queue] waiting for local CI in this checkout (elapsed Ns)` — never contains the string `[heartbeat]`.
+  Default wait is unlimited while owner is alive (OS releases mutex when owner process dies — never kill a live
+  owner on a wall-clock timer). Support optional `-QueueTimeoutSec N` (`>=0`, default `0` = unlimited; positive
+  N = max wait seconds; `-NoQueue` switch or `FREEHAND_CI_NO_QUEUE=1` bypasses queue for operator override).
+  On queue timeout: write message to stderr and `exit 1` **without** overwriting `.ci_cache/report.json` or
+  `.enforcer/*` (active owner is still running).
+- Metrics: measure queue wait with a `Stopwatch` around acquisition; store `$report.metrics.queue_wait_ms`
+  (`int >= 0`; set to `0` for guests/`NoQueue`). Start `$clock` (overall CI `duration_ms`) **after** acquiring
+  the mutex so `duration_ms` excludes `queue_wait_ms` (per calibration and NotArtemonim convention). Do not
+  change `Enforcer_stats.log` line format.
+
+## Test Runner & Harness Speedups (MC2/MC3, Protected Expectations)
+
+- `self-check` PSScriptAnalyzer sub-check caching: cache only PSScriptAnalyzer result in
+  `.ci_cache/psa_cache.json` keyed by `{sha256 of ci.ps1, tools/ci/*.ps1, PSScriptAnalyzerSettings.psd1}` +
+  `PSScriptAnalyzer` version + `pwsh` version. On hit, skip only `self_check.ps1` invocation (keep note suffix
+  `PSScriptAnalyzer: cache hit`) while still running `uv lock --check --offline`, `.vscode/settings.json` check,
+  line baseline check, `py_compile` and `pyflakes` on CI Python files on every `self-check` execution. Store
+  cache in `.ci_cache/` so `-Clean` removes it (include `psa_cache.json` or pycache in `-Clean` — `-Clean` removes
+  named cache files; add `psa_cache.json` cleanup on `-Clean`/`-ForceAll`). `test_local_ci.py` uses a fake
+  PSScriptAnalyzer module via `PSModulePath` — include resolved module version/path marker in PSA cache key so
+  fixture vs real PSScriptAnalyzer never share cache entries (and fixture `self-check` tests still exercise
+  PSScriptAnalyzer execution). Simpler: include `$env:PSModulePath` hash or PSM1 module path in key — verify
+  `self-check` cache hit test in `test_fast_run` still gets `cached` stage from stage stamp.
+- Remove `PYTHONDONTWRITEBYTECODE=1` from `test`/`coverage` child env (set to `"0"` or pop) so Python writes
+  bytecode caches for `src` and `tests` (use `.ci_cache/pycache` via `PYTHONPYCACHEPREFIX`? If we set
+  `PYTHONPYCACHEPREFIX` to `.ci_cache/pycache`, pytest assertion-rewritten `.pyc` also goes there, avoiding
+  dirtying worktree `__pycache__` — but note `__pycache__` already gitignored; shared prefix speeds subsequent
+  runs. Check `test_ci.py` or `test_harness_scripts.py` don't assert `__pycache__` absence — verify).
+- Investigate and speed up slow tests without weakening assertions:
+  - `test_harness_scripts.py::test_failed_launch_removes_launch_task_and_keeps_autostart` (~72s): read
+    `_start_launch_task_observer` and sleeps/polling intervals; replace fixed sleeps/polling with event-driven
+    waits (`tests/waiting.py` or bounded polling with short interval) and eliminate redundant real 35s waits
+    where test setup can signal readiness deterministically. Keep all assertions and real Task Scheduler/process
+    behavior intact.
+  - `test_local_ci.py` tests taking 20–55s: measure breakdown (how many real `ci.ps1`/`pwsh` launches each test
+    performs and time per launch). Apply NotArtemonim-style fixture-state seeding **only** where the test's
+    purpose is testing the *transition* from a prior state, not the seed run itself, and write prior `.trusted`/
+    `.meta.json` stamps using real `build.ps1` format + valid SHA-256 (`SHA256(key+meta)` needs matching key —
+    easier: run `build.py` directly for seed or keep real runs where stamp integrity is what's tested!). Do not
+    skip `self-check` or stub internal `build.ps1` logic. Prefer safe parallel-friendly wins first and measure.
+
+## Real Windows Product Bugs to Fix in MC1 (Existing Failing Tests Are Oracle)
+
+1. `src/freehand/workbench.py:675-680`: save-as/promote destination validation requires
+   `raw.startswith(("/", "~"))` and rejects Windows absolute paths like `C:\Users\...` (Electron
+   `dialog.showSaveDialog` returns native Windows paths). Fix so native absolute Windows paths on `os.name ==
+   "nt"` (and `~` expansion) are accepted while relative paths and non-absolute inputs are still rejected with
+   the same error contract. Existing tests in `tests/test_workbench.py` (currently failing with `400 != 409` on
+   Windows) must pass without editing their assertions.
+2. `src/freehand/server.py:746-768` (`Hub.files` non-git fallback): uses `os.path.relpath` producing backslashes
+   (`src\cart.py`) on Windows; normalize returned relative file names to POSIX `/` separators
+   (`.replace(os.sep, "/")` or `Path(...).as_posix()`). Existing `tests/test_server.py` test expecting
+   `["cartoon.txt", "src/cart.py"]` must pass unmodified.
+
+## POSIX-Only Test Gating on Windows (MC1)
+
+Add marker `posix_only` to `[tool.pytest.ini_options].markers` in `pyproject.toml`:
+`"posix_only: requires POSIX OS semantics; skipped on Windows and executed in Linux CI"`. In
+`tests/conftest.py` `pytest_collection_modifyitems`, add `pytest.mark.skip(reason=...)` (or skipif) for items
+with `posix_only` marker when `sys.platform == "win32"` so they skip cleanly (counted as skipped, never fail or
+kill worker) and always run on Linux (`linux-posix` and GitHub Ubuntu).
+
+Gate exactly the verified POSIX-specific tests (never weaken assertions; preserve Linux coverage):
+- `tests/test_terminal_startup_cleanup.py`: import `fcntl` inside test, add `posix_only` (fixes nested
+  collection on Windows).
+- `tests/test_interactive.py:105-119` `test_ctrl_c_during_a_command_kills_its_process_group` (`os.kill(self,
+  SIGINT)` kills Windows pytest + `ps -p`/`sleep 30` POSIX commands) — `posix_only`. Also sweep all `tests/`
+  for other `os.kill`/`signal` self-signal patterns and confirm none can `TerminateProcess` Windows pytest.
+- `tests/test_server.py` `test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt`
+  (`proc.send_signal(signal.SIGINT)` unsupported on Windows; Windows Ctrl+C covered in `test_windows_headless.py`).
+- WSL-gated CLI commands (product contract `cli.py:1080-1084` deliberately returns `Use WSL2` on Windows,
+  pinned by `tests/test_reborn_r2.py:344`): gate only the specific tests or parametrized cases that invoke
+  `cli.main(["trace", ...])`, `["sessions", ...]` (not `login`/`logout`/`status`/`doctor`/`skills`), `["gc", ...]`,
+  `["models", ...]`, `["check"]` on Windows — use per-parameter `pytest.param(..., marks=pytest.mark.posix_only)`
+  where parametrized so non-WSL cases still run on Windows! Files: `tests/test_calltrace.py`,
+  `tests/test_hardening.py` (gc / `models --sync` cases and proxy-detail cases depending on POSIX `doctor`
+  proxy detail output at `cli.py:776` — for proxy privacy on Windows add equivalent check that `doctor` still
+  does not leak userinfo if adding new test is warranted by Test Engineer; never weaken existing test), `tests/
+  test_setup.py` (`sessions`, `trace`, `check` cases), `tests/test_model_discovery.py` (`command()` invoking CLI
+  `models` — for tests mixing API and CLI checks, keep API assertion running on Windows and gate CLI part or
+  split via `skipif` only where whole test is CLI `models` — inspect each test individually and preserve
+  Windows-applicable assertions!).
+- `fcntl` lock semantics: `tests/test_hardening.py` `test_trash_keeps_the_session_lock_until_the_folder_has_moved`
+  (`fcntl.flock` and POSIX `.state/session.lock` path — Windows uses `msvcrt`/`LockFileEx` and sibling
+  `.lock` path in `runtime/filelock.py`).
+- POSIX mode-bits `st_mode & 0o777 == 0o600`: `tests/test_connections.py:61`, `tests/test_workbench.py:61`,
+  `tests/test_setup.py:106` — gate the mode assertion line (`if os.name != "nt": assert ...` — keeps all other
+  assertions in the test running on Windows, matching convention in `tests/test_auth.py:67`!) rather than
+  skipping whole test; `tests/desktop_recovery.js:15` — gate mode assertion `if (process.platform !== "win32")`
+  in JS script keeping remaining recovery assertions running.
+- POSIX filenames (`\`, `"`, `\t`, `\n`): `tests/test_file_index_paths.py` parametrize — apply `posix_only` mark
+  only to POSIX-illegal parameters (`back\slash.py`, `quoted"name.py`, `tab\tname.py`, `line\nname.py` — check
+  which chars Windows rejects; `' or normal spaces are fine so keep those running on Windows).
+- Symlinks requiring privileges on Windows (`WinError 1314`): use capability check helper or
+  `pytest.mark.skipif(os.name == "nt", reason="symlinks require privileges on Windows")` matching existing
+  convention in `tests/test_snapshot_repositories.py:168` for symlink-specific tests:
+  `test_html_preview.py` (`test_assets_are_relative_bounded_and_do_not_serve_other_files` — only symlink part
+  needs gating or helper `supports_symlinks()` try/except `OSError` skip when symlink creation fails with
+  `errno 1314`/`WinError 1314` — **prefer a `symlink_or_skip` helper in `tests/`** that attempts real symlink
+  creation and skips on `WinError 1314`/`EACCES` privilege error only, so on machines WITH Developer Mode /
+  symlink privilege the test RUNS on Windows and skips only on hosts lacking privilege! Check `test_snapshot_
+  repositories` convention vs capability helper — capability helper is more honest and covers hosts with
+  Developer Mode; use for the symlink fixture cases in `test_html_preview.py`, `test_web_files.py`,
+  `test_workbench.py`, `test_worktree_files.py`, `test_web_ui.py` (and `test_web_preview.py` for consistency).
+  Also `test_ci.py` `BUNDLE_CASES` (macOS/Linux bundle symlink cases already `--deselect`ed on Windows in
+  `build.py` — keep or mark cleanly).
+- `tests/test_packaging.py` `install.sh` tests using `/bin/sh` and shebang executables: skip on Windows with
+  `posix_only` (run on Linux).
+- Fixture portability fixes (no assertion changes):
+  - Replace `python3 - <<'PY'` heredocs with cross-platform invocation of `sys.executable` using a temporary
+    `.py` script file or `shlex.quote(Path(sys.executable).as_posix())` + `-c` without unquoted backslash paths:
+    `tests/test_chat_images.py` (`edit_command`), `tests/test_image_recovery.py` (`append_image`),
+    `tests/test_runtime.py` (lines ~204, ~284, ~371), `tests/test_calltrace.py` (lines ~21–34, quote script path
+    with `shlex.quote` and pass POSIX path). Note: tests call `edit_command` via bash tool inside FreeHand agent
+    — `sys.executable` is Windows `C:\...\python.exe`, convert via `.as_posix()` and `shlex.quote` so Git Bash
+    receives valid quoted path.
+- `isolated_home` autouse fixture in `tests/conftest.py`: also clear `PYTHONPATH` (`monkeypatch.delenv("PYTHONPATH",
+  raising=False)`) so outer environment `PYTHONPATH=G:\GitHub\Telemarketing\cybuild` can never pollute imports in
+  tests or child Python processes during tests (check tests that intentionally set `PYTHONPATH` — they set it
+  via monkeypatch/env in test body after fixture, so clearing in fixture is safe and beneficial). Also clear
+  `FREEHAND_SUBAGENT_ENVELOPE`, `FREEHAND_SUBAGENT_DEPTH`, `FREEHAND_DISABLE_SUBAGENT` if leaked from host env
+  (check `tests/fakes.py` sets `FREEHAND_SESSION` itself — keep `fakes.py` behavior intact, only sanitize host
+  leakage before test fixtures run).
+
+## Megacluster Execution Plan (Sequential in Worktree, Commit per Megacluster)
+
+Each megacluster runs the full cycle: SWE implementation (+ maintenance of existing tests) -> local checks ->
+fresh `Verifier` (Cluster Review) to PASS -> cross-vendor Audit (`Verifier Pro` DeepSeek) -> fresh cross-vendor
+`Test Engineer` for new behavioral tests per Test Spec -> Full Quality Gate (`.\ci.ps1 -Fast -SkipLaunch` and at
+appropriate milestones `.\ci.ps1 -SkipLaunch`) -> root `git add` + `git write-tree` + Final Acceptance (`Verifier
+Pro safe` Gemini while Gemini not in authors; if Gemini authored code use `Verifier Pro` DeepSeek) -> `git commit`
+with `HEAD^{tree}` verification.
+
+- **MC1 — Windows full `core`, real Windows bug fixes, profiles B′ and separate stamps:**
+  - Fix `workbench.py` and `server.py` bugs; POSIX test gating & fixture portability; `test_terminal_startup_
+    cleanup.py` lazy `fcntl` import; `conftest.py` env hygiene.
+  - Local `test`/`coverage` run full `--suite=core` on Windows (still via existing sharding or initial parallel
+    mode — keep `ci.py parallel` or direct pytest as suits; switch to xdist in MC2 so MC1 can verify full core
+    green with current shard mechanism first, then MC2 proves equivalence). Keep `--ignore` removal clean via
+    `fcntl` lazy import.
+  - Implement Variant B′ in `build.ps1`/`build.py` (`Full` default `coverage` full run returning both
+    `metrics.coverage` and `metrics.test_counts`, `test=skip` `Measured in coverage stage`; `Full -SkipCoverage`
+    `test` full and `coverage=skip`), separate stamp prefixes (`test-fast` for Fast, `test` for Full, `coverage`
+    for Full coverage), `ci.full_scope`, `-Linux`/`-SkipLinux` CLI acceptance can wait for MC5 unless needed —
+    keep MC1 to B′ + stamps + Windows core only.
+  - Update pre-existing assertions in `test_local_ci.py` strictly per `Edited Pre-Existing Assertions` list.
+  - Measure full Windows `core` pass rate and coverage on Windows.
+- **MC2 — pytest-xdist, duration history/ordering, RAM guard, `.ci.local.json`, `-TestWorkers` range, speedups:**
+  - `pytest-xdist` in `ci` group + `uv.lock` + `tools()` + `_missing_ci_prereqs()`; local `test`/`coverage` switch
+    to `pytest -n <selected> --dist worksteal --junitxml=<single>` (browser smoke stays 1 process); verified
+    xdist worker coverage via `COVERAGE_PROCESS_START` + startup hook; JUnit parsing even on non-zero exit.
+  - Duration history recording + optional balanced ordering plugin with `-p` probe + `test_durations.json` /
+    `test_duration_samples.json` (window 5, `median_low`, `worker_start_setup` excluded).
+  - `-TestWorkers` `0..64` (`0`/omitted = config/default), `.ci.local.json` (`schema_version` 1 keys
+    `test_workers`, `linux_test_workers`, `linux_cpus`, `parallel_linux` — validated even before `linux-posix`
+    stage exists so config file contract is complete once), `.gitignore` entry + `inputs.files()` exclusion,
+    `ram_cap` via `GlobalMemoryStatusEx`, `metrics.test_workers`, effective workers in stage keys.
+  - `self-check` PSA cache; bytecode env cleanup; `test_harness_scripts.py` and `test_local_ci.py` safe speedups.
+  - Experimental calibration of Windows worker grid and duration ordering by `>= +5%` rule; set calibrated
+    default constants and commit raw measurement table to `CI_TODO.md`.
+- **MC3 — CI queue (`ci_queue` per-checkout mutex) and `-UltraFast` profile:**
+  - Per-checkout named mutex in `build.ps1` (re-entrancy via `FREEHAND_CI_QUEUE_LEASE`, `AbandonedMutexException`,
+    `[queue]` stderr lines every 30s, `metrics.queue_wait_ms`, `duration_ms` measured after acquisition,
+    `-QueueTimeoutSec` and `-NoQueue` operator overrides, no `report.json` overwrite on queue timeout).
+  - `-UltraFast` profile + `-Run*` positive flags + `-Run*`/`ultrafast` stamps (`test-ultrafast.*`,
+    `coverage-ultrafast.*` and `.ci_cache/coverage-ultrafast/`), `profile="UltraFast"`, `ci.passed` preserved,
+    `ci.full_scope=false` for Fast/UltraFast. Add `UltraFast` to `_validate_report` allowed profiles (and assert
+    `ci.full_scope` relationship). New flags validated before any disk access.
+- **MC4 — Selective `test_impact` for `-Fast` with shadow audit:**
+  - `tools/ci/test_impact.py` stdlib-only AST graph + subtree readers + conservative resource maps, single
+    authoritative green-full reference `test_selection_last_full.json` (with baseline graph/facts for removed
+    files), pre-run snapshot & post-run tree-change check, 20-run/24h periodic full, `no changes` full,
+    `pytest_skipped` only for provably reader-less docs, `@argfile` or sorted path args, `details.cache_scope`,
+    `-SelectiveTests` parsing in `ci.ps1` (all 4 bool forms) and `build.ps1` (`[bool]`/`[switch]` handled cleanly),
+    `metrics.test_selection` + `metrics.test_selection_audit` + bounded JSONL histories.
+  - Shadow audit on every full Windows `core` run (`Full` `coverage`/`test` and `Fast` full), parsing JUnit even
+    on failures. Add new `tools/ci/*.py` files to `_make_fixture` copy list.
+- **MC5 — `linux-posix` Docker stage and `linux` calibration (+ overlap calibration):**
+  - `tools/ci/Dockerfile.linux-posix` + `linux-posix` stage in `build.py` (import helper module `tools/ci/
+    linux_docker.py` so `build.py` stays readable; add both to `_make_fixture` copy list — Dockerfile under
+    `tools/ci/` not imported by `build.py` at module top so fixture without it falls back cleanly if stage not
+    run, or copy it in `_make_fixture` too — copy both `.py` and Dockerfile in `_make_fixture`).
+  - Add `linux-posix` to `STAGES` (after `coverage`, before `browser`) and `FAST_SKIPPED` in `test_local_ci.py`;
+    `-Linux` and `-SkipLinux` flags in `ci.ps1`/`build.ps1` (and conflict `-Linux`+`-SkipLinux` -> exit 2).
+  - `docker` shim in `ci_shims` so `test_local_ci` never calls real `docker.exe`; docker boundary tests written
+    by independent Test Engineer (ok, daemon-down fail in Full and with `-Linux` in Fast, `-SkipLinux` skip, Fast
+    default skip, incomplete/empty JUnit fail, pytest fail still extracts JUnit, cleanup failure -> fail, no
+    owned containers left).
+  - Real Docker build & calibration on host: calibrate `linux_test_workers`/`linux_cpus` and `parallel_linux`
+    overlap by `>= +5%` rule; write measured constants into defaults and tables into `CI_TODO.md`. Confirm
+    `posix_only` tests that were skipped on Windows actually RUN and PASS inside Linux container (report exact
+    count of previously-skipped POSIX cases executed on Linux).
+  - Re-run Windows worker calibration once more after final stage/test additions to confirm defaults still hold.
+- **MC6 (`[route: no-openai]` — NOT in this file):** tracked separately in `CI_ISOLATION_TODO.md`. Runs last via
+  `safe` cards only. Standard cards never read that file or its diffs.
+
+## Premortem (Top Failure Modes and Required Mitigations)
+
+1. **xdist order/state pollution:** FreeHand tests previously ran in 3 hash-sharded processes, now `worksteal`
+   mixes modules in one worker (shared module singletons, cwd, `sys.path`, `os.environ`). Mitigation: enforce
+   `isolated_home` `monkeypatch` cleanup + sanitize `PYTHONPATH`/subagent env vars in fixture; compare exact
+   executed nodeid set and failures under xdist vs pre-xdist full core; if specific pollution found, fix test
+   isolation (never delete assertions; never use `--dist` hacks to hide real shared-state bugs; `--dist loadfile`
+   only as measured alternative if justified).
+2. **`ci_shims` / `csc.exe` storm and nested `pwsh` contention under N workers:** `ci_shims` is `scope="module"`,
+   so workers that steal `test_local_ci` tests each compile `uv.exe` via `csc.exe` once and spawn nested `ci.ps1`.
+   Mitigation: measure compile/setup duration; if significant, cache compiled launcher bytes in a session-scoped
+   per-worker fixture or once-per-controller temp template passed via `workerinput` (prebuilt before workers
+   spawn) while keeping per-test mutable `tmp_path` repos and logs separate; calibrate worker count empirically —
+   CPU contention will show up in wall time and `>= +5%` rule will reject oversubscription.
+3. **False coverage from xdist controller only:** `coverage run -m pytest -n N` without worker startup hook
+   silently reports near-zero/lower coverage and `warn` (non-fatal at 28%!). Mitigation: `COVERAGE_PROCESS_START`
+   + startup hook verified by a test checking worker-only line coverage and comparing combined coverage
+   plausibility against non-xdist baseline (coverage should INCREASE dramatically to realistic whole-core
+   coverage, never drop to controller-only numbers).
+4. **Glass selector:** AST planner misses dynamic path/string consumer and skips failing test; partial run
+   hides regression. Mitigation: single authoritative green-full reference (never advanced on selective runs,
+   so prior untested deltas are never forgotten — stricter than NotArtemonim's advancing baseline and protects
+   against exactly this), delta computed against reference so past unverified deltas stay in scope, subtree
+   reader edges, conservative resource maps, full fallback on runner edits/unknown executables/`no changes`/
+   periodic 20-run or 24h refresh, signed `cache_scope` inside `meta.json`, shadow audit on every full run.
+5. **Docker tmpfs result loss or leaked containers:** container exits and tmpfs JUnit vanishes, or crash leaves
+   containers running. Mitigation: long-lived non-root supervisor container + `docker exec` for tests and `cat`
+   for JUnit while container is alive, manifest SHA-256 verification after untar, owned labels, `finally` exact
+   removal plus label-filter verification (non-empty leftover -> `fail`), stale-label sweep only for older
+   finished-run IDs, `docker` shim in unit tests.
+
+## Threat-Model Boundaries and Triage Decisions Registry
+
+In model (must handle and test):
+- Concurrent CI invocations in the same checkout racing `report.json`, `.trusted` stamps and logs (solved by
+  per-checkout mutex + signed meta).
+- Cache trust integrity: partial (`cache_scope="partial"`) replayed for a full request; corrupted `meta.json` or
+  `.sha256`/`.trusted` mismatch; stale `coverage.json` from another profile/run; `warn`/`fail` cached as `ok`;
+  environment drift (`uv sync --check`) skipped on cached self-check (note: keep `self-check` behavior where
+  cached `self-check` skips `inventory`? Current `Invoke-CiStage` runs `Get-Inventory` BEFORE `Read-CachedStage`
+  for `self-check`, so environment sync check runs even on cached `self-check` — preserve that!). Keep that.
+- Secret-free logs and Docker export (never export non-example `.env*` or credential files, never mount checkout
+  or pass `~/.freehand`/tokens into container; strip inherited auth/API-key env vars from test child processes
+  as `build.py` already does, plus `PYTHONPATH` hygiene).
+- Headless execution: no visible windows; `WindowGuard` in `tests/conftest.py` runs in every xdist worker too
+  (each worker installs its own guard on its own PID tree — verify `WindowGuard` root PID per worker works and
+  no false cross-worker attribution since each guard only tracks its own PID descendants).
+- Offline tests (no live model calls; `security` network audit remains its existing documented behavior in Full).
+
+Explicitly OUT of model (`Rejected` — do not build or re-raise in reviews without new contract evidence):
+- Local attacker with the same OS user's rights planting symlinks/hardlinks or racing local `.ci_cache`,
+  `.ci.local.json`, mutex names, or `tmp_path` (matches `AGENTS.md` and `~/.freehand/AGENTS.md` §4).
+- Cross-user or multi-tenant attacks on CI daemon (there is no daemon; no `ciqd` service, no RPC tokens).
+- Out-of-model infra: PostgreSQL, Alembic `db-checks`, Phoenix release/publish, pwsh inside Linux container,
+  10k-line `import_graph`/`facts.py` ports, general parallel stage DAG scheduler in `build.ps1`.
+- Changes to GitHub Actions matrix/jobs, `ci.py parallel` contract, `AGENTS.md`, coverage thresholds or
+  `line_limit` (require separate Architect decision).
+- Full local `--suite=browser` on Windows: exploratory probe on 2026-12-23 with system Chrome ran >20 min without
+  completing (Chrome instances alive, shards stalled) while 1-test Windows real terminal smoke passes in ~3s and
+  GitHub CI runs the full Linux/macOS browser matrix. Keep local Windows `browser` stage as the documented real
+  terminal smoke; do not expand default local `Full` to full `--suite=browser` on Windows.
+
+## Edited Pre-Existing Assertions (Registry — Report in Final `Special Attention Required`)
+
+Only these existing expectation categories may change because Architect's new requirements change the contract
+(or evidence proves platform misstatement); all edits must preserve or strengthen behavioral intent and be
+listed in the final report with exact test names:
+
+1. `tests/test_local_ci.py`:
+   - `STAGES` / `FAST_SKIPPED` / `FAST_ACTIVE`: add `linux-posix` to `STAGES` (after `coverage`) and to
+     `FAST_SKIPPED` (MC5). Keep `FAST_ACTIVE` 8 stages unchanged.
+   - `_validate_report` (`:966`): allow `profile in ("Full", "Fast", "UltraFast")` and assert new `ci.full_scope`
+     boolean (`isinstance` and relationship to profile/flags on non-Full).
+   - `test_ci_rejects_invalid_duplicate_positional_and_harness_arguments` (`:1350-1364`): update numeric
+     boundary list for `-TestWorkers` to new `0..64` range — remove `"0"` and `"17"` from invalid values (move
+     valid boundary checks to new tests), add `"-1"` and `"65"` as invalid; keep `-TestWorkers` missing value,
+     `"abc"`, duplicates, `-Action`, `-DryRun`, `-NoRestart`, `-Force` invalid with exit 2 and no `.ci_cache`/
+     `.enforcer` creation. Also test `-Fast -UltraFast` conflict as invalid exit 2.
+   - `test_security_failure_is_not_trusted_and_pipeline_stops` (`:2040`): second Full run checks
+     `stages["coverage"]["status"] == "cached"` and `stages["test"]["status"] == "skip"` instead of
+     `stages["test"]["status"] == "cached"` (the full measured run was cached via `coverage` stamp).
+   - `test_manual_cache_overrides_revoke_preexisting_trust` (`:2067` area): on Full `-NoCache` run without
+     `-SkipCoverage` check `stages["test"]["status"] == "skip"` and `stages["coverage"]["status"] == "ok"` (and
+     verify coverage actually re-ran via uv log count — preserving intent of `-NoCache` forcing real execution).
+     First run (`coverage=ok`, `coverage.trusted` exists) and third run (`-ForceAll -SkipCoverage`: `test=ok`,
+     `coverage=skip`, `coverage.trusted/.sha256` removed) remain unchanged.
+   - `_make_fixture` copy list (`:762-774`): add new `tools/ci/*.py` (and Dockerfile/helper data files under
+     `tools/ci/`) so fixture repos run real new code.
+   - `_missing_ci_prereqs()` (`:110-127`): include `pytest-xdist` metadata check once xdist is required by CI
+     `test` stage.
+   - `ci_shims` (`:652-709`): add external `docker` boundary shim (MC5) alongside `uv`/`npm` shims (mocks only
+     external Docker engine boundary, never `build.py`/`build.ps1` internals).
+   - Any `UV_SHIM` additions strictly needed for new external boundary behavior (e.g., if xdist runs via `pytest`
+     it is already handled; duration history plugin report files if asserted in tests) — keep shimming only
+     external tools, never `build.py` internals.
+2. Platform-specific expectations on Windows in existing tests (Bucket b above: `posix_only` markers on
+   POSIX-only tests, `if os.name != "nt":` around POSIX `0o600` mode-bit asserts in `test_connections.py:61`,
+   `test_workbench.py:61`, `test_setup.py:106`, `desktop_recovery.js:15`, splitting mixed CLI-WSL vs API tests in
+   `test_model_discovery.py`/`test_hardening.py`/`test_setup.py` so Windows-valid assertions still run and only
+   WSL-gated command calls are POSIX-gated, capability-based symlink skips on `WinError 1314`). Zero deletions of
+   tests; every gated assertion still executes in Linux CI (`linux-posix`).
+3. No assertion changes in `tests/test_workbench.py` or `tests/test_server.py` for the two real Windows product
+   bugs — those tests pass by fixing `src/freehand/`.
+
+## Verification Commands
+
+In PowerShell 7 from worktree root (`G:\GitHub\.worktrees\FreeHand\ci-overhaul`):
 ```powershell
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
-uv sync --locked --extra dev --group ci --python 3.13
 .\ci.ps1 -Fast -SkipLaunch
 .\ci.ps1 -SkipLaunch
-uv run --no-sync pyflakes src tests .github/scripts tools/ci
-uv run --no-sync pytest -q tests/test_harness_scripts.py tests/test_local_ci.py tests/test_providers.py
-uv run --no-sync pytest -q tests/test_dsml.py
+```
+Python 3.12 minimum runtime check when changing `src/freehand/runtime/`:
+```bash
+uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
 ```
 
-`AGENTS.md` is intentionally not edited here. Recommended manual addition after architect approval:
-`.\ci.ps1 -Fast -SkipLaunch` as the final verification command.
+## Measured Baselines and Calibration Results
 
-## Implementation Checklist
+To be filled by root Techlead from raw measured runs (no estimates presented as measurements).
 
-- [x] `CI_TODO.md` stage matrix, thresholds, CLI, cache/report/log rules, and threat-model boundary.
-- [x] `ci.ps1` thin wrapper with flag validation/help/exit-code propagation.
-- [x] `tools/ci/build.ps1` orchestrator (planner, cache, heartbeat/timeout, report, Enforcer logs).
-- [x] `tools/ci/build.py` stage executor (Python/Node/coverage/security/line-limits).
-- [x] `tools/ci/self_check.ps1`, `PSScriptAnalyzerSettings.psd1`, `.vscode/settings.json`.
-- [x] `pyproject.toml` `ci` dependency group + `uv.lock`; `.ci/config.json` + line baseline.
-- [x] `.gitignore` excludes `.ci_cache/` and `.enforcer/`.
-- [x] Local CI contract tests authored by the independent Test Engineer.
-- [x] Fast and Full runs verified on the working tree with isolated `FREEHAND_HOME`.
+- Pre-overhaul (corpus: 10 Windows test files only, 324 passed / 4 skipped): Fast `-SkipLaunch` 384,237 ms wall,
+  `test` 382,344 ms; Full 650–809 s with coverage 28.60% (`warn`), `browser` 1 smoke test.
+- MC1 full Windows-compatible `core` baseline (pre-xdist sharding): `<record here>`.
+- MC2 xdist + duration calibration series: `<record here>`.
+- MC5 Linux worker and overlap calibration series: `<record here>`.
+
+## Checklist
+
+- [x] Advisor panel (3 valid votes, TARGETED_FIX consensus) and binding spec written.
+- [ ] MC1 Standard: full Windows `core`, 2 product Windows bug fixes, POSIX gating, Variant B′, separate stamps.
+- [ ] MC2 Standard: `pytest-xdist`, duration history/ordering, `.ci.local.json`, `-TestWorkers` 0..64, speedups, calibration.
+- [ ] MC3 Standard: per-checkout CI queue mutex and `-UltraFast` with `-Run*` flags.
+- [ ] MC4 Standard: `test_impact` selective `-Fast` and shadow selection audit.
+- [ ] MC5 Standard: `linux-posix` Docker stage and Linux/overlap calibration.
+- [ ] MC6 (separate `[route: no-openai]` file, `safe` routes only): workspace write isolation and C6 verification.
