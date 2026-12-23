@@ -1349,6 +1349,7 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
                preamble=None, context_only=False):
         c.agent._deliver_prompt(text, images, preamble=preamble, context_only=context_only,
                                 **message_origin(display, source))
+        c.agent.observe("user_delivered")
         c.agent.save_transcript()
         assert c._last_snap.wait(5)
         started.set()
@@ -1743,23 +1744,24 @@ def test_queue_state_ids_attachment_recovery_and_exact_withdrawal(project):
         c.busy = False
 
 
-def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(project, monkeypatch):
-    session.set_trust(project.hub.cwd, True)
-    sid = project.request("/api/sessions", {})[1]["id"]
-    c = project.hub.controller(sid)
-    c.busy = True
-    for _ in range(2):
-        c.send("same", mode="queue")
-    ids = [e["id"] for e in c.state()["queued_messages"]]
+def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(project):
     seen, pending_at_turn_start = [], []
-    c.listeners.append(seen.append)
 
-    def turn(text, images, *, follow_up=False):
+    def reply(_request):
         pending_at_turn_start.append([e["id"] for e in c.state()["queued_messages"]])
-        return True
+        return [say("ok")]
 
-    monkeypatch.setattr(c, "turn", turn)
-    c.work("start", [])
+    with closing(FakeResponses([reply] * 3)) as srv:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid = project.request("/api/sessions", {})[1]["id"]
+        c = project.hub.controller(sid)
+        c.busy = True
+        for _ in range(2):
+            c.send("same", mode="queue")
+        ids = [e["id"] for e in c.state()["queued_messages"]]
+        c.listeners.append(seen.append)
+        c.work("start", [])
     assert pending_at_turn_start == [ids, ids[1:], []]
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []

@@ -2350,8 +2350,8 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       if (!view.replaying) removeWaiting(ev);
-      if (!view.replaying && view.sentPics && !ev.queued && !ev.pics) {
-        ev = { ...ev, pics: view.sentPics };
+      if (!view.replaying && !ev.queued && !ev.pics) {
+        if (view.sentPics && ev.images > 0 && !ev.pictures?.length) ev = { ...ev, pics: view.sentPics };
         view.sentPics = null;
       }
       if (!ev.queued) {
@@ -2383,6 +2383,7 @@ function showEvent(ev) {
     case "returned": {
       // * A live draft can arrive while a second history snapshot is being painted.
       if (view.replaying && !ev.liveDraft) break;
+      if (ev.images?.length) view.sentPics = null;
       if (ev.texts?.length) restoreUserMessage(ev.texts.join("\n\n"));
       view.images.push(...(ev.images || []).map((image) => ({
         ...image, url: image.url || `data:image/png;base64,${image.data}`,
@@ -5015,10 +5016,11 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
   loadCommands(project);
   // * The composer is already visible during the project lookup. A quick reply or conversion notice can
   // * otherwise fall between the history snapshot and the first event subscription.
-  let signalReady;
+  let signalReady, helloTimer;
   const subscribed = new Promise((resolve) => { signalReady = resolve; });
   const ready = () => {
     if (sessionReady === ready) {
+      clearTimeout(helloTimer);
       sessionReady = null;
       view.streamReady = null;
     }
@@ -5039,6 +5041,17 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
     const stream = new EventSource(authURL(`/api/sessions/${id}/events${cursor}`));
     view.stream = stream;
     let greeted = false, pending = null;
+    function failResync(error) {
+      pending = null;
+      if (current() && view.stream === stream) {
+        stream.close();
+        view.stream = null;
+        view.reconnecting = false;
+        showSessionLoad(id);
+        notice(error?.message || "Could not reload the conversation history.");
+      }
+      ready();
+    }
     function returnDraft(event) {
       const texts = event.type === "turn_end" ? event.give_back : event.texts;
       const images = event.type === "turn_end" ? event.returned_images : event.images;
@@ -5059,13 +5072,25 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
       const ev = JSON.parse(message.data);
       // * The snapshot cursor covers journal history only. Save ephemeral drafts before any await or switch.
       if (ev.type === "hello") {
+        clearTimeout(helloTimer);
         for (const event of ev.returned || []) returnDraft(event);
       }
       if (ev.type === "returned" || ev.type === "turn_end") {
         returnDraft(ev);
         if (ev.type === "returned") return;
       }
-      if (pending) { pending.push(ev); return; }
+      if (pending) {
+        if (ev.type === "hello") {
+          if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
+          if (!ev.resumed || ev.jobs_resync) {
+            guard(openSession)(id, false, null, returnedDrafts);
+            return;
+          }
+          return;
+        }
+        pending.push(ev);
+        return;
+      }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
       if (ev.type === "hello" && greeted) {
         if (ev.resumed) {                             // server replayed missed events via Last-Event-ID
@@ -5084,7 +5109,7 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
         try {
           snapshot = await api(`/api/sessions/${id}`, undefined, { signal });
         } catch (error) {
-          if (current()) notice(error.message);
+          return failResync(error);
         }
         if (!current() || view.stream !== stream) {
           pending = null;
@@ -5099,15 +5124,7 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
               chunked: true, deferScroll: true, isCurrent: () => current() && view.stream === stream,
             });
           } catch (error) {
-            pending = null;
-            if (current() && view.stream === stream) {
-              stream.close();
-              view.stream = null;
-              showSessionLoad(id);
-              notice(error.message);
-            }
-            ready();
-            return;
+            return failResync(error);
           }
           if (!current() || view.stream !== stream) {
             pending = null;
@@ -5133,7 +5150,7 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
           if (snapshot.state?.retry && atWork(snapshot.state)) retryState(snapshot.state.retry);
           if (stick) toBottom();
           else { view.stuck = false; log.scrollTop = top; syncLatest(); }
-        } else show(ev);
+        } else return failResync();
         for (const event of ev.returned || []) {
           if (event.not_sent?.length) showNotSent(event, true);
         }
@@ -5157,20 +5174,26 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
       show(ev);
       ready();
     };
-    stream.onerror = () => {
-      if (greeted && current() && view.stream === stream && typeof notice === "function") {
+    const reconnect = () => {
+      if (current() && view.stream === stream) {
         view.reconnecting = true;
         notice("Connection interrupted — reconnecting…");
-        // The browser gives up when the server refuses (it restarted with a new address) and keeps trying while it
-        // is gone: either way, ask the server, and say what the person can do, or pick up again once it is back.
+        // * A closed EventSource leaves recovery to the page, even before the first hello.
         if (stream.readyState === EventSource.CLOSED) watchServer(id, stream, returnedDrafts);
       }
-      ready();
+      if (!pending) ready();
+    };
+    stream.onerror = () => {
+      if (!greeted && current() && view.stream === stream && stream.readyState !== EventSource.CLOSED) {
+        // * Give automatic reconnection a chance to subscribe before sending, but bound the wait across errors.
+        helloTimer ??= setTimeout(reconnect, 2500);
+        return;
+      }
+      reconnect();
     };
   }
   await subscribed;
-  if (!current()) return false;
-  return true;
+  return current() && view.failedSession !== id;
 }
 
 function watchServer(id, stream, returnedDrafts) {
@@ -5231,7 +5254,7 @@ async function ensureSession(owner = { load: sessionLoad }) {
   if (view.loadingSession) return false;
   if (view.session) {
     if (view.streamReady) await view.streamReady;
-    return owner.load === sessionLoad && Boolean(view.session);
+    return owner.load === sessionLoad && Boolean(view.session) && view.failedSession !== view.session;
   }
   if (view.opening && !(await view.opening)) return false;
   if (view.openingCwd !== undefined) return false;
@@ -5571,7 +5594,8 @@ function syncOutbox() {
 }
 
 function removeWaiting(ev) {
-  const i = view.waiting.findIndex((n) => ev.queue_id ? n.dataset.id === ev.queue_id
+  const byId = ev.queue_id != null || Array.isArray(view.state?.queued_messages);
+  const i = view.waiting.findIndex((n) => byId ? ev.queue_id != null && n.dataset.id === ev.queue_id
     : n.dataset.text === ev.text && (!ev.queued || n.dataset.mode !== "queue"));
   if (i !== -1) {
     const note = view.waiting.splice(i, 1)[0];

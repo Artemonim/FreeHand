@@ -89,11 +89,11 @@ def _register(c: Any, after: int | None, jobs_after: int | None) -> tuple[queue.
                 elif ev["type"] == "turn_end" and (ev.get("give_back") or ev.get("returned_images")):
                     returned.append({"type": "returned", "seq": ev["seq"], "texts": ev.get("give_back", []),
                                      "images": ev.get("returned_images", []), "not_sent": ev.get("not_sent", [])})
-            # * A completed turn can include a reply missing from the snapshot, even without a tool or retry ID.
+            # * A turn can start or finish in the snapshot gap. Only turn-starting messages have a history dedup key.
             jobs_resync = jobs_resync or any(
-                ev["type"] in ("external", "retry_started", "turn_end") or (
-                    ev["type"] in ("tool_start", "tool_end")
-                    and ev.get("name") in _RESYNC_BOUNDARY_TOOLS)
+                ev["type"] in ("external", "retry_started", "turn_end")
+                or (ev["type"] == "user" and not ev.get("queued"))
+                or (ev["type"] in ("tool_start", "tool_end") and ev.get("name") in _RESYNC_BOUNDARY_TOOLS)
                 for ev in gap or ())
             if not jobs_resync:
                 jobs = {ev["job_id"]: ev for ev in gap if ev["type"] == "subagent_job"}
