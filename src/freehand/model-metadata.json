@@ -4,6 +4,7 @@
       "k3": "none low high max",
       "k3.1-pro": "low high max",
       "k3.1-pro-highspeed": "low high max",
+      "k3.2-flash": "low high max",
       "kimi-for-coding": "none low high max"
     },
     "openai": {
@@ -227,6 +228,15 @@
         "video"
       ],
       "max_output_tokens": 1048576,
+      "reasoning": true
+    },
+    "k3.2-flash": {
+      "context_window": 1048576,
+      "input_modalities": [
+        "image",
+        "text",
+        "video"
+      ],
       "reasoning": true
     },
     "kimi-for-coding": {

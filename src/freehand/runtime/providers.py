@@ -37,11 +37,14 @@ import uuid
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator
 
-try:                                   # imported as freehand.runtime.providers
+if __package__:
     from . import auth as _auth
+    from . import chat_dialects, model_caps
     from .shellenv import ENV_DISABLE_TOOLS
-except ImportError:                    # run as a script (container mode)
-    import auth as _auth  # noqa: E402
+else:
+    import auth as _auth
+    import chat_dialects
+    import model_caps
     from shellenv import ENV_DISABLE_TOOLS
 
 
@@ -62,11 +65,23 @@ def kimi_coding(cfg: dict[str, Any]) -> bool:
     return base.endswith("/coding/v1") and base.lower() in (KIMI_BASE, "https://api.kimi.ai:443/coding/v1")
 
 
+def kimi_model_problem(model: Any, api_base: str | None = KIMI_BASE) -> str | None:
+    """A discovered ID takes precedence over the usual Moonshot-to-Coding spelling hint."""
+    if not isinstance(model, str) or not model or model_caps.has_model(CHAT, api_base or KIMI_BASE, model):
+        return None
+    bare = model.rsplit("/", 1)[-1]
+    if re.fullmatch(r"kimi-(k\d.*)", bare, re.I):
+        return f"Use {bare[5:]} for Kimi Coding."
+    return None
+
+
 def kimi_problem(cfg: dict[str, Any], token: str | None) -> str | None:
     if cfg.get("provider", CHAT) != CHAT:
         return "Kimi Coding uses Chat Completions."
-    if cfg.get("model") == "kimi-k3.1-pro":
-        return "Use k3.1-pro for Kimi Coding."
+    if cfg.get("auth") not in (None, "auto", "api_key"):
+        return "Kimi Coding requires API-key authentication (auto or api_key)."
+    if problem := kimi_model_problem(cfg.get("model"), cfg.get("api_base")):
+        return problem
     env = str(cfg.get("api_key_env") or KIMI_ENV)
     if not token or env.upper() == "MOONSHOT_API_KEY":
         if env.upper() == "MOONSHOT_API_KEY":
@@ -821,7 +836,7 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
 _INTERLEAVED_HOSTS = ("deepseek.com", "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com", "bigmodel.cn", "z.ai",
                       "minimax.io", "minimax.cn", "minimaxi.com", "aliyuncs.com", "qwencloud.com")
 _INTERLEAVED_RE = re.compile(
-    r"^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k[2-9]|glm-(?:4\.[5-9]|[5-9])|"
+    r"^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k\d|glm-(?:4\.[5-9]|[5-9])|"
     r"minimax-m[2-9]|qwen[3-9]|qwq)", re.I)
 _MISTRAL_MODELS = ("mistral", "codestral", "devstral", "ministral", "pixtral")
 
@@ -854,7 +869,7 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
                    or any(isinstance(i, dict) and i.get("reasoning_details") for i in items))
     fill_empty = (any(host.endswith(h) for h in ("deepseek.com", "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com",
                                                  "bigmodel.cn", "z.ai"))
-                  or bool(re.match(r"^(?:deepseek-(?:reasoner|r\d|v[4-9])|kimi-k[2-9]|glm-)", slug)))
+                  or bool(re.match(r"^(?:deepseek-(?:reasoner|r\d|v[4-9])|kimi-k\d|glm-)", slug)))
     if setting in (True, "on", "true", "always"):
         return True, fill_empty
     if setting in (False, "off", "false", "never"):
@@ -863,78 +878,17 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
 
 
 def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
-    """Use the provider's field names without changing effort levels. `request_extra` overrides these fields."""
+    """Callers constructing wire fields treat unmapped and omitted efforts alike."""
     return chat_effort_mapping(effort, host, slug) or {}
 
 
-def chat_effort_mapping(effort: Any, host: str, slug: str) -> dict[str, Any] | None:
+def chat_effort_mapping(effort: Any, host: str, slug: str, *, api_base: str | None = None,
+                        capabilities: dict[str, Any] | None = None, provider: str | None = None,
+                        model: str | None = None) -> dict[str, Any] | None:
     """Return None for an unmapped service and an empty dict for an intentional omission."""
-    if not effort:
-        return {}
-    eff = str(effort)
-    off = eff in ("none", "off")
-    if host == "api.kimi.ai" and slug.startswith("k3.1-pro"):
-        return {"thinking": {"type": "enabled"}, "reasoning_effort": eff if eff in ("low", "high", "max") else "high"}
-    if "openrouter.ai" in host:
-        return {"reasoning": {"effort": "none" if off else eff}}
-    if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
-        # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
-        return {"reasoning_effort": "none" if off else eff}
-    if host.endswith("deepseek.com") or slug.startswith(("deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")):
-        if off:
-            return {"thinking": {"type": "disabled"}}
-        out: dict[str, Any] = {"thinking": {"type": "enabled"}}
-        if slug.startswith(("deepseek-v4", "deepseek-flash")):
-            out["reasoning_effort"] = eff
-        return out
-    if host.endswith(("moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com")) or slug.startswith(("kimi-k2", "kimi-k3")):
-        if slug.startswith("kimi-k3"):
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith("kimi-k2.7"):
-            return {"thinking": {"type": "enabled"}}
-        if slug.startswith(("kimi-k2.5", "kimi-k2.6")):
-            return {"thinking": {"type": "disabled" if off else "enabled"}}
-        return {}
-    if host.endswith(("bigmodel.cn", "z.ai")) or slug.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")):
-        if re.match(r"glm-(?:5\.[3-9]|[6-9])", slug):     # GLM-5.3 and later always think; disabled -> error
-            return {"thinking": {"type": "enabled"}} if off else {"thinking": {"type": "enabled"},
-                                                                  "reasoning_effort": eff}
-        if slug.startswith("glm-5.2") and not off:
-            return {"thinking": {"type": "enabled"}, "reasoning_effort": eff}
-        return {"thinking": {"type": "disabled" if off else "enabled"}}
-    if slug == "minimax-m4" and host in ("api.minimax.io", "api.minimax.cn", "api.minimaxi.com"):
-        # M4 always reasons adaptively; off/none are not valid effort values.
-        return {"reasoning_effort": eff} if eff in ("low", "medium", "high", "xhigh", "max") else {}
-    if host.endswith(("minimax.io", "minimax.cn", "minimaxi.com")) or slug.startswith(("minimax-m2", "minimax-m3")):
-        if slug.startswith("minimax-m3.1"):                # always thinks, low to max; disabled/none -> 400
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith("minimax-m3"):
-            return {"thinking": {"type": "disabled" if off else "adaptive"}}
-        return {}                                              # MiniMax-M2.x always thinks
-    if host.endswith(("aliyuncs.com", "qwencloud.com")):
-        if off:
-            return {"enable_thinking": False}
-        qwen_out: dict[str, Any] = {"enable_thinking": True}
-        if slug.startswith(("qwen3.8", "qwen4")):
-            qwen_out["reasoning_effort"] = eff
-        return qwen_out
-    if host.endswith("mistral.ai") or slug.startswith(("mistral-large-4", "mistral-medium-26", "mistral-medium-3")):
-        if slug.startswith("mistral-large-4"):
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith(("mistral-medium-26", "mistral-medium-3")):
-            return {"reasoning_effort": "none" if off else eff}
-        return {}
-    if host.endswith("groq.com") and slug.startswith(("gpt-oss", "qwen3")):
-        if off:
-            return {"reasoning_effort": "none"} if slug.startswith("qwen3") else {}
-        return {"reasoning_effort": eff}
-    if ("generativelanguage.googleapis.com" in host or slug.startswith(("gemini-2.5", "gemini-3", "gemini-4",
-                                                                         "o1", "o3", "o4", "gpt-5", "gpt-6",
-                                                                         "grok-3-mini", "grok-4", "qwen3", "qwen4"))):
-        if off and "generativelanguage.googleapis.com" in host:
-            return {}
-        return {"reasoning_effort": eff}
-    return None
+    if capabilities is None and api_base and model:
+        capabilities = model_caps.lookup(provider or CHAT, api_base, model)
+    return chat_dialects.effort_mapping(effort, host, slug, api_base=api_base, capabilities=capabilities)
 
 
 def _mistral_id(raw: Any, mapping: dict[str, str]) -> str:
@@ -1507,7 +1461,8 @@ class Chat:
 
     def body(self, agent: Any) -> dict[str, Any]:
         cfg = agent.cfg
-        host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        api_base = cfg.get("api_base")
+        host, raw, slug = _chat_target(api_base, cfg.get("model"))
         messages = [{"role": "system", "content": agent.prompt}, *self.history(cfg, agent.items)]
         if "openrouter.ai" in host and ("anthropic/" in raw or slug.startswith("claude-")):
             messages = _chat_mark_anthropic_cache(messages)
@@ -1519,12 +1474,18 @@ class Chat:
         if cfg.get("max_output_tokens"):
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
-        body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
-        body.update(cfg.get("request_extra") or {})            # explicit user fields always win
-        if kimi_coding(cfg) and str(body.get("model")).startswith("k3.1-pro"):
-            # * K3.1 Pro requires thinking even if an inherited request override switches it off.
-            body.pop("enable_thinking", None)
-            body.update(_chat_effort(body.get("reasoning_effort") or "high", host, str(body["model"])))
+        body.update(cfg.get("request_extra") or {})
+        # * An override can select a different model. Its capabilities govern both defaults and mandatory fields.
+        model = str(body.get("model") or cfg["model"])
+        if model != cfg["model"]:
+            host, _, slug = _chat_target(api_base, model)
+        provider = cfg.get("provider") or CHAT
+        capabilities = model_caps.lookup(provider, api_base, model)
+        fields = chat_effort_mapping(cfg.get("reasoning_effort"), host, slug, api_base=api_base,
+                                     capabilities=capabilities, provider=provider, model=model)
+        for key, value in (fields or {}).items():
+            body.setdefault(key, value)
+        chat_dialects.finalize_body(body, host, slug, api_base=api_base, capabilities=capabilities)
         if getattr(agent, "title_only", False) or os.environ.get(ENV_DISABLE_TOOLS) == "1":
             # * Strict chat gateways reject an explicit empty tools array. Drop the keys after request_extra.
             for key in ("tools", "tool_choice", "functions", "function_call"):

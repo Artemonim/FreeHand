@@ -31,7 +31,7 @@ FALLBACK = {
         "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash",
         "deepseek/deepseek-v4.1-flash-1017", "openai/gpt-6.1-sol", "moonshotai/kimi-k3.1-pro",
     ),
-    "kimi-coding": ("k3.1-pro", "k3.1-pro-highspeed", "k3", "kimi-for-coding"),
+    "kimi-coding": ("k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "k3", "kimi-for-coding"),
 }
 
 

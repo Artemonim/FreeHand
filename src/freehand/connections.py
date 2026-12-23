@@ -50,17 +50,21 @@ def _require_slot(profiles: dict) -> None:
     require(len(profiles) < MAX_PROFILES, f"At most {MAX_PROFILES} connections may be saved.")
 
 
-def _check_route(config: dict) -> None:
+def _check_route(config: dict, *, repair_kimi_auth: bool = False) -> None:
     # * Hand-edited settings can include more options than the Web editor supports.
     require(config.get("provider") is None or isinstance(config["provider"], str), "Invalid connection provider.")
     if legacy.unsupported(config):
         return
+    check_auth = not (repair_kimi_auth and providers.kimi_coding(config))
     for key in ("api_base", "api_key_env", "auth", "model", "reasoning_effort", "service_tier"):
+        if key == "auth" and not check_auth:
+            continue
         require(config.get(key) is None or isinstance(config[key], str), f"Invalid connection {key}.")
     require((config.get("provider") or providers.RESPONSES) in providers.PROVIDERS, "Unknown provider.")
-    require(config.get("auth") in (None, "auto", "chatgpt", "api_key", "none"), "Unknown authentication method.")
-    if config.get("auth") == "chatgpt":
-        require(providers.official_responses(config), providers.CHATGPT_ENDPOINT_ERROR)
+    if check_auth:
+        require(config.get("auth") in (None, "auto", "chatgpt", "api_key", "none"), "Unknown authentication method.")
+        if config.get("auth") == "chatgpt":
+            require(providers.official_responses(config), providers.CHATGPT_ENDPOINT_ERROR)
     options = config.get("model_options")
     require(options is None or isinstance(options, dict) and all(isinstance(v, dict) for v in options.values()),
             "Invalid connection model options.")
@@ -88,7 +92,7 @@ def _flat_default(data: dict, flat: dict) -> str:
     return cid
 
 
-def materialize(settings: dict) -> dict:
+def materialize(settings: dict, *, repair_kimi_auth: bool = False) -> dict:
     """Resolve old and current files to the same private, nested representation without writing anything."""
     data = deepcopy(settings)
     version = data.setdefault("connections_version", SCHEMA_VERSION)
@@ -100,12 +104,12 @@ def materialize(settings: dict) -> dict:
         require(isinstance(key, str) and key and isinstance(profile, dict) and isinstance(profile.get("name"), str)
                 and isinstance(profile.get("config"), dict),
                 "Each saved connection needs an ID, a name and a configuration object.")
-        _check_route(profile["config"])
+        _check_route(profile["config"], repair_kimi_auth=repair_kimi_auth)
     cid = data.get("active_connection")
     require(cid is None or isinstance(cid, str), "Invalid active_connection in config.json.")
     flat = {key: data.pop(key) for key in (*session.CONNECTION_SETTINGS, *legacy.PROFILE_FIELDS) if key in data}
     if flat or (not profiles and cid is None and "connections_version" not in settings):
-        _check_route(flat)
+        _check_route(flat, repair_kimi_auth=repair_kimi_auth)
         saved = profiles.get(cid, {}).get("config")
         flat_id = _flat_default(data, flat)
         # * A selected legacy profile takes precedence over a supported flat copy, even a partial one.
@@ -222,15 +226,17 @@ def session_picker(cwd: Path) -> dict:
     return {"items": items}
 
 
-def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[str]]:
-    data = materialize(settings)
+def switch_provider(settings: dict, name: str, extra: dict, *, normalized: bool = False) -> tuple[dict, list[str]]:
+    data = deepcopy(settings) if normalized else materialize(settings)
     current = session.active_profile(data)
     config = {"provider": name, **{k: v for k, v in extra.items() if v is not None}}
+    check_route(config)
     changed = identity(config) != identity(current)
     dropped = [k for k in session.PROVIDER_SETTINGS if k in current and k not in extra] if changed else []
     found = next((cid for cid, p in data["connections"].items()
                   if identity(p["config"]) == identity(config)), None)
     if found:
+        check_route(data["connections"][found]["config"])
         activate(data, found)
     else:
         _require_slot(data["connections"])
@@ -247,7 +253,7 @@ def credential(config: dict) -> dict:
     mode = config.get("auth") or "auto"
     env = providers.key_env(config, prov) or ""
     source = ""
-    if providers.kimi_coding(config) and (mode not in ("api_key", "auto") or not env):
+    if providers.kimi_coding(config) and (config.get("auth") not in (None, "auto", "api_key") or not env):
         return {"source": "", "variable": env, "ready": False, "saved": False}
     store = auth.Store(auth.home_path())
     saved = bool(store.api_keys().get(env))
@@ -269,14 +275,42 @@ def service_preset(name: str, spec: dict) -> dict:
     return {"id": name, "name": spec["label"], "config": {**config, "auth": "api_key"}}
 
 
+def _kimi_repair(config: dict) -> dict | None:
+    if legacy.unsupported(config) or not providers.kimi_coding(config):
+        return None
+    changes = {}
+    if (config.get("provider") or providers.RESPONSES) != providers.CHAT:
+        changes["provider"] = providers.CHAT
+    if config.get("auth") not in (None, "auto", "api_key"):
+        changes["auth"] = "api_key"
+    env = config.get("api_key_env")
+    if isinstance(env, str) and env.upper() == "MOONSHOT_API_KEY":
+        changes["api_key_env"] = providers.KIMI_ENV
+    model = config.get("model")
+    if not str(model or "").strip():
+        changes["model"] = session.SERVICES["kimi-coding"]["model"]
+    elif providers.kimi_model_problem(model, config.get("api_base")):
+        match = re.fullmatch(r"kimi-(k\d.*)", str(model).rsplit("/", 1)[-1], re.I)
+        changes["model"] = match[1] if match else session.SERVICES["kimi-coding"]["model"]
+    if not changes:
+        return None
+    message = ", ".join(f"{key} {config.get(key) or '(unset)'} → {value}" for key, value in changes.items())
+    return {"config": {**config_of(config), **changes}, "message": message}
+
+
 def overview() -> dict:
     data = session.read_settings()
     presets = [service_preset(name, spec) for name, spec in session.SERVICES.items()]
-    items = [{"id": cid, "name": p["name"], "config": config_of(p["config"]), "credential": credential(p["config"]),
-              "warning": legacy.WARNING if legacy.unsupported(p["config"]) else None,
-              "default_model": session.DEFAULT_MODELS.get(p["config"].get("provider") or providers.RESPONSES),
-              "models": p.get("models") if isinstance(p.get("models"), list) else None}
-             for cid, p in data["connections"].items()]
+    items = []
+    for cid, p in data["connections"].items():
+        config = p["config"]
+        item = {"id": cid, "name": p["name"], "config": config_of(config), "credential": credential(config),
+                "warning": legacy.WARNING if legacy.unsupported(config) else None,
+                "default_model": session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES),
+                "models": p.get("models") if isinstance(p.get("models"), list) else None}
+        if repair := _kimi_repair(config):
+            item["repair"] = repair
+        items.append(item)
     presets[:0] = [
         {"id": "custom", "name": "Custom compatible service", "config": {"provider": providers.CHAT,
          "auth": "api_key"}},
@@ -290,6 +324,23 @@ def overview() -> dict:
     return {"active": data["active_connection"], "items": items, "presets": presets}
 
 
+def _check_kimi_route(config: dict) -> None:
+    if providers.kimi_coding(config):
+        require((config.get("provider") or providers.RESPONSES) == providers.CHAT, "Kimi Coding uses Chat Completions.")
+        require(config.get("auth") in (None, "auto", "api_key"),
+                "Kimi Coding requires API-key authentication (auto or api_key).")
+        require(str(config.get("api_key_env")).upper() != "MOONSHOT_API_KEY",
+                f"Kimi Coding requires its own API key (use {providers.KIMI_ENV}, not MOONSHOT_API_KEY).")
+        if problem := providers.kimi_model_problem(config.get("model"), config.get("api_base")):
+            raise WorkbenchError(problem)
+
+
+def check_route(config: Any) -> None:
+    require(isinstance(config, dict), "Expected a connection configuration object.")
+    _check_route(config)
+    _check_kimi_route(config)
+
+
 def validate(config: Any) -> dict:
     require(isinstance(config, dict) and set(config) <= set(session.CONNECTION_SETTINGS),
             "Unknown connection setting.")
@@ -297,12 +348,7 @@ def validate(config: Any) -> dict:
     validate_advanced(config)
     config = {k: deepcopy(v) for k, v in config.items() if v is not None}
     config.setdefault("provider", providers.RESPONSES)
-    if providers.kimi_coding(config):
-        require(config["provider"] == providers.CHAT, "Kimi Coding uses Chat Completions.")
-        require(config.get("auth") in (None, "auto", "api_key")
-                and str(config.get("api_key_env")).upper() != "MOONSHOT_API_KEY",
-                "Kimi Coding requires its own API key.")
-        require(config.get("model") != "kimi-k3.1-pro", "Use k3.1-pro for Kimi Coding.")
+    _check_kimi_route(config)
     _check_route(config)
     if config.get("api_base"):
         require("{" not in str(config["api_base"]), "Enter a complete service address.")
@@ -425,17 +471,18 @@ def mutate(request: dict) -> dict:
                 activate(data, cid)
         elif operation == "activate":
             require(cid is not None, "Choose a connection.")
-            config = profiles[cid]["config"]
+            effective = deepcopy(profiles[cid]["config"])
             if request.get("model") is not None:
-                # A pick from the grouped picker for a connection without a default model: only the model is
-                # set on the stored profile, never a config snapshot from the client (edits made elsewhere survive).
+                # * Only the model comes from the picker so concurrent profile edits survive.
                 require(isinstance(request["model"], str) and 0 < len(request["model"].strip()) <= 200,
                         "Choose a model (1–200 characters).")
-                config = deepcopy(config)
-                config["model"] = request["model"].strip()
-                profiles[cid]["config"] = config
-            require(config.get("model") or session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES),
+                effective["model"] = request["model"].strip()
+            check_route(effective)
+            provider = effective.get("provider") or providers.RESPONSES
+            require(effective.get("model") or session.DEFAULT_MODELS.get(provider),
                     "Choose a default model before using this connection for new conversations.")
+            if request.get("model") is not None:
+                profiles[cid]["config"] = effective
             activate(data, cid)
         elif operation == "models":
             # Saving none removes the key: with a list and without one are the only two states.

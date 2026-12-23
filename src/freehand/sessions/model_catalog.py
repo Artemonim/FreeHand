@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any
 
 from freehand import modelmetadata
-from freehand.runtime import auth, prompt_cache, providers, routes
+from freehand.runtime import auth, model_caps, prompt_cache, providers, routes
 from freehand.runtime.model_pricing import base_model
 from freehand.sessions import settings as _settings
 from freehand.sessions import store as _store
@@ -49,20 +49,15 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
 
 def models_cache() -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads((auth.home_path() / "models.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 _normalized_api_base = routes.normalized_api_base
-
-
-def _model_source_key(provider: str, api_base: str | None) -> str:
-    if not api_base and provider in providers.PROVIDERS:
-        api_base = providers.get(provider).api_base
-    base = _normalized_api_base(api_base)
-    return f"{provider}|{base}" if provider and base else ""
+_model_source_key = modelmetadata.scoped_source_key
+_valid_context_window = model_caps.valid_limit
 
 
 def same_endpoint(left: dict, right: dict) -> bool:
@@ -80,32 +75,60 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _valid_context_window(value: Any) -> int | None:
-    return value if type(value) is int and 0 < value <= 100_000_000 else None
+def _discovered_models(data: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    if isinstance(data.get("models"), list):
+        items, id_field, names = data["models"], "slug", ("display_name", "name")
+    elif isinstance(data.get("data"), list):
+        items, id_field, names = data["data"], "id", ("name", "display_name")
+    else:
+        raise ValueError("Expected a model list.")
+    models = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get(id_field)
+        if not isinstance(slug, str) or not slug:
+            continue
+        model = {"slug": slug, **model_caps.extract(item)}
+        if id_field == "id":
+            # * Callers of the data format can index both fields even when the server only supplies an ID.
+            model["display_name"] = None
+            model.setdefault("context_window", None)
+        for field in names:
+            if isinstance(item.get(field), str) and item[field]:
+                model["display_name"] = item[field]
+                break
+        if id_field == "slug" and isinstance(item.get("visibility"), str):
+            model["visibility"] = item["visibility"]
+        fields = {k: model[k] for k in ("display_name", "context_window", "visibility") if model.get(k) is not None}
+        # * Only the legacy models format publishes top-level modalities to the shared catalog.
+        if id_field == "slug" and "input_modalities" in item:
+            fields.update(model_caps.clean({"input_modalities": item["input_modalities"]}))
+        models.append((model, fields))
+    return models
+
+
+def _merge_discovery(previous: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+    """Retain partial discoveries, but discard stale controls when the server rules them out."""
+    merged = {**previous, **{k: v for k, v in model.items() if v is not None}}
+    supported = model.get("reasoning")
+    was_disabled = previous.get("thinking_type") == "none"
+    if "thinking_type" not in model and (supported is False or (supported is True and was_disabled)):
+        merged.pop("thinking_type", None)
+    if (supported is False or model.get("thinking_type") == "none") and "reasoning_efforts" not in model:
+        merged.pop("reasoning_efforts", None)
+        merged.pop("default_effort", None)
+    elif model.get("reasoning_efforts") == [] and "default_effort" not in model:
+        merged.pop("default_effort", None)
+    labels = {k: merged[k] for k in ("display_name", "visibility") if isinstance(merged.get(k), str)}
+    return {**labels, **model_caps.clean(merged)}
 
 
 def refresh_models(token: str | None, api_base: str, provider: str = providers.RESPONSES,
                    timeout: float = 60) -> list[dict[str, Any]]:
-    """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
+    """Cache discovery capabilities by protocol and endpoint in $FREEHAND_HOME/models.json."""
     data = _mapping(auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout))
-    if isinstance(data.get("models"), list):
-        models = [m for m in data["models"] if isinstance(m, dict)]
-        for m in models:
-            if "context_window" in m:
-                m["context_window"] = _valid_context_window(m["context_window"])
-    elif isinstance(data.get("data"), list):
-        models = [
-            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-             "context_window": (_valid_context_window(m.get("context_window"))
-                                or _valid_context_window(m.get("context_length"))
-                                or _valid_context_window(m.get("max_model_len"))
-                                or _valid_context_window(m.get("input_token_limit"))
-                                or _valid_context_window(_mapping(m.get("top_provider")).get("context_length")))}
-            for m in data["data"] if isinstance(m, dict)
-        ]
-    else:
-        raise ValueError("Expected a model list.")
-    models = [m for m in models if isinstance(m.get("slug"), str) and m["slug"]]
+    discovered = _discovered_models(data)
     key = _model_source_key(provider, api_base)
     with _settings.settings_lock():
         cache = models_cache()
@@ -114,13 +137,9 @@ def refresh_models(token: str | None, api_base: str, provider: str = providers.R
         source = _mapping(sources.get(key))
         scoped = _mapping(source.get("models"))
         # * Merge independently so a partial reply never imports another service's limits into this source.
-        for m in models:
-            slug = m.get("slug")
-            if not isinstance(slug, str) or not slug:
-                continue
-            fields = {k: m[k] for k in ("display_name", "context_window", "visibility", "input_modalities")
-                      if m.get(k) is not None}
-            scoped[slug] = {**_mapping(scoped.get(slug)), **fields}
+        for m, fields in discovered:
+            slug = m["slug"]
+            scoped[slug] = _merge_discovery(_mapping(scoped.get(slug)), m)
             prev = _mapping(known.get(slug))
             # * Preserve a neutral catalog window for services without their own discovery data.
             if not key or (prev.get("context_window") is not None and prev.get("context_window_source") is None):
@@ -134,7 +153,7 @@ def refresh_models(token: str | None, api_base: str, provider: str = providers.R
             sources[key] = {**source, "fetched": now, "models": scoped}
             cache["sources"] = sources
         _store.atomic_write_json(auth.home() / "models.json", cache)
-    return models
+    return [model for model, _ in discovered]
 
 
 def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
@@ -212,14 +231,8 @@ def _model_tables(cache: dict[str, Any] | None, provider: str | None, api_base: 
     if not provider and not api_base:
         return {}, cache, None
     sources = _mapping(sources)
-    if provider:
-        key = _model_source_key(provider, api_base)
-    else:
-        base = _normalized_api_base(api_base)
-        matches = [k for k in sources if base and k.partition("|")[2] == base]
-        key = matches[0] if len(matches) == 1 else ""
-    source = _mapping(sources.get(key)) if key else {}
-    return _mapping(source.get("models")), cache, key
+    key = _model_source_key(provider, api_base, sources)
+    return model_caps.source_models(sources, key), cache, key
 
 
 def _undated_model(model: str) -> str | None:
