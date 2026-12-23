@@ -38,6 +38,7 @@ With [background commands](config.md#background-commands) enabled, the session s
 `state.bash_jobs`. Pass the snapshot's `job_seq` as `jobs_after` to `GET /api/sessions/{sid}/events`.
 Merge `hello.bash_jobs` and live `bash_job` events by job ID, keeping the highest revision. On reconnect,
 `Last-Event-ID` takes precedence. If `jobs_resync` is true, reload the snapshot and history while subscribed.
+A non-queued `user` event between the snapshot and the initial subscription also triggers `jobs_resync`.
 Machine-readable JSON Schemas for the REST payloads and the multiplexed SSE envelope are documented in
 [api.md](api.md#json-schemas).
 

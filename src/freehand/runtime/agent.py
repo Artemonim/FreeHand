@@ -2963,6 +2963,9 @@ class Agent:
                     if context_only:
                         fields["context_only"] = True
                     self._deliver_prompt(text, images or [], preamble=preamble, **fields)
+                    if not context_only:
+                        refs = self.meta["user_origins"]["entries"][-1].get("attachments", []) if images else []
+                        self.observe("user_delivered", pictures=[Path(r["path"]).name for r in refs])
                 else:
                     # * Another window watches the journal for a lease handoff, even before any output arrives.
                     self.journal("model_retry", retry_id=self.meta["model_retry"]["id"])

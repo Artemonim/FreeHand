@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -39,6 +40,20 @@ _subagent_history = _subagent_history
 _tool_history_state = _tool_history_state
 
 _ContextStamp = tuple[str, tuple[tuple[int, int, int], ...]]
+
+
+@dataclass
+class _UserDelivery:
+    """The worker retains the delivery outcome even after submit releases its observer payload."""
+
+    event: dict[str, Any]
+    delivered: bool = False
+    initial: bool = False
+
+
+def _returned_images(images: list[tuple[str, bytes]]) -> list[dict[str, str]]:
+    return [{"name": name, "url": part["image_url"], "data": part["image_url"].split(",", 1)[1]}
+            for name, data in images if (part := image_part(data))]
 
 
 class Controller:
@@ -68,6 +83,7 @@ class Controller:
         self.busy = False
         self.stopping = False
         self._interrupted_event: dict[str, Any] | None = None
+        self._user_ui: _UserDelivery | None = None
         self.worker: threading.Thread | None = None
         self.queued: list[str] = []
         self.waiting: list[dict[str, Any]] = []
@@ -688,6 +704,22 @@ class Controller:
             self.emit({"type": "compaction", "note": textutil.compaction_note(data), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
+        elif kind == "user_delivered":
+            with self.lock:
+                user_ui, self._user_ui = self._user_ui, None
+                if user_ui is None:
+                    return
+                user_ui.delivered = True
+            event = {"type": "user", **user_ui.event}
+            if pictures := (data.get("pictures") or []):
+                event["pictures"] = pictures
+            self.emit(event)
+            if user_ui.initial:
+                self.observe("usage", {})
+                with self.lock:
+                    warm_turn = self._warm_turn
+                if warm_turn:
+                    self.observe("keepalive", {})
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
@@ -783,7 +815,7 @@ class Controller:
                                    "Your message stays in the input: send it once that turn is done.")
             try:
                 with self.agent.configuring():
-                    # * Both the credential check and the optimistic message need the current owner's route.
+                    # * Check credentials against the current owner's route.
                     self._consume_journal()
                     if problem := session.credentials_problem(self.agent.cfg):
                         raise ControlError(problem)
@@ -791,16 +823,11 @@ class Controller:
                 raise ControlError(str(exc)) from None
             self._begin_work()
             self.agent.meta["run_cost_usd"] = 0.0
-        self.emit({"type": "user", "text": _display_text(text, origin), "images": len(images or []),
-                   "n": len(self.asked())})
-        self.observe("usage", {})
-        if self._warm_turn:
-            self.observe("keepalive", {})
-        with self.lock:
+            user_ui = _UserDelivery({"text": _display_text(text, origin), "images": len(images or [])}, initial=True)
             if self.closed:
                 self.busy = False
                 raise ControlError("This conversation is closed.")
-            self.worker = threading.Thread(target=self.work, args=(text, images or [], origin),
+            self.worker = threading.Thread(target=self.work, args=(text, images or [], {**origin, "user_ui": user_ui}),
                                            name="freehand-turn", daemon=True)
             self.worker.start()
         return "started"
@@ -927,17 +954,20 @@ class Controller:
                        "url": (image_part(data) or {}).get("image_url")}
                       for _, attached in self.deferred for name, data in attached)
         if stopped is not None:
-            stopped.update(not_sent=dropped, give_back=typed, returned_images=images)
+            # * The active message may also have been stopped before it reached the journal.
+            stopped.setdefault("not_sent", []).extend(dropped)
+            stopped.setdefault("give_back", []).extend(typed)
+            stopped.setdefault("returned_images", []).extend(images)
         else:
             self.emit({"type": "returned", "texts": typed, "images": images})
 
-    def work(self, text: str | None, images: list[tuple[str, bytes]], origin: dict[str, Any] | None = None,
+    def work(self, text: str | None, images: list[tuple[str, bytes]], turn_args: dict[str, Any] | None = None,
              *, retry: tuple[contextlib.ExitStack, str, Future[str]] | None = None) -> None:
         completed = False
         follow_up = False
         try:
             message: str | None = text
-            while retry is not None or (message and not self.closed):
+            while retry is not None or message:
                 completed = False
                 if retry is not None:
                     # * Release the first lease before processing any separate queued turn.
@@ -957,7 +987,7 @@ class Controller:
                     retry = None
                 else:
                     assert message is not None
-                    completed = self.turn(message, images, follow_up=follow_up, **(origin or {}))
+                    completed = self.turn(message, images, follow_up=follow_up, **(turn_args or {}))
                 follow_up = True
                 if not completed:
                     break
@@ -981,9 +1011,12 @@ class Controller:
                     if message:
                         entry = self.forget_waiting(message, mode)
                         origin = entry.get("_origin") if entry else pending_origin
-                        self.emit({"type": "user", "text": _display_text(message, origin), "images": len(images),
-                                   "queue_id": entry.get("id") if entry else None,
-                                   "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
+                        if mode == "steer" and entry and len(entry["images"]) == len(images):
+                            images = [(item["name"], data) for item, (_, data) in zip(entry["images"], images)]
+                        user_ui = _UserDelivery({"text": _display_text(message, origin), "images": len(images),
+                                                 "queue_id": entry.get("id") if entry else None,
+                                                 "pics": [p["image_url"] for p in parts]})
+                        turn_args = {**(origin or {}), "user_ui": user_ui}
                     else:
                         break
         finally:
@@ -1048,35 +1081,53 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False,
              display: str | None = None, source: str | None = None, preamble: dict[str, Any] | None = None,
-             context_only: bool = False) -> bool:
+             context_only: bool = False, user_ui: _UserDelivery | None = None) -> bool:
         asked = display if display is not None else export.without_skills(text)
+        if context_only:
+            user_ui = None
         try:
+            # * A close can race worker startup or the handoff after forget_waiting removes a follow-up.
+            if self.closed:
+                if user_ui is None:
+                    return False
+                raise Cancelled()
             checkpoint_id = message_ids.new_id()
             with self.agent.submission(checkpoint_id=checkpoint_id):
                 completed = self._turn_locked(text, images, asked, follow_up, display, source, preamble, context_only,
-                                              checkpoint_id=checkpoint_id)
+                                              checkpoint_id=checkpoint_id, user_ui=user_ui)
                 with self.lock:
                     self._pending_problem = self.apply_pending(leased=True)
                     return completed and not self._pending_problem
-        except (SessionBusy, SessionConfigError) as exc:
-            # * The optimistic send can lose to another process before the worker takes the lease.
-            self.elsewhere = isinstance(exc, SessionBusy)
-            returned = [{"name": name, "url": part["image_url"], "data": part["image_url"].split(",", 1)[1]}
-                        for name, data in images if (part := image_part(data))]
-            self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
-                       **({"returned_images": returned} if returned else {}),
-                       "summary": f"{exc}. Your message was not sent."})
+        except (Exception, KeyboardInterrupt) as exc:
+            # * Lease acquisition and preparation can fail before submit gets a chance to notify its observer.
+            if user_ui is None and not isinstance(exc, (SessionBusy, SessionConfigError)):
+                raise
+            if user_ui is not None and user_ui.delivered:
+                raise
+            unsent = {"not_sent": [asked], "give_back": [asked], "returned_images": _returned_images(images)}
+            if isinstance(exc, (Cancelled, KeyboardInterrupt)):
+                self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
+                                           "kept": False, **unsent}
+            else:
+                if isinstance(exc, (SessionBusy, SessionConfigError)):
+                    self.elsewhere = isinstance(exc, SessionBusy)
+                self.emit({"type": "turn_end", "status": "error", **unsent,
+                           "summary": f"{exc}. Your message was not sent."})
             return False
 
     def _turn_locked(self, text: str | None, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
                      display: str | None, source: str | None, preamble: dict[str, Any] | None,
-                     context_only: bool, *, retry_commit: str | None = None, checkpoint_id: str | None = None) -> bool:
+                     context_only: bool, *, retry_commit: str | None = None, checkpoint_id: str | None = None,
+                     user_ui: _UserDelivery | None = None) -> bool:
         with self.lock:
             self._consume_journal(local=True)
             if text is not None and (problem := session.credentials_problem(self.agent.cfg)):
                 raise SessionConfigError(problem)
             self.fresh = self.fresh and not self.agent.items
             self.invalidate_suggestion()
+        if user_ui is not None:
+            # * Count under the submission lease, before the new journal row joins the same history.
+            user_ui.event["n"] = len(self.asked())
         candidate = not self.titling and session.auto_titles()
         first = candidate and session.first_title_turn(self.dir, retry=text is None)
         at, sent = len(self.agent.items), time.time()
@@ -1089,12 +1140,26 @@ class Controller:
             snap["record"] = {"items": at, "commit": commit, "text": asked[:4000], "time": sent,
                               "checkpoint_id": checkpoint_id}
             with self.lock:
+                if snap.get("discard"):
+                    return
                 try:
                     self.save_messages(self.messages() + [snap["record"]])
                 except (OSError, ValueError) as exc:
                     self._snapshot_error = f"Could not save the message checkpoint: {exc}"
                 else:
                     self._snapshot_error = None
+
+        def discard_checkpoint() -> None:
+            # * A stopped worker can finish before its snapshot callback. Neither order may leave a phantom turn.
+            with self.lock:
+                self.fresh = fresh
+                snap["discard"] = True
+                try:
+                    records = self.messages()
+                    if records and records[-1] == snap.get("record"):
+                        self.save_messages(records[:-1])
+                except (OSError, ValueError) as failure:
+                    self._snapshot_error = f"Could not restore the message checkpoints: {failure}"
 
         parts = [image_part(data) for _, data in images]
         if text is None:
@@ -1108,10 +1173,10 @@ class Controller:
             preamble = dict(preamble or {})
             text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model"),
                                          preamble=preamble) + text
-            self.fresh = False
         if text is not None:
             ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
             self._last_snap = self.agent.tools_gate = ready
+            self.fresh = False
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -1132,31 +1197,29 @@ class Controller:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
-                                                follow_up=follow_up, preamble=preamble, context_only=context_only,
-                                                **message_origin(display, source))
+            self._user_ui = user_ui
+            try:
+                status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
+                                                    on_cancel=stopped, follow_up=follow_up, preamble=preamble,
+                                                    context_only=context_only, **message_origin(display, source))
+            finally:
+                self._user_ui = None
         except attachments.DeliveryError as exc:
             ready.wait()
-            returned = [{"name": name, "url": part["image_url"], "data": part["image_url"].split(",", 1)[1]}
-                        for (name, _), part in zip(images, parts) if part]
+            returned = _returned_images(images)
             if isinstance(exc, attachments.UncertainDelivery):
                 self.emit({"type": "turn_end", "status": "error", "summary": str(exc)})
                 self.emit({"type": "returned", "texts": [asked], "images": returned})
                 return False
-            # * Only proven absence permits removing this message's optimistic rewind checkpoint.
-            with self.lock:
-                self.fresh = fresh
-                records = self.messages()
-                if records and records[-1] == snap.get("record"):
-                    try:
-                        self.save_messages(records[:-1])
-                    except (OSError, ValueError) as failure:
-                        self._snapshot_error = f"Could not restore the message checkpoints: {failure}"
+            discard_checkpoint()
             self.emit({"type": "turn_end", "status": "error", "summary": str(exc), "not_sent": [asked],
                        "give_back": [asked], "returned_images": returned})
             return False
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
+            if user_ui is not None and not user_ui.delivered:
+                discard_checkpoint()
+                raise
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
             if ready.is_set() and self.agent.meta["tool_calls"] != tools_before:
                 self.report_changes(snap.get("commit"))
@@ -1164,6 +1227,9 @@ class Controller:
             return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
+            if user_ui is not None and not user_ui.delivered:
+                discard_checkpoint()
+                raise
             if text is not None or self.agent.meta["tool_calls"] != tools_before:
                 self.report_changes(snap.get("commit"))
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
