@@ -54,7 +54,7 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
 USER_SETTINGS = ("bash_timeout_s", "shell_environment_policy", "retry_budget_s",
-                 "request_max_retries", "stream_max_retries",
+                 "request_max_retries", "stream_max_retries", "overload_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
                  "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool", "session_history")
@@ -555,7 +555,10 @@ def check_rewind(agent: Agent) -> None:
 def save_file_rewind_meta(agent: Agent) -> dict[str, Any] | None:
     """Keep the notice through a restart without appending a plan or a reminder to the transcript."""
     state = agent.todo_state()
+    retry = agent.meta.pop("model_retry", None)
     if not state["todos"]:
+        if retry is not None:
+            agent.save_meta()
         return None
     agent.meta["todos_preserved"] = True
     agent.save_meta()
@@ -755,8 +758,10 @@ def _fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dic
         except (FileNotFoundError, ValueError):
             messages = []
         if partial:
-            # * Snapshot records align with the most recent turns when earlier records are missing.
-            messages = messages[:max(0, len(messages) - (total - keep))]
+            from freehand import export
+
+            shown = [e for e in export.timeline(d, for_rewind=True) if e["kind"] == "user" and not e.get("queued")]
+            messages = history_cut.align_records(shown, messages)[:keep]
     _atomic_write_json(new / "messages.json", selection.records(messages) if selection else messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
@@ -794,16 +799,24 @@ def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
 
-def first_title_turn(d: Path) -> bool:
-    """Check under the submission lease before the new question enters the journal."""
+def first_title_turn(d: Path, *, retry: bool = False) -> bool:
+    """A retry continues the question already in the journal under the submission lease."""
     from freehand import export
 
     try:
         header = json.loads((d / "session.json").read_text("utf-8"))
         if not isinstance(header, dict) or header.get("title"):
             return False
-        # * Timeline applies rewinds and exposes shell context as shared entries, not questions.
-        return not any(e["kind"] == "user" and not e.get("queued") for e in export.timeline(d))
+        # * Paired history applies rewinds and retains the queue flag for shell output delivered mid-turn.
+        seen = False
+        for entry, _ in export.paired_journal(d):
+            if entry.get("kind") != "user" or entry.get("queued"):
+                continue
+            if seen:
+                return False
+            if not entry.get("context_only"):
+                seen = True
+        return seen == retry
     except (OSError, ValueError, TypeError, RecursionError):
         # * An unreadable history must not block the conversation or resend an old exchange.
         return False

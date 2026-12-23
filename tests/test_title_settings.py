@@ -6,6 +6,9 @@ import json
 import threading
 from contextlib import closing
 
+import pytest
+
+from edit_helpers import journal_records
 from fake_providers import FakeChat
 from fakes import FakeResponses, say
 from freehand import control, session
@@ -238,6 +241,88 @@ def test_first_visible_question_after_shell_and_queue_no_resend(client, monkeypa
         assert session.info(session.sessions_dir() / sid).get("title") == "Title from first question"
     finally:
         gate.set()
+        srv.close()
+
+
+def test_retry_title_after_queued_shell_output_keeps_the_first_exchange(client, monkeypatch):
+    monkeypatch.setattr(session, "auto_titles", REAL_AUTO_TITLES)
+    arrived, release = threading.Event(), threading.Event()
+
+    def first(_body):
+        arrived.set()
+        assert release.wait(20)
+        return {"content": "", "tool_calls": [("todo", {"action": "status"})]}
+
+    srv = FakeChat([
+        first,
+        ("error", 400, {"error": {"type": "invalid_request_error", "message": "bad input"}}),
+        {"content": "Recovered answer."},
+        {"content": "Title after retry"},
+    ])
+    try:
+        configure_chat(client, srv)
+        sid = wb.create(client)
+        at = f"/api/sessions/{sid}"
+        seen: list[dict] = []
+        client.events(sid, seen)
+        assert client.request(at + "/message", {"text": "First question?"}) == (200, {"result": "started"})
+        assert arrived.wait(20), "the first model request did not arrive"
+        status, shell = client.request(at + "/shell", {
+            "command": "echo QUEUED_SHELL_OUTPUT", "share": True})
+        assert status == 200 and shell["shared"] is True and "QUEUED_SHELL_OUTPUT" in shell["output"]
+        release.set()
+        wait_until(lambda: bool(client.request(at)[1]["state"].get("retry_id")), what="the failed first turn")
+        rid = client.request(at)[1]["state"]["retry_id"]
+        folder = session.sessions_dir() / sid
+        queued = [row for row in journal_records(folder, "user")
+                  if row.get("context_only") and row.get("queued")]
+        assert queued and "QUEUED_SHELL_OUTPUT" in json.dumps(queued[-1]), queued
+        assert client.request(at + "/retry", {"retry_id": rid}) == (200, {"result": "started"})
+        wait_until(lambda: sum(e.get("type") == "idle" for e in seen) >= 2, what="the retried first turn")
+        wait_title_threads()
+        titles = [request for request in srv.requests if is_title_request(request)]
+        assert len(titles) == 1
+        assert "First question?" in titles[0]["messages"][1]["content"]
+        assert "Recovered answer." in titles[0]["messages"][1]["content"]
+        assert session.info(folder).get("title") == "Title after retry"
+    finally:
+        release.set()
+        srv.close()
+
+
+@pytest.mark.parametrize("mode", ["manual", "off"])
+def test_retry_title_respects_manual_name_and_disabled_setting(client, monkeypatch, mode):
+    monkeypatch.setattr(session, "auto_titles", REAL_AUTO_TITLES)
+    if mode == "off":
+        session.save_setting("session_titles", "off")
+    srv = FakeChat([
+        ("error", 400, {"error": {"type": "invalid_request_error", "message": "bad input"}}),
+        {"content": "Recovered answer."},
+        {"content": "AUTO TITLE"},
+    ])
+    try:
+        configure_chat(client, srv)
+        sid = wb.create(client)
+        at = f"/api/sessions/{sid}"
+        seen: list[dict] = []
+        client.events(sid, seen)
+        assert client.request(at + "/message", {"text": "First question?"}) == (200, {"result": "started"})
+        wait_until(lambda: bool(client.request(at)[1]["state"].get("retry_id")), what="the failed first turn")
+        rid = client.request(at)[1]["state"]["retry_id"]
+        if mode == "manual":
+            status, body = client.request(at + "/title", {"title": "Manual name"})
+            assert status == 200, body
+        assert client.request(at + "/retry", {"retry_id": rid}) == (200, {"result": "started"})
+        wait_until(lambda: sum(e.get("type") == "idle" for e in seen) >= 2, what="the retried first turn")
+        wait_title_threads()
+        assert len(srv.requests) == 2
+        info = session.info(session.sessions_dir() / sid)
+        if mode == "manual":
+            assert info.get("title") == "Manual name"
+        else:
+            header = json.loads((session.sessions_dir() / sid / "session.json").read_text(encoding="utf-8"))
+            assert "title" not in header and info.get("title") != "AUTO TITLE"
+    finally:
         srv.close()
 
 

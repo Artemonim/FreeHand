@@ -16,7 +16,7 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 _CURSOR = re.compile(r"[0-9]{1,16}")
 _CARRIED_STATE_KEYS = ("context_tokens", "context_window", "context_share", "cost", "run_cost", "compacted_tokens",
                        "keepalive", "background_jobs", "bash_jobs", "todos", "todos_error", "todos_preserved")
-_CARRIED_STATE_PREFIXES = ("subagents_", "root_cost_", "team_")
+_CARRIED_STATE_PREFIXES = ("compacted_", "subagents_", "root_cost_", "team_")
 _OMITTED_REPLAY_TYPES = ("usage", "keepalive", "todos")
 _RESYNC_BOUNDARY_TOOLS = (*COMMAND_TOOLS, "bash_jobs", "subagent", "subagent_jobs")
 
@@ -69,6 +69,7 @@ def _register(c: Any, after: int | None, jobs_after: int | None) -> tuple[queue.
     inbox: queue.Queue[dict[str, Any]] = queue.Queue()
     jobs: dict[str, dict[str, Any]] = {}
     commands: dict[str, dict[str, Any]] = {}
+    returned = []
     with c.lock:
         # * A rewind must not pair pre-rewind revisions with a post-rewind snapshot.
         state = c.state()
@@ -76,10 +77,21 @@ def _register(c: Any, after: int | None, jobs_after: int | None) -> tuple[queue.
         gap = c.replay_after(cursor_seq) if cursor_seq is not None else None
         missed = gap if after is not None else None
         jobs_resync = cursor_seq is not None and gap is None
-        if after is None and jobs_after is not None:
-            # * Replay only idempotent child revisions over a fresh history. A missing parent needs a reload.
+        if cursor_seq is not None and (after is None or gap is None):
+            # * Drafts and their images have no journal entry, even in a second history snapshot.
+            draft_events = gap or ()
+            if gap is None and 0 <= cursor_seq < c.seq:
+                # * A missing prefix requires resync, but rewind clears the buffer and only newer drafts survive.
+                draft_events = (event for event in c.buffer if event["seq"] > cursor_seq)
+            for ev in draft_events:
+                if ev["type"] == "returned":
+                    returned.append(ev)
+                elif ev["type"] == "turn_end" and (ev.get("give_back") or ev.get("returned_images")):
+                    returned.append({"type": "returned", "seq": ev["seq"], "texts": ev.get("give_back", []),
+                                     "images": ev.get("returned_images", []), "not_sent": ev.get("not_sent", [])})
+            # * A completed turn can include a reply missing from the snapshot, even without a tool or retry ID.
             jobs_resync = jobs_resync or any(
-                ev["type"] == "external" or (
+                ev["type"] in ("external", "retry_started", "turn_end") or (
                     ev["type"] in ("tool_start", "tool_end")
                     and ev.get("name") in _RESYNC_BOUNDARY_TOOLS)
                 for ev in gap or ())
@@ -90,7 +102,7 @@ def _register(c: Any, after: int | None, jobs_after: int | None) -> tuple[queue.
         hello_seq = after if missed else c.seq
     hello = {"type": "hello", "state": state, "resumed": after is not None and missed is not None,
              "seq": hello_seq, "jobs_resync": jobs_resync, "jobs": list(jobs.values()),
-             "bash_jobs": list(commands.values())}
+             "bash_jobs": list(commands.values()), **({"returned": returned} if returned else {})}
     return inbox, hello, missed, state
 
 

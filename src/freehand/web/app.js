@@ -1454,11 +1454,14 @@ function updateTurnCounts(box) {
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
 }
 
+// * A continuation has its own progress line without adding a user message or reopening earlier work.
+const TURN_BOUNDARY = ".you, .receipt[data-retry-id]";
+
 // While the model works: the stretch since the person's latest message folds as it grows.
 function foldLive() {
   if (view.replaying) return;
   const nodes = [];
-  for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
+  for (let n = log.lastElementChild; n && !n.matches(TURN_BOUNDARY); n = n.previousElementSibling) {
     if (n.matches(".turn:not(.live)")) return;
     if (n !== view.working) nodes.unshift(n);
   }
@@ -1471,7 +1474,7 @@ function foldLive() {
 // how long, so nothing else needs to.
 function ensureLive() {
   if (view.replaying) return;
-  for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
+  for (let n = log.lastElementChild; n && !n.matches(TURN_BOUNDARY); n = n.previousElementSibling) {
     if (n.matches(".turn")) return;                   // there already, or the turn is over
   }
   const box = el("details", "turn live");
@@ -1491,6 +1494,7 @@ function drawRetry() {
   const r = view.retry;
   const left = Math.max(0, Math.ceil((r.until - Date.now()) / 1000));
   const label = r.waiting_for_network ? "Waiting for network" : r.layer === "request" ? "Retrying request"
+    : r.layer === "overload" ? "Service overloaded"
     : r.layer === "empty" ? "Retrying empty reply" : "Reconnecting";
   const count = r.max_retries == null ? "" : ` ${r.attempt}/${r.max_retries}`;
   if (head) head.append(el("span", "retry", label + count));
@@ -1575,7 +1579,7 @@ function foldTurn(end = view.clock) {
   let start = null;                                   // the message that started the turn
   for (let n = log.lastElementChild; n && !n.matches(".turn:not(.live)"); n = n.previousElementSibling) {
     if (n === view.working) continue;
-    if (!n.matches(".you")) { nodes.unshift(n); continue; }
+    if (!n.matches(TURN_BOUNDARY)) { nodes.unshift(n); continue; }
     last = last || nodes;
     foldRun(nodes, (end - Number(n.dataset.at)) / 1000);
     if (!n.matches(".queued")) { start = n; break; }
@@ -2153,6 +2157,12 @@ function show(ev) {
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
 }
 
+function showNotSent(event, back = event.give_back?.length || event.returned_images?.length) {
+  if (event.not_sent?.length) {
+    add(el("div", "note", "Not sent: " + event.not_sent.join(" / ") + (back ? " · back in the input" : "")));
+  }
+}
+
 function showEvent(ev) {
   if (view.editing && !["tool_output", "tool_end", "context_edit"].includes(ev.type)) {
     view.editing.remove();                            // the command did not edit the context after all
@@ -2172,8 +2182,13 @@ function showEvent(ev) {
       if (!view.replaying) window.freehandSuggestions?.display(ev);
       break;
     case "hello":
+    case "retry_started":
     case "idle":
       setState(ev.state);
+      if (ev.type === "retry_started") {
+        if (view.retryReceipt) view.retryReceipt.dataset.at = view.turnStart;
+        ensureLive();
+      }
       for (const job of ev.jobs || []) updateJob(job);
       for (const job of ev.bash_jobs || []) show(job);
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
@@ -2199,9 +2214,10 @@ function showEvent(ev) {
         view.turnStart = Date.now();
         setState({ ...view.state, busy: true, stopping: false });
       }
-      if (!ev.queued) {                               // the one "Try again" sends, and only the newest failure has it
-        view.asked = { n: ev.n, text: ev.text };
-        log.querySelectorAll(".again").forEach((b) => b.remove());
+      if (!ev.queued) {
+        view.asked = ev.n;
+        view.retryReceipt?.querySelector(".again")?.remove();
+        view.retryReceipt = null;
         if (!view.replaying) setChanges(null);        // a new message: nothing has changed since it yet
       }
       view.sent.push(ev.text);
@@ -2217,18 +2233,20 @@ function showEvent(ev) {
       if (!view.replaying) toBottom();
       break;
     case "returned": {
-      if (view.replaying) break;
-      restoreUserMessage(ev.texts.join("\n\n"));
+      // * A live draft can arrive while a second history snapshot is being painted.
+      if (view.replaying && !ev.liveDraft) break;
+      if (ev.texts?.length) restoreUserMessage(ev.texts.join("\n\n"));
       view.images.push(...(ev.images || []).map((image) => ({
         ...image, url: image.url || `data:image/png;base64,${image.data}`,
       })));
       drawThumbs();
-      for (const text of ev.texts) {
+      keepDraft();
+      for (const text of ev.texts || []) {
         const i = view.waiting.findIndex((n) => n.dataset.text === text);
         if (i !== -1) view.waiting.splice(i, 1)[0].remove();
       }
       syncOutbox();
-      notice("Queued messages were not sent; they are back in the input.");
+      if (!ev.not_sent) notice("Queued messages were not sent; they are back in the input.");
       break;
     }
     case "queue_changed":
@@ -2463,24 +2481,14 @@ function showEvent(ev) {
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
-        if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
-          const again = el("button", "link again", "Try again");
-          again.type = "button";
-          again.title = "Rewind the conversation to before your last message and send it again";
-          const { n, text: asked } = view.asked;
-          again.addEventListener("click", () => tryAgain(n, asked));
-          receipt.append(again);
+        if (ev.status === "error" && ev.retry_id && !ev.not_sent?.length) {
+          receipt.dataset.retryId = ev.retry_id;
+          receipt.dataset.at = view.clock;
+          if (Number.isInteger(view.asked)) receipt.dataset.n = view.asked;
+          view.retryReceipt = receipt;
         }
       }
-      if (ev.not_sent && ev.not_sent.length) {
-        const back = !view.replaying && ev.give_back && ev.give_back.length;
-        add(el("div", "note", "Not sent: " + ev.not_sent.join(" / ") + (back ? " · back in the input" : "")));
-        if (back) {
-          restoreUserMessage(ev.give_back.join("\n\n"));
-          view.images.push(...(ev.returned_images || []));
-          drawThumbs();
-        }
-      }
+      showNotSent(ev, view.replaying ? false : undefined);
       if (!view.replaying) {
         announce(good ? "The model is done." : text);
         ended(view.session, view.state && view.state.title, good ? "The model is done." : text, good);
@@ -2564,6 +2572,7 @@ function drawHistory(history, busy = false, options = null) {
   view.userMessages = new Set();
   view.sent = [];
   view.asked = null;
+  view.retryReceipt = null;
   view.clock = 0;
   setWorking(false);
   log.replaceChildren();
@@ -3235,6 +3244,7 @@ function setStopping(on) {
 function setState(state) {
   const previous = view.state;
   view.state = state;
+  drawTryAgain();
   for (const job of state?.background_jobs || []) updateJob(job);
   // * Switching an open conversation must not start a request to its new service.
   if (syncModels() && state && !state.legacy && previous?.id !== state.id) prefetchModels();
@@ -3268,10 +3278,10 @@ function setState(state) {
 // The tab's title: the session's, after a mark while a session works (● ) or one finished unseen (✓ ).
 function drawTitle() {
   const st = view.state;
-  const rows = sessionGroups(view.overview).flatMap((p) => p.sessions);
+  const rows = activityRows();
   const looking = (id) => id === view.session && !document.hidden;
   // the open session by its live state: its row is only as fresh as the last overview
-  const busy = atWork(st) || rows.some((r) => r.busy && r.id !== view.session);
+  const busy = atWork(st) || rows.some((r) => r.background_active || (r.busy && r.id !== view.session));
   const unseen = rows.some((r) => !r.busy && r.id in seen && r.updated > seen[r.id] + 1 && !looking(r.id));
   document.title = (busy ? "● " : unseen ? "✓ " : "") + (st && st.title ? `${st.title} · Freehand` : "Freehand");
 }
@@ -3475,6 +3485,38 @@ function drawTodos() {
   if (view.state.todos_preserved) box.append(el("div", "", "The rewind kept this task plan."));
 }
 
+function drawCompacted(state, label) {
+  const meter = $("session-compaction");
+  const value = $("session-compacted");
+  const saved = state.compacted_tokens || 0;
+  const count = state.compacted_checkpoints || 0;
+  if (!count) {
+    value.textContent = saved ? `≈${saved.toLocaleString()}` : "0";
+    meter.title = label("Estimated tokens freed by summaries and context edits this session");
+    return;
+  }
+  const number = (n) => n.toLocaleString(document.documentElement.lang);
+  const checkpoints = (n, items) => {
+    const name = `${number(n)} checkpoint${n === 1 ? "" : "s"}`;
+    return label(items == null ? name : `${name} (${number(items)} item${items === 1 ? "" : "s"})`);
+  };
+  const missing = state.compacted_unestimated_checkpoints;
+  const missingItems = state.compacted_unestimated_items;
+  const measured = count - missing;
+  // * A cut can round to zero tokens, for example when it only removes unsent reasoning.
+  const showEstimate = saved > 0 || (measured > 0 && missing > 0);
+  value.textContent = showEstimate ? `≈${tokens(saved)}${missing ? ` + ${checkpoints(missing)}` : ""}`
+    : `· ${checkpoints(count, state.compacted_items)}`;
+  const lines = [];
+  if (saved || measured) lines.push(`${label("Estimated tokens freed this session")} · ${number(saved)}`);
+  if (measured) {
+    const included = checkpoints(measured, state.compacted_items - missingItems);
+    lines.push(`${included} · ${label("Included in the estimate")}`);
+  }
+  if (missing) lines.push(`${checkpoints(missing, missingItems)} · ${label("No token estimate recorded")}`);
+  meter.title = lines.join("\n");
+}
+
 function drawUsage() {
   const state = view.state;
   $("session-usage").hidden = !state;
@@ -3484,11 +3526,10 @@ function drawUsage() {
   context.textContent = state.context_window ? `${tokens(used)} / ${tokens(state.context_window)}`
     : used ? tokens(used) : "—";
   context.title = state.context_share == null ? "" : `${Math.round(state.context_share * 100)}%`;
-  const compacted = state.compacted_tokens || 0;
-  $("session-compacted").textContent = compacted ? `≈${compacted.toLocaleString()}` : "0";
+  const label = (text) => window.freehandTranslate?.(text) ?? text;
+  drawCompacted(state, label);
   $("run-cost").textContent = state.run_cost || "—";
   const team = state.subagents_count > 0;
-  const label = (text) => window.freehandTranslate?.(text) ?? text;
   $("session-cost-label").textContent = label(team ? "Root cost" : "Session cost");
   $("session-cost").textContent = label((team && state.root_cost_text) || state.cost || "—");
   const delegates = $("session-subagents");
@@ -3820,6 +3861,10 @@ function sessionGroups(data) {
   return [...(data?.no_project ? [data.no_project] : []), ...(data?.projects || [])];
 }
 
+const activityRows = () => [
+  ...sessionGroups(view.overview).flatMap((g) => g.sessions), ...(view.overview?.pinned || []),
+];
+
 // Sessions that worked when the sidebar was last drawn and do not now: finished, here or elsewhere. The open one
 // says so itself (its turn_end); the others, with notifications on, through the system.
 function noticeFinished(data) {
@@ -3861,8 +3906,12 @@ function unmarkSeen(id, at) {
   try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
 }
 
+// * Navigation includes jobs that outlive a reply. Turn controls and completion notifications use foreground state.
+const rowActive = (s) => Boolean(s.busy || s.background_active);
+const backgroundLabel = () => document.documentElement.lang === "zh-CN" ? "后台任务运行中" : "Background job running";
+
 // what sessionRow is about to show: a session met for the first time, or open in sight, counts as seen
-const unreadRow = (s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1
+const unreadRow = (s) => !rowActive(s) && s.id in seen && s.updated > seen[s.id] + 1
   && !(s.id === view.session && !document.hidden);
 
 // Something left in a session's input, kept in this browser (the server does not know of it)
@@ -3873,7 +3922,7 @@ function hasDraft(id) {
 // Status takes precedence over recency, so a finished or reviewed session cannot split the working ones.
 // Within each status, keep pinned sessions first and otherwise retain the server's order.
 function orderSessions(sessions) {
-  const rank = (s) => s.busy ? 0 : unreadRow(s) ? 1 : hasDraft(s.id) ? 2 : 3;
+  const rank = (s) => rowActive(s) ? 0 : unreadRow(s) ? 1 : hasDraft(s.id) ? 2 : 3;
   return [...sessions].sort((a, b) => rank(a) - rank(b) || Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 }
 
@@ -3913,18 +3962,19 @@ function sessionRow(s, meta) {
   if (s.id !== view.loadingSession && (!(s.id in seen) || (s.id === view.session && !document.hidden))) {
     markSeen(s.id, s.updated);
   }
-  const unread = !s.busy && s.updated > seen[s.id] + 1;
-  const drafted = !s.busy && !unread && hasDraft(s.id);
-  const row = el("div", "row" + (s.busy ? " busy" : "") + (s.pinned ? " pinned" : ""));
+  const active = rowActive(s);
+  const unread = !active && s.updated > seen[s.id] + 1;
+  const drafted = !active && !unread && hasDraft(s.id);
+  const row = el("div", "row" + (active ? " busy" : "") + (s.pinned ? " pinned" : ""));
   row.setAttribute("role", "button");
   markSessionRow(row, s.id);
   row.classList.toggle("unread", unread);
   row.tabIndex = 0;
-  if (s.busy || unread) {
-    const dot = el("span", "dot " + (s.busy ? "working" : "unread"));
+  if (active || unread) {
+    const dot = el("span", "dot " + (active ? "working" : "unread"));
     // the sidebar is drawn again every few seconds: the flow keeps its phase from the clock, so it never jumps
-    if (s.busy) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
-    dot.title = s.busy ? "working" : "finished since you last looked";
+    if (active) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
+    dot.title = s.busy ? "working" : s.background_active ? backgroundLabel() : "finished since you last looked";
     dot.setAttribute("role", "img");
     dot.setAttribute("aria-label", dot.title);
     row.append(dot);
@@ -4010,13 +4060,14 @@ function projectHead(p, open) {
   // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
   // its rows, which say so, are out of sight
   if (!open) {
-    const working = p.sessions.filter((s) => s.busy).length;
-    const fresh = p.sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
+    const working = p.sessions.filter(rowActive).length;
+    const fresh = p.sessions.filter((s) => !rowActive(s) && s.id in seen && s.updated > seen[s.id] + 1).length;
     if (working || fresh) {
       const dot = el("span", "dot " + (working ? "working" : "unread"));
       if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
       dot.title = working ? `${plural(working, "conversation")} working`
         : `${plural(fresh, "conversation")} finished since you last looked`;
+      if (p.sessions.some((s) => s.background_active)) dot.title += ` · ${backgroundLabel()}`;
       dot.setAttribute("role", "img");
       dot.setAttribute("aria-label", dot.title);
       head.querySelector(".name").after(dot);
@@ -4212,9 +4263,9 @@ function setupSection(id) {
 function drawActivity() {
   const ids = new Set();
   let busy = false;
-  for (const s of [...sessionGroups(view.overview).flatMap((g) => g.sessions), ...(view.overview?.pinned || [])]) {
-    if (s.busy || (s.id in seen && s.updated > seen[s.id] + 1)) ids.add(s.id);
-    busy ||= Boolean(s.busy);
+  for (const s of activityRows()) {
+    if (rowActive(s) || (s.id in seen && s.updated > seen[s.id] + 1)) ids.add(s.id);
+    busy ||= rowActive(s);
   }
   const link = $("inbox");
   let badge = link.querySelector(".badge");
@@ -4717,7 +4768,7 @@ function clearSession(loading = false, pendingCwd = undefined) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
-async function openSession(id, carry = false, owner = null) {
+async function openSession(id, carry = false, owner = null, returnedDrafts = new Set()) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
   const switching = view.session !== id;
@@ -4839,6 +4890,17 @@ async function openSession(id, carry = false, owner = null) {
     const stream = new EventSource(authURL(`/api/sessions/${id}/events${cursor}`));
     view.stream = stream;
     let greeted = false, pending = null;
+    function returnDraft(event) {
+      const texts = event.type === "turn_end" ? event.give_back : event.texts;
+      const images = event.type === "turn_end" ? event.returned_images : event.images;
+      if (!texts?.length && !images?.length) return;
+      if (Number.isSafeInteger(event.seq)) {
+        // * Automatic reconnects can replay a return. A restored chat can reuse the same sequence numbers.
+        if (returnedDrafts.has(event.seq)) return;
+        returnedDrafts.add(event.seq);
+      }
+      show({ type: "returned", seq: event.seq, texts, images, not_sent: event.not_sent, liveDraft: true });
+    }
     stream.onmessage = async (message) => {
       if (!current() || view.session !== id || view.stream !== stream) {
         stream.close();
@@ -4846,6 +4908,14 @@ async function openSession(id, carry = false, owner = null) {
         return;
       }
       const ev = JSON.parse(message.data);
+      // * The snapshot cursor covers journal history only. Save ephemeral drafts before any await or switch.
+      if (ev.type === "hello") {
+        for (const event of ev.returned || []) returnDraft(event);
+      }
+      if (ev.type === "returned" || ev.type === "turn_end") {
+        returnDraft(ev);
+        if (ev.type === "returned") return;
+      }
       if (pending) { pending.push(ev); return; }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
       if (ev.type === "hello" && greeted) {
@@ -4854,7 +4924,7 @@ async function openSession(id, carry = false, owner = null) {
           ready();
           return;
         }
-        guard(openSession)(id);                       // gap exceeded buffer: reload history cleanly
+        guard(openSession)(id, false, null, returnedDrafts);
         return;
       }
       if (ev.type === "hello") greeted = true;
@@ -4901,6 +4971,7 @@ async function openSession(id, carry = false, owner = null) {
             for (const event of drained) {
               if (!current() || view.stream !== stream) break;
               if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) {
+                if (event.type === "turn_end" && event.not_sent?.length) showNotSent(event);
                 if (event.type === "user" && !event.queued && !event.pics) view.sentPics = null;
                 continue;
               }
@@ -4910,14 +4981,19 @@ async function openSession(id, carry = false, owner = null) {
             return;
           }
           setState(snapshot.state);
+          if (snapshot.state?.retry && atWork(snapshot.state)) retryState(snapshot.state.retry);
           if (stick) toBottom();
           else { view.stuck = false; log.scrollTop = top; syncLatest(); }
         } else show(ev);
+        for (const event of ev.returned || []) {
+          if (event.not_sent?.length) showNotSent(event, true);
+        }
         const drained = pending || [];
         pending = null;
         for (const event of drained) {
           if (!current() || view.stream !== stream) break;
           if (snapshot && event.type !== "hello" && event.seq <= snapshot.job_seq) {
+            if (event.type === "turn_end" && event.not_sent?.length) showNotSent(event);
             if (event.type === "user" && !event.queued && !event.pics) view.sentPics = null;
             continue;
           }
@@ -4938,7 +5014,7 @@ async function openSession(id, carry = false, owner = null) {
         notice("Connection interrupted — reconnecting…");
         // The browser gives up when the server refuses (it restarted with a new address) and keeps trying while it
         // is gone: either way, ask the server, and say what the person can do, or pick up again once it is back.
-        if (stream.readyState === EventSource.CLOSED) watchServer(id, stream);
+        if (stream.readyState === EventSource.CLOSED) watchServer(id, stream, returnedDrafts);
       }
       ready();
     };
@@ -4948,7 +5024,7 @@ async function openSession(id, carry = false, owner = null) {
   return true;
 }
 
-function watchServer(id, stream) {
+function watchServer(id, stream, returnedDrafts) {
   const check = async () => {
     if (view.stream !== stream || view.session !== id) return;
     try {
@@ -4956,7 +5032,7 @@ function watchServer(id, stream) {
       if (view.stream !== stream || view.session !== id) return;
       view.reconnecting = false;
       notice("");
-      guard(openSession)(id);                         // back: the session again, as it now is
+      guard(openSession)(id, false, null, returnedDrafts);
     } catch (err) {
       if (view.stream !== stream || view.session !== id) return;
       notice(err.message);
@@ -6432,13 +6508,19 @@ const showChanges = guard(async (commit, to, background = false) => {
   drawChanges(same);
 });
 async function revertFiles(paths) {
+  const id = view.session, load = sessionLoad;
+  const current = () => load === sessionLoad && view.session === id
+    && !view.replaying && !view.partialLog && !view.loadingSession;
+  if (!current()) return;
   const sure = await confirmDialog(`Revert ${paths.length === 1 ? paths[0] : plural(paths.length, "file")}?`,
     `Back as ${paths.length === 1 ? "it was" : "they were"} ${since(diffData?.data?.label)}. The other files keep `
     + "their changes; the model is told with your next message.", "Revert", { danger: true });
-  if (!sure) return;
+  if (!sure || !current()) return;
   const done = await api(at("revert-files"), { paths });
+  if (!current()) return;
+  if (done.state) setState(done.state);
   toast(done.files.length ? `Reverted ${plural(done.files.length, "file")}` : "Nothing to revert");
-  showChanges(null, null, true);
+  await refreshChanged();
 }
 
 function drawChanges(preserve = true) {
@@ -6563,7 +6645,7 @@ const undo = guard(async () => {
   const id = view.session, load = sessionLoad;
   const current = () => load === sessionLoad && view.session === id
     && !view.replaying && !view.partialLog && !view.loadingSession;
-  const data = await api(at("changes"));
+  const data = await api(at("changes") + "?undo=1");
   if (!current()) return;
   if (data.off) { notice(data.off); return; }
   if (!data.files.length) { toast("no file has changed since your last message"); return; }
@@ -6571,7 +6653,8 @@ const undo = guard(async () => {
   const lines = data.files.map((f) => `${verbs[f.status] || f.status}  ${f.path}`);
   const listing = el("div", "files-list", lines.join("\n"));
   listing.style.whiteSpace = "pre";
-  const about = `The files go back to how they were before “${data.label}”. `
+  const about = (data.planned ? `Undo the edits made across attempts for “${data.label}”. `
+    : `The files go back to how they were before “${data.label}”. `)
     + "The model is told with your next message.";
   const sure = await confirmDialog("Undo these changes?", about, "Yes, restore these files", { extra: listing });
   if (!sure || !current()) return;
@@ -6791,36 +6874,43 @@ function putBack(id) {
   };
 }
 
-// "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
-// message's images. Not sent, the words and images go to the input.
-const tryAgain = guard(async (n, text) => {
-  if (view.replaying || view.partialLog || view.loadingSession || !view.session) return;
-  if (view.asked && view.asked.n !== n) return;
-  if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
-  const id = view.session, load = sessionLoad;
-  const current = () => view.session === id && sessionLoad === load;
-  const done = await api(at("rewind"), { n, what: "conversation" });
-  if (!current()) return;
-  drawHistory(done.history);
-  setState(done.state);
-  const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
-  const sentState = view.state;
-  try {
-    const prompt = typeof done.source === "string" ? done.source : splitMessageFiles(text).text;
-    await api(at("message"), { text, prompt, pictures });
-  } catch (err) {
-    if (!current()) return;
-    view.sentPics = null;
-    restoreUserMessage(text);                        // rewound but not sent: keep its files out of the editable text
-    await attachStored(pictures);
-    throw err;
+function drawTryAgain() {
+  const receipt = view.retryReceipt;
+  if (!receipt) return;
+  const id = view.session, retryId = view.state?.retry_id;
+  const button = receipt.querySelector(".again");
+  if (!id || !retryId || receipt.dataset.retryId !== retryId || atWork(view.state)) {
+    button?.remove();
+    return;
   }
-  if (!current()) return;
-  view.turnStart = Date.now();
-  if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
-  input.focus();
-});
+  if (button) return;
+  const again = el("button", "link again", "Try again");
+  again.type = "button";
+  again.title = "Continue from the saved conversation";
+  again.addEventListener("click", () => tryAgain(id, retryId));
+  receipt.append(again);
+}
+
+const tryAgain = guard(async (id, retryId) => {
+  if (view.replaying || view.partialLog || view.loadingSession || !id || view.session !== id
+      || !retryId || view.state?.retry_id !== retryId || atWork(view.state)
+      || (view.sending && view.sendNav?.load === sessionLoad)) return;
+  const sentState = view.state, owner = { load: sessionLoad };
+  view.sendNav = owner;
+  view.sending = true;
+  try {
+    await api(at("retry"), { retry_id: retryId });
+    if (view.session !== id || sessionLoad !== owner.load) return;
+    // * A fast response may already have published idle or another failure with a fresh ID.
+    if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false, retry_id: null });
+    input.focus();
+  } finally {
+    if (view.sendNav === owner) {
+      view.sendNav = null;
+      view.sending = false;
+    }
+  }
+}, true);
 
 const continueSession = guard(async () => {
   const id = view.session, load = sessionLoad;
@@ -8805,7 +8895,7 @@ window.addEventListener("hashchange", () => {
   setInterval(() => {
     if (!document.hidden && !warmingRequest) refreshWarming();
     if (view.opening || loadOverview.navPromise || loadOverview.refreshing) return;
-    const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
+    const working = activityRows().some(rowActive);
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;
     if (!working && Date.now() - last < 20000) return;

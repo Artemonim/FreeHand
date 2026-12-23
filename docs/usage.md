@@ -294,7 +294,8 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   ones a stop left unsent come back into the input. ↑ and ↓ go through what you sent. What you
   type stays in the input when you pick a model, switch sessions or reload, and anything that comes back to the
   input (a rewound message, a suggestion) goes before it, never in its place, and Cmd+Z takes it back. A failed
-  turn has "Try again", which sends the message once more. A word after `/` that is no command stays in the input
+  model request has "Try again", which resumes the turn from that request without repeating completed tools.
+  A word after `/` that is no command stays in the input
   to correct; a path such as `/usr/local/bin …` is sent. `!command` says it is running, and Esc stops it. Esc keeps
   what the model had written of its reply, for it to go on from. Math in replies ($…$, $$…$$, \(…\), \[…\]) is
   set as math.
@@ -404,6 +405,11 @@ and folders that can be recreated (`node_modules`, `.venv`, `venv`, `__pycache__
 stays out for the session. The initial snapshot of each turn runs alongside the first model call, so the call starts
 without delay. The model's first command waits for the snapshot to finish. Undo is off when the working directory
 is your home directory.
+
+**Try again** continues the same message. One Undo covers the original work and its continuations. If you changed
+files between attempts, Freehand records the work in separate intervals so it can keep your intervening edits.
+Undo stops before applying a conflicting or incomplete plan. As with ordinary turns, a snapshot cannot distinguish
+edits made concurrently while the agent is working from the agent's own changes.
 
 ## Files
 

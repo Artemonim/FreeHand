@@ -1,13 +1,42 @@
 """A conversation boundary shared by Web rewind, branch and partial session copies."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from freehand.runtime import checkpoint_summaries, compaction, context_updates, manual_images, message_ids
 from freehand.runtime import rolling, user_origins
+
+
+def align_records(shown: list[dict[str, Any]], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one slot per visible turn. Empty slots never authorize a file restore."""
+    aligned: list[dict[str, Any]] = [{} for _ in shown]
+    slots: dict[tuple[str, str], list[int]] = defaultdict(list)
+    saved: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    def key(entry: dict[str, Any]) -> tuple[str, str] | None:
+        if "checkpoint_id" in entry:
+            ref = entry["checkpoint_id"]
+            return ("id", ref) if message_ids.valid(ref) else None
+        text = entry.get("text")
+        return ("legacy", text[:4000]) if isinstance(text, str) else None
+
+    for n, event in enumerate(shown):
+        if not event.get("headless") and (identity := key(event)):
+            slots[identity].append(n)
+    for record in records:
+        if identity := key(record):
+            saved[identity].append(record)
+    # * Legacy checkpoints store only a display prefix. Missing copies make every matching ordinal ambiguous.
+    for identity, positions in slots.items():
+        matches = saved[identity]
+        if len(positions) != len(matches) or (identity[0] == "id" and len(matches) != 1):
+            continue
+        for n, record in zip(positions, matches):
+            aligned[n] = record
+    return aligned
 
 
 @dataclass
@@ -18,12 +47,10 @@ class Cut:
     offsets: list[int | None]
 
     def records(self, kept: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Snapshot records align with the newest turns even when older snapshots are missing."""
-        if not self.offsets:
-            return kept
+        """Rebase aligned slots before omitting turns without checkpoints from messages.json."""
         start = len(self.offsets) - len(kept)
         return [dict(record, items=self.offsets[n]) if n >= 0 and self.offsets[n] is not None else record
-                for n, record in enumerate(kept, start)]
+                for n, record in enumerate(kept, start) if record]
 
 
 def baseline(meta: dict[str, Any], original: list[dict[str, Any]], provider: str, *,
@@ -39,7 +66,8 @@ def baseline(meta: dict[str, Any], original: list[dict[str, Any]], provider: str
         result.pop("compaction_usage", None)
     retained = original if keep is None else [original[i] for i in sorted(keep)]
     manual_images.retain(result, original, retained, provider)
-    for key in ("rollback_manual_images", "rollback_user_origins", "rollback_cards", "pending_edit_report"):
+    for key in ("rollback_manual_images", "rollback_user_origins", "rollback_cards", "pending_edit_report",
+                "model_retry"):
         result.pop(key, None)
     return result
 

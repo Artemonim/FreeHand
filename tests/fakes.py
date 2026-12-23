@@ -68,10 +68,12 @@ def stream_events(resp):
     yield {"type": "response.completed", "response": {**resp, "output": []}}
 
 
-def send_sse(handler, events, content_type="text/event-stream"):
+def send_sse(handler, events, content_type="text/event-stream", headers=None):
     handler.send_response(200)
     if content_type:                      # the ChatGPT sign-in route sends no Content-Type at all
         handler.send_header("Content-Type", content_type)
+    for key, value in (headers or {}).items():
+        handler.send_header(key, value)
     handler.end_headers()
     for ev in events:
         handler.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
@@ -107,6 +109,9 @@ class FakeResponses:
                     output = srv.script[k](body) if callable(srv.script[k]) else srv.script[k]
                 if isinstance(output, tuple) and output and output[0] == "error":
                     send_json(self, output[1], output[2])
+                    return
+                if isinstance(output, tuple) and output and output[0] == "sse":
+                    send_sse(self, output[1], headers=output[2] if len(output) > 2 else None)
                     return
                 output = [{"type": "reasoning", "id": f"rs{k}", "summary": [],
                            "encrypted_content": f"enc{k}"}] + list(output)

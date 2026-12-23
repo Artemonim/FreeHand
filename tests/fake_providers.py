@@ -58,7 +58,7 @@ class FakeChat(_Server):
             if callable(entry):
                 entry = entry(body)
             if isinstance(entry, tuple) and entry and entry[0] == "error":
-                send_json(handler, entry[1], entry[2])
+                send_json(handler, entry[1], entry[2], entry[3] if len(entry) > 3 else None)
                 return
             u = usage(body) if callable(usage) else dict(usage) if usage is not None else {
                 "prompt_tokens": 1000 + k, "completion_tokens": 30,

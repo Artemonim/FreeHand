@@ -352,7 +352,7 @@ def get(host: Any, path: str, query: dict[str, str]) -> None:
         for name in ("commit", "to"):
             if query.get(name) and not sha.fullmatch(query[name]):
                 raise ApiError(400, "That is not a checkpoint.")
-        host.json(c.changes(query.get("commit"), query.get("to")))
+        host.json(c.changes(query.get("commit"), query.get("to"), undo=query.get("undo") == "1"))
     elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "rewind-preview":
         c = hub.controller(parts[2])
         preview = c.rewind_preview(int(query.get("n", -1)))
@@ -541,6 +541,16 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
     if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
         if parts[3] == "interrupt" and "target" in data and data["target"] not in ("shell", "turn"):
             raise ApiError(400, "Choose the command or the turn to stop.")
+        if parts[3] == "retry":
+            retry_id = data.get("retry_id")
+            if set(data) != {"retry_id"} or not isinstance(retry_id, str) or not retry_id:
+                raise ApiError(400, "Choose a failed model request.")
+            # * Opening a controller runs session hooks. A stale click must never open another session.
+            with hub.lock:
+                c = hub.controllers.get(parts[2])
+            if c is None:
+                raise ApiError(409, "Reopen the conversation before retrying.")
+            return {"result": c.retry_model(retry_id)}
         c, action = hub.controller(parts[2]), parts[3]
         if action == "continue":
             if set(data) != {"connection_id"} or not isinstance(data["connection_id"], str):
@@ -590,7 +600,7 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
             if not (isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)):
                 raise ApiError(400, "Choose the files to put back.")
             hub.workbench.idle_folder(host.path_of(c.agent.cfg.get("workdir") or c.cwd), jobs_only=True)
-            return c.revert_files(paths)
+            return {**c.revert_files(paths), "state": c.state()}
         if action == "put-back":
             hub.workbench.idle_folder(host.path_of(c.agent.cfg.get("workdir") or c.cwd))
             return {**c.put_back(), "state": c.state()}

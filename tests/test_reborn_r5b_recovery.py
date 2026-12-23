@@ -12,9 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from edit_helpers import decoded_image_bytes, expected_webp, journal_records, make_png, read_transcript
-from fakes import FakeResponses, say
+from edit_helpers import (decoded_image_bytes, expected_webp, journal_records, make_png, read_transcript,
+                          user_item, write_transcript)
+from fakes import FakeResponses, make_session, say
 from r5b_helpers import RESPONSES, item_text, request_items, send, start_web
+from freehand.runtime.agent import Agent
 from test_server import Client
 from waiting import wait_until
 
@@ -262,4 +264,50 @@ def test_two_controller_rewind_handoff_without_final_lf(tmp_path):
             client_a.close()
         if client_b is not None:
             client_b.close()
+        srv.close()
+
+
+@pytest.mark.parametrize("repair", [False, True], ids=["still-broken", "transient-valid"])
+def test_cold_invalid_pending_draft_reverts_only_when_lease_holder_confirms(tmp_path, repair):
+    """A passive reader keeps a cold invalid pending draft unconfirmed until its lease holder rechecks."""
+    srv = FakeResponses([[say("seed answer")],
+                         ("error", 403, {"error": {"code": "permission_error", "message": "forbidden"}})])
+    try:
+        h = make_session(tmp_path, srv.url, status_line=False)
+        owner = Agent(h)
+        owner.log_to_stderr = False
+        owner.start()
+        try:
+            assert owner.submit("seed question") == ("replied", "seed answer")
+            accepted = read_transcript(h)
+            write_transcript(h, [*accepted, user_item(RESPONSES, "pending edit")])
+            assert owner.submit("next question")[0] == "error"
+        finally:
+            owner.cancel()
+        assert json.loads((h / ".state" / "meta.json").read_text(encoding="utf-8"))["transcript_edit_pending"] is True
+        assert journal_records(h, "transcript_revert") == []
+        last_good_items = json.loads((h / ".state" / "transcript.last_good.json").read_text(
+            encoding="utf-8"))["items"]
+        draft_bytes = (h / "transcript.json").read_bytes()
+        (h / "transcript.json").write_text("{broken", encoding="utf-8")
+        with owner.submission():
+            passive = Agent(h)
+            passive.log_to_stderr = False
+            passive.start()
+            assert journal_records(h, "transcript_revert") == []
+            assert passive.items == last_good_items
+            if repair:
+                (h / "transcript.json").write_bytes(draft_bytes)
+        with passive.submission():
+            pass
+        reverts = journal_records(h, "transcript_revert")
+        if repair:
+            assert reverts == []
+            assert passive.edited_pending is True
+            assert "pending edit" in json.dumps(passive.items, ensure_ascii=False)
+        else:
+            assert len(reverts) == 1 and reverts[0].get("reason") == "invalid_transcript"
+            assert passive.edited_pending is False
+            assert passive.items == last_good_items
+    finally:
         srv.close()

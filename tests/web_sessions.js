@@ -77,7 +77,7 @@ function browser(render = false) {
   });
   vm.runInContext(app.slice(app.indexOf("const recall ="), app.indexOf("view.folded =")), context);
   vm.runInContext(app.slice(app.indexOf("async function loadOverview("), app.indexOf("const SHOWN =")), context);
-  vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("// Status takes precedence")), context);
+  vm.runInContext(app.slice(app.indexOf("const rowActive ="), app.indexOf("// Status takes precedence")), context);
   // The sidebar poll reads the page's warming state and refreshes it beside the overview.
   vm.runInContext(app.slice(app.indexOf("let warmRows = new Map()"),
                             app.indexOf("function sessionRow(")), context);

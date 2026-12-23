@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from browser_ui import key as press_key
+from fakes import FakeResponses, call, say
 from freehand import server, session
 from test_server import Client
 import test_web_e2e as e2e
@@ -350,6 +352,80 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
         assert not page.exceptions
     finally:
         c.busy = False
+
+
+def test_background_job_after_reply_is_active_but_not_generation(client, chrome_page):
+    from test_bash_jobs import host_shell, py_cmd, release_job, tool_for, wait_ready, write_worker
+
+    shell = host_shell()
+    work = client.hub.cwd
+    write_worker(work)
+    hold = py_cmd(shell, "worker.py", "hold", "ready.txt", "release.txt", "ui-bg-job")
+    srv = FakeResponses([
+        [call(tool_for(shell), 1, command=hold, background=True, description="UI background job")],
+        [say("Background job started.")],
+    ])
+    sid = None
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("model", "fake")
+        session.save_setting("auth", "none")
+        session.save_setting("bash_jobs", {"enabled": True})
+        session.save_setting("command_shell", shell)
+        session.save_setting("bash_timeout_s", 20)
+        sid = create(client)
+        start(chrome_page, client, sid)
+        e2e._type(chrome_page, "run in the background")
+        press_key(chrome_page, "Enter")
+        wait_ready(work)
+        chrome_page.wait_for("!view.state?.busy && view.state?.model_calls === 2 "
+                             "&& document.body.innerText.includes('Background job started.')", timeout=20)
+        controller = client.hub.controller(sid)
+        assert controller.agent.has_background_jobs()
+
+        status, overview = client.request("/api/state")
+        assert status == 200
+        rows = [*overview.get("sessions", []),
+                *(row for group in overview.get("projects", []) for row in group["sessions"]),
+                *overview.get("no_project", {}).get("sessions", []), *overview.get("pinned", [])]
+        row = next(item for item in rows if item["id"] == sid)
+        assert row["busy"] is False and row["background_active"] is True, row
+        status, tasks = wb.get(client, "tasks", sid)
+        assert status == 200
+        task = next(item for item in tasks["items"] if item["id"] == sid)
+        assert task["busy"] is False and task["background_active"] is True, task
+
+        row_selector = f"#sessions .row[data-session={json.dumps(sid)}]"
+        chrome_page.wait_for(f"Boolean(document.querySelector({json.dumps(row_selector)})) "
+                             "&& document.querySelector(" + json.dumps(row_selector) + ").classList.contains('busy')")
+        dot = f"document.querySelector({json.dumps(row_selector)} + ' .dot')"
+        assert chrome_page.eval("!$('send').classList.contains('stop')")
+        chrome_page.eval("freehandWorkbench.open('tasks')")
+        chrome_page.wait_for(f"document.querySelector('.act-card')?.dataset.id === {json.dumps(sid)}")
+        assert chrome_page.eval("document.querySelector('.act-card').dataset.kind") == "background"
+        assert chrome_page.eval("!document.querySelector('.act-card .act-stop') "
+                                "&& !document.querySelector('.act-card .act-review')")
+        # * The sidebar and Activity refresh independently after the reply finishes.
+        label = chrome_page.eval("document.querySelector('.act-card .act-now').textContent.trim()")
+        assert label
+        chrome_page.wait_for(f"{dot}?.getAttribute('aria-label') === {json.dumps(label)}")
+        assert chrome_page.eval("document.querySelector('.act-card .act-side').children.length === 0")
+
+        calls = []
+        client.hub.on_shutdown = lambda: calls.append(True)
+        status, ping = client.request("/api/ping")
+        assert status == 200 and ping["busy"] is True, ping
+        status, health = wb.get(client, "health")
+        assert status == 200 and health["busy"] is True, health
+        status, refused = client.request("/api/shutdown", {})
+        assert status == 409 and calls == [], (status, refused)
+        assert not chrome_page.exceptions, chrome_page.exceptions
+    finally:
+        release_job(work)
+        if sid is not None:
+            wait_until(lambda: not client.hub.controller(sid).agent.has_background_jobs(),
+                       timeout=20, what="the background job cleanup")
+        srv.close()
 
 
 def test_a_turn_says_what_it_is_doing():

@@ -109,6 +109,32 @@ def test_a_conflict_stops_the_rewind_until_forced_and_the_change_can_be_put_back
     assert 'put back their own changes to these files: changed.txt' in c.agent.notes[-1]
 
 
+def test_stale_put_back_refuses_after_another_client_changes_conversation(project, monkeypatch):
+    from freehand import control
+
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 3600)
+    c = conversation(project)
+    (c.cwd / 'changed.txt').write_text('start\n')
+    message(c, 'Before')
+    commit = message(c, 'Change a file')
+    (c.cwd / 'changed.txt').write_text('model edit\n')
+    finish(c, commit)
+    (c.cwd / 'changed.txt').write_text('my later edit\n')
+    at = f'/api/sessions/{c.dir.name}'
+    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code', 'force': True})
+    assert status == 200 and data['overwritten'] == ['changed.txt']
+    assert (c.cwd / 'changed.txt').read_text() == 'start\n'
+    other = control.Controller(c.dir, c.cwd)
+    try:
+        message(other, 'From another client')
+        other.agent.save_meta()
+    finally:
+        other.close()
+    status, data = project.request(at + '/put-back', {})
+    assert status == 409 and data.get('code') == 'refused', (status, data)
+    assert (c.cwd / 'changed.txt').read_text() == 'start\n'
+
+
 def test_preview_reports_missing_unfinished_and_busy_checkpoints(project):
     c = conversation(project)
     commit = message(c, 'Change a file')

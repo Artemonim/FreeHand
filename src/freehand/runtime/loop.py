@@ -33,6 +33,8 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
     if agent.read_only:
         return "error", deps.continue_text
     completed = False
+    agent._failed_request = False
+    agent._overload_waits = []
     agent._keepalive_in_turn = True
     try:
         status, summary = agent._run_turn(interactive)
@@ -47,6 +49,7 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
         agent.drain_background_jobs(cancel=True)
         raise
     finally:
+        agent._overload_waits = None
         agent._keepalive_in_turn = False
         agent._keepalive_reply = agent._keepalive_wire = agent._keepalive_policy = None
         if not completed:
@@ -59,6 +62,8 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         agent._run_started = deps.monotonic()
     # Keep session-wide turn numbers while giving each run its own loop budget.
     start_turn = agent.meta["turn"]
+    retry = agent._prepared_retry is not None
+    reopen = True
     empty_replies = 0
     progress = deps.progress.Reminder() if agent.cfg.get("progress_updates") is True else None
     overflow_compacted = False
@@ -69,35 +74,41 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         if agent.cfg.get("max_cost_usd") and m["cost_usd"] >= float(agent.cfg["max_cost_usd"]):
             return "stopped_max_cost", f"max_cost_usd={agent.cfg.get('max_cost_usd')} reached"
         agent._check_cancel()
-        agent.load_transcript_if_edited()
-        agent.flush_notes()
-        if problem := agent._deliver_pending():
-            return "error", problem
+        # * The failed request already includes its delivered messages, notices and compaction.
+        if not retry:
+            agent.load_transcript_if_edited()
+            agent.flush_notes()
+            if problem := agent._deliver_pending():
+                return "error", problem
         m["turn"] += 1
         # * Budget the same system prefix that the main request uses, even after a tool or a lease handoff.
         agent._refresh_todo_prompt()
-        if not overflow_compacted:
+        if not retry and not overflow_compacted:
             agent.compact_context()
         if agent.cfg.get("max_cost_usd") and m["cost_usd"] >= float(agent.cfg["max_cost_usd"]):
             return "stopped_max_cost", f"max_cost_usd={agent.cfg.get('max_cost_usd')} reached"
-        if progress is not None:
+        if not retry and progress is not None:
             note = progress.continuation(agent.has_background_jobs())
             if note:
                 agent.append_note(note)
                 agent.journal("progress_reminder", count=progress.sent)
                 agent.save_transcript()
-        agent.subagent_jobs.deliver(reopen=m["turn"] == start_turn + 1)
-        if not deps.subagent.tools_disabled():
-            agent.bash_jobs.deliver(reopen=m["turn"] == start_turn + 1)
+        if not retry:
+            agent.subagent_jobs.deliver(reopen=reopen)
+            if not deps.subagent.tools_disabled():
+                agent.bash_jobs.deliver(reopen=reopen)
+            reopen = False
+        first_retry, retry = retry, False
         try:
             agent.observe("model_call", turn=m["turn"])
-            with agent._with_edit_report():
+            with agent._with_edit_report(retry=first_retry):
                 enabled = deps.compaction.settings(agent.cfg)["enabled"]
                 checkpoint = deps.compaction.usage_checkpoint(agent) if enabled else None
                 resp = agent.call_model()
         except ModelError as exc:
             # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
             if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
+                agent._failed_request = True
                 return "error", agent.failure_text(exc)
             if deps.compaction.overflow(exc):
                 if not overflow_compacted and agent.compact_context(force=True):
@@ -159,6 +170,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 window = f" of {int(agent.cfg['context_window']):,}" if agent.cfg.get("context_window") else ""
                 return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                         f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
+            agent._failed_request = True
             return "error", agent.failure_text(exc)
         except deps.auth.NeedLogin as exc:
             return "error", f"{exc}"

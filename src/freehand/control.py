@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -81,7 +82,6 @@ class Controller:
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._snapshot_error: str | None = None
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
-        self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
         self._active_tools: dict[str, dict[str, Any]] = {}
@@ -207,6 +207,8 @@ class Controller:
                 "continued_from": info.get("continued_from"), **session.copy_path_fields(self.dir),
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
+                "retry_id": None if self.busy or self.elsewhere or self.closed or self.agent.read_only
+                else self.agent.model_retry_id(),
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -241,7 +243,7 @@ class Controller:
                 "context_tokens": self.agent.meta.get("last_context_tokens") or 0,
                 "context_window": self.agent.cfg.get("context_window"),
                 "context_share": textutil.context_share(self.agent),
-                "compacted_tokens": self.context_savings.tokens(),
+                **self.context_savings.usage(),
                 "run_cost": f"{prefix}{cost:.2f}" if cost is not None else "",
                 "cost": textutil.cost_text(self.agent, long=False)}
 
@@ -567,6 +569,9 @@ class Controller:
             advance()
             if notify and metrics_changed:
                 self.observe("keepalive", {})
+            # * The external writer can confirm a pending reduction in a batch containing only the model call.
+            if notify and any(self.context_savings.accepts(row) for row in rows):
+                self.observe("usage", {})
             return
         try:
             if not now:
@@ -642,7 +647,6 @@ class Controller:
                         self.tail.set()
                 self.emit(_bash_event(data))
         elif kind == "tool_start":
-            self._turn_tools += 1
             name, args = data["name"], data["args"]
             if name in filetools.NAMES:
                 args = filetools.display_args(name, args)
@@ -785,15 +789,8 @@ class Controller:
                         raise ControlError(problem)
             except (SessionBusy, OSError, ValueError) as exc:
                 raise ControlError(str(exc)) from None
-            self.invalidate_suggestion(persist=False)
-            self.agent.reset_cancel()
-            self.stopping = False
-            can_arm = self.agent.keepalive_policy() and not plan_signs(self.agent.cfg)
-            self.busy = True
+            self._begin_work()
             self.agent.meta["run_cost_usd"] = 0.0
-            self._warm_turn = uuid.uuid4().hex if can_arm else None
-            self._warm_armed = bool(self._warm_turn and self._warm_repeat)
-            self.asked_at = time.time()
         self.emit({"type": "user", "text": _display_text(text, origin), "images": len(images or []),
                    "n": len(self.asked())})
         self.observe("usage", {})
@@ -807,6 +804,46 @@ class Controller:
                                            name="freehand-turn", daemon=True)
             self.worker.start()
         return "started"
+
+    def _begin_work(self) -> None:
+        self.invalidate_suggestion(persist=False)
+        self.agent.reset_cancel()
+        self.stopping = False
+        can_arm = self.agent.keepalive_policy() and not plan_signs(self.agent.cfg)
+        self.busy = True
+        self._warm_turn = uuid.uuid4().hex if can_arm else None
+        self._warm_armed = bool(self._warm_turn and self._warm_repeat)
+        self.asked_at = time.time()
+
+    def retry_model(self, retry_id: str) -> str:
+        """Acknowledge only after the worker owns the validated session, without an optimistic user event."""
+        self._require_writable()
+        accepted: Future[str] = Future()
+
+        def resume() -> None:
+            with contextlib.ExitStack() as lease:
+                try:
+                    with self.lock:
+                        self.idle()
+                        if self.closed or self.stopping or self.shell_proc is not None:
+                            raise ControlError("The conversation is not idle.")
+                        lease.enter_context(self.agent.submission(retry_id=retry_id))
+                        if problem := session.credentials_problem(self.agent.cfg):
+                            raise ControlError(problem)
+                        self._begin_work()
+                        self.worker = threading.current_thread()
+                        self._said = ""
+                    self.work(None, [], retry=(lease.pop_all(), retry_id, accepted))
+                except Exception as exc:
+                    if accepted.done():
+                        raise
+                    accepted.set_exception(exc)
+
+        threading.Thread(target=resume, name="freehand-turn", daemon=True).start()
+        try:
+            return accepted.result()
+        except (SessionBusy, SessionConfigError, OSError) as exc:
+            raise ControlError(str(exc)) from None
 
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
         """Delivery and withdrawal must not consume an identical message queued in the other mode."""
@@ -894,14 +931,33 @@ class Controller:
         else:
             self.emit({"type": "returned", "texts": typed, "images": images})
 
-    def work(self, text: str, images: list[tuple[str, bytes]], origin: dict[str, Any] | None = None) -> None:
+    def work(self, text: str | None, images: list[tuple[str, bytes]], origin: dict[str, Any] | None = None,
+             *, retry: tuple[contextlib.ExitStack, str, Future[str]] | None = None) -> None:
         completed = False
         follow_up = False
         try:
             message: str | None = text
-            while message and not self.closed:
+            while retry is not None or (message and not self.closed):
                 completed = False
-                completed = self.turn(message, images, follow_up=follow_up, **(origin or {}))
+                if retry is not None:
+                    # * Release the first lease before processing any separate queued turn.
+                    retry_lease, retry_id, accepted = retry
+                    with retry_lease:
+                        tools_before = self.agent.meta["tool_calls"]
+                        commit = self._retry_commit(retry_id)
+                        try:
+                            accepted.set_result("started")
+                            self.emit({"type": "retry_started", "state": self.state()})
+                            completed = self._turn_locked(None, [], "", True, None, None, None, False,
+                                                          retry_commit=commit)
+                        finally:
+                            # * The dispatcher counts tools before notifying any fallible observers.
+                            if commit and self.agent.meta["tool_calls"] == tools_before:
+                                self.snaps.finish(commit, None)
+                    retry = None
+                else:
+                    assert message is not None
+                    completed = self.turn(message, images, follow_up=follow_up, **(origin or {}))
                 follow_up = True
                 if not completed:
                     break
@@ -995,8 +1051,10 @@ class Controller:
              context_only: bool = False) -> bool:
         asked = display if display is not None else export.without_skills(text)
         try:
-            with self.agent.submission():
-                completed = self._turn_locked(text, images, asked, follow_up, display, source, preamble, context_only)
+            checkpoint_id = message_ids.new_id()
+            with self.agent.submission(checkpoint_id=checkpoint_id):
+                completed = self._turn_locked(text, images, asked, follow_up, display, source, preamble, context_only,
+                                              checkpoint_id=checkpoint_id)
                 with self.lock:
                     self._pending_problem = self.apply_pending(leased=True)
                     return completed and not self._pending_problem
@@ -1010,25 +1068,26 @@ class Controller:
                        "summary": f"{exc}. Your message was not sent."})
             return False
 
-    def _turn_locked(self, text: str, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
+    def _turn_locked(self, text: str | None, images: list[tuple[str, bytes]], asked: str, follow_up: bool,
                      display: str | None, source: str | None, preamble: dict[str, Any] | None,
-                     context_only: bool) -> bool:
+                     context_only: bool, *, retry_commit: str | None = None, checkpoint_id: str | None = None) -> bool:
         with self.lock:
             self._consume_journal(local=True)
-            if problem := session.credentials_problem(self.agent.cfg):
+            if text is not None and (problem := session.credentials_problem(self.agent.cfg)):
                 raise SessionConfigError(problem)
             self.fresh = self.fresh and not self.agent.items
             self.invalidate_suggestion()
         candidate = not self.titling and session.auto_titles()
-        first = candidate and session.first_title_turn(self.dir)
+        first = candidate and session.first_title_turn(self.dir, retry=text is None)
         at, sent = len(self.agent.items), time.time()
         snap: dict[str, Any] = {}
-        self._turn_tools = 0
+        tools_before = self.agent.meta["tool_calls"]
         fresh = self.fresh
 
         def record(commit: str | None) -> None:
             snap["commit"] = commit
-            snap["record"] = {"items": at, "commit": commit, "text": asked[:4000], "time": sent}
+            snap["record"] = {"items": at, "commit": commit, "text": asked[:4000], "time": sent,
+                              "checkpoint_id": checkpoint_id}
             with self.lock:
                 try:
                     self.save_messages(self.messages() + [snap["record"]])
@@ -1038,15 +1097,21 @@ class Controller:
                     self._snapshot_error = None
 
         parts = [image_part(data) for _, data in images]
-        if self.fresh:
+        if text is None:
+            snap["retry_id"] = self.agent.meta["model_retry"]["id"]
+            snap["commit"] = retry_commit
+            ready = threading.Event()
+            ready.set()
+        elif self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             display = asked
             preamble = dict(preamble or {})
             text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model"),
                                          preamble=preamble) + text
             self.fresh = False
-        ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
-        self._last_snap = self.agent.tools_gate = ready
+        if text is not None:
+            ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
+            self._last_snap = self.agent.tools_gate = ready
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -1093,24 +1158,31 @@ class Controller:
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
-            if ready.is_set() and self._turn_tools > 0:
+            if ready.is_set() and self.agent.meta["tool_calls"] != tools_before:
                 self.report_changes(snap.get("commit"))
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "", "kept": bool(kept)}
             return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
-            self.report_changes(snap.get("commit"))
+            if text is not None or self.agent.meta["tool_calls"] != tools_before:
+                self.report_changes(snap.get("commit"))
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
             return False
         finally:
             self.agent.tools_gate = None
         ready.wait()
-        self.report_changes(snap.get("commit"))
+        if text is not None or self.agent.meta["tool_calls"] != tools_before:
+            self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
+        retry = self.agent.meta.get("model_retry")
+        if retry and retry.get("headless") is not True:
+            self._bind_retry_snapshot(snap, retry["id"])
+            retry = self.agent.meta.get("model_retry")
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
-        hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
-                                      "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
+                   "elapsed_s": elapsed_s, **({"retry_id": retry["id"]} if retry else {})})
+        if text is not None:
+            hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
+                                          "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if candidate and not self.closed and status in ("replied", "done"):
             self.titling = True
             if first:
@@ -1118,6 +1190,42 @@ class Controller:
                 threading.Thread(target=self.name, args=(dict(self.agent.cfg),),
                                  name="freehand-title", daemon=True).start()
         return status in ("replied", "done")
+
+    def _bind_retry_snapshot(self, snap: dict[str, Any], retry_id: str) -> None:
+        """Bind the receipt to the original message under its lease, including repeated tool-free failures."""
+        if not snap.get("commit") and not snap.get("retry_id"):
+            return
+        try:
+            records = self.messages()
+            last = records[-1] if records else {}
+            if snap.get("retry_id") and last.get("retry_id") != snap["retry_id"] and not snap.get("commit"):
+                # * A headless turn or one without snapshots has no file checkpoint to extend.
+                return
+            key = "retry_id" if snap.get("retry_id") else "commit"
+            if not last.get("commit") or last.get(key) != snap[key]:
+                raise SnapshotError("The retry has no matching message checkpoint.")
+            last["retry_id"] = retry_id
+            self.save_messages(records)
+        except (OSError, ValueError, SnapshotError) as exc:
+            # * The receipt survives a restart. Revoke it under the lease before a tool can escape this undo.
+            self._invalidate_file_retry()
+            self.agent.log(f"Could not bind the retry to its message checkpoint: {exc}")
+
+    def _retry_commit(self, retry_id: str) -> str | None:
+        """Bind every continuation to the original message, even when the last tool interval starts later."""
+        if self.agent.meta["model_retry"].get("headless") is True:
+            return None
+        try:
+            records = self.messages()
+            if (not records and not self.snaps.entries()) or (records and not records[-1].get("commit")):
+                return None
+            if not records or records[-1].get("retry_id") != retry_id:
+                raise SnapshotError("The retry has no matching message checkpoint.")
+            if self.snaps.disabled:
+                raise SnapshotError(self.snaps.disabled)
+            return self.snaps.resume(records[-1]["commit"])
+        except (OSError, ValueError, SnapshotError) as exc:
+            raise ControlError(f"Could not verify the retry checkpoint: {exc}") from None
 
     def report_changes(self, commit: str | None) -> None:
         """After a turn: which files it changed, kept in the journal so the conversation shows it again later."""
@@ -1234,19 +1342,23 @@ class Controller:
         self.emit(event)
         return event
 
-    def changes(self, commit: str | None = None, to: str | None = None) -> dict[str, Any]:
-        """A diff of the working directory: between two checkpoints of a turn, or (with neither) since the person's
-        last message, which is what undo() would put back."""
+    def changes(self, commit: str | None = None, to: str | None = None, *, undo: bool = False) -> dict[str, Any]:
+        """Show a checkpoint diff or the files affected by undoing a continued turn."""
         self._wait_snapshot()
         if self.snaps.disabled:
             return {"off": self.snaps.disabled, "files": [], "patch": "", "label": ""}
         label = ""
+        preview = False
         if commit is None:
             entries = self.snaps.entries()
             if not entries:
                 return {"files": [], "patch": "", "label": ""}
-            commit, label = entries[-1]["commit"], entries[-1]["label"]
+            last = entries[-1]
+            commit, label = last["commit"], last["label"]
+            preview = undo and to is None and (last.get("segments") or last.get("retry_pending"))
         try:
+            if preview:
+                return {"files": self.snaps.preview_restore_to(commit), "patch": "", "label": label, "planned": True}
             return {**self.snaps.diff(commit, to), "label": label}
         except SnapshotError as exc:
             raise ControlError("The saved checkpoint for these changes could not be read, so they cannot be shown "
@@ -1260,6 +1372,18 @@ class Controller:
     def revert_files(self, paths: list[str]) -> dict[str, Any]:
         """Restore selected files without dropping the last checkpoint."""
         return self._restore_last(paths)
+
+    def _invalidate_file_retry(self) -> None:
+        # * A partial restore must never leave a retry for tools whose files were undone.
+        with self.agent._meta_lock:
+            if "model_retry" in self.agent.meta:
+                draft = self.agent.meta.copy()
+                del draft["model_retry"]
+                try:
+                    self.agent._write_meta_locked(draft)
+                except (OSError, ValueError, RecursionError) as exc:
+                    raise SnapshotError(f"Could not cancel the pending retry: {exc}") from exc
+                del self.agent.meta["model_retry"]
 
     def _restore_last(self, paths: list[str] | None) -> dict[str, Any]:
         self.idle()
@@ -1279,9 +1403,10 @@ class Controller:
             last = entries[-1]
             try:
                 if paths is None:
-                    last, done = self.snaps.undo(require_end=True) or (last, [])
+                    restored = self.snaps.undo(require_end=True, before_apply=self._invalidate_file_retry)
+                    last, done = restored or (last, [])
                 else:
-                    done = self.snaps.restore_paths(last["commit"], paths)
+                    done = self.snaps.restore_paths(last["commit"], paths, before_apply=self._invalidate_file_retry)
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
             if done:
@@ -1345,8 +1470,7 @@ class Controller:
         shown, records = self.asked(), self.messages()
         if not 0 <= n < len(shown):
             raise ControlError("There is no such message to go back to.")
-        at = n - (len(shown) - len(records))
-        record = records[at] if 0 <= at < len(records) else None
+        record = history_cut.align_records(shown, records)[n]
         if self._last_snap is not None and not self._last_snap.is_set():
             return {"files": [],
                     "off": "The file checkpoint is still being saved. Only the conversation will be undone."}
@@ -1384,9 +1508,8 @@ class Controller:
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
-        records = self.messages()
-        offset = len(shown) - len(records)                 # records line up with the newest messages
-        record = records[n - offset] if 0 <= n - offset < len(records) else None
+        records = history_cut.align_records(shown, self.messages())
+        record = records[n] or None
         text = shown[n]["text"]
         cut = self._turn_cut(record, shown, n)
         code, talk = what in ("code", "both"), what in ("conversation", "both")
@@ -1396,7 +1519,7 @@ class Controller:
             raise ControlError(self.snaps.disabled or "No saved file checkpoint for this message.")
         if record and record.get("commit") and not self.snaps.disabled:
             try:
-                changes = self.snaps.changes_since(record["commit"])
+                changes = self.snaps.restore_changes(record["commit"])
             except SnapshotError as exc:
                 if code:
                     raise ControlError(f"The files could not be restored: {exc}") from None
@@ -1412,7 +1535,8 @@ class Controller:
         overwritten: list[str] = []
         if code and record and changes:
             try:
-                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force,
+                                                before_apply=self._invalidate_file_retry)
                 overwritten = self.snaps.overwritten[1] if self.snaps.overwritten else []
                 more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
                 listing = ", ".join(p for _, p in changes[:20]) + more
@@ -1425,7 +1549,7 @@ class Controller:
                 try:
                     self.idle()
                     session.rewind_conversation(self.agent, cut, n, acquire_lock=False, selection=selection,
-                                                records=records[:max(n - offset, 0)])
+                                                records=records[:n])
                 except rewind.CommittedError as exc:
                     problem = str(exc)
                 except (OSError, ValueError, RecursionError, ControlError) as exc:
@@ -1457,7 +1581,12 @@ class Controller:
     def put_back(self) -> dict[str, Any]:
         """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
         self.idle()
-        with self._history_lock():
+        with self._history_lock(), self.lock:
+            self.idle()
+            try:
+                session.check_rewind(self.agent)
+            except (OSError, ValueError) as exc:
+                raise ControlError(str(exc)) from None
             self.invalidate_suggestion()
             return self._put_back_locked()
 
@@ -1466,7 +1595,7 @@ class Controller:
             raise ControlError("There are no overwritten changes to put back.")
         before, paths = self.snaps.overwritten
         try:
-            done = self.snaps.restore_paths(before, paths)
+            done = self.snaps.restore_paths(before, paths, before_apply=self._invalidate_file_retry)
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         self.snaps.overwritten = None
@@ -1489,19 +1618,20 @@ class Controller:
         shown = self.asked()
         if not 0 <= n < len(shown):
             raise ControlError("There is no such reply to branch from.")
-        records = self.messages()
-        offset = len(shown) - len(records)                 # records line up with the newest messages
-        items, kept = list(self.agent.items), records[:max(n + 1 - offset, 0)]
+        records = history_cut.align_records(shown, self.messages())
+        items, kept = list(self.agent.items), records[:n + 1]
         selection = None
         if n + 1 < len(shown):                             # a reply before the last: cut before the next message
             nxt = n + 1
-            record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
+            record = records[nxt] or None
             cut = self._turn_cut(record, shown, nxt)
             if cut is None:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
             selection = self._check_cut(cut, nxt)
             items, kept = selection.items, selection.records(kept)
+        else:
+            kept = [record for record in kept if record]
         meta = selection.meta if selection else history_cut.baseline(self.agent.meta, items, self.agent.provider.name)
         d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
         session.copy_memory(self.dir, d, selection.memory if selection else None)

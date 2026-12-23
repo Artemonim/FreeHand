@@ -303,10 +303,11 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
     return stop
 
 
-def checkpoint_end(agent: Any, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
+def checkpoint_end(agent: Any, call: _ToolCall, details: dict[str, Any], *,
+                   append_result: bool = True, **sizes: int | None) -> None:
     ok = details["status"] != "error"
     logged = details.pop("journal_summary", details["summary"])
-    journal = {**details, "summary": logged}
+    journal = {**details, "summary": logged, **sizes}
     agent.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **journal)
     agent._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
 
@@ -452,7 +453,8 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
         return False
     agent.request_ends = []
     agent.trace.edit(agent.meta["turn"], "checkpoint", original[:before], prefix)
-    agent._checkpoint_end(plan.call, details, append_result=False)
+    sizes = agent._checkpoint_sizes(original, before, len(prefix))
+    agent._checkpoint_end(plan.call, details, append_result=False, **sizes)
     return True
 
 

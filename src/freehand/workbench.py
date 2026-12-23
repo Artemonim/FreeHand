@@ -227,7 +227,8 @@ def save_scripts(project: str, items: Any) -> list[dict]:
 
 
 ADVANCED = {*session.CONNECTION_SETTINGS, "bash_timeout_s", "retry_budget_s", "shell_environment_policy",
-            "request_max_retries", "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms",
+            "request_max_retries", "stream_max_retries", "overload_max_retries",
+            "unbounded_connection_retries", "stream_idle_timeout_ms",
             "compaction"}
 
 
@@ -273,6 +274,8 @@ def validate_advanced(values: dict) -> None:
             require(type(value) in (int, float) and 1 <= value <= 86400, f"{key} must be 1–86400 seconds.")
         elif key in ("request_max_retries", "stream_max_retries"):
             require(type(value) is int and 0 <= value <= 100, f"{key} must be 0–100 retries.")
+        elif key == "overload_max_retries":
+            require(type(value) is int and 0 <= value <= 3, f"{key} must be 0–3 retries.")
         elif key == "stream_idle_timeout_ms":
             require(type(value) is int and 1 <= value <= 86400000, f"{key} must be 1–86400000 milliseconds.")
         elif key == "unbounded_connection_retries":
@@ -392,7 +395,9 @@ class Workbench:
             for s in self.hub.listed_sessions():
                 row = self.hub.row(s)
                 meta = s.get("meta") or {}
-                row["busy"] = row["busy"] or locked(s["path"])
+                # * Local jobs keep the lease after the turn ends. Only an unexplained lock suggests another client.
+                if not row["busy"] and (action != "tasks" or not row["background_active"]):
+                    row["busy"] = locked(s["path"])
                 ended = read_json(s["path"] / ".state" / "workbench.json")
                 outcome = ended.get("outcome")
                 state = outcome or meta.get("status", "")

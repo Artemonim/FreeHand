@@ -339,6 +339,10 @@ def _timeline(d: Path, *, for_rewind: bool = False, pictures: bool = False) -> I
                 # * The transcript contains the command's expansion, which can omit its typed name entirely.
                 if for_rewind and isinstance(display, str) and not entry["queued"]:
                     entry["transcript"] = user_text(text)
+                if for_rewind:
+                    for key in ("checkpoint_id", "headless"):
+                        if key in ev:
+                            entry[key] = ev[key]
                 yield entry
         elif kind == "assistant":
             text = str(ev.get("text", ""))
@@ -382,7 +386,7 @@ def _timeline(d: Path, *, for_rewind: bool = False, pictures: bool = False) -> I
             yield {"kind": "refusal", "details": ev.get("details")}
         elif kind == "turn_end":
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
-                   "ts": ev.get("ts")}
+                   "ts": ev.get("ts"), **({"retry_id": ev["retry_id"]} if ev.get("retry_id") else {})}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
 

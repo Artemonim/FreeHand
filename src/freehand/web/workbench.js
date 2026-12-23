@@ -893,10 +893,10 @@
       bar.append(tabs, all);
       body.replaceChildren(bar, list);
       const reviewedAt = (s) => (s.id in seen ? seen[s.id] : s.seen || 0);
-      const unread = (s) => !s.busy && s.updated > reviewedAt(s) + 1;
-      const failed = (s) => !s.busy && ["error", "failed", "interrupted"].includes(s.status);
+      const unread = (s) => !rowActive(s) && s.updated > reviewedAt(s) + 1;
+      const failed = (s) => !rowActive(s) && ["error", "failed", "interrupted"].includes(s.status);
       // failed ones wait here until looked at, as the unread do: reviewed, they leave, and All still lists them
-      const tests = { running: (s) => s.busy, failed: (s) => failed(s) && unread(s), unread, all: () => true };
+      const tests = { running: rowActive, failed: (s) => failed(s) && unread(s), unread, all: () => true };
       const ago = (ts) => {
         const m = Math.round(Math.max(Date.now() / 1000 - ts, 0) / 60);
         return m < 1 ? tr("just now", "刚刚") : m < 60 ? tr(`${m} min ago`, `${m} 分钟前`)
@@ -958,11 +958,12 @@
       const fill = (card, s) => {
         const [dot, main, side, actions] = card.children;
         const [title, sub, now] = main.children;
-        const kind = s.busy ? "working" : failed(s) ? "failed" : unread(s) ? "unread" : "idle";
+        const kind = s.busy ? "working" : s.background_active ? "background"
+          : failed(s) ? "failed" : unread(s) ? "unread" : "idle";
         if (card.dataset.kind !== kind) {
           card.dataset.kind = kind;
-          dot.className = `act-dot ${kind}`;
-          if (kind === "working") dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
+          dot.className = `act-dot ${rowActive(s) ? "working" : kind}`;
+          if (rowActive(s)) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
           actions.replaceChildren();
           if (s.busy) {
             // a small round stop, there while the row is pointed at or reached by keyboard
@@ -977,7 +978,7 @@
               await api(`/api/sessions/${s.id}/interrupt`, {});
             }));
             actions.append(stop);
-          } else if (kind !== "idle") {
+          } else if (kind === "unread" || kind === "failed") {
             const done = el("button", "icon act-review");
             done.type = "button";
             done.title = tr("Mark reviewed", "标为已查看");
@@ -1003,6 +1004,11 @@
           now.title = raw ? d.text : d?.label || "";
           card.dataset.since = String(s.since || s.updated);
           side.replaceChildren(el("span", "act-clock", clock(Number(card.dataset.since))));
+        } else if (s.background_active) {
+          now.className = "act-now";
+          now.title = now.textContent = backgroundLabel();
+          delete card.dataset.since;
+          side.replaceChildren();
         } else {
           now.className = "act-now" + (failed(s) ? " bad" : "");
           now.title = s.summary || "";
@@ -1035,7 +1041,7 @@
         if (!active(body)) return;
         items = data.items;
         // opened with nothing running, it shows what finished since it was looked at: what its badge counted
-        if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
+        if (first && !items.some(rowActive) && items.some(unread)) filter = "unread";
         first = false;
         const shown = items.filter(tests[filter]);
         const ids = new Set(shown.map((s) => s.id));

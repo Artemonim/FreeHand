@@ -149,6 +149,9 @@ H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
+OVERLOAD_DELAYS_S = (30, 90, 180)
+OVERLOAD_BUDGET_S = 900
+OVERLOAD_SIGNALS = {"server_is_overloaded", "server_overloaded", "service_unavailable_error", "overloaded_error"}
 NETWORK_ERRORS = _errors.NETWORK_ERRORS
 NON_RETRYABLE_CODES = _errors.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = _errors.USAGE_LIMIT_CODE
@@ -197,6 +200,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
+    "overload_max_retries": len(OVERLOAD_DELAYS_S),
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
     "_doc": {
@@ -238,6 +242,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
+        "overload_max_retries": "delayed retries for confirmed overload per turn (0-3, default 3)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "subagent": "optional AgentRelay delegation (enabled false, auto_background true). Unknown keys are kept",
@@ -327,14 +332,39 @@ truncate_middle = _content.truncate_middle
 _imagetool = _content._imagetool
 
 
+def _unscaled_tokens(size: tuple[int, int]) -> int:
+    """Estimate transcript tokens independently of prompt and tool overhead."""
+    chars, images = size
+    return (chars + 3) // 4 + images * IMAGE_TOKENS_EST
+
+
+def _error_signals(body: str) -> set[str]:
+    """Keep both code and type so an overload hint cannot mask an explicit terminal error."""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    return {value for obj in (data, data.get("error")) if isinstance(obj, dict)
+            for value in (obj.get("code"), obj.get("type")) if isinstance(value, str)}
+
+
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, *, stream_code: str | None = None):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
         self.code = _auth.error_code(body)
+        signals = _error_signals(body)
+        if isinstance(stream_code, str):
+            signals.add(stream_code)
+        self.terminal = _non_retryable_code(self.code) or bool(signals & NON_RETRYABLE_CODES)
+        self.policy_capacity = bool(signals & {"policy_capacity", "policy_capacity_unavailable"})
+        self.overloaded = (not self.terminal and not self.policy_capacity and (status in (200, 429) or status >= 500)
+                           and bool(signals & OVERLOAD_SIGNALS))
         self.retried_s = 0.0
 
     def rejects_transcript_edit(self) -> bool:
@@ -449,6 +479,7 @@ class Agent:
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
+        self._unverified_recovery = False
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
@@ -483,6 +514,10 @@ class Agent:
         self._foreground = threading.Lock()
         self._foreground_owner: int | None = None
         self._prepared_submit: int | None = None
+        self._checkpoint_id: str | None = None
+        self._prepared_retry: dict[str, Any] | None = None
+        self._unreported_origins: str | None = None
+        self._failed_request = False
         self._session_guard = threading.Lock()
         self._session_refs = 0
         self._session_stack = contextlib.ExitStack()
@@ -500,6 +535,7 @@ class Agent:
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
+        self._overload_waits: list[float] | None = None
         self._summary_request: Any = None
         self.request_ends: list[int] = []
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
@@ -723,6 +759,8 @@ class Agent:
         saved = changes if fields.get("context_only") else _context_updates.rollback(self, changes, text, preamble)
         updates = changes.items(self.provider)
         rollback = updates if saved is changes else saved.items(self.provider)
+        if self._checkpoint_id and not fields.get("queued") and not fields.get("context_only"):
+            fields["checkpoint_id"] = self._checkpoint_id
         item = self._deliver_user(text, images, steering=steering, updates=rollback, **fields)
         target = self.items if steering is None else steering
         target.append(item)
@@ -1375,9 +1413,16 @@ class Agent:
             self.notes = []
 
     @contextlib.contextmanager
-    def _with_edit_report(self) -> Iterator[None]:
+    def _with_edit_report(self, *, retry: bool = False) -> Iterator[None]:
         """Only commit the report after a main request succeeds. Overflow retries may summarize again."""
-        if "pending_edit_report" not in self.meta:
+        # * A cold load schedules a fresh origin check even if the failed request already followed a report.
+        # * Defer only that empty check for the identical registry. It remains due on the next ordinary request.
+        origins = sha(json.dumps(self.meta["user_origins"], sort_keys=True).encode())
+        deferred = (retry and self._prepared_retry is not None and self.meta.get("pending_edit_report") == []
+                    and self._prepared_retry.get("unreported_origins") == origins)
+        self._unreported_origins = None
+        if "pending_edit_report" not in self.meta or deferred:
+            self._unreported_origins = origins
             yield
             return
         original = self.items
@@ -1462,6 +1507,7 @@ class Agent:
             self.transcript_sha = sha(raw)
             self.saved_len = len(self.items)
             self.meta["transcript_sha"] = self.transcript_sha
+            self.meta.pop("model_retry", None)
             # * An edited transcript becomes "last good" only once the API has accepted it. A crashed turn never does.
             if good and not self.edited_pending:
                 shutil.copyfile(self.h / "transcript.json", self._last_good)
@@ -1478,6 +1524,34 @@ class Agent:
             if isinstance(cfg, dict):
                 return cfg.get("provider") or self.provider.name
         return self.provider.name
+
+    def _history_size(self, items: list[dict[str, Any]], provider: str) -> tuple[int, int]:
+        if provider == _providers.CHAT:
+            # * Cold resume adopts disk edits before loading the session adapter and its reasoning policy.
+            cfg = self.cfg if self.state_loaded else {**DEFAULT_CONFIG, **read_json(self.h / "config.json", {})}
+            items = _providers.Chat().history(cfg, items)
+        elif provider == _providers.RESPONSES:
+            items = [{k: v for k, v in it.items() if k != "id"}
+                     if it.get("type") in _providers.Responses.UNSENT_ID and "id" in it else it for it in items]
+        return text_size(items, provider)
+
+    def _edit_sizes(self, items: list[dict[str, Any]], provider: str, *, pending: bool) -> dict[str, Any]:
+        fields: dict[str, Any] = {"edit_pending_before": pending}
+        try:
+            fields["history_tokens_after_est"] = _unscaled_tokens(self._history_size(items, provider))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+            # * Optional journal diagnostics must not prevent adoption of a manual edit.
+            pass
+        if not pending:
+            return fields
+        try:
+            rollback = self._pending_rollback()
+            if isinstance(rollback, dict) and items == rollback.get("items"):
+                fields["restored_last_good"] = True
+        except (OSError, ValueError, RecursionError):
+            # * The size remains usable even if the rollback snapshot is unavailable.
+            pass
+        return fields
 
     def load_transcript_if_edited(self, when: str = "before the call", *, baseline: str = "") -> bool:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
@@ -1497,12 +1571,16 @@ class Agent:
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise ValueError("expected {\"items\": [ {...}, ... ]}")
         except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
-                              "the previous transcript is used.")
+            # * A pending cold recovery gets its note once, when the lease holder rechecks the draft.
+            if not self.edited_pending or self._foreground_owner == threading.get_ident():
+                self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
+                                  "the previous transcript is used.")
             self.transcript_sha = sha(raw)
             return False
         before = self.saved_len
         old = self.items[:before]
+        pending = self.edited_pending
+        previous_sha = self.transcript_sha
         provider = self._transcript_provider()
         if (self._foreground_owner != threading.get_ident()
                 and (self.meta.get("manual_images") or any(_image_parts(items, provider)))):
@@ -1531,11 +1609,22 @@ class Agent:
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
         t1, i0, i1 = estimate_from_sizes(t0, size_before, size_after)
         if t1 is None:
-            t1 = (size_after[0] + 3) // 4 + i1 * IMAGE_TOKENS_EST
+            t1 = _unscaled_tokens(size_after)
         lines = [f"[harness] loaded your edited transcript.json ({baseline}items {before} -> {len(items)}, "
                  f"images {i0} -> {i1}, estimated ~{t1:,} input tokens for edited history)."]
         if tail:
             lines.append(f"Appended {len(tail)} unsaved items after edited history, excluded from the estimate.")
+        sizes = self._edit_sizes(items, provider, pending=pending)
+        if not baseline and old == items:
+            sizes["history_unchanged"] = True
+        elif baseline and pending and not sizes.get("restored_last_good"):
+            # * On cold resume, only the saved digest identifies the draft including any partial response.
+            try:
+                if sha(json_bytes({"items": items})) == previous_sha:
+                    sizes["history_unchanged"] = True
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                # * Keep the size estimate when the draft bytes cannot be reconstructed.
+                pass
         report = {"lines": lines, "images": added[:4], "keys": keys[:4], "total": len(added)}
         bytes_before = self.saved_bytes
         self._install_edit(raw, items, tail, report, bindings, new_images, proven)
@@ -1545,7 +1634,7 @@ class Agent:
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      chars_before=size_before[0], chars_after=size_after[0],
                      bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields)
+                     images_before=i0, images_after=i1, viewed=viewed, added_images=added, **fields, **sizes)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=bytes_before,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed, added_images=added, tail=len(tail), **fields)
@@ -1643,8 +1732,14 @@ class Agent:
                 self.meta["transcript_provider"] = disk["transcript_provider"]
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         foreground = self._foreground_owner == threading.get_ident()
+        if foreground and self._unverified_recovery:
+            # * A passive reader may have seen a transient invalid draft while its owner was awaiting a reply.
+            self.keepalive.invalidate()
+            return self.load_state()
         changed_origins = foreground and theirs and disk.get("user_origins") != self._saved_origins
-        if not theirs or (theirs == self.transcript_sha and not changed_origins):
+        # * A retry can fail again without changing a single transcript item.
+        changed_retry = theirs and disk.get("model_retry") != self.meta.get("model_retry")
+        if not theirs or (theirs == self.transcript_sha and not changed_origins and not changed_retry):
             return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
@@ -1699,6 +1794,16 @@ class Agent:
                 raise
             self._saved_origins = copy.deepcopy(self.meta["user_origins"])
 
+    def _recover_invalid_transcript(self) -> None:
+        self._restore_origins()
+        if self.edited_pending:
+            if self._foreground_owner == threading.get_ident():
+                self.journal("transcript_revert", reason="invalid_transcript")
+            else:
+                self._unverified_recovery = True
+        self.edited_pending = self.meta["transcript_edit_pending"] = False
+        self.meta.pop("pending_edit_report", None)
+
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
         meta = read_json(self.state_dir / "meta.json", None)
@@ -1706,6 +1811,7 @@ class Agent:
             return False
         self._saved_origins = meta.get("user_origins")
         self.meta.pop("pending_edit_report", None)
+        self.meta.pop("model_retry", None)
         for key in ("manual_images", "pending_manual_images", "rollback_manual_images", "rollback_cards"):
             self.meta.pop(key, None)
         self.meta.update(meta, session_id=self._saved_session_id(meta))
@@ -1731,6 +1837,7 @@ class Agent:
                     self.log("Cannot verify legacy user message IDs against the journal.")
         self.subagent_totals()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        self._unverified_recovery = False
         self.context_est = None
         p = self.h / "transcript.json"
         if p.exists():
@@ -1743,9 +1850,7 @@ class Agent:
                 baseline = "compared with last accepted history: " if sha(good) != self.transcript_sha else ""
                 if not self.load_transcript_if_edited(when="between turns", baseline=baseline):
                     # * A malformed replacement leaves the accepted items in use, including their representation.
-                    self._restore_origins()
-                    self.edited_pending = self.meta["transcript_edit_pending"] = False
-                    self.meta.pop("pending_edit_report", None)
+                    self._recover_invalid_transcript()
                 return True
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -1755,9 +1860,7 @@ class Agent:
                 self.transcript_sha = sha(raw)
             except Exception:  # noqa: BLE001
                 self.items = json.loads(self._last_good.read_text(encoding="utf-8"))["items"]
-                self._restore_origins()
-                self.edited_pending = self.meta["transcript_edit_pending"] = False
-                self.meta.pop("pending_edit_report", None)
+                self._recover_invalid_transcript()
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
             self.saved_bytes = len(raw)
@@ -1786,6 +1889,8 @@ class Agent:
     def _retry_limit(self, key: str) -> int:
         value = self.cfg.get(key)
         default = DEFAULT_CONFIG[key]
+        if key == "overload_max_retries":
+            return min(len(OVERLOAD_DELAYS_S), max(0, value)) if type(value) is int else default
         return min(100, max(0, int(default if value is None else value)))
 
     def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
@@ -1800,7 +1905,7 @@ class Agent:
                      retry_at=time.time() + wait, waiting_for_network=layer == "connection")
         self._sleep(wait)
         self._retry_waited += wait
-        if status == 429 or (status is not None and status >= 500):
+        if layer == "overload" or status == 429 or (status is not None and status >= 500):
             self.meta["throttle_waits"] += 1
             self.meta["throttle_wait_s"] += wait
         return True
@@ -1815,6 +1920,7 @@ class Agent:
         self._req, self._summary = None, ""
         self._pending_summaries = []
         self._response_started = False
+        self._response_retry_after: float | None = None
         self._last_transport = "http"
         self._keepalive_reply = self._keepalive_wire = None
         self._keepalive_policy = None
@@ -1825,6 +1931,8 @@ class Agent:
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            if isinstance(exc, StreamFailure) and self._response_retry_after is not None:
+                exc.retry_after = max(self._response_retry_after, exc.retry_after or 0)
             self._keepalive_wire = None
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
@@ -1841,8 +1949,8 @@ class Agent:
         self._pending_summaries = []
         return out
 
-    def _send_request(self, token: str | None, kind: str) -> dict[str, Any]:
-        limit = self._retry_limit("request_max_retries")
+    def _send_request(self, token: str | None, kind: str, *, delayed: bool = False) -> dict[str, Any]:
+        limit = 0 if delayed else self._retry_limit("request_max_retries")
         for attempt in range(limit + 1):
             self._check_cancel()
             try:
@@ -1850,7 +1958,8 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or _non_retryable_code(err.code) or _compaction.overflow(err) or attempt == limit:
+                if (exc.status < 500 or err.terminal or _compaction.overflow(err) or attempt == limit
+                        or err.policy_capacity and exc.retry_after is None):
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1933,6 +2042,9 @@ class Agent:
 
     def call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
+        delayed = False
+        waits = self._overload_waits if self._overload_waits is not None else []
+        overload_limit = 0 if self._compacting else self._retry_limit("overload_max_retries")
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
         self._retry_waited = 0.0
@@ -1940,21 +2052,22 @@ class Agent:
         while True:
             self._check_cancel()
             retry_after, status, detail = None, None, ""
+            self._req = None
             try:
                 token, kind = self.credentials(force_refresh)
             except _auth.NeedLogin:
                 raise
             except _auth.AuthError as exc:
                 self._check_cancel()
-                if retries >= limit or not self._backoff(retry_delay(retries), f"sign-in refresh: {exc}", retries,
-                                                         max_retries=limit):
+                if delayed or retries >= limit or not self._backoff(
+                        retry_delay(retries), f"sign-in refresh: {exc}", retries, max_retries=limit):
                     raise self._gave_up(exc) from None
                 retries += 1
                 continue
             force_refresh = False
             self.meta["auth"] = kind
             try:
-                return self._send_request(token, kind)
+                return self._send_request(token, kind, delayed=delayed)
             except _imagetool.ImageLimitError as exc:
                 raise ModelError(0, str(exc)) from exc
             except json.JSONDecodeError as exc:
@@ -1967,26 +2080,30 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind == "chatgpt" and not refreshed:
+                if exc.status == 401 and kind == "chatgpt" and not refreshed and not delayed:
                     refreshed = force_refresh = True
                     continue
-                if _non_retryable_code(last.code):
+                if last.terminal or _compaction.overflow(last) or (last.policy_capacity and exc.retry_after is None):
                     raise last from None
                 # * HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 if not (exc.status in (408, 409, 429) or exc.status >= 500 and exc.retry_after is not None):
-                    raise self._gave_up(last) from None
+                    if not last.overloaded:
+                        raise self._gave_up(last) from None
+                    retries = limit
                 retry_after, status = exc.retry_after, exc.status
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (_non_retryable_code(exc.code) or image_input_error(exc.body) or _compaction.overflow(last)
+                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, stream_code=exc.code)
+                if (last.terminal or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
-                if exc.code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
+                if retry_after is None and (last.policy_capacity
+                                            or (not overload_limit and exc.code == "server_overloaded")):
                     raise last from None
-                status, reason, detail = last.status, f"the stream failed ({exc.code})", error_detail(exc.body)
+                status, reason = last.status, f"the stream failed ({exc.code or last.code or 'error'})"
+                detail = error_detail(exc.body)
             except StreamInterrupted as exc:
                 self._check_cancel()
                 last, reason = exc, _connection_problem(exc)
@@ -2001,7 +2118,7 @@ class Agent:
                 if not network_error(exc):
                     raise
                 # Timeouts have a bounded stream budget; a lost network can recover without a new user turn.
-                if connection_failure(exc) and self.cfg.get("unbounded_connection_retries", True):
+                if not delayed and connection_failure(exc) and self.cfg.get("unbounded_connection_retries", True):
                     wait = min(CONNECTION_RETRY_DELAY_S * 2 ** min(connection_retries, 4), 60.0)
                     if not self._backoff(wait, reason, connection_retries, detail=reason, layer="connection"):
                         break
@@ -2011,14 +2128,23 @@ class Agent:
                 self._check_cancel()
                 raise
             self._check_cancel()
-            if retries >= limit:
-                if getattr(self, "_last_transport", None) == "websocket" and not getattr(self, "_ws_off", False):
+            if delayed or retries >= limit:
+                if not delayed and self._last_transport == "websocket" and not getattr(self, "_ws_off", False):
                     if retry_after is not None:
                         if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
                             break
                     self.fallback_http(detail or reason)
                     retries = 0
                     continue
+                # * Each delayed attempt sends exactly once. Later tool steps share the turn's remaining waits.
+                if isinstance(last, ModelError) and last.overloaded and len(waits) < overload_limit:
+                    wait = max(OVERLOAD_DELAYS_S[len(waits)], retry_after or 0)
+                    if sum(waits) + wait <= OVERLOAD_BUDGET_S and self._backoff(
+                            wait, "service overloaded", len(waits), status, detail,
+                            layer="overload", max_retries=overload_limit):
+                        waits.append(wait)
+                        delayed = True
+                        continue
                 break
             wait = retry_after if retry_after is not None else retry_delay(retries)
             if not self._backoff(wait, reason, retries, status, detail, max_retries=limit):
@@ -2583,8 +2709,40 @@ class Agent:
         finally:
             self._foreground.release()
 
+    def model_retry_id(self, *, verify_items: bool = False) -> str | None:
+        """Only an intact, durably failed model request can be continued, even across a lease handoff."""
+        retry = self.meta.get("model_retry")
+        if (not isinstance(retry, dict) or self.meta.get("status") != "error" or self.notes
+                or retry.get("session") != self.h.name or retry.get("turn") != self.meta["turn"]
+                or not self.transcript_sha or retry.get("sha") != self.transcript_sha
+                or not isinstance(retry.get("id"), str) or type(retry.get("offset")) is not int):
+            return None
+        try:
+            disk = read_json(self.state_dir / "meta.json", {})
+            if (not isinstance(disk, dict) or disk.get("model_retry") != retry or disk.get("status") != "error"
+                    or disk.get("turn") != retry["turn"] or disk.get("transcript_sha") != self.transcript_sha
+                    or disk.get("user_origins") != self._saved_origins):
+                return None
+            with (self.log_dir / "journal.jsonl").open("rb") as journal:
+                journal.seek(retry["offset"])
+                end = json.loads(journal.readline())
+                if (end.get("kind") != "turn_end" or end.get("status") != "error"
+                        or end.get("retry_id") != retry["id"] or end.get("turn") != retry["turn"]):
+                    return None
+                # * File reports follow turn_end. A later user, tool, Stop or rewind supersedes the receipt.
+                passive = ("changes", "user_origin_check", "keepalive", "bash_job", "subagent_job")
+                if any(json.loads(line).get("kind") not in passive for line in journal):
+                    return None
+            raw = (self.h / "transcript.json").read_bytes()
+            if sha(raw) != self.transcript_sha or (verify_items and json.loads(raw).get("items") != self.items):
+                return None
+            return retry["id"]
+        except (OSError, ValueError, OverflowError, AttributeError, RecursionError):
+            return None
+
     @contextlib.contextmanager
-    def submission(self, *, cold_start: bool = False) -> Iterator[None]:
+    def submission(self, *, cold_start: bool = False, retry_id: str | None = None,
+                   checkpoint_id: str | None = None) -> Iterator[None]:
         """Keep message preparation, submit and checkpoint finalization under one foreground lease."""
         with self._session_lock():
             if cold_start:
@@ -2592,13 +2750,19 @@ class Agent:
                 self.start()
                 if self.read_only:
                     raise SessionConfigError(_legacy.CONTINUE)
+            if retry_id is not None and retry_id != self.model_retry_id(verify_items=True):
+                raise SessionConfigError("This failed request is no longer current. Reload the conversation.")
             # * Reject a stale or unusable route before the interface persists attachments or a checkpoint.
             self.sync()
             self._prepared_submit = threading.get_ident()
+            self._checkpoint_id = checkpoint_id
+            self._prepared_retry = self.meta["model_retry"] if retry_id is not None else None
             try:
                 yield
             finally:
                 self._prepared_submit = None
+                self._checkpoint_id = None
+                self._prepared_retry = None
 
     # * Loop
     def status_line(self) -> str:
@@ -2729,7 +2893,7 @@ class Agent:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
                 self.items = []
-                self._deliver_prompt(task, preamble=preamble, **message_origin(task_display, None))
+                self._deliver_prompt(task, preamble=preamble, headless=True, **message_origin(task_display, None))
                 self.save_transcript()
                 self.save_meta()
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
@@ -2759,43 +2923,55 @@ class Agent:
             self.save_transcript()
             self.save_meta()
 
-    def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
+    def submit(self, text: str | None, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False,
                interactive: bool = True, display: str | None = None, source: str | None = None,
                preamble: dict[str, Any] | None = None, context_only: bool = False) -> tuple[str, str]:
-        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
+        """Add the person's message or continue a validated failed request (text=None). Return (status, summary or
+        reply text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
-        self.keepalive.invalidate()
         prepared = self._prepared_submit == threading.get_ident()
+        if (text is None) != (prepared and self._prepared_retry is not None):
+            raise SessionConfigError("A retry requires a current failed request.")
+        self.keepalive.invalidate()
         with self._session_lock(submitting=True):
             if not prepared:
                 self.sync()
             turn_started = False
             try:
-                if not follow_up:
+                if text is not None and not follow_up:
                     self.meta["run_cost_usd"] = 0.0
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
                 if not context_only:
                     self._refresh_optional_tools()
-                try:
-                    self.load_transcript_if_edited(when="between turns")
-                except (OSError, ValueError, RecursionError) as exc:
-                    if not images:
-                        raise
-                    # * No receipt for this input exists yet, even if adoption of an earlier edit failed.
-                    raise _attachments.DeliveryError("Cannot accept the edited transcript before delivery.") from exc
-                self.repair_tool_pairs()
-                self.flush_notes()
-                fields: dict[str, Any] = message_origin(display, source)
-                if context_only:
-                    fields["context_only"] = True
-                self._deliver_prompt(text, images or [], preamble=preamble, **fields)
+                if text is not None:
+                    try:
+                        self.load_transcript_if_edited(when="between turns")
+                    except (OSError, ValueError, RecursionError) as exc:
+                        if not images:
+                            raise
+                        # * No receipt for this input exists yet, even if adoption of an earlier edit failed.
+                        raise _attachments.DeliveryError(
+                            "Cannot accept the edited transcript before delivery.") from exc
+                    self.repair_tool_pairs()
+                    self.flush_notes()
+                    fields: dict[str, Any] = message_origin(display, source)
+                    if not interactive:
+                        fields["headless"] = True
+                    if context_only:
+                        fields["context_only"] = True
+                    self._deliver_prompt(text, images or [], preamble=preamble, **fields)
+                else:
+                    # * Another window watches the journal for a lease handoff, even before any output arrives.
+                    self.journal("model_retry", retry_id=self.meta["model_retry"]["id"])
                 turn_started = True
                 self.meta["status"] = "running"
-                self.save_transcript()
+                if text is not None:
+                    self.save_transcript()
+                else:
+                    self.meta.pop("model_retry", None)
                 self.save_meta()
                 status, summary = self.run_turn(interactive=interactive)
             except (Cancelled, KeyboardInterrupt):
@@ -2809,9 +2985,32 @@ class Agent:
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
-                self.journal("turn_end", status=status, summary=summary)
+                retry = self._retry_receipt() if self._failed_request and self._req is not None else None
+                # * A Web continuation of a headless turn still has no message checkpoint of its own.
+                previous = self._prepared_retry
+                headless = not interactive if previous is None else previous.get("headless") is True
+                if retry and headless:
+                    retry["headless"] = True
+                offset = self.journal("turn_end", status=status, summary=summary,
+                                      **({"retry_id": retry["id"]} if retry else {}))
+                if retry:
+                    self.meta["model_retry"] = {**retry, "offset": offset}
             self.save_meta()
             return status, summary
+
+    def _retry_receipt(self) -> dict[str, Any] | None:
+        """A partial tool batch cannot be safely resumed or repaired as a model retry."""
+        try:
+            if not _checkpointtool.validate_pairs(self.items) or self.transcript_sha != self.meta["transcript_sha"]:
+                return None
+            # * An empty or rejected checkpoint can leave a completed tool pair in the unsaved tail.
+            if len(self.items) != self.saved_len:
+                self.save_transcript(checkpoint=True)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            self.log(f"Cannot preserve the failed request for retry: {type(exc).__name__}")
+            return None
+        return {"id": uuid.uuid4().hex, "session": self.h.name, "turn": self.meta["turn"],
+                "sha": self.transcript_sha, "unreported_origins": self._unreported_origins}
 
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
@@ -2852,14 +3051,26 @@ class Agent:
     def _run_file_tool(self, call: _ToolCall) -> BaseException | None:
         return _tool_dispatch.run_file_tool(self, call, self._tool_deps())
 
-    def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True) -> None:
-        _tool_dispatch.checkpoint_end(self, call, details, append_result=append_result)
+    def _checkpoint_end(self, call: _ToolCall, details: dict[str, Any], *, append_result: bool = True,
+                        **sizes: int | None) -> None:
+        _tool_dispatch.checkpoint_end(self, call, details, append_result=append_result, **sizes)
 
     def _run_checkpoint_tool(self, call: _ToolCall) -> _Checkpoint | None:
         return _tool_dispatch.run_checkpoint_tool(self, call, self._tool_deps())
 
     def _turn_notes(self, *, checkpoint: bool = False) -> None:
         _tool_dispatch.turn_notes(self, checkpoint=checkpoint)
+
+    def _checkpoint_sizes(self, original: list[dict[str, Any]], before: int, after: int) -> dict[str, int]:
+        try:
+            # * The current tool pair, steering and notes belong to both snapshots, including after a later edit.
+            old = self._history_size(original[:before] + self.items[after:], self.provider.name)
+            new = self._history_size(self.items, self.provider.name)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+            # * A diagnostic failure after publication leaves a valid checkpoint with no recorded estimate.
+            return {}
+        return dict(tokens_before=_unscaled_tokens(old), tokens_after_est=_unscaled_tokens(new),
+                    chars_before=old[0], chars_after=new[0], images_before=old[1], images_after=new[1])
 
     def _apply_checkpoint(self, plan: _Checkpoint, before: int) -> bool:
         return _tool_dispatch.apply_checkpoint(self, plan, before, self._tool_deps())

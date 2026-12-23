@@ -88,7 +88,7 @@ class StreamFailure(Exception):
                 data = json.loads(body)
                 error = data.get("error") or data
                 self.retry_after = _retry_after({"Retry-After": float(error["retry_after_ms"]) / 1000})
-            except (ValueError, TypeError, KeyError, AttributeError):
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 pass
 
 
@@ -804,15 +804,12 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 agent._response_started = True
                 agent._resp = resp
                 try:
+                    # * A JSON error may be decoded after this response has already closed.
+                    agent._response_retry_after = _retry_after(resp.headers)
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
-                        try:
-                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
-                                return read_stream(watch.lines(resp))
-                        except StreamFailure as exc:
-                            if exc.retry_after is None:
-                                exc.retry_after = _retry_after(resp.headers)
-                            raise
+                        with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                            return read_stream(watch.lines(resp))
                     return json.loads(resp.read().decode("utf-8"))
                 finally:
                     agent._resp = None
@@ -1476,14 +1473,14 @@ class Chat:
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [it for it in items if it.get("role") != "user" or it.get("content") is not None]
 
-    def body(self, agent: Any) -> dict[str, Any]:
-        cfg = agent.cfg
-        host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
-        send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
+    def history(self, cfg: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Prepare the transcript using the request's reasoning policy."""
+        host, _, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
-        messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in _fit_images(self.normalize_parts(self.sendable(agent.items)), cfg):
+        messages: list[dict[str, Any]] = []
+        for it in _fit_images(self.normalize_parts(self.sendable(items)), cfg):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1506,6 +1503,12 @@ class Chat:
                 # A tool result the model wrote as content parts is refused by a gateway that wants a
                 # string there; the transcript keeps what the model wrote.
                 messages.append({**it, "content": _plain(it.get("content"))} if role == "tool" else it)
+        return messages
+
+    def body(self, agent: Any) -> dict[str, Any]:
+        cfg = agent.cfg
+        host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        messages = [{"role": "system", "content": agent.prompt}, *self.history(cfg, agent.items)]
         if "openrouter.ai" in host and ("anthropic/" in raw or slug.startswith("claude-")):
             messages = _chat_mark_anthropic_cache(messages)
         stream = bool(cfg.get("stream", True))

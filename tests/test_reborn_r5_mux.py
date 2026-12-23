@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import threading
 import urllib.parse
 import urllib.request
 
@@ -539,3 +540,49 @@ def test_active_get_title_reads_survive_meta_permission_and_malformed_transcript
     status, payload = client.request(f"/api/sessions/{sid}")
     assert status == 200 and payload["state"]["title"] == "TITLE_RECOVERED_9B2C"
     assert isinstance(payload["history"], list)
+
+
+def test_active_get_title_recovers_after_transient_transcript_read_denial(client, monkeypatch):
+    arrived, release = threading.Event(), threading.Event()
+
+    def held(_body):
+        arrived.set()
+        assert release.wait(20)
+        return [say("reply")]
+
+    provider = FakeResponses([held])
+    session.save_setting("api_base", provider.url)
+    sid = wb.create(client)
+    try:
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "QUESTION_TITLE_FALLBACK"})[0] == 200
+        assert arrived.wait(20), "the active model request did not arrive"
+        controller = client.hub.controller(sid)
+        header = json.loads((controller.dir / "session.json").read_text(encoding="utf-8"))
+        assert not header.get("title")
+        transcript = controller.dir / "transcript.json"
+        original = Path.read_text
+        denied = []
+
+        def read_text(path, *args, **kwargs):
+            if path == transcript and not denied:
+                denied.append(True)
+                raise PermissionError("transcript read denied at the OS boundary")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        status, payload = client.request(f"/api/sessions/{sid}")
+        assert status == 200, payload
+        assert payload["state"]["busy"] is True
+        assert payload["state"]["title"] == ""
+        assert denied == [True]
+        status, payload = client.request(f"/api/sessions/{sid}")
+        assert status == 200, payload
+        assert payload["state"]["title"] == "QUESTION_TITLE_FALLBACK"
+    finally:
+        release.set()
+        try:
+            active = client.hub.controllers.get(sid)
+            if active is not None:
+                wait_until(lambda: not active.busy, 20.0, "the held turn")
+        finally:
+            provider.close()

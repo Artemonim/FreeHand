@@ -75,6 +75,28 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
 
 
+def test_git_restore_plans_treat_bracketed_paths_literally(tmp_path):
+    """Restoring [ab].txt must not mistake the bracket glob for a.txt and overwrite the person's file."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "[ab].txt").write_text("bracket0\n")
+    (work / "a.txt").write_text("manual0\n")
+    snaps = Snapshots(tmp_path / "session", work)
+    commit = snaps.checkpoint("edit bracket")
+    (work / "[ab].txt").write_text("bracket1\n")
+    snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
+    (work / "a.txt").write_text("manual1\n")
+
+    assert [row["path"] for row in snaps.preview_restore_to(commit)] == ["[ab].txt"]
+    narrowed = snaps.diff(commit, path="[ab].txt")
+    assert [row["path"] for row in narrowed["files"]] == ["[ab].txt"]
+    assert "a.txt" not in narrowed["patch"] and "manual1" not in narrowed["patch"]
+    restored = snaps.restore_to(commit, require_end=True)
+    assert restored == [("M", "[ab].txt")]
+    assert (work / "[ab].txt").read_text() == "bracket0\n"
+    assert (work / "a.txt").read_text() == "manual1\n"
+
+
 def test_snapshots_never_touch_the_projects_own_repository(tmp_path):
     work = tmp_path / "repo"
     work.mkdir()

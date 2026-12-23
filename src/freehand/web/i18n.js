@@ -11,6 +11,8 @@
       "在此会话的每次符合条件的回复后保持缓存。后台请求可能产生费用。",
     "Run cost": "本次费用", "Compacted": "已压缩",
     "Estimated tokens freed by summaries and context edits this session": "本次会话中摘要和上下文编辑预计释放的 Token 数",
+    "Estimated tokens freed this session": "本次会话预计释放的 Token 数",
+    "Included in the estimate": "已计入估算", "No token estimate recorded": "未记录 Token 估算值",
     "Model calls since the prompt, including follow-ups and queued messages": "从提问开始的模型调用，包括追问和排队消息",
     "Auto-stop in": "自动停止倒计时", "Expires in": "过期倒计时",
     "Auto keep-alive during long agent tool runs": "工具长时间运行时自动保持缓存",
@@ -139,6 +141,7 @@
     "Stream idle timeout (milliseconds)": "流空闲超时（毫秒）", "Wait for network recovery": "等待网络恢复",
     "On": "开启", "Waiting for network": "正在等待网络恢复", "Retrying request": "正在重试请求",
     "Retrying empty reply": "正在重试空回复", "Reconnecting": "正在重新连接", "Retrying now": "正在重试",
+    "Service overloaded": "服务过载", "Continue from the saved conversation": "从已保存的对话继续",
     "Falling back from WebSockets to HTTPS transport.": "正在从 WebSocket 切换到 HTTPS 连接。",
     "Connection interrupted — reconnecting…": "连接中断，正在重新连接…",
     "Extra request parameters (JSON)": "额外请求参数（JSON）", "Shell environment policy (JSON)": "Shell 环境策略（JSON）",
@@ -319,6 +322,8 @@
     [/^(\d+\/\d+) completed$/, "已完成 $1"],
     [/^(\d+) blocked$/, "$1 个受阻"],
     [/^Subagents \((\d+)\)$/, "子代理 ($1)"],
+    [/^([\d,]+) checkpoints?$/, "$1 次检查点压缩"],
+    [/^([\d,]+) checkpoints? \(([\d,]+) items?\)$/, "$1 次检查点压缩（$2 项）"],
     [/^([\d,]+\+?) tok, cost unknown$/, "$1 Token，费用未知"],
     [/^(\d+) bytes · (\d+) lines$/, "$1 字节 · $2 行"],
     [/^running · (.+)$/, "运行中 · $1"],
@@ -332,6 +337,7 @@
     [/^Retrying in (\d+)s$/, "$1 秒后重试"],
     [/^Reconnecting (\d+\/\d+)$/, "正在重新连接 $1"],
     [/^Retrying request (\d+\/\d+)$/, "正在重试请求 $1"],
+    [/^Service overloaded (\d+\/\d+)$/, "服务过载 $1"],
     [/^Retrying empty reply (\d+\/\d+)$/, "正在重试空回复 $1"],
     [/^Changes since “(.+)”$/, "自“$1”以来的改动"], [/^(\d+) files? · $/, "$1 个文件 · "],
     [/^ since “(.+)”$/, " 自“$1”以来"],
@@ -671,7 +677,7 @@
     + "#session-loading .name";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#session-loading,#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest,#log .step [data-chrome]";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#log .receipt[data-retry-id],#latest,#log .step [data-chrome]";
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {

@@ -118,8 +118,8 @@ def _header_transcript_items(d: Path) -> list[dict[str, Any]]:
     """Read transcript items for a header title without session metadata; unreadable data fails closed."""
     try:
         return legacy.view_items(d)[0]
-    except ValueError:
-        # ! A corrupt transcript with no valid last accepted copy yields no title.
+    except (ValueError, PermissionError):
+        # * Windows can deny a read during replacement. Only the optional title waits for the next refresh.
         return []
 
 

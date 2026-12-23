@@ -244,16 +244,21 @@ def test_terminal_failure_offers_retry_without_losing_the_draft(daily):
 
 @pytest.mark.parametrize("action", ["send", "retry"])
 def test_late_send_acknowledgement_cannot_restore_an_already_finished_spinner(daily, action):
-    hold_requests(daily, "path.endsWith('/message')")
     if action == "send":
+        hold_requests(daily, "path.endsWith('/message')")
         key(daily, "Enter")
     else:
-        daily.eval("window.withHeldMessages = api; api = (path, body) => path.endsWith('/rewind') "
-                   "? Promise.resolve({history:[],state:{...view.state},pictures:[]}) : withHeldMessages(path, body); "
-                   "void tryAgain(0, 'Try again')")
+        hold_requests(daily, "path.endsWith('/retry')")
+        daily.eval("show({type:'user',text:'Try again',n:0}); "
+                   "show({type:'turn_end',status:'error',retry_id:'a'.repeat(32)}); "
+                   "show({type:'idle',state:{...view.state,busy:false,retry_id:'a'.repeat(32)}}); "
+                   "log.querySelector('.again').click()")
     daily.wait_for("held.length === 1")
-    daily.eval("show({type:'user',text:'Try again',n:0}); "
-               "show({type:'idle', state:{...view.state, busy:false, stopping:false}}); "
+    if action == "send":
+        daily.eval("show({type:'user',text:'Try again',n:0})")
+    else:
+        daily.eval("show({type:'retry_started',state:{...view.state,busy:true,retry_id:null}})")
+    daily.eval("show({type:'idle', state:{...view.state, busy:false, stopping:false}}); "
                "held[0].resolve({result:'started'})")
     daily.wait_for("!view.sending")
     assert daily.eval("!view.state.busy && !$('send').classList.contains('stop')")
