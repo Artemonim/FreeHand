@@ -16,7 +16,6 @@ import xml.etree.ElementTree as ET
 
 from inputs import (
     CACHE,
-    LOCAL_TEST,
     ROOT,
     WINDOWS,
     ci_python,
@@ -39,27 +38,8 @@ UV = ["uv", "run", "--no-sync"]
 DESKTOP = ROOT / "desktop"
 COVERAGE = CACHE / "coverage"
 DIST = CACHE / "dist"
-WINDOWS_TESTS = [
-    "tests/test_windows_headless.py",
-    "tests/test_windows_locks.py",
-    "tests/test_daemon.py",
-    "tests/test_auth.py",
-    "tests/test_windows_command_shells.py",
-    "tests/test_ci.py",
-    "tests/test_release_workflows.py",
-    "tests/test_brand_assets.py",
-    "tests/test_harness_scripts.py",
-]
 WINDOWS_BROWSER = (
     "tests/test_web_daily.py::test_integrated_terminal_renders_real_shell_output"
-)
-# * test_ci's nested collection imports the POSIX-only fcntl module.
-POSIX_MODULES = ("test_terminal_startup_cleanup",)
-# * These Linux/macOS bundle fixtures create symlinks, unavailable on stock Windows.
-BUNDLE_CASES = (
-    "test_prepare_chrome_restores_app_bundle_and_preserves_resources_and_source",
-    "test_prepare_chrome_leaves_native_paths_unchanged",
-    "test_chrome_entrypoint_exports_prepared_path_before_browser_health_check",
 )
 PIP_AUDIT_EXCEPTION_DEADLINE = datetime(2026, 12, 29, 16, 36, tzinfo=timezone.utc)
 PIP_AUDIT_EXCEPTION_PACKAGE = "pillow"
@@ -280,20 +260,7 @@ def test_scope(browser: bool) -> tuple[str, list[str], dict]:
         return f"POSIX full {suite}", [f"--suite={suite}"], {}
     if browser:
         return "Windows real terminal smoke", [WINDOWS_BROWSER], {}
-    targets = WINDOWS_TESTS.copy()
-    if (ROOT / LOCAL_TEST).is_file():
-        targets.append(LOCAL_TEST)
-    details = {
-        "targets": targets.copy(),
-        "posix_collection_only": POSIX_MODULES,
-        "linux_macos_symlink_fixtures": BUNDLE_CASES,
-    }
-    targets.extend(f"--deselect=tests/test_ci.py::{name}" for name in BUNDLE_CASES)
-    return (
-        "Windows headless + quality + harness + available CI contracts",
-        targets,
-        details,
-    )
+    return "Windows full core", ["--suite=core"], {"suite": "core"}
 
 
 def test_counts(directory: Path, shards: int) -> dict:
@@ -338,9 +305,6 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
         env["FREEHAND_CHROME"] = str(chrome)
         targets.append("--require-browser")
     elif WINDOWS:
-        env["PYTEST_ADDOPTS"] = " ".join(
-            f"--ignore=tests/{name}.py" for name in POSIX_MODULES
-        )
         run(
             [
                 *UV,
@@ -352,7 +316,7 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
             env=env,
         )
     shards = 1 if WINDOWS and browser else workers
-    details.update(scope=scope, shards=shards)
+    details.update(scope=scope, shards=shards, cache_scope="full")
     print(json.dumps(details))
     command = [*UV]
     if measured:
@@ -420,7 +384,10 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
         status=status,
         rule=f"below_{status}",
         details=details,
-        metrics={"coverage": {"status": status, "lines_percent": percent}},
+        metrics={
+            "coverage": {"status": status, "lines_percent": percent},
+            "test_counts": counts,
+        },
     )
 
 

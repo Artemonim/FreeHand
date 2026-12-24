@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -9,6 +10,7 @@ from urllib.parse import quote
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import session, ui_state, workbench
 from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
@@ -58,7 +60,8 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
         assert other.request("/api/workbench/state", token=False)[0] == 403
         assert other.request("/api/workbench/state", {"changes": {}}, headers={"Origin": "https://bad.test"})[0] == 403
         assert post(other, "state", changes={"not-a-preference": "x"})[0] == 400
-        assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
+        if os.name != "nt":
+            assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
     finally:
         other.close()
     assert post(client, "state", changes={"freehand.drafts": {"a": None}})[0] == 200
@@ -70,15 +73,15 @@ def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path
     cwd = client.hub.controller(sid).cwd
     (cwd / "notes").mkdir()
     (cwd / "notes" / "report.csv").write_text('name,value\n"A,B","<script>"\n', encoding="utf-8")
-    (cwd / "outside").symlink_to(tmp_path)
-    status, data = get(client, "files", sid)
-    assert status == 200 and [f["name"] for f in data["items"]] == ["notes"]
-    assert get(client, "files", sid, path="outside")[0] == 403
     assert get(client, "files", sid, path="../")[0] == 403
     info = client.request(f"/api/sessions/{sid}/file-preview?path=notes/report.csv")[1]
     assert info["kind"] == "csv" and info["rows"][1] == ["A,B", "<script>"]
     assert not (client.hub.cwd / "notes").exists()
     assert get(client, "files", sid, root="session")[1]["root"].endswith(sid)
+    symlink_or_skip(cwd / "outside", tmp_path, target_is_directory=True)
+    status, data = get(client, "files", sid)
+    assert status == 200 and [f["name"] for f in data["items"]] == ["notes"]
+    assert get(client, "files", sid, path="outside")[0] == 403
 
 
 def test_pdf_is_data_only_with_size_and_magic_checks(client):
@@ -458,3 +461,64 @@ def test_workbench_usage_rows_expose_team_breakdown_and_legacy_journal_rebuild(c
     assert empty["subagents_priced_count"] == 0 and empty["subagents_unpriced_count"] == 0
     assert empty["subagents_cost_known"] is True and empty["subagents_tokens_known"] is True
     assert empty["root_cost_text"] == "$0.25" and empty["team_cost_text"] == "$0.25"
+
+
+def test_save_as_and_promote_reject_relative_destinations_without_writes(client, tmp_path):
+    sid = create(client, True)
+    c = client.hub.controller(sid)
+    cwd = Path(c.agent.cfg.get("workdir") or c.cwd).resolve()
+    (cwd / "a.txt").write_bytes(b"hello workspace")
+    home = Path(os.environ["HOME"])
+    profile = Path(os.environ["USERPROFILE"])
+    assert home.is_dir() and profile.is_dir() and cwd.is_dir()
+
+    def snapshot(root):
+        entries = {}
+        for path in sorted(root.rglob("*")):
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                entries[rel] = ("link", os.readlink(path))
+            elif path.is_dir():
+                entries[rel] = ("dir", None)
+            elif path.is_file():
+                entries[rel] = ("file", path.read_bytes())
+        return entries
+
+    roots = {cwd, home, profile}
+    before = {root: snapshot(root) for root in roots}
+
+    invalid = ["./~/copy.txt", "copy.txt", "sub/copy.txt", "", "C:relative", 123, None]
+    for destination in invalid:
+        status, body = post(client, "save-as", sid, path="a.txt", destination=destination)
+        assert status == 400, (destination, status, body)
+        assert isinstance(body.get("error"), str) and body["error"]
+        status, body = post(client, "promote", sid, destination=destination)
+        assert status == 400, (destination, status, body)
+        assert isinstance(body.get("error"), str) and body["error"]
+
+    for route, extra in (("save-as", {"path": "a.txt"}), ("promote", {})):
+        status, body = post(client, route, sid, destination="~", **extra)
+        assert status == 409, (route, status, body)
+        assert isinstance(body.get("error"), str) and body["error"]
+
+    after = {root: snapshot(root) for root in roots}
+    assert after == before
+    assert (cwd / "a.txt").read_bytes() == b"hello workspace"
+
+    # * Positive controls prove native absolute and ~/ destinations still succeed.
+    save_target = tmp_path / "valid-save-copy.txt"
+    status, body = post(client, "save-as", sid, path="a.txt", destination=str(save_target))
+    assert status == 200, (status, body)
+    assert save_target.read_bytes() == b"hello workspace"
+    assert Path(body["path"]).resolve() == save_target.resolve()
+
+    home_save = home / "expanded-save-copy.txt"
+    status, body = post(client, "save-as", sid, path="a.txt", destination="~/expanded-save-copy.txt")
+    assert status == 200, (status, body)
+    assert home_save.read_bytes() == b"hello workspace"
+
+    promote_target = tmp_path / "valid-promote"
+    status, body = post(client, "promote", sid, destination=str(promote_target))
+    assert status == 200, (status, body)
+    assert (promote_target / "a.txt").read_bytes() == b"hello workspace"
+    assert (cwd / "a.txt").read_bytes() == b"hello workspace"

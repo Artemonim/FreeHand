@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import server
 import test_web_e2e as e2e
 import test_web_files as files
@@ -55,13 +56,15 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     assert client.request(prefix + "binary.bin")[0] == 415
     (client.hub.cwd / "large.txt").write_bytes(b"x" * (server.TEXT_PREVIEW_MAX + 1))
     assert client.request(prefix + "large.txt")[0] == 413
-    (client.hub.cwd / "escape.txt").symlink_to("/etc/hosts")
-    for path in ("escape.txt", "/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
+    for path in ("/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
         assert client.request(prefix + quote(path, safe=""))[0] in (400, 404)
     (client.hub.cwd / "中文.md").write_text("# 标题\n\n**正文**")
     assert client.request(prefix + quote("中文.md"))[1]["text"].startswith("# 标题")
     (client.hub.cwd / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     assert client.request(prefix + "image.png")[1]["kind"] == "image"
+    outside = Path(__file__).resolve() if os.name == "nt" else Path("/etc/hosts")
+    symlink_or_skip(client.hub.cwd / "escape.txt", outside)
+    assert client.request(prefix + "escape.txt")[0] in (400, 404)
 
 
 def test_code_toolbar_preserves_wrap_focus_scroll_selection_and_original_copy(page):

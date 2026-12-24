@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import freehand
+from conftest import python_command
 from edit_helpers import make_png
 from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, developer_texts, expected_prompt, load_runtime,
                    make_session, meta, run_runner, say, send_sse, transcript)
@@ -201,25 +202,23 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
     def compact_and_try_self_edit(body):
         # Keep the complete first stage; replace only the second stage with a summary.
         keep = len(srv.requests[1]["input"])
-        command = "\n".join([
-            "python3 - <<'PY'",
+        command = python_command("\n".join([
             "import json, os",
             "from pathlib import Path",
             "h = Path(os.environ['FREEHAND_SESSION'])",
             "p = h / 'transcript.json'",
-            "t = json.loads(p.read_text())",
+            "t = json.loads(p.read_text(encoding='utf-8'))",
             "summary = {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', "
             "'text': 'Stage two complete; hello.txt verified.'}]}",
             f"t['items'] = t['items'][:{keep}] + [summary]",
-            "p.write_text(json.dumps(t))",
-            "(h / 'prompt.md').write_text('REPLACEMENT PROMPT')",
+            "p.write_text(json.dumps(t), encoding='utf-8')",
+            "(h / 'prompt.md').write_text('REPLACEMENT PROMPT', encoding='utf-8')",
             "p = h / 'config.json'",
-            "c = json.loads(p.read_text())",
+            "c = json.loads(p.read_text(encoding='utf-8'))",
             "c.update(model='replacement-model', reasoning_effort='low', max_turns=1, api_base='http://127.0.0.1:1')",
-            "p.write_text(json.dumps(c))",
-            "with (h / 'src' / 'agent.py').open('a') as f: f.write('\\ndef broken(:\\n')",
-            "PY",
-        ])
+            "p.write_text(json.dumps(c), encoding='utf-8')",
+            "with (h / 'src' / 'agent.py').open('a', encoding='utf-8') as f: f.write('\\ndef broken(:\\n')",
+        ]))
         return [call("bash", 3, command=command)]
 
     srv = FakeResponses([
@@ -281,17 +280,15 @@ def test_invalid_transcript_json_keeps_the_previous_context(tmp_path):
 @pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resumed-edit"])
 def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, rejection, resume):
     requests = []
-    edit = "\n".join([
-        "python3 - <<'PY'",
+    edit = python_command("\n".join([
         "import json, os",
         "from pathlib import Path",
-        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
-        "t = json.loads(p.read_text())",
+        "p = Path(os.environ['FREEHAND_SESSION'], 'transcript.json')",
+        "t = json.loads(p.read_text(encoding='utf-8'))",
         "t['items'] = t['items'][:1] + [{'type': 'function_call_output', 'call_id': 'orphan', "
         "'output': 'invalid edit'}]",
-        "p.write_text(json.dumps(t))",
-        "PY",
-    ])
+        "p.write_text(json.dumps(t), encoding='utf-8')",
+    ]))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -368,18 +365,16 @@ def test_unhandled_runtime_error_is_recorded_as_stopped(tmp_path):
 
 
 # * Tools
-IMAGE_INTO_TRANSCRIPT = "\n".join([
-    "python3 - <<'PY'",
+IMAGE_INTO_TRANSCRIPT = python_command("\n".join([
     "import base64, json, os",
     "from pathlib import Path",
-    "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
-    "t = json.loads(p.read_text())",
+    "p = Path(os.environ['FREEHAND_SESSION'], 'transcript.json')",
+    "t = json.loads(p.read_text(encoding='utf-8'))",
     "data = base64.b64encode(Path('img.png').read_bytes()).decode()",
     "t['items'].append({'type': 'message', 'role': 'user', 'content': [",
     "    {'type': 'input_image', 'image_url': 'data:image/png;base64,' + data}]})",
-    "p.write_text(json.dumps(t))",
-    "PY",
-])
+    "p.write_text(json.dumps(t), encoding='utf-8')",
+]))
 
 
 def test_bash_timeout_kills_process_group(tmp_path):

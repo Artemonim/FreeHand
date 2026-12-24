@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,8 @@ def test_same_model_in_two_connections_is_not_ambiguous(client):
     assert rows[a]["config"]["api_key_env"] != rows[b]["config"]["api_key_env"]
     assert rows[a]["credential"]["source"] == "saved"
     assert "fake-a" not in json.dumps(rows) and "fake-b" not in session.settings_path().read_text()
-    assert (auth.home() / "auth.json").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert (auth.home() / "auth.json").stat().st_mode & 0o777 == 0o600
     for cid, host in [(a, "a"), (b, "b"), (a, "a")]:
         assert post(client, operation="activate", id=cid)[0] == 200
         cfg = session.new_config(client.hub.cwd, interactive=True)

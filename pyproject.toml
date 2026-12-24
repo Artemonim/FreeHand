@@ -50,4 +50,7 @@ freehand = ["prompt.md", "model-icons.json", "model-icons.LICENSE", "model-metad
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
-markers = ["browser: requires a real Chrome/Chromium process"]
+markers = [
+    "browser: requires a real Chrome/Chromium process",
+    "posix_only: requires POSIX OS semantics; skipped on Windows and executed in Linux CI",
+]

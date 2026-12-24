@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import server
 from waiting import wait_until
 import test_web_e2e as e2e
@@ -237,7 +238,7 @@ def test_image_file_entry_points_share_popup(preview, launches, entry):
 
 def test_image_symlink_with_document_name_uses_server_type(preview, launches):
     page, sid, cwd = preview
-    (cwd / 'alias.txt').symlink_to(cwd / 'figure.png')
+    symlink_or_skip(cwd / 'alias.txt', cwd / 'figure.png')
     open_pdf(page)
     page.eval("log.append(sayNode('[Image alias](alias.txt)'))")
     click(page, '[data-file="alias.txt"]')

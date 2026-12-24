@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import control, server, session, workbench
 from browser_ui import click, review_screenshots
 from waiting import wait_until
@@ -49,7 +51,7 @@ def add_worktree(client, target, branch="release-demo"):
     git(client.hub.cwd, "worktree", "add", "-b", branch, str(target))
     notes = target / "docs" / "release notes 中文.md"
     notes.parent.mkdir()
-    notes.write_text("# Release notes\n\nPrepared in an isolated worktree.\n", encoding="utf-8")
+    notes.write_text("# Release notes\n\nPrepared in an isolated worktree.\n", encoding="utf-8", newline="\n")
     return notes
 
 
@@ -96,17 +98,22 @@ def test_unrelated_repositories_parent_paths_and_symlink_escapes_stay_blocked(pr
     secret = other / "private.md"
     secret.write_text("Private demo file", encoding="utf-8")
     (tmp_path / "private.md").write_text("Outside the worktree", encoding="utf-8")
-    alias = notes.parent / "escape.md"
-    alias.symlink_to(secret)
     prefix = tmp_path / "release-other"
     prefix.mkdir()
     (prefix / "private.md").write_text("Not the release worktree", encoding="utf-8")
-    for path in (secret, alias, notes.parent / "../../private.md", prefix / "private.md"):
+
+    def check_blocked(path):
         for route in ("file-preview", "file-info", "download", "file", "pdf"):
             status, data = client.request(endpoint(sid, route, path))
             assert status == 404, data
         assert client.request(f"/api/sessions/{sid}/file-action", {"path": str(path), "action": "open"})[0] == 404
-    assert not launches
+        assert not launches
+
+    for path in (secret, notes.parent / "../../private.md", prefix / "private.md"):
+        check_blocked(path)
+    alias = notes.parent / "escape.md"
+    symlink_or_skip(alias, secret)
+    check_blocked(alias)
 
 
 def test_removed_worktree_is_not_kept_in_an_allowlist(project, tmp_path):
@@ -134,7 +141,7 @@ def test_replaced_worktree_symlink_does_not_authorize_another_repository(project
     notes.parents[1].rename(target)
     (target / ".git").unlink()
     repo(target)
-    (tmp_path / "release").symlink_to(target, target_is_directory=True)
+    symlink_or_skip(tmp_path / "release", target, target_is_directory=True)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
@@ -272,7 +279,8 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
 @pytest.mark.parametrize("mode", ["truncated", "prunable", "bare"])
 def test_incomplete_or_inactive_worktree_listings_do_not_grant_access(project, tmp_path, monkeypatch, mode):
     client, sid = project
-    notes = add_worktree(client, tmp_path / 'release "quoted" 中文')
+    name = "release 'quoted' 中文" if os.name == "nt" else 'release "quoted" 中文'
+    notes = add_worktree(client, tmp_path / name)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
     real_git = workbench.git
 

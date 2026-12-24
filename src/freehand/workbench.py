@@ -676,8 +676,14 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
-            target = Path(raw).expanduser().resolve()
+            message = "Choose an absolute destination path."
+            require(isinstance(raw, str), message)
+            try:
+                target = Path(raw).expanduser() if raw.startswith("~") else Path(raw)
+            except RuntimeError as exc:
+                raise WorkbenchError(message) from exc
+            require(target.is_absolute(), message)
+            target = target.resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
             require(target.parent.is_dir(), "The destination's parent folder does not exist.")

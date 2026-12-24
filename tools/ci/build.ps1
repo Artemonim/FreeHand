@@ -73,7 +73,7 @@ $report = [ordered]@{
     duration_ms = 0
     status = 'ok'
     profile = $profileName
-    ci = [ordered]@{ passed = $false; flags = $flags; head = $null; dirty = $null }
+    ci = [ordered]@{ passed = $false; full_scope = $false; flags = $flags; head = $null; dirty = $null }
     stages = [Collections.Generic.List[object]]::new()
     issues = [Collections.Generic.List[object]]::new()
     metrics = [ordered]@{}
@@ -82,6 +82,7 @@ $report = [ordered]@{
 function Get-SkipReason([string]$Name, [string]$Failure) {
     if ($Failure) { return 'not run: pipeline stopped after {0} fail' -f $Failure }
     if ($notApplicable.Contains($Name)) { return $notApplicable[$Name] }
+    if ($Name -eq 'test' -and -not $Fast -and -not $SkipCoverage) { return 'Measured in coverage stage' }
     $flag = 'Skip{0}{1}' -f [char]::ToUpperInvariant($Name[0]), $Name.Substring(1)
     if ($flags.Contains($flag) -and $flags[$flag]) { return 'Skipped by -{0}' -f $flag }
     if ($Fast -and $Name -in @('coverage', 'browser', 'security', 'build')) { return 'Skipped by -Fast' }
@@ -91,7 +92,7 @@ function Initialize-CiStorage {
     $null = [IO.Directory]::CreateDirectory($enforcer)
     $null = [IO.Directory]::CreateDirectory($cache)
     if ($Clean -or $ForceAll) {
-        foreach ($name in $inputs.Keys) {
+        foreach ($name in @($inputs.Keys) + 'test-fast') {
             foreach ($extension in 'trusted', 'sha256', 'meta.json') {
                 [IO.File]::Delete((Join-Path $cache ('{0}.{1}' -f $name, $extension)))
             }
@@ -236,7 +237,7 @@ function Assert-StageResult([string]$Name, $Result, [int]$Code) {
     }
 }
 
-function Read-CachedStage([string]$Name, [string]$Key, [string]$Prefix) {
+function Read-CachedStage([string]$Name, [string]$Key, [string]$Prefix, [bool]$RequireFullScope) {
     if ($flags.NoCache) { return }
     try {
         if (-not [IO.File]::Exists(('{0}.trusted' -f $Prefix))) { return }
@@ -246,6 +247,7 @@ function Read-CachedStage([string]$Name, [string]$Key, [string]$Prefix) {
         if ((Get-TextDigest ('{0}{1}' -f $Key, $meta)) -cne $trusted) { return }
         $result = $meta | ConvertFrom-Json -AsHashtable -NoEnumerate
         Assert-StageResult $Name $result 0
+        if ($RequireFullScope -and $result.details['cache_scope'] -cne 'full') { return }
         if ($result.status -ceq 'ok' -and (Test-StageOutput $Name $result)) {
             $result.status = 'cached'
             return $result
@@ -390,7 +392,8 @@ uv sync --locked --extra dev --group ci --python 3.13
 }
 
 function Invoke-CiStage([string]$Name, [string]$Log, $Timer) {
-    $prefix = Join-Path $cache $Name
+    $cacheName = if ($Name -eq 'test' -and $Fast) { 'test-fast' } else { $Name }
+    $prefix = Join-Path $cache $cacheName
     $trust = '{0}.trusted' -f $prefix
     try {
         if ($Name -eq 'self-check') {
@@ -400,7 +403,7 @@ function Invoke-CiStage([string]$Name, [string]$Log, $Timer) {
             $script:inventory = Get-Inventory $Timer
         }
         $key = Get-StageKey $Name
-        $cached = Read-CachedStage $Name $key $prefix
+        $cached = Read-CachedStage $Name $key $prefix ($Name -in @('test', 'coverage'))
         if ($cached) { return $cached }
         [IO.File]::Delete($trust)
         $options = @('--stage', $Name, '--test-workers', [string]$TestWorkers)
@@ -472,6 +475,10 @@ function Write-CiReport {
     $report.finished_at_utc = [datetime]::UtcNow.ToString('o')
     $report.duration_ms = $clock.ElapsedMilliseconds
     $report.ci.passed = $report.status -ne 'fail'
+    $report.ci['full_scope'] = (
+        -not $Fast -and $report.ci.passed -and -not $SkipCoverage -and
+        -not $SkipBrowser -and -not $SkipSecurity -and -not $SkipBuild
+    )
     foreach ($field in 'schema_version', 'started_at_utc', 'finished_at_utc', 'duration_ms', 'status',
         'stages', 'issues', 'metrics', 'profile', 'ci') {
         if (-not $report.Contains($field)) { throw 'Missing report field: {0}' -f $field }

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import python_command
 from edit_helpers import expected_webp
 from fake_providers import FakeChat
 from fakes import load_runtime, make_session, meta, transcript
@@ -50,10 +51,13 @@ def body(items, **config):
 
 
 def edit_command(additions):
-    return "\n".join([
-        "python3 - <<'PY'", "import json, os", "from pathlib import Path",
-        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'", "t = json.loads(p.read_text())",
-        f"t['items'].extend(json.loads({json.dumps(additions)!r}))", "p.write_text(json.dumps(t))", "PY"])
+    return python_command("\n".join([
+        "import json, os", "from pathlib import Path",
+        "p = Path(os.environ['FREEHAND_SESSION'], 'transcript.json')",
+        "t = json.loads(p.read_text(encoding='utf-8'))",
+        f"t['items'].extend(json.loads({json.dumps(additions)!r}))",
+        "p.write_text(json.dumps(t), encoding='utf-8')",
+    ]))
 
 
 def journal(h):

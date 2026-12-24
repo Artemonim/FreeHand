@@ -92,9 +92,10 @@ def test_api_and_cli_use_settings_safe_errors(client, model_service, provider, s
         assert status == 502 and result["code"] == expected["code"]
         assert result["error"] == expected["error"]
         assert PRIVATE not in str(result)
-    result = command()
-    assert result.returncode == 1 and not result.stdout
-    assert result.stderr.strip() == expected["error"]
+    if os.name != "nt":
+        result = command()
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.strip() == expected["error"]
     assert session.settings_path().read_bytes() == before
 
 
@@ -150,6 +151,7 @@ def test_chatgpt_cli_bounds_signin_and_model_requests(monkeypatch, capsys):
     assert not capsys.readouterr().err
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_cli_times_out_without_retrying_a_silent_service(client, model_service, provider):
     configure(client, model_service, provider)

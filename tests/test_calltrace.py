@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from http.server import BaseHTTPRequestHandler
 
+import pytest
+
+from conftest import python_command
 from fakes import load_runtime, make_session, say, send_json, send_sse, stream_events
 from freehand.runtime import calltrace
 from test_runtime import serve
@@ -18,8 +22,9 @@ def reply(k, output):
 
 def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut(tmp_path):
     sent: list[bytes] = []
-    edit = ("python3 -c \"import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['items']=d['items'][:1]; "
-            "json.dump(d, open(p, 'w'))\" ")
+    edit = ("import json, sys; from pathlib import Path; p = Path(sys.argv[1]); "
+            "d = json.loads(p.read_text(encoding='utf-8')); d['items'] = d['items'][:1]; "
+            "p.write_text(json.dumps(d), encoding='utf-8')")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -31,7 +36,7 @@ def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut
             if k == 1:
                 return send_json(self, 503, {"error": {"message": "overloaded, try again"}})
             if k in (2, 3):                                    # look around, then cut the transcript to its first item
-                cmd = "echo hello" if k == 2 else edit + str(h / "transcript.json")
+                cmd = "echo hello" if k == 2 else python_command(edit, (h / "transcript.json").as_posix())
                 out = [{"type": "function_call", "id": f"fc{k}", "call_id": f"c{k}", "name": "bash",
                         "arguments": json.dumps({"command": cmd})}]
             else:
@@ -77,15 +82,19 @@ def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, ca
         a.submit("say hi")
     finally:
         srv.close()
-    assert cli.main(["trace", d.name]) == 0
-    out = capsys.readouterr().out
-    assert "2 requests (0 failed)" in out and "ok · 1,000 in" in out
-    assert calltrace.trace_dir(d) == session.sessions_dir().parent / "trace" / d.name and not (d / "log" / "trace").exists()
-    assert cli.main(["trace", d.name, "--verify"]) == 0 and "2 of 2 requests rebuild exactly" in capsys.readouterr().out
-    assert cli.main(["trace", d.name, "--request", "2"]) == 0
-    assert json.loads(capsys.readouterr().out) == srv.requests[1]
+    assert calltrace.trace_dir(d) == session.sessions_dir().parent / "trace" / d.name
+    assert not (d / "log" / "trace").exists()
+    if sys.platform != "win32":
+        assert cli.main(["trace", d.name]) == 0
+        out = capsys.readouterr().out
+        assert "2 requests (0 failed)" in out and "ok · 1,000 in" in out
+        assert cli.main(["trace", d.name, "--verify"]) == 0
+        assert "2 of 2 requests rebuild exactly" in capsys.readouterr().out
+        assert cli.main(["trace", d.name, "--request", "2"]) == 0
+        assert json.loads(capsys.readouterr().out) == srv.requests[1]
 
 
+@pytest.mark.posix_only
 def test_removing_a_session_removes_its_trace(tmp_path):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)

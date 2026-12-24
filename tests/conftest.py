@@ -1,9 +1,11 @@
 import argparse
+import errno
 import functools
 import hashlib
 import inspect
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import warnings
@@ -13,6 +15,23 @@ import pytest
 
 
 _WINDOW_GUARD = pytest.StashKey()
+
+
+def python_command(code, *args):
+    """Run fixture code in Bash with the same interpreter as pytest, including on Git for Windows."""
+    return shlex.join([Path(sys.executable).as_posix(), "-c", code, *args])
+
+
+def symlink_or_skip(link, target, *, target_is_directory=False):
+    """Skip only when Windows denies permission to create the actual fixture link."""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if sys.platform == "win32" and (
+            getattr(exc, "winerror", None) == 1314 or exc.errno in (errno.EACCES, errno.EPERM)
+        ):
+            pytest.skip("Windows denied symlink creation; enable Developer Mode or grant symlink privileges")
+        raise
 
 
 def _deny_external_launch(*args, **kwargs):
@@ -101,6 +120,8 @@ def pytest_collection_modifyitems(config, items):
     suite, partition = config.getoption("--suite"), config.getoption("--shard")
     selected, deselected = [], []
     for item in items:
+        if sys.platform == "win32" and item.get_closest_marker("posix_only") is not None:
+            item.add_marker(pytest.mark.skip(reason="POSIX-only semantics run in Linux CI"))
         if "chrome_binary" in item.fixturenames:
             item.add_marker(pytest.mark.browser)
         browser = item.get_closest_marker("browser") is not None
@@ -159,6 +180,9 @@ def isolated_home(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(profile))
     home = tmp_path / "freehand-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    for key in ("FREEHAND_SUBAGENT_ENVELOPE", "FREEHAND_SUBAGENT_DEPTH", "FREEHAND_DISABLE_SUBAGENT"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):
         monkeypatch.delenv(key, raising=False)

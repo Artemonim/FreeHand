@@ -18,6 +18,19 @@ three-layer entry point (`ci.ps1` -> `tools/ci/build.ps1` -> `tools/ci/build.py`
    (2) `pytest-xdist`, планирование по длительностям, ускорение тестов раннера и калибровка параллелизма;
    (3) селективный `test_impact` для `-Fast` с аудитом промахов; (4) `linux-posix` в Docker, изоляция записей
    (отдельный контур), очередь CI (`ci_queue`) и `-UltraFast`.
+4. «Дополнение: тебе разрешено обновлять зависимости самостоятельно или предлагать на согласование их замену,
+   или предлагать на согласование новые зависимости для улучшения и оптимизации нашей CI.»
+   - Bound interpretation: updating EXISTING dependencies = autonomous (with lock update and CI verification;
+     Pillow always follows C6 rule). REPLACING existing dependencies or adding NEW dependencies = propose to
+     the Architect for approval before adding. `pytest-xdist` is already approved by item 2 («берём всё» on a
+     plan explicitly naming `pytest-xdist`) and item 3 (MC2).
+5. «Дополнение:
+   - Если pytest-тесты в целом должен быть быстрее чем linux-тесты, то всё, что можно делать в рамках pytest
+   должно проверяться в рамках pytest, а не в linux стадии.
+   - Между pytest и linux стадией не должно быть дублирующихся тестов.»
+   - **Binding authority override:** item 5 is a direct Architect requirement and has higher authority than
+     the panel's earlier suggestion to run full Linux `--suite=core` in `linux-posix`. `linux-posix` MUST run
+     ONLY tests carrying the `posix_only` marker (`--suite=core -m posix_only`), never Windows-runnable tests.
 
 ## Advisor Panel Consensus (Binding Technical Authority)
 
@@ -35,9 +48,10 @@ Binding consensus (`TARGETED_FIX`, 2/3 majority, non-OpenAI supported; unanimous
 - `-Fast` skips `coverage`, `browser`, `security`, `build` (and `linux-posix` unless `-Linux` is passed), runs
   `desktop` and `test`; `launch` is skipped only by `-SkipLaunch` (preserving `-Fast` without `-SkipLaunch`
   running `launch`). (unanimous)
-- `linux-posix` is active by default in `Full` (full Linux `--suite=core` in Docker, no Linux test selection in
-  first delivery) and opt-in via `-Linux` in `-Fast`/`-UltraFast`. When active, missing/unavailable Docker or
-  non-Linux container engine is `fail` (like `browser` without Chrome), remedied by `-SkipLinux`. (unanimous)
+- `linux-posix` is active by default in `Full` and opt-in via `-Linux` in `-Fast`/`-UltraFast`. Per Architect's
+  higher-priority item 5 above (overriding panel's earlier full-Linux-core detail), it runs **only `posix_only`
+  tests** (`--suite=core -m posix_only`), never duplicating host `pytest`. When active, missing/unavailable
+  Docker or non-Linux container engine is `fail` (like `browser` without Chrome), remedied by `-SkipLinux`.
 - `-UltraFast` default runs `self-check`, `fmt`, `lint`, `line-limits`, `compile`, `runtime-stdlib` (2/3 vote:
   no `test` by default). Positive opt-in flags use `-Run*` names to avoid PowerShell prefix collision with
   `-TestWorkers` (`-Test` would prefix-bind to `-TestWorkers`).
@@ -90,8 +104,9 @@ Stages (order fixed in `report.stages`; `STAGES` in `test_local_ci.py` updated o
    run; UltraFast via `-RunTest`; UltraFast `-RunCoverage` runs measured `coverage` and skips `test`)
 9. `coverage` (Full default; Full `-SkipCoverage` -> `skip`; Fast -> `skip` (`Skipped by -Fast`); UltraFast via
    `-RunCoverage`)
-10. `linux-posix` (Full default — full Linux `--suite=core`; `-SkipLinux` -> `skip`; Fast -> `skip` (`Skipped by
-    -Fast (pass -Linux to enable)`) unless `-Linux`; UltraFast -> `skip` unless `-Linux`)
+10. `linux-posix` (Full default — Linux `posix_only` tests only (`--suite=core -m posix_only`); `-SkipLinux` ->
+    `skip` and `ci.full_scope=false` (`-not $SkipLinux` added to `full_scope` formula in MC5); Fast -> `skip`
+    (`Skipped by -Fast (pass -Linux to enable)`) unless `-Linux`; UltraFast -> `skip` unless `-Linux`)
 11. `browser` (Full default; Fast `skip`; UltraFast via `-RunBrowser`; on Windows runs the real terminal Chrome
     smoke test as today; POSIX runs `--suite=browser --require-browser` as today)
 12. `security` (Full default; Fast `skip`; UltraFast via `-RunSecurity`)
@@ -453,8 +468,22 @@ Design (stdlib-only, no application imports, ~800–1200 lines in `tools/ci/test
 
 ## `linux-posix` Docker Stage (MC5)
 
-Goal: local Linux `core` verification on Windows via Docker Desktop before pushing, without mounting or
-modifying the host checkout, with network disabled during tests.
+Goal: local verification of POSIX-only tests (those that cannot execute on Windows `pytest`) on Windows via
+Docker Desktop before pushing, without mounting or modifying the host checkout, and with network disabled
+during tests. Binding rules from Architect item 5:
+- Host `pytest` (`test`/`coverage` on Windows) executes every test that can run on Windows; tests MUST NOT be
+  moved to `linux-posix` merely to make Windows `pytest` faster. `posix_only` marker is only for tests whose
+  target contract is genuinely POSIX-only (`fcntl`, POSIX signals to process group/self, WSL-gated CLI paths,
+  `/bin/sh` scripts, Windows-illegal filename chars, POSIX-semantic bundle/symlink fixtures that cannot run
+  on this Windows host).
+- **Zero duplicated tests:** `posix_only` tests are skipped on Windows in `conftest.py` (never executed — JUnit
+  marks them `<skipped/>`), and `linux-posix` runs `pytest ... --suite=core -m posix_only` so ONLY `posix_only`
+  tests execute in Linux. Non-`posix_only` tests never execute in `linux-posix`. A dedicated Test Engineer
+  integration check verifies that the set of non-skipped `testcase` nodeids executed in Linux JUnit is non-empty,
+  non-overlapping (`browser` tests never in `posix_only`) with Windows executed `core` nodeids and matches the
+  `posix_only` marker selection. Pre-existing tests that already skip on Windows for POSIX-only reasons
+  (`skipif(os.name == "nt")` / `importorskip("fcntl")`) MAY additionally carry `posix_only` marker so Linux
+  runs them too — adding that marker never changes their Windows skip behavior and never duplicates execution.
 
 - Dockerfile: `tools/ci/Dockerfile.linux-posix` (or generated/pinned Dockerfile in `tools/ci/` read by
   `build.py`; keep everything in `tools/ci/`).
@@ -512,10 +541,11 @@ modifying the host checkout, with network disabled during tests.
      `docker exec` writing script and `chmod +x`, in `/tmp` which is `exec` tmpfs).
   6. Run pytest via `docker exec` (stream stdout/stderr so `build.ps1` heartbeat sees live progress and timeouts
      kill child cleanly):
-     `/opt/venv/bin/python -m pytest -c /work/repo/pyproject.toml --rootdir=/work/repo --suite=core -n
-     <linux_workers> --dist worksteal -q -p no:cacheprovider --basetemp=/tmp/pytest
-     --junitxml=/out/junit.xml -o faulthandler_timeout=120 --durations=20`
-     plus selected test paths if selection is ever enabled (in first delivery full Linux `core`). Note `python -m
+     `/opt/venv/bin/python -m pytest -c /work/repo/pyproject.toml --rootdir=/work/repo --suite=core
+     -m posix_only -n <linux_workers> --dist worksteal -q -p no:cacheprovider --basetemp=/tmp/pytest
+     --junitxml=/out/junit.xml -o faulthandler_timeout=120 --durations=20` (when calibrated `linux_workers`
+     resolves to `1`, omit `-n` and `--dist` to avoid unnecessary xdist overhead on a small POSIX subset).
+     Never run non-`posix_only` tests here (Architect rule 5 — no duplication with host `pytest`). Note `python -m
      pytest` inside container runs inside Docker (`docker exec`), NOT through host `uv run` — `UV_SHIM` on host
      intercepts `docker` instead (docker shim in `test_local_ci` must simulate `docker create/start/exec/rm/ps`).
   7. Even on non-zero pytest exit code, container main process is still running -> fetch `/out/junit.xml` via
@@ -753,10 +783,13 @@ with `HEAD^{tree}` verification.
     by independent Test Engineer (ok, daemon-down fail in Full and with `-Linux` in Fast, `-SkipLinux` skip, Fast
     default skip, incomplete/empty JUnit fail, pytest fail still extracts JUnit, cleanup failure -> fail, no
     owned containers left).
-  - Real Docker build & calibration on host: calibrate `linux_test_workers`/`linux_cpus` and `parallel_linux`
-    overlap by `>= +5%` rule; write measured constants into defaults and tables into `CI_TODO.md`. Confirm
-    `posix_only` tests that were skipped on Windows actually RUN and PASS inside Linux container (report exact
-    count of previously-skipped POSIX cases executed on Linux).
+  - Real Docker build & calibration on host: calibrate `linux_test_workers`/`linux_cpus` on the `posix_only`
+    subset (include small/serial worker counts since subset is small — follow the `>= +5%` step rule honestly,
+    choosing serial if parallel workers do not give `>= +5%`) and test `parallel_linux` overlap by `>= +5%` rule
+    (enable default overlap ONLY if `>= +5%`, else keep sequential default and record rejected step). Write
+    measured constants into defaults and tables into `CI_TODO.md`. Confirm `posix_only` tests skipped on Windows
+    RUN and PASS inside Linux container (report exact count), and verify zero duplicated executed nodeids
+    between Windows `pytest` and Linux `linux-posix` JUnits.
   - Re-run Windows worker calibration once more after final stage/test additions to confirm defaults still hold.
 - **MC6 (`[route: no-openai]` — NOT in this file):** tracked separately in `CI_ISOLATION_TODO.md`. Runs last via
   `safe` cards only. Standard cards never read that file or its diffs.
@@ -882,9 +915,39 @@ uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
 
 To be filled by root Techlead from raw measured runs (no estimates presented as measurements).
 
-- Pre-overhaul (corpus: 10 Windows test files only, 324 passed / 4 skipped): Fast `-SkipLaunch` 384,237 ms wall,
-  `test` 382,344 ms; Full 650–809 s with coverage 28.60% (`warn`), `browser` 1 smoke test.
-- MC1 full Windows-compatible `core` baseline (pre-xdist sharding): `<record here>`.
+- Pre-overhaul (corpus: 10 Windows test files only, 324 passed / 4 skipped = 328 tests): Fast `-SkipLaunch`
+  384,237 ms wall, `test` 382,344 ms; Full 650–809 s with coverage 28.60% (`warn`), `browser` 1 smoke test.
+- MC1 full Windows-compatible `core` (corpus: `--suite=core` on Windows, 3,674 nodeids = 3,613 passed + 61
+  skipped (`posix_only` + pre-existing platform/env skips); 0 failed):
+  - Full `pwsh -NoProfile -File ./ci.ps1 -SkipLaunch -TestWorkers 8`: exit code 0, `status="warn"` (only approved
+    C6 Pillow advisory `warn`), `ci.passed=true`, `ci.full_scope=true`, `duration_ms=670770`. Stages:
+    `coverage` fresh `ok` **604,945 ms**, **87.88%** line coverage (`lines_percent=87.8783680820115`,
+    `test_counts={total: 3674, passed: 3613, skipped: 61, failed: 0}`); `browser` `ok` 21,382 ms (1 real
+    terminal Chrome smoke test passed); `security` `warn` 16,576 ms (C6 Pillow exception only, npm passed);
+    `build` `ok` 12,364 ms. Note `test` correctly `skip` (`Measured in coverage stage`).
+  - Fast `pwsh -NoProfile -File ./ci.ps1 -Fast -SkipLaunch -TestWorkers 8`: exit code 0, `status="ok"`,
+    `ci.passed=true`, `ci.full_scope=false`, `duration_ms=593157`, `test` fresh `ok` **563,858 ms**
+    (3,613 passed / 61 skipped). Immediate identical Fast rerun: `status="ok"`, `duration_ms=2170`, `test`
+    `cached` (15 ms) via `test-fast` stamp — Fast/Full stamps separated cleanly.
+  - Do NOT compare MC1 3,674-test wall time against pre-overhaul 328-test wall time as an optimization ratio:
+    corpus grew **11.2x** in executed tests. MC2 speed calibration uses THIS full Windows `core` corpus
+    (3,674 nodeids) consistently at every point.
+  - Triage of MC1 pre-commit QG incidents (all closed, no assertions/timeouts loosened):
+    - 3-shard default `Full` during external machine load (Architect later confirmed another project loading
+      PC) failed `coverage` at 1,445 s with 4 timeout failures (`test_ci` 30 s nested collect timeout,
+      `test_auto_title` 5 s turn timeout, 2 `test_interactive` turn timeouts); all 4 passed unmodified on
+      unchanged bytes in isolation (`4 passed in 74.91s`). Contained for MC1 by clean 8-worker QG runs on calm
+      host (all green); mandatory structural resolution in MC2 (xdist `worksteal` + duration scheduling +
+      harness speedups) with acceptance criterion that default-profile `ci.ps1` without `-TestWorkers` flag
+      passes green on this host.
+    - `browser` failed with `Chrome did not write DevToolsActivePort` even on calm machine: root-caused to
+      Chrome auto-update to `159.0.8154.109` refusing DevTools port when `USERPROFILE` is a temp directory
+      (set by `isolated_home`). Fixed in test helper `tests/test_web_e2e.py` `CDPPage.__init__` (child Chrome
+      `env` gets original `USERPROFILE` on Windows; `HOME`/`FREEHAND_HOME` stay temp, `--user-data-dir` fresh
+      temp). Verified by `browser` `ok` (21.4 s) and passing E2E browser tests.
+    - Review finding `MC1-03` (`CHANGES_REQUIRED` round 4 -> fixed round 5 `PASS`): `symlink_or_skip` used
+      `exc.winerror` directly, which is absent on POSIX `OSError` under monkeypatched `sys.platform`.
+      Changed to `getattr(exc, "winerror", None)` in `tests/conftest.py` (no test assertion edits).
 - MC2 xdist + duration calibration series: `<record here>`.
 - MC5 Linux worker and overlap calibration series: `<record here>`.
 

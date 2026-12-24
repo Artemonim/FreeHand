@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +18,7 @@ from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, 
                    make_session, say, transcript)
 from waiting import wait_until
 from freehand import control, export, headless, session, textutil
-from freehand.runtime import agent as runtime, progress
+from freehand.runtime import agent as runtime, progress, shellenv
 
 
 # * Turns
@@ -102,6 +103,7 @@ def test_an_interrupt_closes_open_tool_calls_and_tells_the_model(tmp_path):
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 
+@pytest.mark.posix_only
 def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
     try:
@@ -329,7 +331,14 @@ def test_interrupt_stops_a_running_command_and_the_session_goes_on(tmp_path):
             assert time.monotonic() - t0 < 5
             assert any(e["type"] == "interrupt" for e in c.conversation()["history"])
             pid = int(pid_file.read_text())
-            wait_until(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
+            ps = "ps"
+            if os.name == "nt":
+                # * Bash writes an MSYS PID, so query the same distribution's process table.
+                bash = Path(shellenv.resolve_windows_bash(os.environ))
+                ps = bash.with_name("ps.exe")
+                if not ps.is_file():
+                    ps = bash.parents[1] / "usr/bin/ps.exe"
+            wait_until(lambda: subprocess.run([ps, "-p", str(pid)], capture_output=True).returncode != 0,
                        what="the command's process to exit")
             c.send("ok, what happened?")
             wait_until(lambda: not c.busy, what="the turn after the command stopped")

@@ -76,9 +76,10 @@ def test_pre_and_post_bash_hooks_block_and_record(tmp_path):
     post_script.write_text(
         f"import json, sys\nopen({str(log_file)!r}, 'a').write(sys.stdin.read())\n"
     )
+    python = Path(sys.executable).as_posix()
     session.save_setting("hooks", {
-        "pre_bash": [f"{sys.executable} {pre_script}"],
-        "post_bash": [f"{sys.executable} {post_script}"],
+        "pre_bash": [shlex.join([python, pre_script.as_posix()])],
+        "post_bash": [shlex.join([python, post_script.as_posix()])],
     })
     srv = FakeResponses([
         [call("bash", 1, command="echo forbidden")],
@@ -138,8 +139,8 @@ def test_an_observational_hook_that_starts_a_background_process_returns_at_once(
 def test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent(tmp_path, monkeypatch):
     script = tmp_path / "refuse.py"
     script.write_text("import sys\nprint('refused on stdout')\nsys.exit(1)\n")
-    monkeypatch.setattr(hooks, "configured",
-                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 5.0}])
+    command = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
+    monkeypatch.setattr(hooks, "configured", lambda event: [{"command": command, "timeout_s": 5.0}])
     assert hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True) == "refused on stdout"
 
 
@@ -291,6 +292,8 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     doc_out = capsys.readouterr().out
     assert "Freehand" in doc_out and "git" in doc_out and "disk" in doc_out
 
+    if os.name == "nt":
+        return  # * Only doctor is available natively on Windows.
     assert cli.main(["gc", "--dry-run"]) == 0
     dry_out = capsys.readouterr().out
     assert "would remove" in dry_out and old_trash.exists() and orphan_trace.exists()
@@ -310,9 +313,10 @@ def test_doctor_redacts_proxy_userinfo(tmp_path, isolated_home, capsys, monkeypa
 
     cli.main(["doctor"])
     out = capsys.readouterr().out
-    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
-    assert "HTTP_PROXY=***@plain-proxy.example:8080" in out
-    assert "ALL_PROXY=socks5://proxy.example:1080" in out
+    if os.name != "nt":
+        assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+        assert "HTTP_PROXY=***@plain-proxy.example:8080" in out
+        assert "ALL_PROXY=socks5://proxy.example:1080" in out
     assert "user:password" not in out
 
 
@@ -327,7 +331,8 @@ def test_doctor_redacts_a_proxy_password_that_is_not_percent_encoded(secret, tmp
 
     cli.main(["doctor"])
     out = capsys.readouterr().out
-    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+    if os.name != "nt":
+        assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
     assert secret not in out and "user:" not in out
 
 
@@ -340,10 +345,12 @@ def test_doctor_shows_a_malformed_proxy_instead_of_failing(tmp_path, isolated_ho
 
     assert cli.main(["doctor"]) in (0, 1)
     out = capsys.readouterr().out
-    assert "HTTPS_PROXY=http://***@[::1:8080" in out and "NO_PROXY=localhost,127.0.0.1,.corp.example" in out
+    if os.name != "nt":
+        assert "HTTPS_PROXY=http://***@[::1:8080" in out and "NO_PROXY=localhost,127.0.0.1,.corp.example" in out
     assert "password" not in out
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize("web", [False, True], ids=["cli", "web"])
 def test_gc_retention_starts_when_session_moves_to_trash(web, tmp_path, isolated_home):
     if web:
@@ -368,6 +375,7 @@ def test_gc_retention_starts_when_session_moves_to_trash(web, tmp_path, isolated
     assert not dest.exists()
 
 
+@pytest.mark.posix_only
 def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_trashed_session(tmp_path, isolated_home):
     unmounted = isolated_home / "snapshots" / "usb-1234"          # a project on a drive that is not plugged in
     unmounted.mkdir(parents=True)
@@ -389,6 +397,7 @@ def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_tras
     assert not unmounted.exists()
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize("has_lock_file", [True, False], ids=["ran", "never-ran"])
 def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, isolated_home, monkeypatch):
     import fcntl
@@ -439,7 +448,7 @@ def test_an_interrupted_save_leaves_the_previous_session_files(kind, tmp_path, i
     assert c.messages() == [{"text": "first"}]
 
 
-def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys):
+def _check_catalog_sync(capsys):
     catalog = {
         "acme": {
             "models": {
@@ -477,7 +486,12 @@ def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys
     assert session.context_window("acme-coder-9") == 512000
     cost = stats.estimate("acme-coder-9", 1_000_000, 0, 0, 1_000_000)
     assert cost == pytest.approx(10.0)
-    # Gateway-prefixed built-in model also resolves via base_model
+
+
+def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys):
+    if os.name != "nt":
+        _check_catalog_sync(capsys)
+    # * Gateway-prefixed built-in models resolve even without a catalog sync.
     assert stats.estimate("gw-gpt-6-astra", 1_000_000, 0, 0, 0) == pytest.approx(10.0)
 
 

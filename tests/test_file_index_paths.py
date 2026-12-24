@@ -8,8 +8,13 @@ import pytest
 from freehand.server import Hub
 
 
-@pytest.mark.parametrize("name", ['quoted"name.py', "back\\slash.py", "tab\tname.py", "line\nname.py",
-                                  "中文.py", "résumé.py"])
+@pytest.mark.parametrize("name", [
+    pytest.param('quoted"name.py', marks=pytest.mark.posix_only),
+    pytest.param("back\\slash.py", marks=pytest.mark.posix_only),
+    pytest.param("tab\tname.py", marks=pytest.mark.posix_only),
+    pytest.param("line\nname.py", marks=pytest.mark.posix_only),
+    "中文.py", "résumé.py",
+])
 @pytest.mark.parametrize("tracked", [False, True])
 def test_the_browser_lists_and_finds_files_by_their_actual_names(tmp_path, name, tracked):
     # * Git quotes or escapes these names without NUL delimiters.

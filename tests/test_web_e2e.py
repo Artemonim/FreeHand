@@ -29,6 +29,8 @@ from fakes import FakeResponses, call, say
 from freehand import server, session
 from freehand.runtime import providers, wsclient
 
+_ORIGINAL_USERPROFILE = os.environ.get("USERPROFILE")
+
 
 def _find_chrome() -> str | None:
     candidates = [
@@ -64,7 +66,12 @@ class CDPPage:
         if sys.platform.startswith("linux") and (os.environ.get("CI") or os.environ.get("FREEHAND_CHROME_NO_SANDBOX")):
             args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
         args.append("about:blank")
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        chrome_env = None
+        if sys.platform == "win32" and _ORIGINAL_USERPROFILE:
+            # * Chrome 159 blocks DevTools with a temporary USERPROFILE. --user-data-dir keeps the profile isolated.
+            chrome_env = os.environ.copy()
+            chrome_env["USERPROFILE"] = _ORIGINAL_USERPROFILE
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=chrome_env)
         try:
             ws_url = self._wait_ws_url()
             self.ws = wsclient.WebSocket(ws_url, {}, timeout=45.0)

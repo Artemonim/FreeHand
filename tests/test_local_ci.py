@@ -2037,7 +2037,8 @@ def test_security_failure_is_not_trusted_and_pipeline_stops(tmp_path, ci_shims):
     report2 = _load_report(root)
     assert report2["status"] == "fail"
     assert _stages(report2)["security"]["status"] == "fail"
-    assert _stages(report2)["test"]["status"] == "cached"
+    assert _stages(report2)["test"]["status"] == "skip"
+    assert _stages(report2)["coverage"]["status"] == "cached"
     assert _npm_audit_count(npm_log) == 2
 
 
@@ -2047,7 +2048,8 @@ def test_manual_cache_overrides_revoke_preexisting_trust(tmp_path, ci_shims):
     root = _make_fixture(tmp_path, lock=True)
     bash = _make_fake_bash(tmp_path / "bash/bash.exe")
     npm_log = tmp_path / "npm-log.jsonl"
-    env = _base_env(ci_shims, bash, FAKE_NPM_LOG=str(npm_log))
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_NPM_LOG=str(npm_log), FAKE_UV_LOG=str(uv_log))
     args = ("-SkipLaunch", "-SkipBrowser", "-SkipBuild")
     cache = root / ".ci_cache"
 
@@ -2057,6 +2059,7 @@ def test_manual_cache_overrides_revoke_preexisting_trust(tmp_path, ci_shims):
     _validate_report(first_report)
     assert _stages(first_report)["security"]["status"] == "ok"
     assert (cache / "security.trusted").is_file()
+    assert _uv_stage_count(uv_log, "coverage") == 1
 
     unavailable = dict(env, FAKE_NPM_MODE="netfail")
     second = _run_ci(root, unavailable, *args, "-NoCache")
@@ -2064,7 +2067,8 @@ def test_manual_cache_overrides_revoke_preexisting_trust(tmp_path, ci_shims):
     second_report = _load_report(root)
     _validate_report(second_report)
     stages = _stages(second_report)
-    assert stages["test"]["status"] == "ok"
+    assert stages["test"]["status"] == "skip"
+    assert _uv_stage_count(uv_log, "coverage") == 2
     assert stages["security"]["status"] == "fail"
     assert not (cache / "security.trusted").exists()
     assert _npm_audit_count(npm_log) == 2
@@ -2683,3 +2687,282 @@ def test_launch_stage_requires_output_from_version_and_help(
     else:
         assert report["status"] == "fail" and report["ci"]["passed"] is False
         assert not (root / ".ci_cache/launch.trusted").exists()
+
+
+STAMP_EXTENSIONS = ("sha256", "trusted", "meta.json")
+
+
+def _stamp_bytes(prefix: Path) -> dict[str, bytes]:
+    return {ext: Path(f"{prefix}.{ext}").read_bytes() for ext in STAMP_EXTENSIONS}
+
+
+def _write_trusted_meta(prefix: Path, key: str, meta: dict) -> None:
+    """Write a caller-signed metadata cache entry using build.ps1's UTF-8 key+meta digest."""
+    meta_text = json.dumps(meta, ensure_ascii=False, indent=1)
+    trust = hashlib.sha256((key + meta_text).encode("utf-8")).hexdigest()
+    Path(f"{prefix}.meta.json").write_bytes(meta_text.encode("utf-8"))
+    Path(f"{prefix}.trusted").write_bytes(trust.encode("ascii"))
+
+
+@requires_ci
+def test_full_scope_reports_profile_and_skip_flags(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="80",
+        FREEHAND_CHROME=sys.executable,
+    )
+    common = ("-SkipLaunch", "-TestWorkers", "1")
+
+    fast = _run_ci(root, env, "-Fast", *common)
+    assert fast.returncode == 0, fast.stdout + fast.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["profile"] == "Fast" and report["status"] == "ok"
+    assert report["ci"]["passed"] is True and report["ci"]["full_scope"] is False
+    stages = _stages(report)
+    assert stages["test"]["status"] == "ok"
+    for name in ("coverage", "browser", "security", "build", "launch"):
+        assert stages[name]["status"] == "skip"
+    assert "coverage" not in report["metrics"]
+
+    warn_env = dict(env, FAKE_UV_COVERAGE_PERCENT="60")
+    warn = _run_ci(root, warn_env, *common)
+    assert warn.returncode == 0, warn.stdout + warn.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["profile"] == "Full" and report["status"] == "warn"
+    assert report["ci"]["passed"] is True and report["ci"]["full_scope"] is True
+    stages = _stages(report)
+    assert stages["coverage"]["status"] == "warn"
+    for name in ("browser", "security", "build"):
+        assert stages[name]["status"] == "ok"
+    assert report["metrics"]["coverage"]["status"] == "warn"
+
+    full = _run_ci(root, env, *common)
+    assert full.returncode == 0, full.stdout + full.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["profile"] == "Full" and report["status"] == "ok"
+    assert report["ci"]["passed"] is True and report["ci"]["full_scope"] is True
+    assert report["ci"]["flags"]["SkipLaunch"] is True
+    stages = _stages(report)
+    assert stages["test"]["status"] == "skip"
+    assert stages["launch"]["status"] == "skip"
+    assert stages["coverage"]["status"] == "ok"
+    for name in ("browser", "security", "build"):
+        assert stages[name]["status"] in ("ok", "cached")
+    assert report["metrics"]["coverage"]["status"] == "ok"
+
+    for flag in ("-SkipCoverage", "-SkipBrowser", "-SkipSecurity", "-SkipBuild"):
+        result = _run_ci(root, env, *common, flag)
+        assert result.returncode == 0, result.stdout + result.stderr
+        report = _load_report(root)
+        _validate_report(report)
+        assert report["status"] == "ok" and report["profile"] == "Full"
+        assert report["ci"]["passed"] is True and report["ci"]["full_scope"] is False
+        assert report["ci"]["flags"][flag[1:]] is True
+        stages = _stages(report)
+        assert stages[flag[len("-Skip") :].lower()]["status"] == "skip"
+        if flag == "-SkipCoverage":
+            assert stages["test"]["status"] == "ok"
+
+
+@requires_ci
+def test_separate_test_fast_and_full_stamps_never_clobber(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="80",
+    )
+    cache = root / ".ci_cache"
+    fast_prefix = cache / "test-fast"
+    full_prefix = cache / "test"
+    cov_prefix = cache / "coverage"
+    common = ("-SkipLaunch", "-TestWorkers", "1")
+
+    first = _run_ci(root, env, "-Fast", *common)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+    fast_stamps = _stamp_bytes(fast_prefix)
+    for ext in STAMP_EXTENSIONS:
+        assert not Path(f"{full_prefix}.{ext}").exists()
+        assert not Path(f"{cov_prefix}.{ext}").exists()
+
+    full_test = _run_ci(
+        root,
+        env,
+        *common,
+        "-SkipBrowser",
+        "-SkipBuild",
+        "-SkipSecurity",
+        "-SkipCoverage",
+    )
+    assert full_test.returncode == 0, full_test.stdout + full_test.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "ok"
+    full_stamps = _stamp_bytes(full_prefix)
+    assert full_stamps["sha256"] != fast_stamps["sha256"]
+    assert full_stamps["trusted"] != fast_stamps["trusted"]
+    assert _stamp_bytes(fast_prefix) == fast_stamps
+    assert _uv_stage_count(uv_log, "test") == 2
+
+    fast_cached = _run_ci(root, env, "-Fast", *common)
+    assert fast_cached.returncode == 0, fast_cached.stdout + fast_cached.stderr
+    assert _stages(_load_report(root))["test"]["status"] == "cached"
+    assert _uv_stage_count(uv_log, "test") == 2
+    assert _stamp_bytes(full_prefix) == full_stamps
+    assert _stamp_bytes(fast_prefix) == fast_stamps
+
+    measured = _run_ci(
+        root,
+        env,
+        *common,
+        "-SkipBrowser",
+        "-SkipBuild",
+        "-SkipSecurity",
+    )
+    assert measured.returncode == 0, measured.stdout + measured.stderr
+    stages = _stages(_load_report(root))
+    assert stages["test"]["status"] == "skip"
+    assert stages["coverage"]["status"] == "ok"
+    assert _stamp_bytes(full_prefix) == full_stamps
+    assert _stamp_bytes(fast_prefix) == fast_stamps
+    assert _uv_stage_count(uv_log, "test") == 2
+    for ext in STAMP_EXTENSIONS:
+        assert Path(f"{cov_prefix}.{ext}").is_file()
+
+    cleaned = _run_ci(root, env, "-Fast", "-Clean", *common)
+    assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
+    stages = _stages(_load_report(root))
+    assert stages["test"]["status"] == "ok"
+    assert stages["coverage"]["status"] == "skip"
+    assert _uv_stage_count(uv_log, "test") == 3
+    for ext in STAMP_EXTENSIONS:
+        assert Path(f"{fast_prefix}.{ext}").is_file()
+        assert not Path(f"{full_prefix}.{ext}").exists()
+        assert not Path(f"{cov_prefix}.{ext}").exists()
+
+
+@requires_ci
+def test_trusted_test_and_coverage_cache_require_full_scope(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="80",
+    )
+    cache = root / ".ci_cache"
+
+    def assert_full_scope_cache(
+        stage: str, prefix_name: str, base_args: tuple[str, ...]
+    ) -> None:
+        prefix = cache / prefix_name
+        key = Path(f"{prefix}.sha256").read_text(encoding="utf-8")
+        meta_path = Path(f"{prefix}.meta.json")
+        clean_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert clean_meta["details"]["cache_scope"] == "full"
+
+        # * Control: a valid caller-computed signature with full scope replays from cache.
+        _write_trusted_meta(prefix, key, clean_meta)
+        control = _run_ci(root, env, *base_args)
+        assert control.returncode == 0, control.stdout + control.stderr
+        assert _stages(_load_report(root))[stage]["status"] == "cached"
+        assert _uv_stage_count(uv_log, stage) == 1
+
+        for mode in ("partial", "missing"):
+            meta = copy.deepcopy(clean_meta)
+            if mode == "partial":
+                meta["details"]["cache_scope"] = "partial"
+            else:
+                del meta["details"]["cache_scope"]
+            _write_trusted_meta(prefix, key, meta)
+            assert Path(f"{prefix}.sha256").read_text(encoding="utf-8") == key
+            before = _uv_stage_count(uv_log, stage)
+            rerun = _run_ci(root, env, *base_args)
+            assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+            stage_report = _stages(_load_report(root))[stage]
+            assert stage_report["status"] == "ok"
+            assert stage_report["details"]["cache_scope"] == "full"
+            assert _uv_stage_count(uv_log, stage) == before + 1
+
+    fast_args = ("-Fast", "-SkipLaunch", "-TestWorkers", "1")
+    fast = _run_ci(root, env, *fast_args)
+    assert fast.returncode == 0, fast.stdout + fast.stderr
+    fast_stage = _stages(_load_report(root))["test"]
+    assert fast_stage["status"] == "ok"
+    assert fast_stage["details"]["cache_scope"] == "full"
+    assert_full_scope_cache("test", "test-fast", fast_args)
+
+    cov_args = (
+        "-SkipLaunch",
+        "-SkipBrowser",
+        "-SkipSecurity",
+        "-SkipBuild",
+        "-TestWorkers",
+        "1",
+    )
+    measured = _run_ci(root, env, *cov_args)
+    assert measured.returncode == 0, measured.stdout + measured.stderr
+    measured_stages = _stages(_load_report(root))
+    assert measured_stages["test"]["status"] == "skip"
+    assert measured_stages["coverage"]["status"] == "ok"
+    assert measured_stages["coverage"]["details"]["cache_scope"] == "full"
+    assert_full_scope_cache("coverage", "coverage", cov_args)
+
+
+@requires_ci
+def test_coverage_stage_reports_and_replays_test_counts(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="80",
+    )
+    args = (
+        "-SkipLaunch",
+        "-SkipBrowser",
+        "-SkipSecurity",
+        "-SkipBuild",
+        "-TestWorkers",
+        "1",
+    )
+
+    first = _run_ci(root, env, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    report1 = _load_report(root)
+    _validate_report(report1)
+    assert report1["status"] == "ok" and report1["ci"]["passed"] is True
+    stages1 = _stages(report1)
+    assert stages1["test"]["status"] == "skip"
+    assert stages1["coverage"]["status"] == "ok"
+    assert report1["metrics"]["coverage"]["status"] == "ok"
+    details = stages1["coverage"]["details"]
+    assert details["cache_scope"] == "full"
+    counts = report1["metrics"]["test_counts"]
+    assert counts == details["counts"]
+    assert counts["failed"] == 0 and counts["passed"] == counts["total"] > 0
+
+    second = _run_ci(root, env, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    report2 = _load_report(root)
+    _validate_report(report2)
+    stages2 = _stages(report2)
+    assert stages2["test"]["status"] == "skip"
+    assert stages2["coverage"]["status"] == "cached"
+    assert report2["metrics"]["test_counts"] == counts
+    assert report2["metrics"]["coverage"] == report1["metrics"]["coverage"]
+    assert _uv_stage_count(uv_log, "coverage") == 1

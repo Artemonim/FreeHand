@@ -368,6 +368,7 @@ def test_two_servers_keep_their_tokens_separate(tmp_path):
         second.close()
 
 
+@pytest.mark.posix_only
 def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tmp_path):
     import os
     import signal
@@ -1156,7 +1157,7 @@ def test_markdown_shows_a_local_image_and_leaves_one_on_the_web_a_link(tmp_path)
         pytest.skip("node is not installed")
     md = (P(server.__file__).parent / "web" / "md.js").read_text(encoding="utf-8")
     script = md + "\nconsole.log(markdown('Here: ![the chart](out/chart.png) and ![x](https://example.com/a.png)'));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", check=True).stdout
     assert '<img class="md-img" alt="the chart" data-path="out/chart.png">' in out
     # the picture on the web is not fetched; the link carries only its site's icon
     web = out.split(" and ")[1]
@@ -1808,3 +1809,34 @@ def test_subagent_auto_background_roundtrip_and_idle_timeout_providers(client):
             })
             assert status == 400 and response.get("error"), (provider, invalid, response)
             assert path.read_bytes() == before
+
+
+def test_non_git_files_lists_relative_posix_paths_with_nested_and_unicode_names(project):
+    cwd = project.hub.cwd
+    assert not (cwd / ".git").exists()
+    (cwd / "src" / "deep").mkdir(parents=True)
+    (cwd / "src" / "deep" / "cart.py").write_text("x = 1\n", encoding="utf-8")
+    (cwd / "notes").mkdir()
+    (cwd / "notes" / "release notes 中文.md").write_text("# notes\n", encoding="utf-8")
+    (cwd / "cart-root.txt").write_text("root\n", encoding="utf-8")
+
+    expected = {"src/deep/cart.py", "notes/release notes 中文.md", "cart-root.txt"}
+    status, data = project.request("/api/files?q=")
+    assert status == 200
+    listed = data["files"]
+    assert expected.issubset(set(listed))
+    for name in listed:
+        assert "\\" not in name and not name.startswith(("/", "./"))
+        assert not re.match(r"^[A-Za-z]:", name) and ".." not in name.split("/")
+        assert str(cwd) not in name
+
+    for query, wanted in (
+        ("cart", "src/deep/cart.py"),
+        ("cart", "cart-root.txt"),
+        ("release notes", "notes/release notes 中文.md"),
+        ("中文", "notes/release notes 中文.md"),
+    ):
+        status, found = project.request(f"/api/files?q={urllib.parse.quote(query)}")
+        assert status == 200
+        assert wanted in found["files"], (query, found)
+        assert found["files"] and set(found["files"]).issubset(expected)

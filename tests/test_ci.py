@@ -1,6 +1,7 @@
 """Routing may save work, but it must never omit a test or turn an incomplete release green."""
 import argparse
 import ast
+import errno
 import importlib.util
 import json
 import os
@@ -473,6 +474,7 @@ def chrome_bundle(tmp_path, name='arm64'):
     return binary
 
 
+@pytest.mark.posix_only
 def test_prepare_chrome_restores_app_bundle_and_preserves_resources_and_source(tmp_path):
     binary = chrome_bundle(tmp_path)
     prepared = ci.prepare_chrome(binary, 'macOS', tmp_path / 'runner')
@@ -483,6 +485,7 @@ def test_prepare_chrome_restores_app_bundle_and_preserves_resources_and_source(t
     assert resource.is_symlink() and resource.read_text() == 'test version'
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize('platform,bundle', [('Linux', 'chrome-linux'), ('macOS', 'Chrome.app')])
 def test_prepare_chrome_leaves_native_paths_unchanged(tmp_path, platform, bundle):
     binary = chrome_bundle(tmp_path, bundle)
@@ -500,6 +503,7 @@ def test_prepare_chrome_rejects_missing_or_malformed_macos_bundles(tmp_path):
         ci.prepare_chrome(executable, 'macOS', tmp_path / 'runner')
 
 
+@pytest.mark.posix_only
 def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp_path, monkeypatch):
     binary = chrome_bundle(tmp_path)
     output = tmp_path / 'env'
@@ -516,3 +520,70 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     browser = workflow.split('\n  browser:\n', 1)[1].split('\n  runtime-stdlib:\n', 1)[0]
     assert browser.index('ci.py chrome') < browser.index('-k browser_connects') < browser.index('--suite=browser')
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in browser
+
+
+class _FakeSymlinkLink:
+    def __init__(self, error=None):
+        self.error = error
+        self.calls = []
+
+    def symlink_to(self, target, *, target_is_directory=False):
+        self.calls.append((target, target_is_directory))
+        if self.error is not None:
+            raise self.error
+
+
+def _symlink_os_error(errno_num=None, winerror=None):
+    exc = OSError('simulated symlink failure')
+    if errno_num is not None:
+        exc.errno = errno_num
+    if winerror is not None:
+        exc.winerror = winerror
+    return exc
+
+
+def test_symlink_or_skip_forwards_target_and_directory_flag(tmp_path):
+    target = tmp_path / 'target dir'
+    link = _FakeSymlinkLink()
+    assert conftest.symlink_or_skip(link, target, target_is_directory=True) is None
+    assert link.calls == [(target, True)]
+
+    default_link = _FakeSymlinkLink()
+    assert conftest.symlink_or_skip(default_link, target) is None
+    assert default_link.calls == [(target, False)]
+
+
+@pytest.mark.parametrize('platform_name', ['win32', 'linux'])
+@pytest.mark.parametrize('kind', ['winerror', 'eacces', 'eperm'])
+def test_symlink_or_skip_skips_only_windows_privilege_denial(monkeypatch, platform_name, kind):
+    if kind == 'winerror':
+        error = _symlink_os_error(winerror=1314)
+    elif kind == 'eacces':
+        error = _symlink_os_error(errno_num=errno.EACCES)
+    else:
+        error = _symlink_os_error(errno_num=errno.EPERM)
+    monkeypatch.setattr(sys, 'platform', platform_name)
+    link = _FakeSymlinkLink(error)
+    if platform_name == 'win32':
+        with pytest.raises(pytest.skip.Exception):
+            conftest.symlink_or_skip(link, 'target')
+    else:
+        with pytest.raises(OSError) as caught:
+            conftest.symlink_or_skip(link, 'target')
+        assert caught.value is error
+    assert link.calls == [('target', False)]
+
+
+@pytest.mark.parametrize('platform_name', ['win32', 'linux'])
+def test_symlink_or_skip_reraises_non_privilege_errors(monkeypatch, platform_name):
+    monkeypatch.setattr(sys, 'platform', platform_name)
+    errors = [
+        (FileExistsError(errno.EEXIST, 'File exists'), FileExistsError),
+        (_symlink_os_error(errno_num=errno.ENOSPC, winerror=112), OSError),
+    ]
+    for error, expected in errors:
+        link = _FakeSymlinkLink(error)
+        with pytest.raises(expected) as caught:
+            conftest.symlink_or_skip(link, 'target')
+        assert caught.value is error
+        assert link.calls == [('target', False)]

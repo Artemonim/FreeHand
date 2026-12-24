@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import html_preview, server
 import test_web_files as files
 
@@ -72,21 +73,24 @@ def test_assets_are_relative_bounded_and_do_not_serve_other_files(client, docume
         assert status == 200 and body == b'local resource'
     for name in ('private.txt', '.env', 'auth.json', 'outside.css'):
         (client.hub.cwd / name).write_text('must not be served')
-    (folder / 'secret.css').symlink_to(client.hub.cwd / 'outside.css')
-    (folder / 'assets' / 'nested').symlink_to(client.hub.cwd, target_is_directory=True)
     (folder / 'private.txt').write_text('must not be served')
     (folder / '.hidden.json').write_text('{}')
     (folder / '.hidden-dir').mkdir()
     (folder / '.hidden-dir' / 'data.json').write_text('{}')
-    for path in ('../outside.css', '%2e%2e/outside.css', '%2fetc/hosts', 'secret.css', 'private.txt',
-                 'assets/nested/outside.css', 'assets/%2e%2e/%2e%2e/auth.json', '%00.css', '..%5coutside.css',
+    for path in ('../outside.css', '%2e%2e/outside.css', '%2fetc/hosts', 'private.txt',
+                 'assets/%2e%2e/%2e%2e/auth.json', '%00.css', '..%5coutside.css',
                  '', 'assets/', '/etc/hosts', 'missing.css', '.hidden.json', '.hidden-dir/data.json'):
         assert fetch(base + path)[0] == 404
     port_root = data['preview_url'].split('/', 3)[0:3]
     assert fetch('/'.join(port_root) + '/unknown/index.html')[0] == 404
     assert fetch('/'.join(port_root) + '/api/state')[0] == 404
-    monkeypatch.setattr(html_preview, 'ASSET_MAX', 2)
-    assert fetch(base + 'assets/main.js')[0] == 413
+    with monkeypatch.context() as patch:
+        patch.setattr(html_preview, 'ASSET_MAX', 2)
+        assert fetch(base + 'assets/main.js')[0] == 413
+    symlink_or_skip(folder / 'secret.css', client.hub.cwd / 'outside.css')
+    assert fetch(base + 'secret.css')[0] == 404
+    symlink_or_skip(folder / 'assets' / 'nested', client.hub.cwd, target_is_directory=True)
+    assert fetch(base + 'assets/nested/outside.css')[0] == 404
 
 
 def test_native_browser_and_editor_actions_are_explicit_and_type_checked(client, document, launches, monkeypatch):
@@ -140,5 +144,5 @@ def test_preview_service_starts_lazily_and_closes_with_app(client, document):
     service = client.hub.html_previews
     httpd = service.httpd
     assert httpd is not None
-    client.httpd.server_close()
+    client.close()
     assert service.httpd is None and not service.roots and httpd.socket.fileno() == -1

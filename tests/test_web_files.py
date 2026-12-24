@@ -1,6 +1,7 @@
 """Reply links use the session's cwd and open only after a click. Native launchers are always mocked."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from html import escape
 import subprocess
@@ -10,6 +11,7 @@ from urllib.parse import quote
 
 import pytest
 
+from conftest import symlink_or_skip
 from freehand import server, session
 from waiting import wait_until
 from test_server import Client
@@ -225,15 +227,20 @@ def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_pa
 def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches):
     sid = client.request("/api/sessions", {})[1]["id"]
     cwd = client.hub.cwd
-    (cwd / "escape.pdf").symlink_to("/etc/hosts")
-    invalid = ["missing.pdf", "escape.pdf", "/etc/hosts", "../../../../../../etc/hosts", "file://remote/etc/hosts",
-               "//remote/etc/hosts", "https://example.com/a.pdf", "\x00a.pdf", "a%00.pdf", "file://[bad/a.pdf", ""]
-    for path in invalid:
+
+    def check_refused(path):
         query = quote(path, safe="")
         for route in ("file-info", "download"):
             assert client.request(f"/api/sessions/{sid}/{route}?path={query}")[0] in (400, 404)
         assert client.request(f"/api/sessions/{sid}/file-action", {"path": path, "action": "open"})[0] in (400, 404)
-    assert not launches
+        assert not launches
+
+    for path in ("missing.pdf", "/etc/hosts", "../../../../../../etc/hosts", "file://remote/etc/hosts",
+                 "//remote/etc/hosts", "https://example.com/a.pdf", "\x00a.pdf", "a%00.pdf", "file://[bad/a.pdf", ""):
+        check_refused(path)
+    outside = Path(__file__).resolve() if os.name == "nt" else Path("/etc/hosts")
+    symlink_or_skip(cwd / "escape.pdf", outside)
+    check_refused("escape.pdf")
 
 
 def test_native_actions_are_authenticated_post_only_and_use_argv(client, launches):
@@ -260,7 +267,10 @@ def test_native_actions_are_authenticated_post_only_and_use_argv(client, launche
 def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, launches, monkeypatch):
     sid = client.request("/api/sessions", {})[1]["id"]
     at = f"/api/sessions/{sid}"
-    for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", "exec.pdf"):
+    names = ["run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm"]
+    if os.name != "nt":
+        names.append("exec.pdf")  # * Windows has no executable permission bit.
+    for name in names:
         path = client.hub.cwd / name
         path.write_text("<script>alert(1)</script>")
         if name == "exec.pdf":
