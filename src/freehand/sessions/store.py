@@ -65,9 +65,10 @@ def header(d: Path) -> dict[str, Any]:
     return data
 
 
-def info(d: Path) -> dict[str, Any]:
+def info(d: Path, *, interactive_only: bool = False) -> dict[str, Any]:
     data = _read_header(d)
-    if data is None:
+    # * Sidebar requests can skip headless transcripts before computing potentially expensive fallback titles.
+    if data is None or (interactive_only and not data.get("interactive")):
         return {}
     try:
         meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
@@ -177,13 +178,13 @@ def clip_title(line: str, limit: int = 80) -> str:
     return cut.rstrip(" ,;:-") + "…"
 
 
-def all_sessions() -> list[dict[str, Any]]:
+def all_sessions(*, interactive_only: bool = False) -> list[dict[str, Any]]:
     """Every session the person has sent a message in, or that has run a model call; the one they wrote to last
     first."""
     root = sessions_dir()
     if not root.is_dir():
         return []
-    found = [info(d) for d in root.iterdir() if d.is_dir() and (d / "session.json").exists()]
+    found = [info(d, interactive_only=interactive_only) for d in root.iterdir() if d.is_dir()]
     return sorted((s for s in found if s.get("turns") or s.get("has_messages")), key=lambda s: s["asked"],
                   reverse=True)
 

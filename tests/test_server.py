@@ -964,6 +964,102 @@ def test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_tak
     assert there in [path for path, _ in listed()]
 
 
+def test_overview_mixes_interactive_and_headless_sessions(tmp_path, client):
+    """The sidebar lists interactive sessions only while global session history keeps headless runs."""
+    def record(directory, text, when):
+        (directory / "messages.json").write_text(json.dumps([{"time": when, "text": text}]), encoding="utf-8")
+        (directory / "transcript.json").write_text(
+            json.dumps({"items": [{"role": "user", "content": text}]}), encoding="utf-8")
+
+    cwd = tmp_path.resolve()
+    other = cwd / "other"
+    other.mkdir()
+    interactive = session.create(cwd, interactive=True)
+    record(interactive, "Interactive title", 1)
+    headless_here = session.create(cwd, interactive=False)
+    record(headless_here, "Headless here", 2)
+    headless_other = session.create(other, interactive=False)
+    record(headless_other, "Headless elsewhere", 3)
+    interactive_scratch = session.create(None, interactive=True)
+    record(interactive_scratch, "Scratch title", 4)
+    headless_scratch = session.create(None, interactive=False)
+    record(headless_scratch, "Headless scratch", 5)
+
+    status, state = client.request("/api/state")
+    assert status == 200, state
+    assert [project["path"] for project in state["projects"]] == [str(cwd)]
+    rows = [row for project in state["projects"] for row in project["sessions"]]
+    assert [row["id"] for row in rows] == [interactive.name]
+    assert rows[0]["title"] == "Interactive title"
+    assert [row["id"] for row in state["sessions"]] == [interactive.name]
+    assert state["pinned"] == []
+    assert [row["id"] for row in state["no_project"]["sessions"]] == [interactive_scratch.name]
+
+    status, scratch = client.request("/api/state?no_project=1")
+    assert status == 200, scratch
+    assert [row["id"] for row in scratch["no_project"]["sessions"]] == [interactive_scratch.name]
+    assert scratch["no_project"]["sessions"][0]["title"] == "Scratch title"
+    assert {row["id"] for row in session.all_sessions()} == {
+        interactive.name, headless_here.name, headless_other.name,
+        interactive_scratch.name, headless_scratch.name,
+    }
+
+
+def test_sidebar_skips_headless_history_before_opening_it(tmp_path, client):
+    """A headless session is filtered from its header, so unreadable history cannot break the sidebar."""
+    cwd = tmp_path.resolve()
+    interactive = session.create(cwd, interactive=True)
+    (interactive / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    (interactive / "transcript.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": "Interactive title"}]}), encoding="utf-8")
+    headless = session.create(cwd, interactive=False)
+    (headless / "messages.json").mkdir()
+    (headless / "transcript.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": "Headless title"}]}), encoding="utf-8")
+
+    status, state = client.request("/api/state")
+    assert status == 200, state
+    rows = [row for project in state["projects"] for row in project["sessions"]]
+    assert [row["id"] for row in rows] == [interactive.name]
+    assert rows[0]["title"] == "Interactive title"
+
+
+def test_shutdown_refuses_a_running_terminal_and_allows_it_after_close(client, tmp_path):
+    """A background server stays up while an integrated terminal process is alive."""
+    session.set_trust(tmp_path, True)
+    status, made = client.request("/api/sessions", {})
+    assert status == 200, made
+    sid = made["id"]
+    calls = []
+    previous = client.hub.on_shutdown
+    client.hub.on_shutdown = lambda: calls.append(True)
+    terminal_id = None
+    try:
+        status, terminal = client.request("/api/workbench/terminal", {"session": sid, "action": "start"})
+        assert status == 200 and terminal["id"], terminal
+        terminal_id = terminal["id"]
+        wait_until(lambda: client.hub.workbench.terminals_running(), timeout=10, what="the terminal process")
+        status, ping = client.request("/api/ping")
+        assert status == 200 and ping["busy"] is True
+        status, refused = client.request("/api/shutdown", {})
+        assert status == 409 and calls == [], (status, refused)
+        status, closed = client.request(
+            "/api/workbench/terminal", {"session": sid, "id": terminal_id, "action": "close"})
+        assert status == 200 and closed == {"ok": True}
+        terminal_id = None
+        assert not client.hub.workbench.terminals_running()
+        status, done = client.request("/api/shutdown", {})
+        assert status == 200 and done == {"ok": True} and calls == [True]
+    finally:
+        if terminal_id is not None:
+            try:
+                client.request("/api/workbench/terminal", {"session": sid, "id": terminal_id, "action": "close"})
+            except Exception:
+                pass
+            client.hub.workbench.close()
+        client.hub.on_shutdown = previous
+
+
 def test_shift_enter_in_a_list_starts_the_next_item(tmp_path):
     """The composer's list continuation, run as it ships (node is not a dependency; skipped without it)."""
     import shutil

@@ -485,7 +485,7 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
     if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
         if hub.on_shutdown is None:
             raise ApiError(404, "Not found.")
-        if hub.busy():
+        if hub.busy() or hub.workbench.terminals_running() or hub.warming():
             raise ApiError(409, "Something is running here.")
         hub.on_shutdown()
         return {"ok": True}

@@ -167,6 +167,33 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         srv.close()
 
 
+def test_shutdown_refuses_warming_and_allows_it_after_stop(client):
+    """A background server with only keep-alive warming active is not stopped and loses its cache work."""
+    srv = FakeResponses([[say("Warmable answer")]], usage=RESPONSES_USAGE)
+    clock = VirtualClock(paused=True)
+    sid, controller, events = configure(client, srv, clock)
+    calls = []
+    previous = client.hub.on_shutdown
+    client.hub.on_shutdown = lambda: calls.append(True)
+    try:
+        state = complete_turn(client, events, sid, "Prepare warming")
+        turn = state["keepalive"]["turn"]
+        status, started = warm(client, sid, turn)
+        assert status == 200 and started["keepalive"]["active"] is True
+        status, ping = client.request("/api/ping")
+        assert status == 200 and ping["warming"] is True and ping["busy"] is False
+        status, refused = client.request("/api/shutdown", {})
+        assert status == 409 and calls == [], (status, refused)
+        assert warm(client, sid, turn, "stop")[0] == 200
+        status, done = client.request("/api/shutdown", {})
+        assert status == 200 and done == {"ok": True} and calls == [True]
+    finally:
+        stop_if_active(client, controller, sid)
+        close_keepalive(controller, clock)
+        client.hub.on_shutdown = previous
+        srv.close()
+
+
 def test_idle_warming_keeps_daemon_alive_without_subscribers(client):
     """The idle shutdown clock must pause for warming even after every browser has disconnected."""
     srv = FakeResponses([[say("Ready to keep warm")]], usage=RESPONSES_USAGE)

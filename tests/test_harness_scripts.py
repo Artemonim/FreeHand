@@ -1,6 +1,7 @@
 """Local desktop harness scripts: idle checks, install replace, and logon autostart."""
 from __future__ import annotations
 
+import base64
 import ctypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -643,10 +644,12 @@ def _write_install(tmp_path: Path, marker: str, app_exe: Path | None = None) -> 
 
 
 class _FakeService:
-    def __init__(self, ping: dict, state: dict | None = None, post_status: int = 200):
+    def __init__(self, ping: dict, state: dict | None = None, post_status: int = 200,
+                 state_gate: tuple[threading.Event, threading.Event] | None = None):
         self.ping = ping
         self.state = state or {"sessions": [], "pinned": [], "projects": [], "no_project": {"sessions": []}}
         self.post_status = post_status
+        self.state_gate = state_gate
         self.httpd = None
         self.thread = None
         self.url = ""
@@ -662,6 +665,10 @@ class _FakeService:
                 if path == "/api/ping":
                     payload = parent.ping
                 elif path == "/api/state":
+                    if parent.state_gate is not None:
+                        entered, release = parent.state_gate
+                        entered.set()
+                        release.wait(20)
                     payload = parent.state
                 else:
                     self.send_response(404)
@@ -1346,3 +1353,258 @@ def test_uv_tool_dry_run_and_busy_do_not_sync(tmp_path, mode):
             assert parsed["UV_TOOL"] == "would-sync"
     finally:
         _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
+
+
+_REST_STUB_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$global:FreehandTestRestResponses = $env:FREEHAND_TEST_REST_RESPONSES | ConvertFrom-Json
+$global:FreehandTestRestCalls = @{}
+function Invoke-RestMethod {
+    param(
+        [Parameter(Mandatory)][string]$Method,
+        [Parameter(Mandatory)][string]$Uri,
+        $Headers,
+        $ContentType,
+        $Body,
+        [int]$TimeoutSec = 0
+    )
+    $path = ([uri]$Uri).PathAndQuery
+    $verb = ([string]$Method).ToUpperInvariant()
+    $entry = [ordered]@{ method = $verb; path = $path; timeout = [int]$TimeoutSec }
+    $line = ConvertTo-Json -InputObject $entry -Compress
+    Add-Content -LiteralPath $env:FREEHAND_TEST_REST_LOG -Value $line -Encoding utf8
+    $property = $global:FreehandTestRestResponses.PSObject.Properties[$path]
+    if ($null -eq $property) { throw [System.InvalidOperationException]::new("Unexpected stub endpoint: $path") }
+    $actions = @($property.Value)
+    $index = 0
+    if ($global:FreehandTestRestCalls.ContainsKey($path)) {
+        $index = [int]$global:FreehandTestRestCalls[$path]
+    }
+    $action = $actions[[int][Math]::Min($index, $actions.Count - 1)]
+    $global:FreehandTestRestCalls[$path] = $index + 1
+    if ($action.kind -eq 'timeout') { throw [System.Threading.Tasks.TaskCanceledException]::new('stub timeout') }
+    if ($action.kind -eq 'error') { throw [System.InvalidOperationException]::new('stub failure') }
+    $limit = $action.PSObject.Properties['min_timeout']
+    if ($null -ne $limit -and [int]$TimeoutSec -lt [int]$limit.Value) {
+        throw [System.Threading.Tasks.TaskCanceledException]::new('stub slow endpoint')
+    }
+    return $action.PSObject.Properties['body'].Value
+}
+"""
+
+
+def _empty_overview() -> dict:
+    return {"sessions": [], "pinned": [], "projects": [], "no_project": {"sessions": []}}
+
+
+def _run_with_rest_stub(args: tuple[str, ...], *, env: dict[str, str], responses: dict,
+                         log_path: Path) -> subprocess.CompletedProcess[str]:
+    script = (f"{_REST_STUB_SCRIPT}\n& {_ps_quote(str(ROOT / 'run.ps1'))} {' '.join(args)}\n"
+              "exit $LASTEXITCODE\n")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    stub_env = {**env, "FREEHAND_TEST_REST_RESPONSES": json.dumps(responses),
+                "FREEHAND_TEST_REST_LOG": str(log_path)}
+    return subprocess.run(
+        [PWSH, "-NoProfile", "-EncodedCommand", encoded],
+        cwd=str(ROOT), capture_output=True, text=True, env=stub_env, timeout=60,
+    )
+
+
+def _rest_requests(log_path: Path) -> list[dict]:
+    if not log_path.is_file():
+        return []
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_status_retries_a_slow_overview_with_a_longer_timeout(tmp_path):
+    """A state read slower than the first timeout succeeds on the retry and reports that it retried."""
+    env = _harness_env(tmp_path)
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    responses = {
+        "/api/ping": [{"kind": "ok", "body": _idle_ping()}],
+        "/api/state": [{"kind": "timeout"}, {"kind": "ok", "min_timeout": 7, "body": _empty_overview()}],
+    }
+    result = _run_with_rest_stub(("status",), env=env, responses=responses, log_path=log)
+    parsed = fields(result.stdout)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert parsed["PING"] == "ok" and parsed["OVERVIEW"] == "ok"
+    assert parsed["OVERVIEW_RETRIED"] == "1" and parsed["STATUS"] == "idle"
+    state_requests = [item for item in _rest_requests(log) if item["path"] == "/api/state"]
+    assert len(state_requests) == 2
+    assert state_requests[1]["timeout"] >= 7
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+@pytest.mark.parametrize(("fresh", "reason"), [
+    ({"busy": True, "warming": False}, "service"),
+    ({"busy": False, "warming": True}, "keepalive"),
+])
+def test_update_rechecks_ping_after_a_retried_overview(tmp_path, fresh, reason):
+    """A service that becomes busy or starts warming during the overview retry blocks the update."""
+    env = _harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    (tmp_path / "startup" / "Freehand.lnk").write_bytes(b"")
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    ping = _idle_ping()
+    responses = {
+        "/api/ping": [
+            {"kind": "ok", "body": ping},
+            {"kind": "ok", "body": ping},
+            {"kind": "ok", "body": ping},
+            {"kind": "ok", "body": {**ping, **fresh}},
+        ],
+        "/api/state": [{"kind": "timeout"}, {"kind": "ok", "min_timeout": 7, "body": _empty_overview()}],
+        "/api/shutdown": [{"kind": "ok", "body": {}}],
+    }
+    result = _run_with_rest_stub(("update", "-SkipBuild", "-NoRestart"), env=env,
+                                 responses=responses, log_path=log)
+    parsed = fields(result.stdout)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert parsed["PING"] == "ok" and parsed["OVERVIEW"] == "ok"
+    assert parsed["OVERVIEW_RETRIED"] == "1" and parsed["BUSY_REASON"] == reason
+    assert parsed["BUSY"] == ("1" if reason == "service" else "0")
+    assert parsed["WARMING"] == ("1" if reason == "keepalive" else "0")
+    assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert [item["path"] for item in _rest_requests(log) if item["method"] == "POST"] == []
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_overview_timeout_blocks_update_without_retrying_other_requests(tmp_path):
+    """Repeated overview timeouts leave the state unknown, so the update refuses without shutting down."""
+    env = _harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    (tmp_path / "startup" / "Freehand.lnk").write_bytes(b"")
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    responses = {
+        "/api/ping": [{"kind": "ok", "body": _idle_ping()}],
+        "/api/state": [{"kind": "timeout"}],
+        "/api/shutdown": [{"kind": "ok", "body": {}}],
+    }
+    result = _run_with_rest_stub(("update", "-SkipBuild", "-NoRestart"), env=env,
+                                 responses=responses, log_path=log)
+    parsed = fields(result.stdout)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert parsed["PING"] == "ok" and parsed["OVERVIEW"] == "timeout"
+    assert parsed["OVERVIEW_RETRIED"] == "1"
+    assert parsed["BUSY"] == "1" and parsed["BUSY_REASON"] == "unknown"
+    assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+    requests = _rest_requests(log)
+    assert len([item for item in requests if item["path"] == "/api/state"]) == 2
+    assert not any(item["method"] == "POST" for item in requests)
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_overview_failure_is_not_retried_and_stays_unknown(tmp_path):
+    """A non-timeout overview error is diagnosed as failed, is not retried and cannot look like idle."""
+    env = _harness_env(tmp_path)
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    responses = {
+        "/api/ping": [{"kind": "ok", "body": _idle_ping()}],
+        "/api/state": [{"kind": "error"}],
+    }
+    result = _run_with_rest_stub(("status",), env=env, responses=responses, log_path=log)
+    parsed = fields(result.stdout)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert parsed["PING"] == "ok" and parsed["OVERVIEW"] == "failed"
+    assert parsed["OVERVIEW_RETRIED"] == "0"
+    assert parsed["BUSY"] == "1" and parsed["BUSY_REASON"] == "unknown"
+    assert len([item for item in _rest_requests(log) if item["path"] == "/api/state"]) == 1
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+@pytest.mark.parametrize(("kind", "expected"), [("timeout", "timeout"), ("error", "failed")])
+def test_ping_timeout_and_failure_are_distinct_and_not_retried(tmp_path, kind, expected):
+    """Ping failures have their own diagnostics, are not retried and skip the overview request."""
+    env = _harness_env(tmp_path)
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    responses = {
+        "/api/ping": [{"kind": kind}],
+        "/api/state": [{"kind": "ok", "body": _empty_overview()}],
+    }
+    result = _run_with_rest_stub(("status",), env=env, responses=responses, log_path=log)
+    parsed = fields(result.stdout)
+    assert parsed["PING"] == expected and parsed["OVERVIEW"] == "skipped"
+    assert parsed["OVERVIEW_RETRIED"] == "0"
+    assert [item["path"] for item in _rest_requests(log)] == ["/api/ping"]
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_update_blocks_when_ping_times_out_and_the_app_is_running(tmp_path):
+    """A ping timeout with a running installed app stays unknown, so update must not replace it."""
+    env = _harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    app_exe = tmp_path / "install" / "Freehand.exe"
+    shutil.copy2(_ping_exe(), app_exe)
+    _write_web_json(tmp_path, "http://127.0.0.1:9")
+    log = tmp_path / "rest.log"
+    responses = {
+        "/api/ping": [{"kind": "timeout"}],
+        "/api/state": [{"kind": "ok", "body": _empty_overview()}],
+        "/api/shutdown": [{"kind": "ok", "body": {}}],
+    }
+    proc = None
+    try:
+        proc = subprocess.Popen([str(app_exe), "-t", "127.0.0.1"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = _run_with_rest_stub(("update", "-SkipBuild", "-NoRestart"), env=env,
+                                     responses=responses, log_path=log)
+        parsed = fields(result.stdout)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert parsed["PING"] == "timeout" and parsed["OVERVIEW"] == "skipped"
+        assert parsed["BUSY_REASON"] == "unknown"
+        assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+        assert [item["path"] for item in _rest_requests(log)] == ["/api/ping"]
+    finally:
+        if proc is not None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_status_scans_leases_after_the_overview(tmp_path):
+    """A session lease taken while the overview is in flight blocks the status report."""
+    lease_sid = "late-lease"
+    env = _harness_env(tmp_path)
+    session_dir = Path(env["FREEHAND_HOME"]) / "sessions" / lease_sid
+    session_dir.mkdir(parents=True)
+    entered, release = threading.Event(), threading.Event()
+    proc = None
+    stdout = stderr = ""
+    try:
+        with _FakeService(ping=_idle_ping(), state_gate=(entered, release)) as svc:
+            _write_web_json(tmp_path, svc.url)
+            proc = subprocess.Popen(
+                [PWSH, "-NoProfile", "-File", str(ROOT / "run.ps1"), "status"],
+                cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            try:
+                assert entered.wait(20), "status did not request /api/state"
+                with filelock.hold(filelock.session_lock_path(session_dir), blocking=True):
+                    release.set()
+                    stdout, stderr = proc.communicate(timeout=60)
+            finally:
+                release.set()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    finally:
+        release.set()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    parsed = fields(stdout)
+    assert proc.returncode == 2, stdout + stderr
+    assert parsed["PING"] == "ok" and parsed["OVERVIEW"] == "ok"
+    assert parsed["SESSION_BUSY"] == "1" and parsed["LEASE_BUSY"] == "1"
+    assert parsed["ACTIVE_SESSIONS"] == lease_sid and parsed["BUSY_REASON"] == "session"
+    assert parsed["STATUS"] == "busy"

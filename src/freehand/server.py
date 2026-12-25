@@ -399,13 +399,13 @@ class Hub:
             raise ApiError(404, "No such session.") from None
         return controller
 
-    def listed_sessions(self) -> list[dict[str, Any]]:
-        found = session.all_sessions()
+    def listed_sessions(self, *, interactive_only: bool = False) -> list[dict[str, Any]]:
+        found = session.all_sessions(interactive_only=interactive_only)
         known = {s["id"] for s in found}
         with self.lock:                     # a first message being set up (snapshot, files) is not on disk yet
             starting = [c for c in self.controllers.values() if c.busy and c.dir.name not in known]
         for c in starting:
-            s = session.info(c.dir)
+            s = session.info(c.dir, interactive_only=interactive_only)
             if s:
                 found.append({**s, "asked": c.asked_at or s["asked"]})
         found.sort(key=lambda s: s["asked"], reverse=True)
@@ -421,7 +421,7 @@ class Hub:
         come first in their project, and archived ones are left out (search finds them)."""
         saved = session.load_settings().get("web_projects") or {}
         rows: dict[str, list[dict[str, Any]]] = {}
-        found = self.listed_sessions() if found is None else found
+        found = self.listed_sessions(interactive_only=True) if found is None else found
         archived: dict[str, int] = {}
         for s in found:
             folder = session.project_path(s)
@@ -530,7 +530,7 @@ class Hub:
                 for p in self.projects(cwd, limit=10**6) if needle in p["name"].lower() and not p["missing"]][:10]
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
-        found = self.listed_sessions()
+        found = self.listed_sessions(interactive_only=True)
         projects = self.projects(cwd, limit=10**6, every=every, found=found)
         listed = {p["path"] for p in projects}           # a project taken off the sidebar takes its pins with it
         loose = [s for s in found if s.get("interactive") and session.project_path(s) is None]

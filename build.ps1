@@ -55,6 +55,8 @@ $DaemonRel = Join-Path 'resources' (Join-Path 'freehand' 'freehand.exe')
 $StopTimeoutSec = 15
 $StartTimeoutSec = 45
 $BusyExitCode = 2
+$ApiTimeoutSec = 5
+$OverviewRetryTimeoutSec = 15
 
 function Write-Field {
     param([Parameter(Mandatory)][string]$Name, $Value)
@@ -126,17 +128,20 @@ function Invoke-HarnessApi {
         [Parameter(Mandatory)]$State,
         [ValidateSet('GET', 'POST')][string]$Method,
         [Parameter(Mandatory)][string]$Path,
-        $Body
+        $Body,
+        [int]$TimeoutSec = $ApiTimeoutSec
     )
     $base = ([string]$State.url).Split('/?')[0]
     $headers = @{ Authorization = ('Bearer {0}' -f $State.token) }
     $uri = $base + $Path
     try {
         if ($Method -eq 'GET') {
-            return Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 5
+            return Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec $TimeoutSec
         }
         return Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' `
-            -Body ($(if ($null -eq $Body) { '{}' } else { ($Body | ConvertTo-Json -Compress) })) -TimeoutSec 5
+            -Body ($(if ($null -eq $Body) { '{}' } else { ($Body | ConvertTo-Json -Compress) })) -TimeoutSec $TimeoutSec
+    } catch [System.OperationCanceledException], [System.TimeoutException] {
+        throw [System.TimeoutException]::new('Harness API request timed out')
     } catch {
         if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException] -and
             [int]$_.Exception.Response.StatusCode -eq 409) { throw 'HTTP_CONFLICT' }
@@ -172,8 +177,14 @@ function Get-BusyLeases {
 }
 
 function Get-OverviewBusySessions {
-    param($State)
-    $overview = Invoke-HarnessApi $State 'GET' '/api/state'
+    param($State, $Report)
+    try {
+        $overview = Invoke-HarnessApi $State 'GET' '/api/state'
+    } catch [System.TimeoutException] {
+        # * Older daemons can read hundreds of transcripts for the sidebar. Only retry this read-only request.
+        $Report.OverviewRetried = 1
+        $overview = Invoke-HarnessApi $State 'GET' '/api/state' -TimeoutSec $OverviewRetryTimeoutSec
+    }
     $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($row in @($overview.sessions)) { $rows.Add($row) }
     foreach ($row in @($overview.pinned)) { $rows.Add($row) }
@@ -192,6 +203,23 @@ function Get-OverviewBusySessions {
     }
 }
 
+function Update-ServicePing {
+    param($State, $Report)
+    $ping = Invoke-HarnessApi $State 'GET' '/api/ping'
+    $Report.Ping = 'invalid'
+    if ($ping.busy -isnot [bool]) { throw 'Invalid service state' }
+    $Report.Busy = [int]($Report.Busy -or $ping.busy)
+    if ($ping.PSObject.Properties['warming']) {
+        if ($ping.warming -isnot [bool]) { throw 'Invalid warming state' }
+        $Report.Warming = [int]($Report.Warming -or $ping.warming)
+    }
+    if ($Report.ServerPid -and $Report.ServerPid -ne [string]$ping.pid) { throw 'Service changed during probe' }
+    $Report.Version = [string]$ping.version
+    $Report.Build = [string]$ping.build
+    $Report.ServerPid = [string]$ping.pid
+    $Report.Ping = 'ok'
+}
+
 function Get-ServiceReport {
     $report = [ordered]@{
         AppRunning     = 0
@@ -199,6 +227,8 @@ function Get-ServiceReport {
         DaemonRunning  = 0
         DaemonPid      = ''
         Ping           = 'miss'
+        Overview       = 'skipped'
+        OverviewRetried = 0
         Busy           = 0
         Warming        = 0
         SessionBusy    = 0
@@ -219,31 +249,39 @@ function Get-ServiceReport {
     elseif (@($daemons).Count -gt 1) { $report.DaemonPid = 'multiple' }
 
     $unknown = $report.AppPid -eq 'multiple' -or $report.DaemonPid -eq 'multiple'
-    try {
-        $report.ActiveSessions = @(Get-BusyLeases)
-        $report.LeaseBusy = $report.ActiveSessions.Count
-    } catch { $unknown = $true }
+    $web = @()
     $state = Read-WebState
     if ($null -eq $state) {
         if ($report.AppRunning -or $report.DaemonRunning) { $unknown = $true }
     } else {
         try {
-            $ping = Invoke-HarnessApi $state 'GET' '/api/ping'
-            $report.Ping = 'ok'
-            if ($ping.busy -isnot [bool]) { throw 'Invalid service state' }
-            $report.Busy = [int]$ping.busy
-            if ($ping.PSObject.Properties['warming']) {
-                if ($ping.warming -isnot [bool]) { throw 'Invalid warming state' }
-                $report.Warming = [int]$ping.warming
-            }
-            $report.Version = [string]$ping.version
-            $report.Build = [string]$ping.build
-            $report.ServerPid = [string]$ping.pid
-            $web = @(Get-OverviewBusySessions $state)
-            $report.ActiveSessions = @(($report.ActiveSessions + $web) | Sort-Object -CaseSensitive -Unique)
+            Update-ServicePing $state $report
         } catch {
-            if ($report.Ping -eq 'ok' -or $report.AppRunning -or $report.DaemonRunning) { $unknown = $true }
-            $report.Ping = 'failed'
+            if ($report.Ping -eq 'invalid' -or $report.AppRunning -or $report.DaemonRunning) { $unknown = $true }
+            $report.Ping = if ($_.Exception -is [System.TimeoutException]) { 'timeout' } else { 'failed' }
+        }
+    }
+    if ($report.Ping -eq 'ok') {
+        try {
+            $web = @(Get-OverviewBusySessions $state $report)
+            $report.Overview = 'ok'
+        } catch {
+            $unknown = $true
+            $report.Overview = if ($_.Exception -is [System.TimeoutException]) { 'timeout' } else { 'failed' }
+        }
+    }
+    # * A new lease or terminal can appear while a slow overview is in flight.
+    try {
+        $report.ActiveSessions = @(Get-BusyLeases)
+        $report.LeaseBusy = $report.ActiveSessions.Count
+    } catch { $unknown = $true }
+    $report.ActiveSessions = @(($report.ActiveSessions + $web) | Sort-Object -CaseSensitive -Unique)
+    if ($report.OverviewRetried -and $report.Overview -eq 'ok') {
+        try {
+            Update-ServicePing $state $report
+        } catch {
+            $unknown = $true
+            $report.Ping = if ($_.Exception -is [System.TimeoutException]) { 'timeout' } else { 'failed' }
         }
     }
     $report.SessionBusy = $report.ActiveSessions.Count
@@ -275,6 +313,8 @@ function Write-ServiceReport {
     Write-Field 'DAEMON_RUNNING' $Report.DaemonRunning
     Write-Field 'DAEMON_PID' $Report.DaemonPid
     Write-Field 'PING' $Report.Ping
+    Write-Field 'OVERVIEW' $Report.Overview
+    Write-Field 'OVERVIEW_RETRIED' $Report.OverviewRetried
     Write-Field 'BUSY' $Report.Busy
     Write-Field 'WARMING' $Report.Warming
     Write-Field 'SESSION_BUSY' $Report.SessionBusy
@@ -596,10 +636,10 @@ function Start-HarnessApp {
     do {
         $report = Get-ServiceReport
         if ($report.AppPid -ne $startedPid) { throw ('Desktop PID {0} did not stay running' -f $startedPid) }
-        if ($report.Ping -eq 'ok') { return $report }
+        if ($report.Ping -eq 'ok' -and $report.Overview -eq 'ok') { return $report }
         Start-Sleep -Milliseconds 500
     } while ($timer.Elapsed.TotalSeconds -lt $StartTimeoutSec)
-    throw ('New server did not answer /api/ping within {0}s' -f $StartTimeoutSec)
+    throw ('New server did not pass /api/ping and /api/state checks within {0}s' -f $StartTimeoutSec)
 }
 
 function Write-AutostartReport {
