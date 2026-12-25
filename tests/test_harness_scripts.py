@@ -645,7 +645,8 @@ class _FakeService:
                 return
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        # * A short poll bounds shutdown latency after the harness has already exited.
+        self.thread = threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         port = self.httpd.server_address[1]
         self.url = f"http://127.0.0.1:{port}"
@@ -707,29 +708,6 @@ def _task_info(name: str) -> str:
     return result.stdout + result.stderr
 
 
-def _remove_task(name: str) -> None:
-    if not WINDOWS or not PWSH or not name.startswith("FreehandHarnessTest"):
-        return
-    guard = _ps_quote(name)
-    script = (
-        "$ErrorActionPreference = 'Stop'; "
-        f"try {{ $task = Get-ScheduledTask -TaskName {guard} -ErrorAction Stop; "
-        "if ($null -ne $task) { "
-        "Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop } } "
-        "catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { exit 0 } "
-        "else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }"
-    )
-    result = subprocess.run(
-        [PWSH, "-NoProfile", "-Command", script],
-        capture_output=True, text=True, timeout=30,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Unregister-ScheduledTask failed for {name!r}: "
-            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
-
-
 def _task_names(prefix: str) -> list[str]:
     if not WINDOWS or not PWSH:
         return []
@@ -777,25 +755,30 @@ def _remove_tasks_with_prefix(prefix: str) -> None:
 def _cleanup_tasks(prefix: str) -> None:
     if not WINDOWS or not PWSH or not prefix.startswith("FreehandHarnessTest"):
         return
+    # * Loading the ScheduledTasks provider dominates cleanup. Reuse one process
+    # * for enumeration, each independent removal, and a fresh verification query.
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$pattern = {_ps_quote(prefix)} + '*'; "
+        "$tasks = @(Get-ScheduledTask -TaskName $pattern); "
+        "$errors = @(); "
+        "foreach ($task in $tasks) { "
+        "try { Unregister-ScheduledTask -InputObject $task -Confirm:$false } "
+        "catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $errors += $_.Exception.Message } } }; "
+        "$remaining = @(Get-ScheduledTask -TaskName $pattern); "
+        "if ($errors.Count -or $remaining.Count) { "
+        "throw ('Removal errors {0}, remaining tasks {1}' -f ($errors -join ', '), ($remaining.TaskName -join ', ')) }"
+    )
     try:
-        names = _task_names(prefix)
+        result = subprocess.run(
+            [PWSH, "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=90,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Cleanup failed for prefix {prefix!r}: {result.stdout}{result.stderr}")
     except (RuntimeError, OSError, subprocess.SubprocessError):
         _remove_tasks_with_prefix(prefix)
         raise
-    errors: list[str] = []
-    for name in names:
-        try:
-            _remove_task(name)
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            errors.append(f"{name}: {exc}")
-    remaining = _task_names(prefix)
-    if errors or remaining:
-        details = []
-        if errors:
-            details.append("removal failed: " + "; ".join(errors))
-        if remaining:
-            details.append(f"tasks remain after cleanup: {remaining!r}")
-        raise RuntimeError(f"Cleanup failed for prefix {prefix!r}: " + ", ".join(details))
 
 
 def _task_xml(name: str) -> str:
@@ -817,9 +800,8 @@ def _start_launch_task_observer(task_prefix: str, timeout_seconds: float = 25) -
         "while (-not $name -and (Get-Date) -lt $deadline) { "
         "$task = Get-ScheduledTask -TaskName ($prefix + '-Launch-*') -ErrorAction SilentlyContinue | "
         "Select-Object -First 1; "
-        "if ($task) { $name = $task.TaskName } else { Start-Sleep -Milliseconds 100 } }; "
+        "if ($task) { $name = $task.TaskName } else { Start-Sleep -Milliseconds 50 } }; "
         "if ($name) { Write-Output ('TASK_NAME=' + $name); "
-        "$task = Get-ScheduledTask -TaskName $name; "
         "Write-Output ('PRINCIPAL_LOGON_TYPE=' + $task.Principal.LogonType); "
         "Write-Output ('PRINCIPAL_RUN_LEVEL=' + $task.Principal.RunLevel); "
         "Write-Output 'TASK_XML_BEGIN'; Export-ScheduledTask -TaskName $name; "

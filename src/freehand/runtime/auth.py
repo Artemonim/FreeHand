@@ -148,12 +148,29 @@ class Store:
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root else home()
         self.path = self.root / "auth.json"
+        # * Overlapping Windows readers can keep the file open throughout a writer's entire retry window.
+        self._io_lock = threading.Lock() if os.name == "nt" else contextlib.nullcontext()
 
     def load(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            data = {}
+        deadline = None
+        while True:
+            try:
+                with self._io_lock:
+                    raw = self.path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+                break
+            except FileNotFoundError:
+                data = {}
+                break
+            except PermissionError:
+                # * On Windows, a concurrent os.replace can briefly deny opens of the destination.
+                if os.name != "nt":
+                    raise
+                if deadline is None:
+                    deadline = time.monotonic() + 1
+                elif time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
         data.setdefault("active", None)
         data.setdefault("accounts", {})
         return data
@@ -163,7 +180,8 @@ class Store:
         privatefile.write_private(path, text)
 
     def save(self, data: dict[str, Any]) -> None:
-        self._write_private(self.path, json.dumps(data, indent=1) + "\n")
+        with self._io_lock:
+            self._write_private(self.path, json.dumps(data, indent=1) + "\n")
 
     def host_id(self) -> str:
         """Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in."""

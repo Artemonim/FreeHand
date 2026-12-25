@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import socket
 import stat
 import threading
@@ -277,3 +278,321 @@ def test_the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open(
     monkeypatch.setenv("FREEHAND_HOME", str(old))
     auth.home()
     assert stat.S_IMODE(old.stat().st_mode) == 0o700
+
+
+def _concurrent_auth_doc(token: str) -> dict:
+    """Build a complete store document whose active account is always ``sub-0`` with *token* as refresh token."""
+    return {"active": "sub-0", "accounts": {"sub-0": {"refresh_token": token, "email": "a@b", "plan_usage": True}}}
+
+
+def _brief_error(exc: BaseException) -> str:
+    """Format an exception compactly for thread-safe collection and main-thread assertion output."""
+    return f"{type(exc).__name__}: {str(exc)[:400]}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows atomic-replace read sharing behavior")
+def test_auth_store_load_tolerates_concurrent_atomic_saves_on_windows(tmp_path):
+    """Concurrent Store.save calls must not make Store.load or Store.active raise or observe torn state."""
+    import time
+
+    store = auth.Store(root=tmp_path / "home")
+    assert store.path.is_relative_to(tmp_path)
+    store.save(_concurrent_auth_doc("tok-0"))
+
+    start = threading.Event()
+    done = threading.Event()
+    lock = threading.Lock()
+    writer_errors: list[str] = []
+    reader_errors: list[str] = []
+    error_counts = {"reader": 0}
+    write_counts = [0]
+    read_counts = [0, 0, 0]
+    max_writes = 600
+
+    def run_writer(index: int) -> None:
+        try:
+            if not start.wait(10):
+                return
+            for n in range(max_writes):
+                if done.is_set():
+                    break
+                store.save(_concurrent_auth_doc(f"tok-{index}-{n}"))
+                with lock:
+                    write_counts[index] += 1
+        except Exception as exc:
+            # * Report worker exceptions on the main thread instead of losing them in thread stderr.
+            with lock:
+                writer_errors.append(f"writer-{index} {_brief_error(exc)}")
+
+    def run_reader(index: int) -> None:
+        reads = 0
+        try:
+            if not start.wait(10):
+                return
+            while not done.is_set():
+                try:
+                    data = store.load()
+                    # * Every writer persists the same active subject, so a torn read would violate this shape.
+                    assert isinstance(data, dict) and isinstance(data.get("accounts"), dict)
+                    assert data.get("active") == "sub-0" and "sub-0" in data["accounts"]
+                    acct = store.active()
+                    assert acct is not None and isinstance(acct.get("refresh_token"), str)
+                except Exception as exc:
+                    with lock:
+                        error_counts["reader"] += 1
+                        if len(reader_errors) < 10:
+                            reader_errors.append(f"reader-{index} {_brief_error(exc)}")
+                reads += 2
+        finally:
+            with lock:
+                read_counts[index] = reads
+
+    # * One writer matches real token-refresh/sign-in saves without staging writer-vs-writer replace timeouts.
+    writers = [threading.Thread(target=run_writer, args=(0,), daemon=True)]
+    readers = [threading.Thread(target=run_reader, args=(i,), daemon=True) for i in range(3)]
+    for thread in writers + readers:
+        thread.start()
+    start.set()
+    try:
+        deadline = time.monotonic() + 30
+        for thread in writers:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    finally:
+        done.set()
+        for thread in writers + readers:
+            thread.join(timeout=10)
+
+    assert not any(t.is_alive() for t in writers + readers), "worker threads did not stop after done was set"
+    assert error_counts["reader"] == 0 and reader_errors == [], (
+        f"Store.load/active raised {error_counts['reader']} times during concurrent saves; "
+        f"first errors: {reader_errors[:5]}"
+    )
+    assert writer_errors == [], f"concurrent writer raised: {writer_errors[:5]}"
+    assert sum(write_counts) >= 100, f"too few saves completed for contention: {sum(write_counts)}"
+    assert sum(read_counts) >= 500, f"too few reads completed for contention: {sum(read_counts)}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows atomic-replace read sharing behavior")
+def test_settings_polling_tolerates_concurrent_credential_saves_on_windows(tmp_path):
+    """Polling GET /api/settings?signin_service=chatgpt during credential saves must never return HTTP 500."""
+    import time
+    from pathlib import Path
+
+    from test_server import Client
+
+    freehand_home = Path(os.environ["FREEHAND_HOME"]).resolve()
+    home = auth.home().resolve()
+    # * Prove writes land in this test's temporary FREEHAND_HOME before any save touches auth.json.
+    assert home.is_relative_to(tmp_path.resolve()), f"auth.home() escaped test tmp_path: {home}"
+    assert home == freehand_home == (tmp_path / "freehand-home").resolve()
+    assert home != (Path.home() / ".freehand").resolve()
+
+    store = auth.Store(root=home)
+    assert store.path.parent == home and store.path.is_relative_to(tmp_path.resolve())
+    store.save(_concurrent_auth_doc("fake-token-0"))
+
+    client = Client(tmp_path / "srvproj")
+    start = threading.Event()
+    writer_done = threading.Event()
+    stop_writer = threading.Event()
+    lock = threading.Lock()
+    writer_errors: list[str] = []
+    write_count = [0]
+    non200: list = []
+    non200_count = 0
+    contract_errors: list = []
+    polls = 0
+    max_writer_writes = 800
+
+    def run_writer() -> None:
+        try:
+            if not start.wait(10):
+                return
+            for n in range(max_writer_writes):
+                if stop_writer.is_set():
+                    break
+                store.save(_concurrent_auth_doc(f"fake-token-{n}"))
+                with lock:
+                    write_count[0] += 1
+        except Exception as exc:
+            with lock:
+                writer_errors.append(_brief_error(exc))
+        finally:
+            writer_done.set()
+
+    writer = threading.Thread(target=run_writer, daemon=True)
+    writer.start()
+    start.set()
+    try:
+        deadline = time.monotonic() + 40
+        while (not writer_done.is_set() or polls < 150) and polls < 3000 and time.monotonic() < deadline:
+            polls += 1
+            try:
+                status, data = client.request("/api/settings?signin_service=chatgpt")
+            except Exception as exc:
+                non200_count += 1
+                if len(non200) < 5:
+                    non200.append(("exception", _brief_error(exc)))
+                continue
+            if status != 200:
+                non200_count += 1
+                if len(non200) < 5:
+                    non200.append((status, data))
+            elif not (
+                isinstance(data, dict)
+                and isinstance(data.get("credentials"), list)
+                and isinstance(data.get("signin"), dict)
+                and "done" in data["signin"]
+            ):
+                if len(contract_errors) < 5:
+                    contract_errors.append({"violation": "unexpected_shape", "body": data})
+            else:
+                chatgpt_rows = [
+                    c for c in data["credentials"] if isinstance(c, dict) and c.get("id") == "chatgpt"
+                ]
+                # * Writers always persist a non-empty refresh token, so ChatGPT must never flicker signed out.
+                if not (len(chatgpt_rows) == 1 and chatgpt_rows[0].get("present") is True):
+                    if len(contract_errors) < 5:
+                        contract_errors.append({
+                            "violation": "chatgpt_not_signed_in",
+                            "chatgpt_row_count": len(chatgpt_rows),
+                            "chatgpt_rows": chatgpt_rows,
+                        })
+    finally:
+        stop_writer.set()
+        writer.join(timeout=15)
+        client.close()
+
+    assert not writer.is_alive(), "credential writer thread did not finish"
+    assert writer_errors == [], f"concurrent credential writer raised: {writer_errors[:5]}"
+    assert write_count[0] >= 100, f"too few credential saves completed for contention: {write_count[0]}"
+    assert polls >= 150, f"too few settings polls completed: {polls}"
+    assert contract_errors == [], f"unexpected 200 settings payload contract violations: {contract_errors[:5]}"
+    assert non200_count == 0 and non200 == [], (
+        f"GET /api/settings returned {non200_count} non-200 responses during concurrent saves; "
+        f"first examples (status, body): {non200[:5]}"
+    )
+
+
+class _AuthOsView:
+    """Scope a simulated os.name to the auth module without mutating global os."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+
+class _AuthClock:
+    """Virtual monotonic clock and sleep local to the auth module."""
+
+    def __init__(self, real_time, time_scale: float = 1.0):
+        self._real_time = real_time
+        self._time_scale = time_scale
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds * self._time_scale
+
+    def __getattr__(self, name: str):
+        return getattr(self._real_time, name)
+
+
+def _install_auth_read_fault(monkeypatch, store, os_name: str, should_deny, *, time_scale: float = 1.0):
+    clock = _AuthClock(auth.time, time_scale)
+    real_read_text = Path.read_text
+    state = {"attempts": 0, "denied": []}
+
+    def read_text(self, *args, **kwargs):
+        if self != store.path:
+            return real_read_text(self, *args, **kwargs)
+        state["attempts"] += 1
+        if state["attempts"] > 20:
+            raise AssertionError("Store.load exceeded the test retry-attempt cap")
+        if should_deny(state["attempts"]):
+            state["denied"].append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(auth, "os", _AuthOsView(os_name))
+    monkeypatch.setattr(auth, "time", clock)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return clock, state
+
+
+def test_auth_store_load_retries_transient_windows_permission_denials(tmp_path, monkeypatch):
+    store = auth.Store(root=tmp_path / "home")
+    doc = _concurrent_auth_doc("tok-transient-denied")
+    store.save(doc)
+    clock, state = _install_auth_read_fault(
+        monkeypatch, store, "nt", lambda attempt: attempt <= 2
+    )
+
+    loaded = store.load()
+
+    assert loaded["active"] == doc["active"]
+    assert loaded["accounts"]["sub-0"] == doc["accounts"]["sub-0"]
+    assert state["attempts"] == 3 and state["denied"] == [store.path, store.path]
+    assert len(clock.sleeps) == 2
+
+
+def test_auth_store_load_propagates_persistent_windows_permission_denial(tmp_path, monkeypatch):
+    store = auth.Store(root=tmp_path / "home")
+    store.save(_concurrent_auth_doc("tok-permanent-denied"))
+    clock, state = _install_auth_read_fault(
+        monkeypatch, store, "nt", lambda attempt: True, time_scale=100.0
+    )
+    start = clock.now
+
+    with pytest.raises(PermissionError):
+        store.load()
+
+    assert 1 < state["attempts"] < 20
+    assert state["denied"] == [store.path] * state["attempts"]
+    assert clock.now > start and clock.sleeps
+
+
+def test_auth_store_load_posix_permission_denial_not_retried(tmp_path, monkeypatch):
+    store = auth.Store(root=tmp_path / "home")
+    store.save(_concurrent_auth_doc("tok-posix-denied"))
+    clock, state = _install_auth_read_fault(
+        monkeypatch, store, "posix", lambda attempt: True
+    )
+
+    with pytest.raises(PermissionError):
+        store.load()
+
+    assert state["attempts"] == 1 and state["denied"] == [store.path]
+    assert clock.sleeps == []
+
+
+def test_settings_polling_survives_first_windows_auth_permission_denial(tmp_path, monkeypatch):
+    from test_server import Client
+
+    home = tmp_path / "freehand-home"
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    store = auth.Store(root=home)
+    store.save(_concurrent_auth_doc("tok-settings-retry"))
+    assert auth.home().resolve() == home.resolve()
+    assert store.path.resolve().is_relative_to(tmp_path.resolve())
+
+    client = Client(tmp_path / "srvproj")
+    _, state = _install_auth_read_fault(
+        monkeypatch, store, "nt", lambda attempt: attempt == 1
+    )
+    try:
+        status, data = client.request("/api/settings?signin_service=chatgpt")
+    finally:
+        client.close()
+
+    assert status == 200
+    rows = [row for row in data["credentials"] if row.get("id") == "chatgpt"]
+    assert len(rows) == 1 and rows[0]["present"] is True
+    assert state["denied"] == [store.path]
+    assert 1 < state["attempts"] < 20

@@ -18,4 +18,5 @@ node_modules/
 /desktop/runtime/
 /desktop/.pyinstaller/
 .ci_cache/
+/.ci.local.json
 .enforcer/

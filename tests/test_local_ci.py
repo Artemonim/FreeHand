@@ -117,7 +117,15 @@ def _missing_ci_prereqs() -> list[str]:
         missing.append("node")
     if not REAL_UV:
         missing.append("uv")
-    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest", "packaging"):
+    for name in (
+        "ruff",
+        "coverage",
+        "pip-audit",
+        "pyflakes",
+        "pytest",
+        "pytest-xdist",
+        "packaging",
+    ):
         try:
             importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -140,12 +148,15 @@ requires_windows_ci = pytest.mark.skipif(
 )
 
 UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
+import traceback
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -236,31 +247,46 @@ def run_coverage(args):
 
 
 def run_build(args):
+    script = Path(args[0]).resolve()
     clock = os.environ.get("FAKE_UV_BUILD_CLOCK")
-    if not clock:
-        return run_tool([sys.executable, "-u", *args])
-    # * Only the approved clock seam changes; the real build entry point still executes.
-    program = """
-import os
-import runpy
-import sys
-from datetime import datetime
-from pathlib import Path
+    saved_argv = sys.argv[:]
+    saved_env = os.environ.copy()
+    saved_cwd = os.getcwd()
+    saved_path = sys.path[:]
+    # * Each fixture repository supplies its own build dependencies.
+    local_modules = ("inputs", "windows_headless", "duration_plugin", "coverage_plugin")
+    saved_modules = {name: sys.modules[name] for name in local_modules if name in sys.modules}
+    try:
+        sys.argv = list(args)
+        sys.path.insert(0, str(script.parent))
+        for name in local_modules:
+            sys.modules.pop(name, None)
+        namespace = runpy.run_path(str(script))
+        main = namespace.get("main")
+        if not callable(main):
+            return 0
+        if clock:
+            def fixed_now():
+                return datetime.fromisoformat(clock)
 
-sys.argv = sys.argv[1:]
-script = Path(sys.argv[0]).resolve()
-sys.path.insert(0, str(script.parent))
-namespace = runpy.run_path(str(script))
-
-
-def fixed_now():
-    return datetime.fromisoformat(os.environ["FAKE_UV_BUILD_CLOCK"])
-
-
-namespace["main"].__globals__["utc_now"] = fixed_now
-raise SystemExit(namespace["main"]())
-"""
-    return run_tool([sys.executable, "-u", "-c", program, *args])
+            main.__globals__["utc_now"] = fixed_now
+        return int(main() or 0)
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return int(exc.code)
+        return 0 if exc.code is None else 1
+    except Exception:
+        traceback.print_exc()
+        return 1
+    finally:
+        sys.argv[:] = saved_argv
+        os.environ.clear()
+        os.environ.update(saved_env)
+        os.chdir(saved_cwd)
+        sys.path[:] = saved_path
+        for name in local_modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
 
 
 def run_pip_audit(args):
@@ -764,6 +790,8 @@ def _make_fixture(
         "PSScriptAnalyzerSettings.psd1",
         "tools/ci/build.ps1",
         "tools/ci/build.py",
+        "tools/ci/coverage_plugin.py",
+        "tools/ci/duration_plugin.py",
         "tools/ci/inputs.py",
         "tools/ci/windows_headless.py",
         "tools/ci/self_check.ps1",
@@ -1352,9 +1380,9 @@ def test_ci_rejects_invalid_duplicate_positional_and_harness_arguments(tmp_path)
         ["positional"],
         ["-Fast", "-Fast"],
         ["-TestWorkers"],
-        ["-TestWorkers", "0"],
+        ["-TestWorkers", "-1"],
         ["-TestWorkers", "abc"],
-        ["-TestWorkers", "17"],
+        ["-TestWorkers", "65"],
         ["-HeartbeatSec", "0"],
         ["-StageTimeoutSec", "-1"],
         ["-Action", "status"],
@@ -2966,3 +2994,1649 @@ def test_coverage_stage_reports_and_replays_test_counts(tmp_path, ci_shims):
     assert report2["metrics"]["test_counts"] == counts
     assert report2["metrics"]["coverage"] == report1["metrics"]["coverage"]
     assert _uv_stage_count(uv_log, "coverage") == 1
+
+
+def _mc2_load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # * Execute without registering in sys.modules so xdist workers never share or leak module state.
+    spec.loader.exec_module(module)
+    return module
+
+
+def _mc2_duration_module():
+    return _mc2_load_module(
+        "_mc2_duration_plugin_under_test",
+        ROOT / "tools" / "ci" / "duration_plugin.py",
+    )
+
+
+def _mc2_write_junit(
+    path: Path,
+    *,
+    tests: int,
+    failures: int = 0,
+    errors: int = 0,
+    skipped: int = 0,
+) -> None:
+    cases = []
+    for index in range(tests):
+        child = "<skipped/>" if index < skipped else ""
+        cases.append(f'<testcase name="t{index}">{child}</testcase>')
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites><testsuite name="s" tests="{tests}" failures="{failures}" '
+        f'errors="{errors}" skipped="{skipped}">{"".join(cases)}</testsuite></testsuites>'
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(xml, encoding="utf-8")
+
+
+def _mc2_uv_entries(log_path: Path, offset: int = 0) -> list[list[str]]:
+    if not log_path.is_file():
+        return []
+    lines = [
+        line
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return [json.loads(line) for line in lines[offset:]]
+
+
+def test_duration_history_window_median_subtract_and_prune(tmp_path):
+    mod = _mc2_duration_module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    report_path = tmp_path / "report.json"
+    samples_file = cache / "test_duration_samples.json"
+    durations_file = cache / "test_durations.json"
+
+    node_a = "tests/test_a.py::test_alpha"
+    node_b = "tests/test_b.py::test_beta"
+    node_c = "tests/test_c.py::test_gamma"
+    ghost = "tests/ghost.py::test_ghost"
+
+    # * Elapsed, startup, retained samples and lower median. Run six evicts the clamped first sample.
+    observations_a = [
+        (2.0, 5.0, [0.0], 0.0),
+        (2.25, 1.0, [0.0, 1.25], 0.0),
+        (4.75, 1.0, [0.0, 1.25, 3.75], 1.25),
+        (11.5, 1.0, [0.0, 1.25, 3.75, 10.5], 1.25),
+        (3.5, 1.0, [0.0, 1.25, 3.75, 10.5, 2.5], 2.5),
+        (9.0, 1.0, [1.25, 3.75, 10.5, 2.5, 8.0], 3.75),
+    ]
+    for run_index, (seconds, startup, expected_a, median_a) in enumerate(
+        observations_a, start=1
+    ):
+        timings = {node_a: seconds}
+        # * Ghost appears only in starts, never in durations; B appears in first three runs.
+        starts = {node_a: startup, ghost: 42.0}
+        has_b = run_index <= 3
+        if has_b:
+            b_seconds, b_startup = [(4.0, 1.5), (5.0, None), (3.0, 1.0)][run_index - 1]
+            timings[node_b] = b_seconds
+            if b_startup is not None:
+                starts[node_b] = b_startup
+        report_path.write_text(
+            json.dumps({"durations": timings, "worker_start_setup": starts}),
+            encoding="utf-8",
+        )
+        mod.update_history(cache, report_path, full=True)
+
+        samples_doc = json.loads(samples_file.read_text(encoding="utf-8"))
+        durations_doc = json.loads(durations_file.read_text(encoding="utf-8"))
+        assert set(samples_doc) == {"format", "version", "samples"}
+        assert samples_doc["format"] == "freehand-test-duration-samples"
+        assert type(samples_doc["version"]) is int and samples_doc["version"] == 1
+        assert set(durations_doc) == {"format", "version", "durations"}
+        assert durations_doc["format"] == "freehand-test-durations"
+        assert type(durations_doc["version"]) is int and durations_doc["version"] == 1
+
+        assert ghost not in samples_doc["samples"]
+        assert ghost not in durations_doc["durations"]
+        assert samples_doc["samples"][node_a] == expected_a
+        assert durations_doc["durations"][node_a] == median_a
+
+        if run_index == 3:
+            assert samples_doc["samples"][node_b] == [2.5, 5.0, 2.0]
+            assert durations_doc["durations"][node_b] == 2.5
+        if run_index == 6:
+            assert node_b not in samples_doc["samples"]
+            assert node_b not in durations_doc["durations"]
+        if not has_b:
+            assert node_b not in samples_doc["samples"]
+
+    # * Re-seed B, then a partial (full=False) merge keeps B's history while updating A and adding C.
+    report_path.write_text(
+        json.dumps(
+            {
+                "durations": {node_a: 6.0, node_b: 4.0},
+                "worker_start_setup": {node_a: 1.0, node_b: 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod.update_history(cache, report_path, full=True)
+    assert json.loads(samples_file.read_text(encoding="utf-8"))["samples"] == {
+        node_a: [3.75, 10.5, 2.5, 8.0, 5.0],
+        node_b: [3.0],
+    }
+
+    report_path.write_text(
+        json.dumps(
+            {
+                "durations": {node_a: 11.0, node_c: 6.5},
+                "worker_start_setup": {node_a: 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod.update_history(cache, report_path, full=False)
+    samples_doc = json.loads(samples_file.read_text(encoding="utf-8"))["samples"]
+    durations_doc = json.loads(durations_file.read_text(encoding="utf-8"))["durations"]
+    assert samples_doc == {
+        node_a: [10.5, 2.5, 8.0, 5.0, 10.0],
+        node_b: [3.0],
+        node_c: [6.5],
+    }
+    assert durations_doc == {node_a: 8.0, node_b: 3.0, node_c: 6.5}
+
+    # * Empty timings or non-dict worker_start_setup return without touching existing caches.
+    unchanged = (samples_file.read_bytes(), durations_file.read_bytes())
+    for bad_payload in (
+        {"durations": {}, "worker_start_setup": {}},
+        {"durations": {node_a: 5.0}, "worker_start_setup": []},
+        {"durations": {node_a: 5.0}, "worker_start_setup": None},
+        {"durations": {node_a: 5.0}, "worker_start_setup": "bad"},
+    ):
+        report_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        mod.update_history(cache, report_path, full=True)
+        assert (samples_file.read_bytes(), durations_file.read_bytes()) == unchanged
+
+
+def test_duration_history_fails_safe_on_invalid_or_unreadable(
+    tmp_path, monkeypatch, ci_build_module
+):
+    monkeypatch.delitem(sys.modules, "duration_plugin", raising=False)
+    mod = _mc2_duration_module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    durations_file = cache / "test_durations.json"
+    samples_file = cache / "test_duration_samples.json"
+    report_path = tmp_path / "durations_report.json"
+
+    dur_schema = "freehand-test-durations"
+    samp_schema = "freehand-test-duration-samples"
+
+    def doc(schema: str, version=1, values=None, key_override=None):
+        key = key_override or ("durations" if schema == dur_schema else "samples")
+        payload = {
+            "format": schema,
+            "version": version,
+            key: {} if values is None else values,
+        }
+        return json.dumps(payload)
+
+    invalid_durations = [
+        ("broken-json", "{bad"),
+        ("empty", ""),
+        ("root-list", "[]"),
+        ("root-null", "null"),
+        ("root-string", '"text"'),
+        (
+            "wrong-format",
+            json.dumps({"format": "other", "version": 1, "durations": {}}),
+        ),
+        ("missing-format", json.dumps({"version": 1, "durations": {}})),
+        ("version-2", doc(dur_schema, version=2)),
+        ("version-0", doc(dur_schema, version=0)),
+        ("version-true", doc(dur_schema, version=True)),
+        ("version-str", doc(dur_schema, version="1")),
+        ("version-float", doc(dur_schema, version=1.0)),
+        ("version-missing", json.dumps({"format": dur_schema, "durations": {}})),
+        ("values-list", doc(dur_schema, values=[])),
+        (
+            "values-null",
+            json.dumps({"format": dur_schema, "version": 1, "durations": None}),
+        ),
+        ("negative", doc(dur_schema, values={"n": -1})),
+        ("negative-float", doc(dur_schema, values={"n": -0.01})),
+        ("bool-true", doc(dur_schema, values={"n": True})),
+        ("bool-false", doc(dur_schema, values={"n": False})),
+        ("string-value", doc(dur_schema, values={"n": "1"})),
+        ("null-value", doc(dur_schema, values={"n": None})),
+        ("list-value", doc(dur_schema, values={"n": [1]})),
+        ("one-bad-poisons-all", doc(dur_schema, values={"ok": 1.5, "bad": -1})),
+        (
+            "nan",
+            '{"format":"freehand-test-durations","version":1,"durations":{"n":NaN}}',
+        ),
+        (
+            "infinity",
+            '{"format":"freehand-test-durations","version":1,"durations":{"n":Infinity}}',
+        ),
+    ]
+    for label, raw in invalid_durations:
+        durations_file.write_text(raw, encoding="utf-8")
+        assert mod._read(durations_file, dur_schema) == {}, (label, "durations")
+
+    invalid_samples = [
+        ("broken-json", "{bad"),
+        ("root-list", "[1]"),
+        ("root-null", "null"),
+        ("wrong-format", json.dumps({"format": "other", "version": 1, "samples": {}})),
+        ("version-2", doc(samp_schema, version=2)),
+        ("version-true", doc(samp_schema, version=True)),
+        ("version-str", doc(samp_schema, version="1")),
+        ("version-float", doc(samp_schema, version=1.0)),
+        ("version-missing", json.dumps({"format": samp_schema, "samples": {}})),
+        ("samples-list-root-value", doc(samp_schema, values=[])),
+        ("samples-string-root-value", doc(samp_schema, values="x")),
+        ("len-0", doc(samp_schema, values={"n": []})),
+        ("len-6", doc(samp_schema, values={"n": [1, 2, 3, 4, 5, 6]})),
+        ("negative-item", doc(samp_schema, values={"n": [-1]})),
+        ("bool-item", doc(samp_schema, values={"n": [True]})),
+        ("string-item", doc(samp_schema, values={"n": ["1"]})),
+        ("null-item", doc(samp_schema, values={"n": [None]})),
+        ("scalar-instead-of-list", doc(samp_schema, values={"n": 1.5})),
+        (
+            "one-bad-list-poisons-all",
+            doc(samp_schema, values={"ok": [1.0], "bad": [1, 2, 3, 4, 5, 6]}),
+        ),
+        (
+            "nan-in-list",
+            '{"format":"freehand-test-duration-samples","version":1,"samples":{"n":[NaN]}}',
+        ),
+    ]
+    for label, raw in invalid_samples:
+        samples_file.write_text(raw, encoding="utf-8")
+        assert mod._read(samples_file, samp_schema) == {}, (label, "samples")
+
+    # * Boundary valid values are accepted so validation is not blanket-rejecting everything.
+    durations_file.write_text(
+        doc(dur_schema, values={"zero": 0, "floatzero": 0.0, "v": 12.5}),
+        encoding="utf-8",
+    )
+    samples_file.write_text(
+        doc(samp_schema, values={"a": [0], "b": [1, 2, 3, 4, 5]}), encoding="utf-8"
+    )
+    assert mod._read(durations_file, dur_schema) == {
+        "zero": 0,
+        "floatzero": 0.0,
+        "v": 12.5,
+    }
+    assert mod._read(samples_file, samp_schema) == {"a": [0], "b": [1, 2, 3, 4, 5]}
+    missing = cache / "does_not_exist.json"
+    assert mod._read(missing, dur_schema) == {}
+
+    # * Recovery from corrupt files: corrupt samples discarded, corrupt durations rebuilt from samples.
+    durations_file.write_text("{corrupt", encoding="utf-8")
+    samples_file.write_text("[1, 2]", encoding="utf-8")
+    report_path.write_text(
+        json.dumps(
+            {
+                "durations": {"tests/a.py::t": 3.0, "tests/b.py::t": 4.0},
+                "worker_start_setup": {"tests/a.py::t": 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod.update_history(cache, report_path, full=False)
+    assert json.loads(durations_file.read_text(encoding="utf-8")) == {
+        "format": "freehand-test-durations",
+        "version": 1,
+        "durations": {"tests/a.py::t": 2.0, "tests/b.py::t": 4.0},
+    }
+    assert json.loads(samples_file.read_text(encoding="utf-8"))["samples"] == {
+        "tests/a.py::t": [2.0],
+        "tests/b.py::t": [4.0],
+    }
+
+    # * Corrupt derived durations file does not discard valid samples history on merge.
+    durations_file.write_text("{corrupt-again", encoding="utf-8")
+    report_path.write_text(
+        json.dumps({"durations": {"tests/c.py::t": 6.0}, "worker_start_setup": {}}),
+        encoding="utf-8",
+    )
+    mod.update_history(cache, report_path, full=False)
+    rebuilt = json.loads(durations_file.read_text(encoding="utf-8"))["durations"]
+    assert rebuilt == {"tests/a.py::t": 2.0, "tests/b.py::t": 4.0, "tests/c.py::t": 6.0}
+
+    # * Unreadable (PermissionError) files must propagate from update_history and block ALL writes,
+    # * while build._record_durations swallows the error and leaves bytes untouched.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "durations_report.json").write_text(
+        json.dumps({"durations": {"tests/a.py::t": 99.0}, "worker_start_setup": {}}),
+        encoding="utf-8",
+    )
+    before_bytes = (durations_file.read_bytes(), samples_file.read_bytes())
+    real_read_text = Path.read_text
+    for target in (samples_file, durations_file):
+
+        def deny_target(self, *args, _target=target, **kwargs):
+            if self == _target:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_read_text(self, *args, **kwargs)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(ci_build_module, "CACHE", cache)
+            patcher.setattr(Path, "read_text", deny_target)
+            with pytest.raises(PermissionError):
+                mod.update_history(cache, report_path, full=False)
+            assert ci_build_module._record_durations(scratch) is None
+        assert (durations_file.read_bytes(), samples_file.read_bytes()) == before_bytes
+
+
+def test_duration_order_keeps_worksteal_capacity_and_contracts():
+    from types import SimpleNamespace
+
+    mod = _mc2_duration_module()
+
+    def make_items(count: int, per_module: int = 4):
+        return [
+            SimpleNamespace(nodeid=f"tests/test_{i // per_module}.py::test_{i}")
+            for i in range(count)
+        ]
+
+    base_items = make_items(6)
+    fake_history = {item.nodeid: 2.0 for item in base_items}
+
+    # * Hook guards: serial controller (no workerinput), non-worksteal, <2 workers, empty history.
+    guard_configs = [
+        SimpleNamespace(),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": fake_history,
+                "ci_dist": "load",
+                "workercount": 4,
+            }
+        ),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": fake_history,
+                "ci_dist": "no",
+                "workercount": 4,
+            }
+        ),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": fake_history,
+                "ci_dist": "worksteal",
+                "workercount": 1,
+            }
+        ),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": fake_history,
+                "ci_dist": "worksteal",
+                "workercount": 0,
+            }
+        ),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": {},
+                "ci_dist": "worksteal",
+                "workercount": 4,
+            }
+        ),
+        # * Malformed history raises inside _order; hook must catch and leave items intact.
+        SimpleNamespace(
+            workerinput={"ci_durations": 123, "ci_dist": "worksteal", "workercount": 4}
+        ),
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": {item.nodeid: "bad" for item in base_items},
+                "ci_dist": "worksteal",
+                "workercount": 4,
+            }
+        ),
+    ]
+    for cfg in guard_configs:
+        items = list(base_items)
+        ref = list(items)
+        mod.pytest_collection_modifyitems(cfg, items)
+        assert items == ref and all(a is b for a, b in zip(items, ref))
+
+    # * Empty history returns the exact same list object unchanged from _order.
+    assert mod._order(base_items, {}, 3) is base_items
+
+    # * Bijection, object identity preservation, non-mutation, and determinism across shapes.
+    for n_items, workers in [
+        (4, 1),
+        (3, 8),
+        (10, 3),
+        (200, 16),
+        (4, 4),
+        (1, 8),
+        (0, 3),
+    ]:
+        items = make_items(n_items)
+        nodes = [item.nodeid for item in items]
+        ids = [id(item) for item in items]
+        history = {nid: float((idx * 37) % 13) + 0.5 for idx, nid in enumerate(nodes)}
+        out = mod._order(items, history, workers)
+        out_repeat = mod._order(list(items), history, workers)
+        assert len(out) == n_items
+        assert sorted(x.nodeid for x in out) == sorted(nodes)
+        assert sorted(id(x) for x in out) == sorted(ids)
+        assert [x.nodeid for x in items] == nodes
+        assert [x.nodeid for x in out] == [x.nodeid for x in out_repeat]
+
+    # * Spec-derived worksteal capacity + LPT example:
+    # * total=3, workers=2 -> chunk capacities remaining//2=1 then 2//1=2 -> [1, 2].
+    # * heavy item (20s) fills chunk 0; light items (1s each, total 2 <= fair share 11) fill chunk 1 in order.
+    light0 = SimpleNamespace(nodeid="tests/light.py::test_0")
+    light1 = SimpleNamespace(nodeid="tests/light.py::test_1")
+    heavy0 = SimpleNamespace(nodeid="tests/heavy.py::test_0")
+    items = [light0, light1, heavy0]
+    history = {light0.nodeid: 1.0, light1.nodeid: 1.0, heavy0.nodeid: 20.0}
+
+    ordered = mod._order(items, history, 2)
+    assert [ordered[:1], ordered[1:]] == [[heavy0], [light0, light1]]
+
+    # * Two differently weighted modules per bin: heavier module precedes lighter inside its chunk.
+    # * Original order [m2(2), h2(8), m1(3), h1(10)] -> LPT into capacity [2, 2] gives chunks [h1, m2] and [h2, m1].
+    nids = ["tests/m2.py::t", "tests/h2.py::t", "tests/m1.py::t", "tests/h1.py::t"]
+    weights4 = [2.0, 8.0, 3.0, 10.0]
+    items4 = [SimpleNamespace(nodeid=nid) for nid in nids]
+    history4 = dict(zip(nids, weights4))
+    ordered4 = mod._order(items4, history4, 2)
+    expected4 = [nids[3], nids[0], nids[1], nids[2]]
+    assert [x.nodeid for x in ordered4] == expected4
+    chunk0, chunk1 = ordered4[:2], ordered4[2:]
+    assert [x.nodeid for x in chunk0] == [nids[3], nids[0]]
+    assert [x.nodeid for x in chunk1] == [nids[1], nids[2]]
+
+    # * Through the real hook entry point with workerinput on worksteal >=2 workers.
+    hook_items = [light0, light1, heavy0]
+    mod.pytest_collection_modifyitems(
+        SimpleNamespace(
+            workerinput={
+                "ci_durations": history,
+                "ci_dist": "worksteal",
+                "workercount": 2,
+            }
+        ),
+        hook_items,
+    )
+    assert [x.nodeid for x in hook_items] == [
+        heavy0.nodeid,
+        light0.nodeid,
+        light1.nodeid,
+    ]
+
+
+def test_duration_options_probe_failure_and_bad_report_do_not_fail_ci(
+    tmp_path, monkeypatch, ci_build_module
+):
+    build = ci_build_module
+    monkeypatch.delitem(sys.modules, "duration_plugin", raising=False)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(build, "CACHE", cache)
+    monkeypatch.delenv("FREEHAND_CI_DURATION_ORDERING", raising=False)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    duration_keys = (
+        "FREEHAND_CI_DURATION_REPORT",
+        "FREEHAND_CI_DURATION_HISTORY",
+        "FREEHAND_CI_DURATION_ORDERING",
+    )
+
+    # * Probe rc=4 -> no plugin options and no duration env vars injected.
+    def invoke_rc4(command, **kwargs):
+        return subprocess.CompletedProcess(command, 4, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(build, "_invoke", invoke_rc4)
+    env = {}
+    assert build._duration_options(env, scratch) == []
+    assert all(key not in env for key in duration_keys)
+
+    # * Probe timeout / OSError -> caught, returns [], no env mutation.
+    for exc in (
+        subprocess.TimeoutExpired(["uv", "pytest"], 60),
+        OSError("spawn failed"),
+    ):
+
+        def invoke_raise(command, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(build, "_invoke", invoke_raise)
+        env = {}
+        assert build._duration_options(env, scratch) == []
+        assert all(key not in env for key in duration_keys)
+
+    # * Probe rc=0 -> options and env reflect feature flag default and host override.
+    monkeypatch.setattr(
+        build,
+        "_invoke",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, b"", b""),
+    )
+    monkeypatch.setattr(build, "DURATION_ORDERING_ENABLED", False)
+    env = {}
+    assert build._duration_options(env, scratch) == ["-p", "duration_plugin"]
+    assert env["FREEHAND_CI_DURATION_REPORT"] == str(scratch / "durations_report.json")
+    assert env["FREEHAND_CI_DURATION_HISTORY"] == str(cache / "test_durations.json")
+    assert env["FREEHAND_CI_DURATION_ORDERING"] == "0"
+
+    monkeypatch.setattr(build, "DURATION_ORDERING_ENABLED", True)
+    env = {}
+    assert build._duration_options(env, scratch) == ["-p", "duration_plugin"]
+    assert env["FREEHAND_CI_DURATION_ORDERING"] == "1"
+
+    monkeypatch.setenv("FREEHAND_CI_DURATION_ORDERING", "1")
+    monkeypatch.setattr(build, "DURATION_ORDERING_ENABLED", False)
+    env = {}
+    assert build._duration_options(env, scratch) == ["-p", "duration_plugin"]
+    assert env["FREEHAND_CI_DURATION_ORDERING"] == "1"
+
+    monkeypatch.setenv("FREEHAND_CI_DURATION_ORDERING", "0")
+    monkeypatch.setattr(build, "DURATION_ORDERING_ENABLED", True)
+    env = {}
+    assert build._duration_options(env, scratch) == ["-p", "duration_plugin"]
+    assert env["FREEHAND_CI_DURATION_ORDERING"] == "0"
+
+    # * _record_durations: missing report is a no-op and creates no history files.
+    empty_scratch = tmp_path / "empty-scratch"
+    empty_scratch.mkdir()
+    assert build._record_durations(empty_scratch) is None
+    assert not (cache / "test_durations.json").exists()
+    assert not (cache / "test_duration_samples.json").exists()
+
+    # * Seed valid history, then feed bad reports: never raises and never alters existing history.
+    valid_report = empty_scratch / "durations_report.json"
+    valid_report.write_text(
+        json.dumps({"durations": {"tests/a.py::t": 2.5}, "worker_start_setup": {}}),
+        encoding="utf-8",
+    )
+    assert build._record_durations(empty_scratch) is None
+    durations_path = cache / "test_durations.json"
+    samples_path = cache / "test_duration_samples.json"
+    assert durations_path.is_file() and samples_path.is_file()
+    snapshot = (durations_path.read_bytes(), samples_path.read_bytes())
+
+    bad_reports = [
+        "{not valid json",
+        json.dumps({"worker_start_setup": {}}),
+        json.dumps({"durations": {"tests/a.py::t": 1.0}, "worker_start_setup": []}),
+        json.dumps({"durations": {"tests/a.py::t": -3}, "worker_start_setup": {}}),
+        json.dumps({"durations": [], "worker_start_setup": {}}),
+    ]
+    for raw in bad_reports:
+        valid_report.write_text(raw, encoding="utf-8")
+        assert build._record_durations(empty_scratch) is None
+        assert (durations_path.read_bytes(), samples_path.read_bytes()) == snapshot
+
+    # * Valid report after failures still records normally.
+    valid_report.write_text(
+        json.dumps({"durations": {"tests/z.py::t": 1.5}, "worker_start_setup": {}}),
+        encoding="utf-8",
+    )
+    assert build._record_durations(empty_scratch) is None
+    updated = json.loads(durations_path.read_text(encoding="utf-8"))["durations"]
+    assert updated.get("tests/z.py::t") == 1.5
+
+
+def test_suite_metrics_and_counts_failure_matrix(
+    tmp_path, monkeypatch, ci_build_module
+):
+    build = ci_build_module
+    monkeypatch.delitem(sys.modules, "duration_plugin", raising=False)
+    monkeypatch.setattr(build, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(build, "COVERAGE", tmp_path / "cov-out")
+    monkeypatch.setattr(
+        build,
+        "config",
+        lambda: {
+            "line_limit": 120,
+            "coverage": {
+                "source": "src/freehand",
+                "warn_percent": 75.0,
+                "fail_percent": 60.0,
+            },
+        },
+    )
+    # * Avoid SetConsoleCtrlHandler mutation on the shared xdist worker process.
+    if WINDOWS:
+        monkeypatch.setattr(
+            "freehand.runtime.winprocess.enable_cli_interrupt", lambda: None
+        )
+
+    def run_case(
+        label: str,
+        stage: str,
+        *,
+        pytest_rc: int,
+        junit=None,
+        coverage_percent: float = 80.0,
+        workers: int = 2,
+    ):
+        scratch = tmp_path / label
+        scratch.mkdir()
+        pytest_commands = []
+
+        def fake_run(command, **kwargs):
+            args = [str(part) for part in command]
+            if "coverage" in args and "json" in args:
+                out = Path(args[args.index("-o") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(
+                    json.dumps(
+                        {
+                            "totals": {
+                                "percent_covered": coverage_percent,
+                                "num_statements": 100,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return ""
+
+        def fake_invoke(command, **kwargs):
+            args = [str(part) for part in command]
+            junit_args = [
+                a.split("=", 1)[1] for a in args if a.startswith("--junitxml=")
+            ]
+            if "--version" in args:
+                # * Probe leaves probe.xml on disk: must never be read as suite JUnit.
+                for target in junit_args:
+                    _mc2_write_junit(Path(target), tests=1)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            pytest_commands.append(args)
+            for target in junit_args:
+                target_path = Path(target)
+                if junit is not None:
+                    _mc2_write_junit(target_path, **junit)
+                elif target_path.exists():
+                    target_path.unlink()
+            return subprocess.CompletedProcess(command, pytest_rc, b"", b"")
+
+        monkeypatch.setattr(build, "run", fake_run)
+        monkeypatch.setattr(build, "_invoke", fake_invoke)
+        result = build.suite(stage, workers=workers, scratch=scratch)
+        assert len(pytest_commands) == 1, label
+        cmd = pytest_commands[0]
+        assert not any(a == "--shard" or a.startswith("--shard=") for a in cmd), label
+        if workers > 1:
+            assert "-n" in cmd and cmd[cmd.index("-n") + 1] == str(workers), label
+            assert "--dist" in cmd and cmd[cmd.index("--dist") + 1] == "worksteal", (
+                label
+            )
+        return result
+
+    # * (a) Passing xdist run with skips -> exact passed/failed/skipped counts and runner details.
+    ok = run_case(
+        "case-a",
+        "test",
+        pytest_rc=0,
+        junit={"tests": 3, "failures": 0, "errors": 0, "skipped": 1},
+    )
+    assert ok["status"] == "ok"
+    assert ok["metrics"]["test_counts"] == {
+        "total": 3,
+        "passed": 2,
+        "failed": 0,
+        "skipped": 1,
+    }
+    assert ok["details"]["counts"] == ok["metrics"]["test_counts"]
+    assert ok["details"]["workers"] == 2
+    assert ok["details"]["runner"] == "pytest-xdist"
+    assert ok["details"]["cache_scope"] == "full"
+
+    # * (b) Failing pytest exit + failures/errors in JUnit -> counted failed, never counted passed.
+    failed = run_case(
+        "case-b",
+        "test",
+        pytest_rc=1,
+        junit={"tests": 3, "failures": 1, "errors": 0, "skipped": 0},
+    )
+    assert failed["status"] == "fail"
+    assert failed["metrics"]["test_counts"] == {
+        "total": 3,
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+    }
+    assert "coverage" not in failed["metrics"]
+
+    both_bad = run_case(
+        "case-b2",
+        "test",
+        pytest_rc=1,
+        junit={"tests": 4, "failures": 1, "errors": 1, "skipped": 1},
+    )
+    assert both_bad["status"] == "fail"
+    assert both_bad["metrics"]["test_counts"] == {
+        "total": 4,
+        "passed": 1,
+        "failed": 2,
+        "skipped": 1,
+    }
+
+    # * (c) pytest rc=0 but no JUnit result file (probe.xml present) -> fail mentioning JUnit.
+    missing_junit = run_case("case-c", "test", pytest_rc=0, junit=None)
+    assert missing_junit["status"] == "fail"
+    assert "junit" in missing_junit["note"].lower()
+    assert "test_counts" not in missing_junit["metrics"]
+
+    # * (d) Coverage run failing tests omits metrics.coverage but keeps counts and percent details.
+    cov_failed = run_case(
+        "case-d",
+        "coverage",
+        pytest_rc=1,
+        junit={"tests": 3, "failures": 1, "errors": 0, "skipped": 0},
+        coverage_percent=80.0,
+    )
+    assert cov_failed["status"] == "fail"
+    assert cov_failed["metrics"]["test_counts"]["failed"] == 1
+    assert "coverage" not in cov_failed["metrics"]
+    assert cov_failed["details"]["coverage_percent"] == 80.0
+    assert cov_failed["details"]["percent_covered"] == 80.0
+    assert (build.COVERAGE / "coverage.json").is_file()
+
+    # * Threshold boundaries on passing tests: warn and floor-fail both publish metrics.coverage.
+    warn = run_case(
+        "case-e-warn",
+        "coverage",
+        pytest_rc=0,
+        junit={"tests": 3, "failures": 0, "errors": 0, "skipped": 0},
+        coverage_percent=74.99,
+    )
+    assert warn["status"] == "warn"
+    assert warn["metrics"]["coverage"] == {"status": "warn", "lines_percent": 74.99}
+    assert warn["metrics"]["test_counts"]["failed"] == 0
+
+    floor_fail = run_case(
+        "case-e-fail",
+        "coverage",
+        pytest_rc=0,
+        junit={"tests": 3, "failures": 0, "errors": 0, "skipped": 0},
+        coverage_percent=59.99,
+    )
+    assert floor_fail["status"] == "fail"
+    assert floor_fail["metrics"]["coverage"] == {
+        "status": "fail",
+        "lines_percent": 59.99,
+    }
+    assert floor_fail["metrics"]["test_counts"]["failed"] == 0
+
+
+@requires_ci
+def test_coverage_threshold_fail_and_warn_publish_metrics(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    config = _default_config()
+    config["coverage"] = {
+        "source": "src/freehand",
+        "warn_percent": 75.0,
+        "fail_percent": 60.0,
+    }
+    _write_json(root / ".ci/config.json", config)
+
+    env_fail = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_COVERAGE_PERCENT="59.99",
+        FAKE_UV_COVERAGE_STATEMENTS="100",
+    )
+    result_fail, data_fail = _run_build_stage(
+        root, tmp_path, "coverage", env_fail, extra=("--test-workers", "1")
+    )
+    assert result_fail.returncode == 1, result_fail.stdout + result_fail.stderr
+    assert data_fail["status"] == "fail"
+    assert data_fail["metrics"]["coverage"] == {
+        "status": "fail",
+        "lines_percent": 59.99,
+    }
+    assert data_fail["metrics"]["test_counts"]["failed"] == 0
+    assert [issue["rule"] for issue in data_fail["issues"]] == ["below_fail"]
+
+    env_warn = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_COVERAGE_PERCENT="74.99",
+        FAKE_UV_COVERAGE_STATEMENTS="100",
+    )
+    result_warn, data_warn = _run_build_stage(
+        root, tmp_path, "coverage", env_warn, extra=("--test-workers", "1")
+    )
+    assert result_warn.returncode == 0, result_warn.stdout + result_warn.stderr
+    assert data_warn["status"] == "warn"
+    assert data_warn["metrics"]["coverage"] == {
+        "status": "warn",
+        "lines_percent": 74.99,
+    }
+    assert data_warn["metrics"]["test_counts"]["failed"] == 0
+
+
+@pytest.mark.parametrize("scenario", ["after_execute", "before_result"])
+def test_monitor_failure_after_execute_preserves_result(
+    tmp_path, monkeypatch, ci_build_module, scenario
+):
+    import contextlib
+
+    build = ci_build_module
+    monkeypatch.delitem(sys.modules, "duration_plugin", raising=False)
+    result_json = tmp_path / "out" / "result.json"
+    config_path = tmp_path / ".ci/config.json"
+    _write_json(config_path, _default_config())
+    monkeypatch.setattr(sys.modules["inputs"], "CONFIG", config_path)
+    monkeypatch.setattr(build, "CACHE", tmp_path / ".ci_cache")
+    monkeypatch.setattr(build, "COVERAGE", tmp_path / "coverage")
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.chdir(build.ROOT)
+    monkeypatch.setattr(
+        sys, "argv", ["build.py", "--stage", "coverage", "--result", str(result_json)]
+    )
+    if WINDOWS:
+        monkeypatch.setattr(
+            "freehand.runtime.winprocess.enable_cli_interrupt", lambda: None
+        )
+
+    @contextlib.contextmanager
+    def monitor():
+        yield
+        if scenario == "after_execute":
+            raise RuntimeError("WINDOW_GUARD_FAILURE")
+
+    duration_node = "tests/test_timing.py::test_sample"
+    duration_reports = []
+
+    def run_process(args, **kwargs):
+        if "pytest" in args and "--version" not in args:
+            if scenario == "before_result":
+                raise OSError("PYTEST_START_FAILURE")
+            for arg in args:
+                if arg.startswith("--junitxml="):
+                    _mc2_write_junit(Path(arg.split("=", 1)[1]), tests=3)
+            report_env = kwargs["env"].get("FREEHAND_CI_DURATION_REPORT")
+            assert report_env, "pytest environment lacks FREEHAND_CI_DURATION_REPORT"
+            report_path = Path(report_env)
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "durations": {duration_node: 6.25},
+                        "worker_start_setup": {duration_node: 1.25},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            duration_reports.append(report_path)
+        if "coverage" in args and "json" in args:
+            _write_json(
+                Path(args[args.index("-o") + 1]),
+                {"totals": {"percent_covered": 50.0, "num_statements": 100}},
+            )
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(build, "monitor", monitor)
+    monkeypatch.setattr(subprocess, "run", run_process)
+    assert build.main() == 1
+    data = json.loads(result_json.read_text(encoding="utf-8"))
+    assert data["status"] == "fail" and data["name"] == "coverage"
+    if scenario == "after_execute":
+        assert data["metrics"]["test_counts"] == {
+            "total": 3,
+            "passed": 3,
+            "failed": 0,
+            "skipped": 0,
+        }
+        assert "coverage" not in data["metrics"]
+        assert "WINDOW_GUARD_FAILURE" in data["details"]["headless_error"]
+        assert data["details"]["cache_scope"] == "full"
+        assert data["details"]["coverage_percent"] == 50.0
+        assert sorted(issue["rule"] for issue in data["issues"]) == [
+            "below_warn",
+            "check_failed",
+        ]
+    else:
+        assert data["metrics"] == {}
+        assert data["details"] == {}
+        assert len(data["issues"]) >= 1
+        assert "PYTEST_START_FAILURE" in data["note"]
+
+    for issue in data["issues"]:
+        assert isinstance(issue["language"], str) and issue["language"]
+        assert issue["tool"] == "coverage"
+        assert isinstance(issue["rule"], str) and issue["rule"]
+        assert type(issue["count"]) is int and issue["count"] >= 1
+
+    if scenario != "after_execute":
+        return
+
+    assert len(duration_reports) == 1
+    durations_path = build.CACHE / "test_durations.json"
+    samples_path = build.CACHE / "test_duration_samples.json"
+    assert not durations_path.exists() and not samples_path.exists()
+
+    seeded_samples = [1.0, 2.0, 3.0]
+    _write_json(
+        samples_path,
+        {
+            "format": "freehand-test-duration-samples",
+            "version": 1,
+            "samples": {duration_node: seeded_samples},
+        },
+    )
+    _write_json(
+        durations_path,
+        {
+            "format": "freehand-test-durations",
+            "version": 1,
+            "durations": {duration_node: 2.0},
+        },
+    )
+    seeded_bytes = (durations_path.read_bytes(), samples_path.read_bytes())
+    assert build.main() == 1
+    assert (durations_path.read_bytes(), samples_path.read_bytes()) == seeded_bytes
+    assert len(duration_reports) == 2
+
+    @contextlib.contextmanager
+    def clean_monitor():
+        yield
+
+    monkeypatch.setattr(build, "monitor", clean_monitor)
+    assert build.main() == 0
+    clean_data = json.loads(result_json.read_text(encoding="utf-8"))
+    assert clean_data["status"] == "warn"
+    assert clean_data["metrics"]["coverage"] == {
+        "status": "warn",
+        "lines_percent": 50.0,
+    }
+    # * 6.25 elapsed minus 1.25 startup appends 5.0; lower median of [1.0, 2.0, 3.0, 5.0] is 2.0.
+    expected_samples = [1.0, 2.0, 3.0, 5.0]
+    assert json.loads(samples_path.read_text(encoding="utf-8")) == {
+        "format": "freehand-test-duration-samples",
+        "version": 1,
+        "samples": {duration_node: expected_samples},
+    }
+    assert json.loads(durations_path.read_text(encoding="utf-8")) == {
+        "format": "freehand-test-durations",
+        "version": 1,
+        "durations": {duration_node: 2.0},
+    }
+    assert len(duration_reports) == 3
+
+
+def _mc2_local_config_env(tmp_path: Path):
+    root = _make_fixture(tmp_path, project_environment=False)
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    uv_shim = bin_dir / "uv_shim.py"
+    uv_shim.write_text(UV_SHIM, encoding="utf-8")
+    if WINDOWS:
+        (bin_dir / "uv.cmd").write_text(
+            f'@echo off\r\n"{sys.executable}" "{uv_shim}" %*\r\n', encoding="ascii"
+        )
+    else:
+        uv = bin_dir / "uv"
+        uv.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{uv_shim}" "$@"\n', encoding="utf-8"
+        )
+        uv.chmod(0o755)
+
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _clean_env()
+    _set_env(env, "PATH", str(bin_dir) + os.pathsep + env.get("PATH", ""))
+    _set_env(env, "UV_PROJECT_ENVIRONMENT", str(tmp_path / "definitely-missing-venv"))
+    env["FAKE_UV_LOG"] = str(uv_log)
+    env["PYTHONUTF8"] = "1"
+    return root, env, uv_log
+
+
+@requires_pwsh
+def test_ci_local_config_rejects_invalid_before_storage_and_interpreter(tmp_path):
+    root, env, uv_log = _mc2_local_config_env(tmp_path)
+    cfg_path = root / ".ci.local.json"
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    invalid_payloads = [
+        ("malformed-json", "{not json"),
+        ("non-object-array", "[1, 2]"),
+        ("non-object-null", "null"),
+        ("missing-schema-version", "{}"),
+        ("schema-version-2", '{"schema_version": 2}'),
+        ("schema-version-float", '{"schema_version": 1.0}'),
+        ("schema-version-bool", '{"schema_version": true}'),
+        ("schema-version-string", '{"schema_version": "1"}'),
+        ("unknown-key", '{"schema_version": 1, "extra": 1}'),
+        ("zero-width-key", '{"schema_version":1,"test\\u200b_workers":-1}'),
+        (
+            "duplicate-key",
+            '{"schema_version":1,"test_workers":2,"test_workers":3}',
+        ),
+        (
+            "escaped-duplicate-key",
+            '{"schema_version":1,"test_workers":2,"test\\u005fworkers":3}',
+        ),
+        ("workers-0", '{"schema_version": 1, "test_workers": 0}'),
+        ("workers-65", '{"schema_version": 1, "test_workers": 65}'),
+        ("workers-true", '{"schema_version": 1, "test_workers": true}'),
+        ("workers-float", '{"schema_version": 1, "test_workers": 1.0}'),
+        ("workers-string", '{"schema_version": 1, "test_workers": "4"}'),
+        ("workers-null", '{"schema_version": 1, "test_workers": null}'),
+        ("workers-negative", '{"schema_version": 1, "test_workers": -1}'),
+        ("linux-workers-0", '{"schema_version": 1, "linux_test_workers": 0}'),
+        ("linux-cpus-65", '{"schema_version": 1, "linux_cpus": 65}'),
+        ("linux-cpus-bool", '{"schema_version": 1, "linux_cpus": true}'),
+        ("parallel-linux-string", '{"schema_version": 1, "parallel_linux": "true"}'),
+        ("parallel-linux-number", '{"schema_version": 1, "parallel_linux": 1}'),
+    ]
+
+    def reset_config():
+        if cfg_path.is_dir():
+            shutil.rmtree(cfg_path)
+        elif cfg_path.exists():
+            cfg_path.unlink()
+
+    for label, payload in invalid_payloads:
+        reset_config()
+        cfg_path.write_text(payload, encoding="utf-8")
+        result = subprocess.run(
+            [
+                PWSH,
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(root / "ci.ps1"),
+                "-Fast",
+                "-SkipLaunch",
+            ],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            creationflags=no_window,
+        )
+        assert result.returncode == 2, (label, result.stdout, result.stderr)
+        assert cfg_path.name in result.stderr, (label, result.stderr)
+        assert not (root / ".ci_cache").exists(), label
+        assert not (root / ".enforcer").exists(), label
+        assert not uv_log.exists(), label
+
+    # * Directory at .ci.local.json is unreadable as a file -> rejected with exit 2.
+    reset_config()
+    cfg_path.mkdir()
+    result = subprocess.run(
+        [
+            PWSH,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(root / "ci.ps1"),
+            "-Fast",
+            "-SkipLaunch",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        creationflags=no_window,
+    )
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert cfg_path.name in result.stderr
+    assert not (root / ".ci_cache").exists()
+    assert not (root / ".enforcer").exists()
+    assert not uv_log.exists()
+    reset_config()
+
+
+@requires_pwsh
+def test_ci_local_config_build_ps1_help_and_valid_controls(tmp_path):
+    root, env, uv_log = _mc2_local_config_env(tmp_path)
+    cfg_path = root / ".ci.local.json"
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def run_script(script: Path, *args: str):
+        return subprocess.run(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), *args],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            creationflags=no_window,
+        )
+
+    cfg_path.write_text('{"schema_version": 99}', encoding="utf-8")
+    direct = run_script(root / "tools" / "ci" / "build.ps1", "-Fast", "-SkipLaunch")
+    assert direct.returncode == 2, (direct.stdout, direct.stderr)
+    assert cfg_path.name in direct.stderr
+    assert not (root / ".ci_cache").exists()
+    assert not (root / ".enforcer").exists()
+    assert not uv_log.exists()
+
+    help_result = run_script(root / "ci.ps1", "-Help")
+    assert help_result.returncode == 0, (help_result.stdout, help_result.stderr)
+    assert "-TestWorkers" in help_result.stdout
+    assert cfg_path.name not in help_result.stderr
+    assert not (root / ".ci_cache").exists()
+    assert not (root / ".enforcer").exists()
+    assert not uv_log.exists()
+
+    bom = b"\xef\xbb\xbf"
+    valid_controls = [
+        ("absent", None),
+        ("bom", bom + b'{"schema_version":1,"test_workers":6}'),
+        (
+            "linux-future-keys",
+            '{"schema_version":1,"linux_test_workers":6,"linux_cpus":8,"parallel_linux":true}',
+        ),
+        (
+            "min-workers-1",
+            '{"schema_version":1,"test_workers":1,"parallel_linux":false}',
+        ),
+        ("max-workers-64", '{"schema_version":1,"test_workers":64}'),
+        ("schema-only", '{"schema_version":1}'),
+    ]
+    for label, payload in valid_controls:
+        if payload is None:
+            cfg_path.unlink(missing_ok=True)
+        elif isinstance(payload, bytes):
+            cfg_path.write_bytes(payload)
+        else:
+            cfg_path.write_text(payload, encoding="utf-8")
+        # * Valid config reaches the missing-interpreter check (exit 1, never 2) without uv or storage.
+        result = run_script(root / "ci.ps1", "-Fast", "-SkipLaunch")
+        assert result.returncode == 1, (label, result.stdout, result.stderr)
+        assert cfg_path.name not in result.stderr, (label, result.stderr)
+        assert not (root / ".ci_cache").exists(), label
+        assert not (root / ".enforcer").exists(), label
+        assert not uv_log.exists(), label
+
+
+@requires_ci
+def test_test_workers_resolution_precedence_metrics_argv_and_cache(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_LOG=str(uv_log))
+
+    def run_fast(*extra: str):
+        before_lines = len(_mc2_uv_entries(uv_log))
+        before_test_runs = _uv_stage_count(uv_log, "test")
+        proc = _run_ci(root, env, "-Fast", "-SkipLaunch", *extra)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _load_report(root)
+        _validate_report(report)
+        entries = _mc2_uv_entries(uv_log, before_lines)
+        suites = [
+            argv
+            for argv in entries
+            if argv[:3] == ["run", "--no-sync", "pytest"] and "--suite=core" in argv
+        ]
+        runs_delta = _uv_stage_count(uv_log, "test") - before_test_runs
+        return report, _stages(report), suites, runs_delta
+
+    def assert_xdist_argv(sargs, selected: int):
+        assert not any(a == "--shard" or a.startswith("--shard=") for a in sargs)
+        assert "-p" in sargs and sargs[sargs.index("-p") + 1] == "duration_plugin"
+        junits = [a.split("=", 1)[1] for a in sargs if a.startswith("--junitxml=")]
+        assert len(junits) == 1 and Path(junits[0]).name == "junit.xml"
+        if selected > 1:
+            assert "-n" in sargs and sargs[sargs.index("-n") + 1] == str(selected)
+            assert "--dist" in sargs and sargs[sargs.index("--dist") + 1] == "worksteal"
+        else:
+            assert "-n" not in sargs
+
+    # 1. .ci.local.json test_workers=2, no CLI flag -> config source.
+    _write_json(root / ".ci.local.json", {"schema_version": 1, "test_workers": 2})
+    r1, s1, suites1, delta1 = run_fast()
+    tw1 = r1["metrics"]["test_workers"]
+    assert tw1["source"] == "config" and tw1["selected"] == 2 and tw1["requested"] == 0
+    assert type(tw1["ram_cap"]) is int and tw1["ram_cap"] >= 1
+    assert type(tw1["cpu_count"]) is int and tw1["cpu_count"] >= 1
+    assert r1["ci"]["flags"]["TestWorkers"] == 0
+    assert s1["test"]["status"] == "ok" and delta1 == 1
+    assert s1["test"]["details"]["workers"] == 2
+    assert s1["test"]["details"]["runner"] == "pytest-xdist"
+    assert s1["test"]["details"]["cache_scope"] == "full"
+    assert len(suites1) == 1
+    assert_xdist_argv(suites1[0], 2)
+    dirty0 = r1["ci"]["dirty"]
+    assert type(dirty0) is bool
+
+    probes = [
+        argv
+        for argv in _mc2_uv_entries(uv_log)
+        if argv[:3] == ["run", "--no-sync", "pytest"] and "--version" in argv
+    ]
+    assert probes and "-p" in probes[-1] and "duration_plugin" in probes[-1]
+
+    # 2. Unchanged repeat -> cached from stage stamp, pytest not invoked again.
+    r2, s2, suites2, delta2 = run_fast()
+    assert s2["test"]["status"] == "cached" and delta2 == 0 and suites2 == []
+    assert r2["metrics"]["test_workers"]["selected"] == 2
+    assert r2["metrics"]["test_workers"]["source"] == "config"
+
+    # 3. Explicit -TestWorkers 0 forces default and ignores config test_workers=2.
+    r3, s3, suites3, delta3 = run_fast("-TestWorkers", "0")
+    tw3 = r3["metrics"]["test_workers"]
+    assert tw3["source"] == "default" and tw3["requested"] == 0
+    assert r3["ci"]["flags"]["TestWorkers"] == 0
+    expected_default = max(1, min(8, tw3["cpu_count"], tw3["ram_cap"]))
+    assert tw3["selected"] == expected_default
+    assert 1 <= tw3["selected"] <= 64
+    assert s3["test"]["details"]["workers"] == tw3["selected"]
+    if tw3["selected"] != 2:
+        assert s3["test"]["status"] == "ok" and delta3 == 1 and len(suites3) == 1
+        assert_xdist_argv(suites3[0], tw3["selected"])
+    expected_runner = "pytest" if expected_default == 1 else "pytest-xdist"
+    assert s3["test"]["details"]["runner"] == expected_runner
+
+    # 4. Config changed to 4 + explicit CLI 3 -> CLI wins (selected=3, requested=3).
+    _write_json(root / ".ci.local.json", {"schema_version": 1, "test_workers": 4})
+    r4, s4, _suites4, _delta4 = run_fast("-TestWorkers", "3")
+    tw4 = r4["metrics"]["test_workers"]
+    assert tw4["source"] == "cli" and tw4["requested"] == 3 and tw4["selected"] == 3
+    assert r4["ci"]["flags"]["TestWorkers"] == 3
+    assert s4["test"]["details"]["workers"] == 3
+    assert s4["self-check"]["status"] == "cached" and s4["lint"]["status"] == "cached"
+    assert r4["ci"]["dirty"] == dirty0
+
+    # 5. Same explicit CLI 3 with unchanged config 4 -> cache HIT on selected=3 key.
+    r5, s5, suites5, delta5 = run_fast("-TestWorkers", "3")
+    assert s5["test"]["status"] == "cached" and delta5 == 0 and suites5 == []
+    tw5 = r5["metrics"]["test_workers"]
+    assert tw5["source"] == "cli" and tw5["selected"] == 3 and tw5["requested"] == 3
+    assert s5["self-check"]["status"] == "cached" and s5["lint"]["status"] == "cached"
+    assert r5["ci"]["dirty"] == dirty0
+
+    # 6. Dropping CLI flag resolves config 4 -> test re-runs with -n 4; other stages stay cached.
+    r6, s6, suites6, delta6 = run_fast()
+    tw6 = r6["metrics"]["test_workers"]
+    assert tw6["source"] == "config" and tw6["selected"] == 4 and tw6["requested"] == 0
+    assert r6["ci"]["flags"]["TestWorkers"] == 0
+    assert s6["test"]["status"] == "ok" and delta6 == 1
+    assert s6["test"]["details"]["workers"] == 4
+    assert s6["test"]["details"]["runner"] == "pytest-xdist"
+    assert len(suites6) == 1
+    assert_xdist_argv(suites6[0], 4)
+    assert s6["self-check"]["status"] == "cached" and s6["lint"]["status"] == "cached"
+    assert r6["ci"]["dirty"] == dirty0
+
+
+@requires_ci
+def test_test_workers_cli_boundaries_1_and_64(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(ci_shims, bash, FAKE_UV_LOG=str(uv_log))
+
+    for requested in (64, 1):
+        before_lines = len(_mc2_uv_entries(uv_log))
+        proc = _run_ci(
+            root, env, "-Fast", "-SkipLaunch", "-TestWorkers", str(requested)
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _load_report(root)
+        _validate_report(report)
+        stages = _stages(report)
+        tw = report["metrics"]["test_workers"]
+        assert report["ci"]["flags"]["TestWorkers"] == requested
+        assert tw["source"] == "cli" and tw["requested"] == requested
+        assert tw["selected"] == requested
+        assert type(tw["ram_cap"]) is int and tw["ram_cap"] >= 1
+        assert stages["test"]["status"] == "ok"
+        assert stages["test"]["details"]["workers"] == requested
+        assert stages["test"]["details"]["runner"] == (
+            "pytest-xdist" if requested > 1 else "pytest"
+        )
+        suites = [
+            argv
+            for argv in _mc2_uv_entries(uv_log, before_lines)
+            if argv[:3] == ["run", "--no-sync", "pytest"] and "--suite=core" in argv
+        ]
+        assert len(suites) == 1
+        sargs = suites[0]
+        if requested > 1:
+            assert "-n" in sargs and sargs[sargs.index("-n") + 1] == str(requested)
+            assert "--dist" in sargs and sargs[sargs.index("--dist") + 1] == "worksteal"
+        else:
+            assert "-n" not in sargs and "--dist" not in sargs
+
+
+@requires_windows_ci
+def test_windows_browser_cache_ignores_test_workers(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path, lock=True)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    uv_log = tmp_path / "uv-log.jsonl"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_LOG=str(uv_log),
+        FAKE_UV_COVERAGE_PERCENT="80",
+        FREEHAND_CHROME=sys.executable,
+    )
+    common = ("-SkipLaunch", "-SkipCoverage", "-SkipSecurity", "-SkipBuild")
+
+    first = _run_ci(root, env, *common, "-TestWorkers", "2")
+    assert first.returncode == 0, first.stdout + first.stderr
+    report1 = _load_report(root)
+    _validate_report(report1)
+    stages1 = _stages(report1)
+    assert stages1["browser"]["status"] == "ok"
+    assert stages1["browser"]["details"]["workers"] == 1
+    assert stages1["browser"]["details"]["runner"] == "pytest"
+    assert stages1["test"]["status"] == "ok"
+    assert stages1["test"]["details"]["workers"] == 2
+    assert _uv_stage_count(uv_log, "browser") == 1
+    assert _uv_stage_count(uv_log, "test") == 1
+
+    second = _run_ci(root, env, *common, "-TestWorkers", "3")
+    assert second.returncode == 0, second.stdout + second.stderr
+    report2 = _load_report(root)
+    _validate_report(report2)
+    stages2 = _stages(report2)
+    assert stages2["browser"]["status"] == "cached"
+    assert stages2["browser"]["details"]["workers"] == 1
+    assert stages2["browser"]["details"]["runner"] == "pytest"
+    assert _uv_stage_count(uv_log, "browser") == 1
+    assert stages2["test"]["status"] == "ok"
+    assert stages2["test"]["details"]["workers"] == 3
+    assert stages2["test"]["details"]["runner"] == "pytest-xdist"
+    assert _uv_stage_count(uv_log, "test") == 2
+    assert report2["metrics"]["test_workers"]["selected"] == 3
+    assert report2["ci"]["flags"]["TestWorkers"] == 3
+
+
+@requires_ci
+def test_self_check_psa_cache_hit_keeps_other_checks_and_clean_drops_cache(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    env = _base_env(ci_shims, bash)
+    cache = root / ".ci_cache"
+    psa_file = cache / "psa_cache.json"
+    meta_file = cache / "self-check.meta.json"
+
+    def read_psa():
+        data = json.loads(psa_file.read_text(encoding="utf-8"))
+        assert set(data) == {"key", "status"}
+        assert data["status"] == "ok"
+        assert isinstance(data["key"], str)
+        assert re.fullmatch(r"[0-9a-f]{64}", data["key"]) is not None
+        return data
+
+    first = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert first.returncode == 0, first.stdout + first.stderr
+    stages1 = _stages(_load_report(root))
+    assert stages1["self-check"]["status"] == "ok"
+    assert stages1["self-check"]["details"]["psa_cache"] == "miss"
+    psa1 = read_psa()
+    meta1 = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert meta1["details"]["psa_cache"] == "miss"
+
+    # * -NoCache bypasses the stage stamp so build.py self-check runs again and hits PSA sub-cache.
+    second = _run_ci(root, env, "-NoCache", "-Fast", "-SkipLaunch")
+    assert second.returncode == 0, second.stdout + second.stderr
+    stages2 = _stages(_load_report(root))
+    assert stages2["self-check"]["status"] == "ok"
+    assert stages2["self-check"]["details"]["psa_cache"] == "hit"
+    meta2 = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert meta2["details"]["psa_cache"] == "hit"
+    assert read_psa() == psa1
+
+    # * PSA cache hit must NOT bypass non-PowerShell checks (.vscode/settings.json validation).
+    settings_path = root / ".vscode" / "settings.json"
+    settings_bytes = settings_path.read_bytes()
+    settings = json.loads(settings_bytes.decode("utf-8"))
+    settings["powershell.scriptAnalysis.enable"] = False
+    _write_json(settings_path, settings)
+
+    third = _run_ci(root, env, "-NoCache", "-Fast", "-SkipLaunch")
+    assert third.returncode == 1, third.stdout + third.stderr
+    report3 = _load_report(root)
+    _validate_report(report3)
+    stages3 = _stages(report3)
+    assert report3["status"] == "fail"
+    assert stages3["self-check"]["status"] == "fail"
+    assert stages3["test"]["status"] == "skip"
+    assert not (cache / "self-check.trusted").exists()
+    assert read_psa() == psa1
+
+    # * -Clean drops psa_cache.json -> next self-check executes PSA again (miss) and recreates it.
+    settings_path.write_bytes(settings_bytes)
+    fourth = _run_ci(root, env, "-Clean", "-Fast", "-SkipLaunch")
+    assert fourth.returncode == 0, fourth.stdout + fourth.stderr
+    stages4 = _stages(_load_report(root))
+    assert stages4["self-check"]["status"] == "ok"
+    assert stages4["self-check"]["details"]["psa_cache"] == "miss"
+    assert read_psa() == psa1
+
+
+def test_worker_window_error_propagates_through_xdist_hooks(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "ci"))
+    monkeypatch.delitem(sys.modules, "windows_headless", raising=False)
+    from windows_headless import HeadlessError
+
+    mod = _mc2_load_module(
+        "_mc2_conftest_hooks_under_test", ROOT / "tests" / "conftest.py"
+    )
+
+    class FakeGuard:
+        def __init__(self, error=None):
+            self.error = error
+
+        def finish(self):
+            if self.error is not None:
+                raise self.error
+
+    def make_config(*, worker: bool, guard):
+        cfg = SimpleNamespace(
+            stash=pytest.Stash(),
+            pluginmanager=SimpleNamespace(getplugin=lambda name: None),
+        )
+        if worker:
+            cfg.workeroutput = {}
+        cfg.stash[mod._WINDOW_GUARD] = guard
+        return cfg
+
+    # * (a) Worker-side guard.finish() HeadlessError -> worker exitstatus TESTS_FAILED + workeroutput.
+    worker_cfg = make_config(
+        worker=True,
+        guard=FakeGuard(HeadlessError("simulated visible window")),
+    )
+    worker_session = SimpleNamespace(config=worker_cfg, exitstatus=pytest.ExitCode.OK)
+    mod.pytest_sessionfinish(worker_session)
+    assert worker_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    forwarded = worker_cfg.workeroutput.get("freehand_window_error")
+    assert isinstance(forwarded, str) and "simulated visible window" in forwarded
+
+    # * (b) Controller receives worker failure via pytest_testnodedown; local guard clean.
+    ctrl_cfg = make_config(worker=False, guard=FakeGuard())
+    node = SimpleNamespace(
+        config=ctrl_cfg, workeroutput={"freehand_window_error": "window on gw0"}
+    )
+    mod.pytest_testnodedown(node, None)
+    assert ctrl_cfg.stash.get(mod._WORKER_WINDOW_ERROR, None) == "window on gw0"
+    ctrl_session = SimpleNamespace(config=ctrl_cfg, exitstatus=pytest.ExitCode.OK)
+    mod.pytest_sessionfinish(ctrl_session)
+    assert ctrl_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    assert not hasattr(ctrl_cfg, "workeroutput")
+
+    # * Controller local guard failure without workeroutput also fails the controller session.
+    ctrl_local_cfg = make_config(
+        worker=False, guard=FakeGuard(HeadlessError("controller window"))
+    )
+    ctrl_local_session = SimpleNamespace(
+        config=ctrl_local_cfg, exitstatus=pytest.ExitCode.OK
+    )
+    mod.pytest_sessionfinish(ctrl_local_session)
+    assert ctrl_local_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+
+    # * (c) Crashed worker (error non-None) with stray payload is ignored; clean runs stay OK.
+    crashed_cfg = make_config(worker=False, guard=FakeGuard())
+    crashed_node = SimpleNamespace(
+        config=crashed_cfg, workeroutput={"freehand_window_error": "stale"}
+    )
+    mod.pytest_testnodedown(crashed_node, RuntimeError("worker crashed"))
+    assert crashed_cfg.stash.get(mod._WORKER_WINDOW_ERROR, None) is None
+    crashed_session = SimpleNamespace(config=crashed_cfg, exitstatus=pytest.ExitCode.OK)
+    mod.pytest_sessionfinish(crashed_session)
+    assert crashed_session.exitstatus == pytest.ExitCode.OK
+
+    clean_worker_cfg = make_config(worker=True, guard=FakeGuard())
+    mod.pytest_testnodedown(
+        SimpleNamespace(config=clean_worker_cfg, workeroutput={}), None
+    )
+    clean_ctrl_cfg = make_config(worker=False, guard=FakeGuard())
+    mod.pytest_testnodedown(
+        SimpleNamespace(config=clean_ctrl_cfg, workeroutput={}), None
+    )
+    clean_session = SimpleNamespace(
+        config=clean_ctrl_cfg, exitstatus=pytest.ExitCode.OK
+    )
+    mod.pytest_sessionfinish(clean_session)
+    assert clean_session.exitstatus == pytest.ExitCode.OK
+    assert clean_worker_cfg.workeroutput == {}
+
+
+@requires_ci
+def test_coverage_plugin_measures_serial_and_worker_runs(tmp_path):
+    pytest.importorskip("coverage")
+    pytest.importorskip("xdist")
+
+    src_dir = tmp_path / "src"
+    pkg_dir = src_dir / "tiny"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    mod_source = "def left():\n    return 1\n\n\ndef right():\n    return 2\n"
+    (pkg_dir / "mod.py").write_text(mod_source, encoding="utf-8")
+    mod_lines = mod_source.splitlines()
+    left_line = mod_lines.index("    return 1") + 1
+    right_line = mod_lines.index("    return 2") + 1
+
+    (tmp_path / "test_tiny.py").write_text(
+        "from tiny.mod import left, right\n\n\n"
+        "def test_left():\n    assert left() == 1\n\n\n"
+        "def test_right():\n    assert right() == 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def make_env(cov_dir: Path):
+        cov_dir.mkdir(parents=True, exist_ok=True)
+        data_file = str(cov_dir / ".coverage")
+        env = os.environ.copy()
+        for key in (
+            "COVERAGE_PROCESS_START",
+            "PYTEST_ADDOPTS",
+            "COVERAGE_FILE",
+            "PYTEST_PLUGINS",
+            "COV_CORE_SOURCE",
+            "COV_CORE_DATAFILE",
+            "COV_CORE_CONFIG",
+        ):
+            env.pop(key, None)
+        env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "pycache")
+        env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "tools" / "ci"), str(src_dir)])
+        env["FREEHAND_CI_COV_DATA"] = data_file
+        env["FREEHAND_CI_COV_SOURCE"] = str(pkg_dir.resolve())
+        env["COVERAGE_FILE"] = data_file
+        env["PYTEST_PLUGINS"] = "coverage_plugin"
+        env["FREEHAND_HOME"] = str(tmp_path / "home")
+        env["PYTHONUTF8"] = "1"
+        return env
+
+    def run_child(command, env):
+        return subprocess.run(
+            command,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            creationflags=no_window,
+        )
+
+    def combine_and_executed(env, cov_dir: Path, out_json: Path):
+        proc_combine = run_child(
+            [sys.executable, "-m", "coverage", "combine", str(cov_dir)], env
+        )
+        assert proc_combine.returncode == 0, proc_combine.stdout + proc_combine.stderr
+        proc_json = run_child(
+            [sys.executable, "-m", "coverage", "json", "-o", str(out_json)], env
+        )
+        assert proc_json.returncode == 0, proc_json.stdout + proc_json.stderr
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        matches = [
+            value
+            for key, value in payload["files"].items()
+            if key.replace("\\", "/").endswith("tiny/mod.py")
+        ]
+        assert len(matches) == 1, list(payload["files"])
+        return set(matches[0]["executed_lines"])
+
+    # * Run A: xdist worksteal -n 2 -> both return lines covered by workers, parallel files exist.
+    cov_a = tmp_path / "cov-a"
+    env_a = make_env(cov_a)
+    proc_a = run_child(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-c",
+            "pytest.ini",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "2",
+            "--dist",
+            "worksteal",
+        ],
+        env_a,
+    )
+    assert proc_a.returncode == 0, proc_a.stdout + proc_a.stderr
+    parallel_files = sorted(cov_a.glob(".coverage.*"))
+    assert len(parallel_files) >= 2, [p.name for p in parallel_files]
+    executed_a = combine_and_executed(env_a, cov_a, tmp_path / "cov-a.json")
+    assert left_line in executed_a and right_line in executed_a
+
+    # * Run B: serial selective -k right -> right return line covered, left return line NOT covered.
+    cov_b = tmp_path / "cov-b"
+    env_b = make_env(cov_b)
+    proc_b = run_child(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-c",
+            "pytest.ini",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-k",
+            "right",
+        ],
+        env_b,
+    )
+    assert proc_b.returncode == 0, proc_b.stdout + proc_b.stderr
+    assert len(list(cov_b.glob(".coverage.*"))) >= 1
+    executed_b = combine_and_executed(env_b, cov_b, tmp_path / "cov-b.json")
+    assert right_line in executed_b
+    assert left_line not in executed_b

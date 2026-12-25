@@ -10,7 +10,7 @@ param(
     [switch]$NoCache,
     [switch]$ForceAll,
     [switch]$Clean,
-    [ValidateRange(1, 16)][int]$TestWorkers = 3,
+    [ValidateRange(0, 64)][int]$TestWorkers = 0,
     [ValidateRange(1, [int]::MaxValue)][int]$HeartbeatSec = 60,
     [ValidateRange(0, [int]::MaxValue)][int]$StageTimeoutSec = 1800
 )
@@ -19,6 +19,61 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $PSScriptRoot).Parent.Parent.FullName
 $cache = Join-Path $root '.ci_cache'
+# * Provisional defaults pending worker and Linux overlap calibration.
+$CalibratedDefaultWorkers = 8
+$script:CalibratedLinuxWorkers = 4
+$script:CalibratedLinuxCpus = 4
+$script:CalibratedParallelLinux = $false
+$WorkerReservePhysGiB = 4.0
+$WorkerReserveCommitGiB = 8.0
+$WorkerBudgetGiB = 1.5
+
+function Read-CiLocalConfig([string]$Root) {
+    $path = Join-Path $Root '.ci.local.json'
+    try {
+        $json = [IO.File]::ReadAllText($path)
+        # * ConvertFrom-Json silently collapses duplicate keys, including escaped spellings.
+        $document = [Text.Json.JsonDocument]::Parse($json)
+        try {
+            if ($document.RootElement.ValueKind -ne 'Object') { throw 'Expected a JSON object.' }
+            $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $numeric = @('test_workers', 'linux_test_workers', 'linux_cpus')
+            $allowed = $numeric + @('schema_version', 'parallel_linux')
+            $allowedSet = [Collections.Generic.HashSet[string]]::new([string[]]$allowed, [StringComparer]::Ordinal)
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                if (-not $allowedSet.Contains($property.Name)) { throw ('Unknown key: {0}' -f $property.Name) }
+                if (-not $keys.Add($property.Name)) { throw ('Duplicate key: {0}' -f $property.Name) }
+            }
+        } finally {
+            $document.Dispose()
+        }
+        $data = ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate -ErrorAction Stop
+        if ($data -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
+        $v = $data['schema_version']
+        if (($v -isnot [int] -and $v -isnot [long]) -or $v -ne 1) { throw 'schema_version must be integer 1.' }
+        foreach ($key in $numeric) {
+            if (-not $data.Contains($key)) { continue }
+            $v = $data[$key]
+            if (($v -isnot [int] -and $v -isnot [long]) -or $v -lt 1 -or $v -gt 64) {
+                throw ('{0} must be an integer in 1..64.' -f $key)
+            }
+        }
+        if ($data.Contains('parallel_linux') -and $data['parallel_linux'] -isnot [bool]) {
+            throw 'parallel_linux must be a boolean.'
+        }
+        return $data
+    } catch [IO.FileNotFoundException] {
+        return [ordered]@{}
+    } catch [IO.DirectoryNotFoundException] {
+        return [ordered]@{}
+    } catch {
+        [Console]::Error.WriteLine(('Invalid .ci.local.json: {0}' -f $_.Exception.Message))
+        exit 2
+    }
+}
+
+$script:localConfig = Read-CiLocalConfig -Root $root
+$requested = [int]$TestWorkers
 $desktopMarker = 'desktop/node_modules/.ci-install.sha256'
 $enforcer = Join-Path $root '.enforcer'
 $runDir = '.ci_cache/temp/{0}' -f [guid]::NewGuid().ToString('N')
@@ -34,9 +89,54 @@ $flags = [ordered]@{
     NoCache = $NoCache -or $ForceAll
     ForceAll = [bool]$ForceAll
     Clean = [bool]$Clean
-    TestWorkers = $TestWorkers
+    TestWorkers = $requested
     HeartbeatSec = $HeartbeatSec
     StageTimeoutSec = $StageTimeoutSec
+}
+
+$cpuCount = [Environment]::ProcessorCount
+$ramCap = 8
+$memoryNote = ' (ram_cap fallback: non-Windows)'
+if ($IsWindows) {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory,FreeVirtualMemory -ErrorAction Stop
+        if ($null -eq $os.FreePhysicalMemory -or $null -eq $os.FreeVirtualMemory) { throw 'Missing memory data' }
+        $availPhys = [double]$os.FreePhysicalMemory * 1KB
+        $availCommit = [double]$os.FreeVirtualMemory * 1KB
+        $physCap = [math]::Floor(($availPhys - $WorkerReservePhysGiB * 1GB) / ($WorkerBudgetGiB * 1GB))
+        $commitCap = [math]::Floor(($availCommit - $WorkerReserveCommitGiB * 1GB) / ($WorkerBudgetGiB * 1GB))
+        $ramCap = [int][math]::Max(1, [math]::Min($physCap, $commitCap))
+        $memoryNote = ''
+    } catch {
+        $memoryNote = ' (ram_cap fallback: CIM unavailable)'
+    }
+}
+$explicitBound = $PSBoundParameters.ContainsKey('TestWorkers')
+if ($explicitBound -and $requested -ge 1) {
+    $selectedWorkers = $requested
+    $source = 'cli'
+    $reason = 'Explicit CLI -TestWorkers'
+} elseif (-not $explicitBound -and $localConfig.Contains('test_workers')) {
+    $selectedWorkers = [int]$localConfig['test_workers']
+    $source = 'config'
+    $reason = 'test_workers from .ci.local.json'
+} else {
+    $selectedWorkers = [int][math]::Max(1, [math]::Min($CalibratedDefaultWorkers, [math]::Min($cpuCount, $ramCap)))
+    $source = 'default'
+    $reason = if ($explicitBound) {
+        'Explicit -TestWorkers 0 (auto default; config ignored)'
+    } else {
+        'Temporary default bounded by cpu_count and ram_cap'
+    }
+}
+if ($selectedWorkers -gt $ramCap) { $reason += ' (above ram_cap)' }
+$workersInfo = [ordered]@{
+    requested = $requested
+    selected = $selectedWorkers
+    source = $source
+    reason = $reason + $memoryNote
+    cpu_count = $cpuCount
+    ram_cap = $ramCap
 }
 
 # * Paths are Git-relative. Tests read contracts, assets and workflows throughout the tree.
@@ -92,6 +192,7 @@ function Initialize-CiStorage {
     $null = [IO.Directory]::CreateDirectory($enforcer)
     $null = [IO.Directory]::CreateDirectory($cache)
     if ($Clean -or $ForceAll) {
+        [IO.File]::Delete((Join-Path $cache 'psa_cache.json'))
         foreach ($name in @($inputs.Keys) + 'test-fast') {
             foreach ($extension in 'trusted', 'sha256', 'meta.json') {
                 [IO.File]::Delete((Join-Path $cache ('{0}.{1}' -f $name, $extension)))
@@ -130,7 +231,11 @@ function Get-StageKey([string]$Name) {
     }
     foreach ($key in ($inventory.tools.Keys | Sort-Object)) { $identity.tools[$key] = $inventory.tools[$key] }
     if ($Name -in @('test', 'coverage', 'browser')) {
-        $identity.workers = $TestWorkers
+        if ($Name -eq 'browser' -and $IsWindows) {
+            $identity.workers = 1
+        } else {
+            $identity.workers = $selectedWorkers
+        }
         if ($IsWindows) { $identity.shell = $inventory.windows_test_inputs }
     }
     if ($Name -eq 'browser') { $identity.chrome = $inventory.chrome }
@@ -406,7 +511,7 @@ function Invoke-CiStage([string]$Name, [string]$Log, $Timer) {
         $cached = Read-CachedStage $Name $key $prefix ($Name -in @('test', 'coverage'))
         if ($cached) { return $cached }
         [IO.File]::Delete($trust)
-        $options = @('--stage', $Name, '--test-workers', [string]$TestWorkers)
+        $options = @('--stage', $Name, '--test-workers', [string]$selectedWorkers)
         $result = Invoke-CiProcess $Name $options $Name $Timer
         Write-StageLog $Name $Log $result.note
         if ($result.status -ceq 'ok') { Write-StageCache $prefix $key $result }
@@ -472,6 +577,7 @@ function Invoke-CiPipeline {
 }
 
 function Write-CiReport {
+    $report.metrics['test_workers'] = $workersInfo
     $report.finished_at_utc = [datetime]::UtcNow.ToString('o')
     $report.duration_ms = $clock.ElapsedMilliseconds
     $report.ci.passed = $report.status -ne 'fail'

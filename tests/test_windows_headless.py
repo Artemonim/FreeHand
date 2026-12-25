@@ -761,8 +761,8 @@ def test_windows_integrated_terminal_input_resize_interrupt_and_close(tmp_path, 
     work.mkdir()
     terminal = Terminal(work, "owner")
 
-    def wait_output(value, after=0):
-        deadline = time.monotonic() + 8
+    def wait_output(value, after=0, timeout=8, *, required=True):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             state = terminal.read(after)
             if value in state["output"]:
@@ -770,7 +770,9 @@ def test_windows_integrated_terminal_input_resize_interrupt_and_close(tmp_path, 
             if state["exit"] is not None:
                 break
             time.sleep(0.03)
-        pytest.fail(f"terminal output did not contain {value!r}: {terminal.read(after)['output'][-500:]!r}")
+        if required:
+            pytest.fail(f"terminal output did not contain {value!r}: {terminal.read(after)['output'][-500:]!r}")
+        return None
 
     try:
         terminal.write("printf 'pty-%s\\n' 한글; touch local\r")
@@ -778,8 +780,23 @@ def test_windows_integrated_terminal_input_resize_interrupt_and_close(tmp_path, 
         await_file(work / "local")
         assert state["owner"] == "owner" and state["cwd"] == str(work)
         terminal.resize(34, 92)
+        # * Readline can drop initial input during resize. Only a standalone reply confirms command execution.
+        deadline = time.monotonic() + 8
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
+            after = terminal.read()["cursor"]
+            token = f"rsync-{os.getpid()}-{attempt}"
+            terminal.write("\x03")
+            terminal.write(f"echo {token}\r")
+            found = wait_output("\r\n" + token + "\r\n", after, timeout=2, required=False)
+            if found is not None:
+                break
+        else:
+            pytest.fail("terminal did not become ready after resize")
+        cursor_after_sync = terminal.read()["cursor"]
         terminal.write("printf 'size-%s\\n' \"$(stty size)\"\r")
-        state = wait_output("size-34 92", state["cursor"])
+        state = wait_output("size-34 92", cursor_after_sync)
         terminal.write("printf 'start-%s\\n' wait; sleep 30; touch unexpected\r")
         state = wait_output("start-wait", state["cursor"])
         terminal.write("\x03")

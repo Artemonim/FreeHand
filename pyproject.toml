@@ -36,7 +36,7 @@ freehand = "freehand.cli:main"
 dev = ["pytest>=8", "pyflakes>=3", "jsonschema>=4.23,<5"]
 
 [dependency-groups]
-ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "ruff>=0.14,<1"]
+ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "pytest-xdist>=3.8,<4", "ruff>=0.14,<1"]
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }

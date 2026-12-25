@@ -13,8 +13,10 @@ import hmac
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
+from contextlib import suppress
 from typing import Any
 
 from freehand import __version__, connections, export, model_catalog, modelicons, session, titles, ui_state
@@ -25,6 +27,7 @@ from freehand.runtime import attachments, bash_jobs
 from freehand.runtime.agent import SessionBusy
 
 BODY_MAX = 64_000_000          # a message may carry a few images
+_REJECT_DRAIN_TIMEOUT_S = 0.5
 IMAGE_MAX = 4_000_000
 # what the page may change in config.json, and the values each takes (None: back to the default)
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
@@ -397,19 +400,55 @@ def get(host: Any, path: str, query: dict[str, str]) -> None:
 
 
 # ---- POST dispatch ----------------------------------------------------------------------------------------------- #
+def _reject_post(host: Any, payload: dict[str, Any], status: int) -> None:
+    """Send a final JSON response and discard late body bytes without parsing them.
+
+    Args:
+        host: HTTP request handler owning the connection.
+        payload: JSON error fields.
+        status: HTTP rejection status.
+    """
+    host.close_connection = True
+    try:
+        host.json(payload, status)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        return
+
+    # * Send FIN before draining so the client can read EOF even if it stops uploading.
+    conn = host.connection
+    with suppress(OSError):
+        host.wfile.flush()
+    with suppress(OSError):
+        conn.shutdown(socket.SHUT_WR)
+
+    # * Late bytes in the kernel queue can reset the connection on Windows. Bytes prefetched by rfile are safe.
+    deadline = time.monotonic() + _REJECT_DRAIN_TIMEOUT_S
+    remaining = BODY_MAX
+    with suppress(OSError):
+        previous_timeout = conn.gettimeout()
+        try:
+            while remaining and (timeout := deadline - time.monotonic()) > 0:
+                conn.settimeout(timeout)
+                chunk = conn.recv(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        finally:
+            conn.settimeout(previous_timeout)
+
+
 def handle_post(host: Any) -> None:
     host.hub.active = time.time()
     if not allowed(host, changing=True):
-        # the body is not read: the connection cannot carry another request, which would start inside it
-        host.close_connection = True
-        host.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
+        _reject_post(host, {"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
         return
     try:
         host.json(host.post(_api_parts(urllib.parse.urlsplit(host.path).path), host.body()))
     except ApiError as exc:
-        if exc.status in (400, 413):              # perhaps refused before the body was read: as above
-            host.close_connection = True
-        host.json(exc.payload, exc.status)
+        if exc.status in (400, 413):
+            _reject_post(host, exc.payload, exc.status)
+        else:
+            host.json(exc.payload, exc.status)
     except host.workbench_error() as exc:
         host.json({"error": str(exc), "code": exc.code}, exc.status)
     except (ControlError, session.SettingsError) as exc:

@@ -15,6 +15,7 @@ import pytest
 
 
 _WINDOW_GUARD = pytest.StashKey()
+_WORKER_WINDOW_ERROR = pytest.StashKey()
 
 
 def python_command(code, *args):
@@ -80,6 +81,13 @@ def pytest_configure(config):
         config.add_cleanup(guard.stop)
 
 
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    # * xdist propagates individual failed reports, but ignores a worker's final TESTS_FAILED status.
+    if error is None and "freehand_window_error" in node.workeroutput:
+        node.config.stash[_WORKER_WINDOW_ERROR] = node.workeroutput["freehand_window_error"]
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session):
     guard = session.config.stash.get(_WINDOW_GUARD, None)
@@ -87,15 +95,20 @@ def pytest_sessionfinish(session):
         return
     from windows_headless import HeadlessError
 
+    failure = session.config.stash.get(_WORKER_WINDOW_ERROR, None)
     try:
         guard.finish()
     except HeadlessError as exc:
+        failure = str(exc)
+    if failure is not None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        if hasattr(session.config, "workeroutput"):
+            session.config.workeroutput["freehand_window_error"] = failure
         reporter = session.config.pluginmanager.getplugin("terminalreporter")
         if reporter:
-            reporter.write_sep("!", str(exc), red=True)
+            reporter.write_sep("!", failure, red=True)
         else:
-            print(exc, file=sys.stderr)
+            print(failure, file=sys.stderr)
 
 
 def shard(value):

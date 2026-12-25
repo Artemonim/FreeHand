@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,8 @@ from windows_headless import monitor
 
 
 UV = ["uv", "run", "--no-sync"]
+# * Enable only after the calibrated worksteal comparison clears the speed threshold.
+DURATION_ORDERING_ENABLED = False
 DESKTOP = ROOT / "desktop"
 COVERAGE = CACHE / "coverage"
 DIST = CACHE / "dist"
@@ -48,7 +51,7 @@ PIP_AUDIT_EXCEPTION_ID = "CVE-2026-137940"
 PIP_AUDIT_EXCEPTION_ALIAS = "GHSA-rr9w-vmjp-9cg9"
 
 
-def _invoke(command, *, cwd=ROOT, env=None, capture=False, silent=False):
+def _invoke(command, *, cwd=ROOT, env=None, capture=False, silent=False, timeout=None):
     """Execute one command and print both streams without enforcing a status."""
     args = [str(item) for item in command]
     print(f"[{cwd.relative_to(ROOT)}] {subprocess.list2cmdline(args)}", flush=True)
@@ -59,6 +62,7 @@ def _invoke(command, *, cwd=ROOT, env=None, capture=False, silent=False):
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdout=subprocess.PIPE if capture or silent else None,
         stderr=subprocess.PIPE if capture or silent else subprocess.STDOUT,
+        timeout=timeout,
     )
     for output in (result.stdout, result.stderr):
         if output:
@@ -106,19 +110,83 @@ def check_python(paths: list[str], module: str) -> None:
         run([*UV, "python", "-m", module, *options, *items], env=env)
 
 
-def self_check() -> dict:
-    """Verify CI scripts and required tools independently of project source checks."""
-    print(json.dumps(tools()))
-    run(["uv", "lock", "--check", "--offline"])
+def _psa_key(pwsh: str) -> str | None:
+    """Bind analysis to both the scripts and the installed PowerShell toolchain."""
+    scripts = [
+        ROOT / "ci.ps1",
+        ROOT / "PSScriptAnalyzerSettings.psd1",
+        *sorted((ROOT / "tools/ci").rglob("*.ps1")),
+    ]
+    module_path = os.environ.get("PSModulePath", "")
+    # * Manifest paths include side-by-side versions. Hash the loaded code too
+    # * so in-place updates and test modules invalidate an earlier success.
+    modules = []
+    for entry in module_path.split(os.pathsep):
+        if entry:
+            folder = Path(entry) / "PSScriptAnalyzer"
+            for path in sorted(folder.rglob("*")):
+                if (
+                    path.suffix.lower() in {".psd1", ".psm1", ".dll", ".ps1"}
+                    and path.is_file()
+                ):
+                    modules.append((str(path), sha256(path)))
+    if not modules:
+        return None
+    shell = Path(pwsh).resolve()
+    engine = shell.with_name("pwsh.dll")
+    identity = [
+        sys.version,
+        pwsh,
+        str(shell),
+        sha256(shell),
+        sha256(engine) if engine.is_file() else None,
+        module_path,
+        modules,
+        [(p.relative_to(ROOT).as_posix(), sha256(p)) for p in scripts],
+    ]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _check_powershell() -> str:
+    """Cache only successful analyzer runs. Cache faults never bypass the check."""
+    pwsh = executable("pwsh")
+    path = CACHE / "psa_cache.json"
+    key = None
+    try:
+        key = _psa_key(pwsh)
+        if key and read_json(path) == {"key": key, "status": "ok"}:
+            return "hit"
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"Cannot read PSScriptAnalyzer cache ({type(exc).__name__})")
     run(
         [
-            executable("pwsh"),
+            pwsh,
             "-NoProfile",
             "-NonInteractive",
             "-File",
             "tools/ci/self_check.ps1",
         ]
     )
+    if key:
+        try:
+            with tempfile.TemporaryDirectory(dir=CACHE) as directory:
+                temp = Path(directory) / path.name
+                temp.write_text(
+                    json.dumps({"key": key, "status": "ok"}), encoding="utf-8"
+                )
+                temp.replace(path)
+        except OSError as exc:
+            print(f"Cannot save PSScriptAnalyzer cache ({type(exc).__name__})")
+    return "miss"
+
+
+def self_check() -> dict:
+    """Verify CI scripts and required tools independently of project source checks."""
+    print(json.dumps(tools()))
+    run(["uv", "lock", "--check", "--offline"])
+    psa = _check_powershell()
     settings = read_json(ROOT / ".vscode/settings.json")
     if (
         settings.get("powershell.scriptAnalysis.enable") is not True
@@ -132,7 +200,10 @@ def self_check() -> dict:
     owned = ci_python()
     check_python(owned, "py_compile")
     run([*UV, "pyflakes", *owned], silent=True)
-    return outcome("PowerShell, Python, toolchain and CI settings verified")
+    note = "PowerShell, Python, toolchain and CI settings verified"
+    if psa == "hit":
+        note += " (PSScriptAnalyzer: cache hit)"
+    return outcome(note, details={"psa_cache": psa})
 
 
 def fmt() -> dict:
@@ -263,34 +334,119 @@ def test_scope(browser: bool) -> tuple[str, list[str], dict]:
     return "Windows full core", ["--suite=core"], {"suite": "core"}
 
 
-def test_counts(directory: Path, shards: int) -> dict:
-    """Require real pytest results even when a launcher reports success."""
+def test_counts(directory: Path) -> dict:
+    """Read only suite results. A plugin probe can also leave an XML file."""
+    junit = directory / "junit.xml"
+    paths = [junit] if junit.is_file() else sorted(directory.glob("shard-*.xml"))
+    if not paths:
+        raise ValueError("Missing pytest JUnit XML")
     total = failures = skipped = 0
-    for index in range(1, shards + 1):
-        root = ET.parse(directory / f"shard-{index}.xml").getroot()
-        for suite in root.iter("testsuite"):
-            total += int(suite.attrib["tests"])
-            failures += int(suite.attrib["failures"]) + int(suite.attrib["errors"])
-            skipped += int(suite.attrib["skipped"])
-    if failures or total <= skipped:
-        raise RuntimeError(
-            f"Incomplete pytest results ({total=}, {failures=}, {skipped=})"
-        )
+    for path in paths:
+        root = ET.parse(path).getroot()
+        suites = list(root.iter("testsuite"))
+        if not suites:
+            raise ValueError(f"No testsuite in {path.name}")
+        for suite in suites:
+            tests, failed, errors, skips = (
+                int(suite.attrib[key])
+                for key in ("tests", "failures", "errors", "skipped")
+            )
+            if min(tests, failed, errors, skips) < 0 or failed + errors + skips > tests:
+                raise ValueError(f"Inconsistent pytest counts in {path.name}")
+            total += tests
+            failures += failed + errors
+            skipped += skips
     return {
         "total": total,
-        "passed": total - skipped,
+        "passed": total - failures - skipped,
         "skipped": skipped,
         "failed": failures,
     }
 
 
+def _prepend_pythonpath(env: dict, folder: Path) -> None:
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(folder), env.get("PYTHONPATH")))
+    )
+
+
+def _duration_options(env: dict, scratch: Path) -> list[str]:
+    """Probe the optional plugin in the same interpreter and import environment."""
+    plugin = ["-p", "duration_plugin"]
+    try:
+        probe = _invoke(
+            [*UV, "pytest", *plugin, "--version", f"--junitxml={scratch}/probe.xml"],
+            env=env,
+            timeout=60,
+        )
+        if probe.returncode:
+            print(f"Duration plugin unavailable (pytest exited {probe.returncode})")
+            return []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Cannot probe duration plugin ({type(exc).__name__})")
+        return []
+    default = "1" if DURATION_ORDERING_ENABLED else "0"
+    ordering = os.environ.get("FREEHAND_CI_DURATION_ORDERING", default) == "1"
+    env.update(
+        FREEHAND_CI_DURATION_REPORT=str(scratch / "durations_report.json"),
+        FREEHAND_CI_DURATION_HISTORY=str(CACHE / "test_durations.json"),
+        FREEHAND_CI_DURATION_ORDERING="1" if ordering else "0",
+    )
+    return plugin
+
+
+def _record_durations(scratch: Path) -> None:
+    try:
+        report = scratch / "durations_report.json"
+        if report.is_file():
+            import duration_plugin
+
+            duration_plugin.update_history(CACHE, report, full=True)
+    except Exception as exc:
+        # * Invalid or inaccessible scheduling data must never affect CI status.
+        print(f"Cannot update duration history ({type(exc).__name__})")
+
+
+def _coverage_environment(env: dict, scratch: Path, source: str) -> None:
+    """Share a fresh data file prefix between pytest, combine, and both reports."""
+    data_dir = scratch / "covdata"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    data_file = str(data_dir / ".coverage")
+    env.update(
+        COVERAGE_FILE=data_file,
+        FREEHAND_CI_COV_DATA=data_file,
+        FREEHAND_CI_COV_SOURCE=str((ROOT / source).resolve()),
+        PYTEST_PLUGINS=",".join(
+            filter(None, (env.get("PYTEST_PLUGINS"), "coverage_plugin"))
+        ),
+    )
+
+
+def _coverage_percent(env: dict) -> float:
+    """Combine only this run's parallel files and publish the machine-readable report."""
+    data_dir = Path(env["COVERAGE_FILE"]).parent
+    print(f"Parallel coverage files: {len(list(data_dir.glob('.coverage.*')))}")
+    run([*UV, "coverage", "combine", data_dir], env=env)
+    COVERAGE.mkdir(parents=True, exist_ok=True)
+    path = COVERAGE / "coverage.json"
+    run([*UV, "coverage", "json", "-o", path], env=env)
+    run([*UV, "coverage", "report"], env=env)
+    totals = read_json(path)["totals"]
+    percent = totals["percent_covered"]
+    if totals["num_statements"] <= 0 or not 0 <= percent <= 100:
+        raise ValueError("Invalid coverage totals")
+    return percent
+
+
 def suite(stage: str, workers: int, scratch: Path) -> dict:
-    """Use the same pytest targets and shard launcher for ordinary and measured tests."""
+    """Use one pytest controller for ordinary and measured tests."""
     browser = stage == "browser"
     measured = stage == "coverage"
     scope, targets, details = test_scope(browser)
     env = os.environ.copy()
-    env.pop("PYTEST_ADDOPTS", None)
+    for key in ("PYTEST_ADDOPTS", "PYTHONDONTWRITEBYTECODE", "COVERAGE_PROCESS_START"):
+        env.pop(key, None)
+    env["PYTHONPYCACHEPREFIX"] = str(CACHE / "pycache")
     if WINDOWS:
         # * Agent launchers can pass an inherited Ctrl+C ignore bit to every new console.
         from freehand.runtime.winprocess import enable_cli_interrupt
@@ -304,6 +460,8 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
             )
         env["FREEHAND_CHROME"] = str(chrome)
         targets.append("--require-browser")
+        if WINDOWS:
+            workers = 1
     elif WINDOWS:
         run(
             [
@@ -315,79 +473,95 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
             ],
             env=env,
         )
-    shards = 1 if WINDOWS and browser else workers
-    details.update(scope=scope, shards=shards, cache_scope="full")
-    print(json.dumps(details))
-    command = [*UV]
+    details.update(
+        scope=scope,
+        shards=workers,
+        workers=workers,
+        cache_scope="full",
+        runner="pytest-xdist" if workers > 1 else "pytest",
+    )
+    options = []
+    if not browser:
+        _prepend_pythonpath(env, ROOT / "tools/ci")
+        options = _duration_options(env, scratch)
+    if workers > 1:
+        options.extend(["-n", str(workers), "--dist", "worksteal"])
     if measured:
         policy = config()["coverage"]
-        COVERAGE.mkdir(parents=True, exist_ok=True)
-        # * Unique prefixes prevent interrupted shards from contaminating a later combine.
-        env["COVERAGE_FILE"] = str(COVERAGE / f".coverage-{scratch.name}")
-        command.extend(
-            ["coverage", "run", "--parallel-mode", "--source=" + policy["source"], "-m"]
-        )
+        _coverage_environment(env, scratch, policy["source"])
     # * Keep pytest tmp_path outside this Git checkout. Nested projects inherit the checkout's trust key.
-    command.extend(
-        [
-            "pytest",
-            "-q",
-            *targets,
-            "--durations=20",
-            "-o",
-            "faulthandler_timeout=120",
-            f"--junitxml={scratch}/shard-{{shard}}.xml",
-        ]
-    )
-    run(
-        [
-            *UV,
-            "python",
-            ".github/scripts/ci.py",
-            "parallel",
-            "--shards",
-            str(shards),
-            "--",
-            *command,
-        ],
-        env=env,
-    )
-    counts = test_counts(scratch, shards)
-    details["counts"] = counts
-    if browser and counts["skipped"]:
-        raise RuntimeError(f"Required browser tests skipped: {counts['skipped']}")
-    note = f"{scope}, {counts['passed']} passed, {counts['skipped']} skipped, {shards} shard(s)"
+    command = [
+        *UV,
+        "pytest",
+        "-q",
+        *options,
+        *targets,
+        "--durations=20",
+        "-o",
+        "faulthandler_timeout=120",
+        f"--junitxml={scratch}/junit.xml",
+    ]
+    if WINDOWS and workers > 1:
+        # * xdist adds a worker directory to every tmp_path. A deep numbered
+        # * pytest root can exceed Windows path limits in nested Git fixtures.
+        with tempfile.TemporaryDirectory(prefix="fh-") as base:
+            result = _invoke([*command, f"--basetemp={base}/t"], env=env)
+    else:
+        result = _invoke(command, env=env)
+    details["pytest_exit_code"] = result.returncode
+    metrics = {}
+    errors = []
+    try:
+        counts = test_counts(scratch)
+    except (OSError, ValueError, KeyError, ET.ParseError) as exc:
+        errors.append(f"Missing or invalid pytest JUnit XML: {exc}")
+    else:
+        details["counts"] = counts
+        metrics["browser_counts" if browser else "test_counts"] = counts
+        if counts["failed"] or counts["total"] <= counts["skipped"]:
+            errors.append(f"Incomplete pytest results: {counts}")
+        if browser and counts["skipped"]:
+            errors.append(f"Required browser tests skipped: {counts['skipped']}")
+    if result.returncode:
+        errors.append(f"pytest exited {result.returncode}")
+    tests_failed = bool(errors)
+    if measured:
+        # * Even a failed test run can produce valuable coverage diagnostics.
+        try:
+            percent = _coverage_percent(env)
+            details.update(
+                policy=policy, percent_covered=percent, coverage_percent=percent
+            )
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"Coverage reporting failed: {exc}")
+    print(json.dumps(details))
+    if errors:
+        return outcome(
+            " | ".join(errors),
+            status="fail",
+            details=details,
+            metrics=metrics,
+            rule="test_failed" if tests_failed else "check_failed",
+        )
     if not measured:
         return outcome(
-            note,
+            f"{scope}, {counts['passed']} passed, {counts['skipped']} skipped, {workers} worker(s)",
             details=details,
-            metrics={"browser_counts" if browser else "test_counts": counts},
+            metrics=metrics,
         )
-    path = COVERAGE / "coverage.json"
-    run([*UV, "coverage", "combine"], env=env)
-    run([*UV, "coverage", "json", "-o", path], env=env)
-    run([*UV, "coverage", "report"], env=env)
-    totals = read_json(path)["totals"]
-    percent = totals["percent_covered"]
-    if totals["num_statements"] <= 0 or not 0 <= percent <= 100:
-        raise ValueError("Invalid coverage totals")
     floor, warn = policy["fail_percent"], policy["warn_percent"]
     status = "ok"
     if floor is not None and percent < floor:
         status = "fail"
     elif percent < warn:
         status = "warn"
-    details.update(policy=policy, percent_covered=percent)
-    Path(env["COVERAGE_FILE"]).unlink()
+    metrics["coverage"] = {"status": status, "lines_percent": percent}
     return outcome(
         f"{percent:.2f}% line coverage on {scope} (warn below {warn}%, floor {floor})",
         status=status,
         rule=f"below_{status}",
         details=details,
-        metrics={
-            "coverage": {"status": status, "lines_percent": percent},
-            "test_counts": counts,
-        },
+        metrics=metrics,
     )
 
 
@@ -665,7 +839,7 @@ def main() -> int:
     parser.add_argument(
         "--result", type=Path, help="JSON output path for a stage or inventory"
     )
-    parser.add_argument("--test-workers", type=int, default=3, choices=range(1, 17))
+    parser.add_argument("--test-workers", type=int, default=3, choices=range(1, 65))
     args = parser.parse_args()
     if args.write_line_limits_baseline:
         write_baseline()
@@ -682,6 +856,7 @@ def main() -> int:
         with monitor():
             result = inventory()
     else:
+        result = None
         try:
             if args.stage in {"test", "coverage", "browser", "launch"}:
                 for key in (
@@ -704,10 +879,28 @@ def main() -> int:
                 os.environ["FREEHAND_HOME"] = str(home)
                 with monitor():
                     result = execute(args.stage, args.test_workers, scratch)
+                if args.stage in {"test", "coverage"} and result["status"] in {
+                    "ok",
+                    "warn",
+                }:
+                    _record_durations(scratch)
         except Exception as exc:
             # * The protocol needs a structured failure as well as the diagnostic traceback.
             traceback.print_exc()
-            result = outcome(f"{type(exc).__name__}: {exc}", status="fail")
+            if result is None:
+                result = outcome(f"{type(exc).__name__}: {exc}", status="fail")
+            else:
+                error = f"{type(exc).__name__}: {exc}"
+                metrics = dict(result.get("metrics") or {})
+                metrics.pop("coverage", None)
+                details = dict(result.get("details") or {})
+                details["headless_error"] = error
+                failure = outcome(
+                    error, status="fail", details=details, metrics=metrics
+                )
+                failure["issues"] = [*(result.get("issues") or []), *failure["issues"]]
+                failure["note"] = f"{result.get('note', 'Completed stage')} | {error}"
+                result = failure
         result["name"] = args.stage
         for issue in result["issues"]:
             issue["tool"] = args.stage

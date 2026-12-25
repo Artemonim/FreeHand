@@ -586,3 +586,198 @@ def test_active_get_title_recovers_after_transient_transcript_read_denial(client
                 wait_until(lambda: not active.busy, 20.0, "the held turn")
         finally:
             provider.close()
+
+
+def _ticket_payload_body(*, large=False):
+    """Build a JSON sessions body sized in the small 150-400 B or ~32 KB range."""
+    count = 415 if large else 3
+    return json.dumps({
+        "sessions": {
+            f"{index:032x}": {"event_cursor": index, "jobs_cursor": index + 1}
+            for index in range(count)
+        }
+    }).encode("utf-8")
+
+
+def _ticket_rejection_cases(client, small_body, large_body):
+    """Return (label, header overrides, body) cases with a single invalid request binding."""
+    bearer = f"Bearer {client.hub.token}"
+    return [
+        ("missing-auth", {}, small_body),
+        ("wrong-auth-small", {"Authorization": "Bearer wrong"}, small_body),
+        ("wrong-auth-large", {"Authorization": "Bearer wrong"}, large_body),
+        ("wrong-host-small", {"Authorization": bearer, "Host": "evil.example"}, small_body),
+        ("wrong-host-large", {"Authorization": bearer, "Host": "evil.example"}, large_body),
+        ("foreign-origin", {"Authorization": bearer, "Origin": "https://evil.example"}, small_body),
+        ("wrong-content-type", {"Authorization": bearer, "Content-Type": "text/plain"}, small_body),
+    ]
+
+
+def _delayed_ticket_post(client, *, headers, content_length, body, label):
+    """Send POST headers, await server response EOF/FIN, then send a late body segment.
+
+    Returns (status, lower-case response headers dict, body bytes).
+    """
+    import socket
+
+    port = urllib.parse.urlsplit(client.base).port
+    request_headers = {
+        "Host": f"127.0.0.1:{port}",
+        "Content-Type": "application/json",
+        **headers,
+        "Content-Length": str(content_length),
+    }
+    lines = ["POST /api/events/ticket HTTP/1.1"]
+    lines.extend(f"{name}: {value}" for name, value in request_headers.items())
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.settimeout(5)
+    try:
+        sock.sendall(head)
+        # * Server EOF/FIN proves the rejection response finished before the late body is sent.
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw_response = b"".join(chunks)
+        head_blob, separator, raw = raw_response.partition(b"\r\n\r\n")
+        assert separator == b"\r\n\r\n", (label, "incomplete HTTP response headers", raw_response)
+        header_lines = head_blob.decode("iso-8859-1").split("\r\n")
+        status_parts = header_lines[0].split(" ", 2)
+        assert len(status_parts) >= 2 and status_parts[0].startswith("HTTP/"), (label, header_lines[0])
+        status = int(status_parts[1])
+        response_headers = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                response_headers[name.strip().lower()] = value.strip()
+
+        # * Late bytes sent after server close trigger kernel RST on teardown that leaves no drain.
+        try:
+            sock.sendall(body)
+        except OSError:
+            # * sendall may hit the reset first; the post-body recv below observes the aborted socket.
+            pass
+        tail = sock.recv(1)
+        assert tail == b"", (label, "expected clean EOF after HTTP response body", tail)
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0, (label, "socket error set")
+        return status, response_headers, raw
+    finally:
+        sock.close()
+
+
+def _assert_json_error(result, expected_status, expected_code, context):
+    """Assert status, Content-Length framing, JSON Content-Type and stable error keys/code."""
+    status, response_headers, raw = result
+    assert status == expected_status, (context, status, raw)
+    content_length = response_headers.get("content-length")
+    assert content_length is not None and int(content_length) == len(raw), (
+        context, content_length, len(raw))
+    assert response_headers.get("content-type", "").startswith("application/json"), (
+        context, response_headers.get("content-type"))
+    payload = json.loads(raw)
+    assert isinstance(payload, dict) and payload.get("code") == expected_code, (context, payload)
+    assert isinstance(payload.get("error"), str) and payload["error"], (context, payload)
+
+
+def test_ticket_post_rejection_delivers_403_json_with_delayed_body(client):
+    """Auth/Host/Origin/Content-Type 403s survive delayed small and >8 KiB request body segments."""
+    small_body, large_body = _ticket_payload_body(), _ticket_payload_body(large=True)
+    assert 150 <= len(small_body) <= 400 and len(large_body) > 32_000
+    cases = _ticket_rejection_cases(client, small_body, large_body)
+    tickets_before = len(client.hub.mux_tickets)
+
+    for label, header_overrides, body in cases:
+        for connection_header in (None, "close"):
+            headers = dict(header_overrides)
+            if connection_header is not None:
+                headers["Connection"] = connection_header
+            mode = "connection-close" if connection_header == "close" else "default-keep-alive"
+            for iteration in range(10):
+                context = (label, mode, iteration)
+                result = _delayed_ticket_post(
+                    client, headers=headers, content_length=len(body), body=body, label=context)
+                _assert_json_error(result, 403, "forbidden", context)
+
+    assert len(client.hub.mux_tickets) == tickets_before
+
+
+def test_ticket_post_rejection_delivers_413_json_with_delayed_partial_body(client):
+    """Pre-body Content-Length > 64,000,000 returns complete 413 JSON without 64 MB upload or TCP RST."""
+    port = urllib.parse.urlsplit(client.base).port
+    tickets_before = len(client.hub.mux_tickets)
+    partial_body = b"x" * 4096
+
+    for connection_header in (None, "close"):
+        headers = {
+            "Host": f"127.0.0.1:{port}",
+            "Authorization": f"Bearer {client.hub.token}",
+            "Content-Type": "application/json",
+        }
+        if connection_header is not None:
+            headers["Connection"] = connection_header
+        mode = "connection-close" if connection_header == "close" else "default-keep-alive"
+        for iteration in range(10):
+            context = ("oversized-content-length", mode, iteration)
+            # * Client sends only 4 KiB and never half-closes: server must answer 413 without awaiting EOF.
+            result = _delayed_ticket_post(
+                client, headers=headers, content_length=64_000_001, body=partial_body, label=context)
+            _assert_json_error(result, 413, "error", context)
+
+    assert len(client.hub.mux_tickets) == tickets_before
+
+
+def test_ticket_post_rejection_delivers_400_for_invalid_content_length(client):
+    """Non-numeric or negative Content-Length returns pre-body 400 JSON and clean EOF."""
+    tickets_before = len(client.hub.mux_tickets)
+    late_body = _ticket_payload_body()
+
+    for content_length in ("abc", "-1"):
+        for connection_header in (None, "close"):
+            headers = {"Authorization": f"Bearer {client.hub.token}"}
+            if connection_header is not None:
+                headers["Connection"] = connection_header
+            context = ("invalid-content-length", content_length, connection_header)
+            result = _delayed_ticket_post(
+                client,
+                headers=headers,
+                content_length=content_length,
+                body=late_body,
+                label=context,
+            )
+            _assert_json_error(result, 400, "error", context)
+
+    assert tickets_before == 0 and not client.hub.mux_tickets
+
+
+def test_ticket_post_rejection_issues_no_tickets_and_preserves_valid_post(client):
+    """Rejected POSTs mint no mux tickets and leave subsequent valid ticket POSTs working."""
+    first, second = wb.create(client), wb.create(client)
+    baseline_ticket = _ticket(client, {first: _cursor()})
+    baseline_count = len(client.hub.mux_tickets)
+
+    small_body, large_body = _ticket_payload_body(), _ticket_payload_body(large=True)
+    cases = _ticket_rejection_cases(client, small_body, large_body)
+    for label, header_overrides, body in cases:
+        for connection_header in (None, "close"):
+            headers = dict(header_overrides)
+            if connection_header is not None:
+                headers["Connection"] = connection_header
+            mode = "connection-close" if connection_header == "close" else "default-keep-alive"
+            context = (label, mode)
+            result = _delayed_ticket_post(
+                client, headers=headers, content_length=len(body), body=body, label=context)
+            _assert_json_error(result, 403, "forbidden", context)
+
+    assert len(client.hub.mux_tickets) == baseline_count
+
+    ticket = _ticket(client, {first: _cursor(), second: _cursor(0, 10**16 - 1)})
+    assert ticket != baseline_ticket
+    assert len(client.hub.mux_tickets) == baseline_count + 1
+    with _open_mux(client, ticket) as stream:
+        hellos = [stream.read()[0] for _ in range(2)]
+        assert [frame["type"] for frame in hellos] == ["hello", "hello"]
+        assert {frame["session_id"] for frame in hellos} == {first, second}

@@ -32,6 +32,13 @@ three-layer entry point (`ci.ps1` -> `tools/ci/build.ps1` -> `tools/ci/build.py`
      the panel's earlier suggestion to run full Linux `--suite=core` in `linux-posix`. `linux-posix` MUST run
      ONLY tests carrying the `posix_only` marker (`--suite=core -m posix_only`), never Windows-runnable tests.
 
+6. **MC2 delivery override (2026-12-25, Variant 3):**
+   - «НЕ запускай сейчас `+5%`-калибровку воркеров и `duration_ordering`».
+   - «Разрешаю временно оставить проверенные текущие дефолты (`$CalibratedDefaultWorkers = 8`,
+     `DURATION_ORDERING_ENABLED = False`, `$WorkerBudgetGiB = 1.5`) как рабочий промежуточный дефолт.»
+   - **MC2b is deferred until FreeHand joins the shared CIQD queue.** Other jobs on this PC can skew timings.
+     The per-checkout mutex in MC3 is not that prerequisite. Passing CI verifies functionality, not a speedup.
+
 ## Advisor Panel Consensus (Binding Technical Authority)
 
 Panel run 2026-12-23, Standard zone. Valid votes (`status == ok`, `STATUS: complete` in full artifacts):
@@ -41,8 +48,8 @@ Panel run 2026-12-23, Standard zone. Valid votes (`status == ok`, `STATUS: compl
 - `Advisor (DeepSeek)`: `TARGETED_FIX`.
 
 Binding consensus (`TARGETED_FIX`, 2/3 majority, non-OpenAI supported; unanimous points marked unanimous):
-- `Full` runs core tests **once**: on `coverage` under `coverage run` (with worker-side coverage collection for
-  xdist), returning both `metrics.coverage` and `metrics.test_counts`; `test` gets `skip` (`Measured in coverage
+- `Full` runs core tests **once**: on `coverage` (measured via `tools/ci/coverage_plugin.py` in controller and xdist
+  workers), returning both `metrics.coverage` and `metrics.test_counts`; `test` gets `skip` (`Measured in coverage
   stage`) unless `-SkipCoverage` is passed, in which case `test` runs full unmeasured and `coverage` is `skip`.
   (unanimous — Variant B′; keeps `AGENTS.md` true without editing it)
 - `-Fast` skips `coverage`, `browser`, `security`, `build` (and `linux-posix` unless `-Linux` is passed), runs
@@ -80,10 +87,11 @@ Binding consensus (`TARGETED_FIX`, 2/3 majority, non-OpenAI supported; unanimous
   - Never invoke a new helper `.py` script via `uv run --no-sync python path/to/script.py` — put code in
     `build.py` or modules imported by `build.py` (or `build.py` sub-modes such as `--plan-tests` only when called
     inside `build.py` or from `build.ps1` through `build.py`).
-  - `test`/`coverage`/`browser` pytest invocations use `uv run --no-sync pytest ... --junitxml=<one file>` (and
-    for `coverage` stage: `uv run --no-sync coverage run ... -m pytest ... --junitxml=<one file>`, followed by
-    `coverage combine`, `coverage json -o ...`, `coverage report`). Do not use `pytest --cov` or `python -m pytest`
-    through `uv` (the shim rejects `python -m pytest` and `coverage` JSON is produced by `coverage json`).
+  - `test`/`coverage`/`browser` pytest invocations use `uv run --no-sync pytest ... --junitxml=<one file>` (for
+    `coverage` stage `coverage_plugin` via `PYTEST_PLUGINS` traces controller and workers, and `build.py` then runs
+    `uv run --no-sync coverage combine`, `coverage json -o ...`, `coverage report` with one shared `COVERAGE_FILE`).
+    Do not use `pytest --cov` or `python -m pytest` through `uv` (`UV_SHIM` rejects `python -m pytest`, and coverage
+    JSON comes from `coverage json`). Keep `UV_SHIM` `coverage combine/json/report` subcommands unchanged.
   - New Python modules under `tools/ci/*.py` that `build.py` imports must also be added to `_make_fixture`'s
     copied file list in `tests/test_local_ci.py` (SWE maintains fixture copy lists).
   - Fixture repos created by `_make_fixture` run `git init` with **no commits** (no `HEAD`) and an **empty**
@@ -163,8 +171,8 @@ Keep manual token parser in `ci.ps1` (never implicit `[CmdletBinding()]` binding
     measurement: `& script.ps1 -SelectiveTests:$false` yields `'-SelectiveTests:'` then `[bool]$false`;
     `pwsh -File ci.ps1 -SelectiveTests:$false` yields `'-SelectiveTests'` then `[bool]$false`. So typed `[bool]`
     after `-SelectiveTests` is safe to accept; plain string `'False'` positional remains exit 2).
-- Numeric options: `-TestWorkers N` (`0..64`, default omitted = `0` auto; `0` means auto: non-git config then
-  calibrated default + resource caps; explicit `1..64` forces exact requested count), `-HeartbeatSec N`
+- Numeric options: `-TestWorkers N` (`0..64`; omitted checks local config first, explicit `0` bypasses it
+  and uses the resource-capped default; explicit `1..64` forces the exact count), `-HeartbeatSec N`
   (`>=1`, default `60`), `-StageTimeoutSec N` (`>=0`, default `1800`, `0` disables).
 - Conflicts and invalid inputs return **exit 2 before reading `.ci.local.json`, before checking venv
   interpreter, before creating `.ci_cache`/`.enforcer`, and before any `uv` invocation**:
@@ -205,8 +213,8 @@ Keep manual token parser in `ci.ps1` (never implicit `[CmdletBinding()]` binding
     direct `build.ps1` calls are equally protected).
   - `-Help` bypasses reading `.ci.local.json`.
 - Precedence (per knob): explicit CLI (`-TestWorkers N` with `N >= 1` forces; `-TestWorkers 0` forces auto
-  ignoring `.ci.local.json` `test_workers` and using calibrated default) > `.ci.local.json` > built-in calibrated
-  default. Same rule for `linux_test_workers` (explicit override only via `.ci.local.json` or calibrated default;
+  ignoring `.ci.local.json` `test_workers`) > `.ci.local.json` > built-in default (provisional until MC2b).
+  Same rule for `linux_test_workers` (explicit override only via `.ci.local.json` or calibrated default;
   no separate CLI flag needed for Linux workers, `-Linux`/`parallel_linux` come from config/default unless
   calibrated default is enabled). `parallel_linux` from config overrides calibrated default.
 - Cache keys:
@@ -289,16 +297,17 @@ Rules:
   `test_counts` parses JUnit XML files found for the run (`junit.xml` or `shard-*.xml` fallback), requiring
   `total > skipped` and summing `tests`, `failures + errors`, `skipped`. On non-zero pytest exit code, do not
   throw before reading JUnit and combining coverage; produce structured `fail` result with counts and log.
-- Worker-side coverage measurement under xdist (mandatory verified contract):
-  - `coverage run --parallel-mode` alone only traces the xdist controller. Implement verified worker coverage:
-    write a small `sitecustomize.py` under `.ci_cache/coverage/startup/` (or `tools/ci/` helper) and a
-    `.coveragerc` with `[run]` `parallel=True`, `source=src/freehand`, and pass
-    `COVERAGE_PROCESS_START=<coveragerc>` and prepend the startup dir to child `PYTHONPATH` only for the measured
-    `coverage run` subprocess (and set `COVERAGE_FILE` to a per-run base path so stale `.coverage.*` from killed
-    runs never combine into a later run; clean `.ci_cache/coverage/.coverage*` before each real run). `sitecustomize`
-    calls `coverage.process_startup()` inside `try/except Exception: pass` (and ignores `freehand` non-test helper
-    issues). `coverage combine <data_dir>` merges all `.coverage.*` files. Verify empirically with a real xdist
-    run and a test that a line executed only in an xdist worker appears in combined coverage data.
+- Worker-side coverage measurement under xdist (mandatory verified contract — implemented and measured):
+  - `coverage run --parallel-mode` alone only traces the xdist controller, and `COVERAGE_PROCESS_START` leaks into
+    non-pytest child Python processes (tracing fixture copies of `src/freehand` and failing export — observed).
+    Use `tools/ci/coverage_plugin.py` loaded via `PYTEST_PLUGINS` (with `tools/ci` on child `PYTHONPATH`): in
+    `pytest_configure` it starts `coverage.Coverage(data_file=$FREEHAND_CI_COV_DATA, data_suffix=True,
+    source=[$FREEHAND_CI_COV_SOURCE])` where `FREEHAND_CI_COV_SOURCE` is the **absolute** `<checkout>/src/freehand`
+    path. Workers strip `FREEHAND_CI_COV_*` and `coverage_plugin` from their `os.environ` so nested pytest runs do
+    not trace fixture trees. Plugin saves on `pytest_sessionfinish` (workers, before xdist `workerfinished`) and
+    `pytest_unconfigure` (idempotently). `build.py` runs `coverage combine <data_dir>`, `coverage json -o`, and
+    `coverage report` with the same `COVERAGE_FILE`. Verify empirically that worker-only lines appear in combined
+    `coverage.json`. Check the worker-only lines in the plugin regression and the managed Full report.
 - Duration history and balanced ordering (`tools/ci/duration_plugin.py` or `tools/ci/` module loaded via
   `-p` with `PYTHONPATH` entry — probe loadability in a child pytest before passing `-p`, like NotArtemonim):
   - History files in `.ci_cache/`: `test_duration_samples.json` (`format` = `"freehand-test-duration-samples"`,
@@ -318,12 +327,14 @@ Rules:
     where practical without exploding chunk count), put heavier modules first within a chunk and keep
     collection order within a module. Any error, missing history, `<2` workers, or non-`worksteal` dist -> keep
     original collection order unchanged.
-  - Duration-based ordering and worker auto-sizing are **enabled by default only if they pass the `>= +5%` step
-    calibration** (see Calibration Protocol); flags/feature switches exist at top of `build.py` so defaults can
-    be set honestly from measurements (`DURATION_ORDERING_ENABLED`, etc.). Recording history always happens on
-    successful managed runs so data exists.
+  - MC2 records history on successful managed core runs. Recording does not turn on ordering.
+    Until MC2b the automatic worker limit is provisionally 8, bounded by CPU and available memory, with a
+    provisional budget of 1.5 GiB per worker. Ordering stays off. Neither setting is a calibration result.
 
 ## Experimental Calibration Protocol (`>= +5%` Rule)
+
+Windows experiments below are **MC2b, after CIQD integration**, not a gate for MC2. Use fresh measurements on
+one frozen corpus. Historical counts, timings and interrupted attempts are not qualifying samples.
 
 Architect rule: next parallelism/concurrency step is accepted **only** if it gives `>= +5%` speedup; the accepted
 settings become defaults.
@@ -342,24 +353,64 @@ settings become defaults.
 - Repetitions: 1 unrecorded warmup per new config; 3 measured runs per point, median (interleave `A,B,A,B,B,A` or
   alternate adjacent pairs when drift suspected); if measured speedup falls in `[0.03, 0.07]` (borderline) or
   spread `(max-min)/median > 0.10`, add 2 more runs and decide on median of 5.
+  - Root measurement-protocol implementation detail (preserves the `>= +5%` formula and 3/5-run medians):
+    all point comparisons (Step 2 fixed-N runner modes, every adjacent Step 3 worker step `N_prev -> N_next` with
+    fresh contemporaneous runs of both sides, and Step 4 `ord=0` vs `ord=1` at `N*`) interleave adjacent rounds
+    `A` then `B` (`A,B,A,B,A,B` -> 3 valid runs per point; extend by 2 more rounds `A,B` to median of 5 per point if
+    speedup in `[0.03, 0.07]` or spread `(max-min)/median > 0.10`). 1 unrecorded valid warmup is run per new config
+    (`next_n` before its step and `ord=1` at `N*` before Step 4; xdist N=8 warmup also records the real full-corpus
+    duration history frozen and restored before every subsequent run).
+    Executed-set identity key is `classname::name` from non-skipped JUnit `<testcase>` elements (`classname::name`
+    verified 1:1 unique; every accepted run has `exec_count == exec_unique == counts.passed`, `failed == 0`,
+    identical executed hash, identical `passed` count and identical unique skipped nodeid count vs the reference
+    established at warmup). Raw `<testsuite skipped>` attribute sums across shards include per-shard copies of
+    the `tests/test_stop_under_lock.py` collection-skip entry (`fcntl` skip at import before `--shard`); that raw
+    sum is reported separately and never confused with `skipped_unique` (`54`).
+  - Rejected evidence policy (implements `CI_TODO.md` "Save failed runs in raw log as rejected evidence, never
+    accept them"): a run failing validity (`status != ok`, `failed != 0`, missing/invalid JUnit, or nodeid-set/
+    count/hash mismatch vs reference) is **never accepted into any median**. Every rejected run's full `scratch`
+    (JUnit XMLs + durations report) is preserved in `failures/`, its row stays in `results.jsonl`, and an entry
+    with test keys, error messages, counts and `evidence_dir` is recorded in `summary.rejected_runs` and reported
+    in the `CI_TODO.md` calibration tables (no silent hiding of flakes or product defects). Valid runs are accepted
+    strictly in collection order — a slow but passing valid run is **never** discarded. To survive isolated rare
+    (~single-digit %) flakes without discarding hours of valid measurements, a point may collect replacement
+    attempts up to a budget of **at most 3 rejected runs per side of a point** (for warmups at most 3 rejected
+    attempts to obtain 1 valid warmup). If a side still has fewer than `target_n` valid runs after exceeding that
+    rejection budget (`rejected > 3` while `valid < target_n`), that is treated as a **systematic failure** at that
+    configuration and calibration **aborts immediately** (`CalibrationAbort`, exit 3) with all evidence saved for
+    root `Fix Now` triage (assertions and timeouts are never loosened).
+  - Host-quiet & external-CI contamination guard (unbiased by test outcome): before starting each run timer,
+    calibration waits for 20s continuous quiet (system CPU `< 22%` and `0` external CI/pytest processes outside
+    the calibration process tree and run paths). During each run it samples external CI/pytest process presence
+    every ~20s; any run with `> 0` such external-CI observations is marked `contaminated: true` in `results.jsonl`,
+    archived under `contaminated/` (with its JUnit preserved) and re-measured in quiet **regardless of whether it
+    passed or failed** (contamination flag never reads test status or wall time). Runs with zero external-CI
+    observations are never retried for failing and follow strict pass/fail rules above.
 - Sequential knob tuning (each next step compares against last accepted point; stop increasing a knob at first
   confirmed `< +5%` step and keep last accepted value):
   1. Record reference of full Windows `core` on pre-xdist sharding (do not mix with the old 10-file 384 s baseline;
-     they have different corpora — record corpora sizes in the calibration table).
-  2. xdist `--dist worksteal` vs current sharded mode at comparable worker count.
-  3. Windows worker grid: `3 -> 6 -> 8 -> 12 -> 16 -> 20 -> 24 -> 28 -> 32` (capped by safe RAM/commit budget).
-  4. Duration-balanced ordering at the chosen `N` (enable `DURATION_ORDERING_ENABLED` by default iff `>= +5%`).
+     they have different corpora — record corpora sizes in the calibration table). The earlier N=3 observation
+     (`1229.828 s`, 3628 passed / 56 skipped, 0 failed) used a different corpus and cannot serve as this reference.
+  2. xdist `--dist worksteal` vs current sharded mode at comparable worker count (`N = 8`), interleaved.
+  3. Windows worker grid: spec ladder `3 -> 6 -> 8 -> 12 -> 16 -> 20 -> 24 -> 28 -> 32` (capped by safe RAM/commit
+     budget). The interim default of 8 is not evidence that the preceding steps passed the `>= +5%` rule.
+  4. Duration-balanced ordering at the chosen `N` (enable `DURATION_ORDERING_ENABLED` by default iff `>= +5%`),
+     comparing `ord=0` vs `ord=1` interleaved with real full-corpus duration history frozen before every run.
   5. Linux container worker grid (`linux_test_workers` x `linux_cpus`) within Docker VM limits (23.5 GiB RAM):
      e.g. workers `4 -> 6 -> 8 -> 12 -> 16` with cpus scaled sensibly; also test container memory budget so no OOM.
   6. `parallel_linux` overlap (`coverage`/`test` and `linux-posix` running concurrently in `Full`): enable in
      default only if `(T_win + T_linux) / T_overlap - 1 >= 0.05` on identical full profile with zero new failures.
-- RAM/commit guard on Windows (`GlobalMemoryStatusEx` via ctypes in `build.py`/`build.ps1` — use
-  `ullAvailPhys` for physical RAM and commit accounting carefully; `GetPerformanceInfo` or
-  `ullTotalPageFile - ullAvailPageFile` documented behavior — measure peak commit of a worker + its child `pwsh`
-  processes and set `PER_WORKER_COMMIT_GIB` from measured peak with headroom, reserve `4 GiB` physical RAM and
-  `8 GiB` commit):
+- RAM/commit guard on Windows (implementation decision — CIM `Win32_OperatingSystem` via `Get-CimInstance`,
+  measured against the system commit API; reserves `4 GiB` physical RAM and `8 GiB` commit). Validate the
+  provisional worker budget against observed peaks with headroom in MC2b:
   `ram_cap = max(1, floor(min(avail_phys - 4GiB, avail_commit - 8GiB) / PER_WORKER_COMMIT_GIB))`.
-  - Default worker resolution: `max(1, min(CALIBRATED_DEFAULT_WORKERS, cpu_count, ram_cap))`.
+  - `ram_cap` reported in `metrics.test_workers.ram_cap` is the uncapped integer resource cap (`>=1`, may exceed 64);
+    `selected` worker count is always bounded `1..64`.
+  - Measured equivalence on this host: CIM `FreeVirtualMemory` 142.32 GiB vs `GetPerformanceInfo` system available
+    commit `(CommitLimit-CommitTotal)*PageSize` 142.40 GiB (0.08 GiB sampling drift = 0.05%); CIM
+    `FreePhysicalMemory` 53.93 GiB vs `PhysicalAvailable` 53.94 GiB (0.01 GiB drift). CIM avoids P/Invoke `Add-Type`
+    and unit-file duplication — accepted implementation decision (triage `MC2-B-04`).
+  - Default worker resolution: `max(1, min(CALIBRATED_DEFAULT_WORKERS, cpu_count, ram_cap))` (bounded `1..64`).
   - Explicit CLI `-TestWorkers 1..64` is **not** silently reduced by `ram_cap` (user explicit intent wins); write
     a warning note/metric if above `ram_cap`.
 - Defaults recorded as constants near top of `build.py`/`build.ps1` (`CALIBRATED_DEFAULT_WORKERS`,
@@ -745,16 +796,18 @@ with `HEAD^{tree}` verification.
 - **MC2 — pytest-xdist, duration history/ordering, RAM guard, `.ci.local.json`, `-TestWorkers` range, speedups:**
   - `pytest-xdist` in `ci` group + `uv.lock` + `tools()` + `_missing_ci_prereqs()`; local `test`/`coverage` switch
     to `pytest -n <selected> --dist worksteal --junitxml=<single>` (browser smoke stays 1 process); verified
-    xdist worker coverage via `COVERAGE_PROCESS_START` + startup hook; JUnit parsing even on non-zero exit.
+    xdist worker coverage via `coverage_plugin` in controller and workers; JUnit parsing even on non-zero exit.
   - Duration history recording + optional balanced ordering plugin with `-p` probe + `test_durations.json` /
     `test_duration_samples.json` (window 5, `median_low`, `worker_start_setup` excluded).
-  - `-TestWorkers` `0..64` (`0`/omitted = config/default), `.ci.local.json` (`schema_version` 1 keys
+  - `-TestWorkers` `0..64` (`0` forces auto, omitted permits config), `.ci.local.json` (`schema_version` 1 keys
     `test_workers`, `linux_test_workers`, `linux_cpus`, `parallel_linux` — validated even before `linux-posix`
     stage exists so config file contract is complete once), `.gitignore` entry + `inputs.files()` exclusion,
-    `ram_cap` via `GlobalMemoryStatusEx`, `metrics.test_workers`, effective workers in stage keys.
+    `ram_cap` via CIM `Win32_OperatingSystem`, `metrics.test_workers`, effective workers in stage keys.
   - `self-check` PSA cache; bytecode env cleanup; `test_harness_scripts.py` and `test_local_ci.py` safe speedups.
-  - Experimental calibration of Windows worker grid and duration ordering by `>= +5%` rule; set calibrated
-    default constants and commit raw measurement table to `CI_TODO.md`.
+  - Windows product fixes: preserve rejected POST responses on late uploads and tolerate concurrent credential
+    saves during settings polling. See the MC2 verification record below.
+- **MC2b — deferred until the project joins the shared CIQD queue:** measure the Windows worker grid and duration
+  ordering under the `>= +5%` rule. Publish the raw table and adopt only measured defaults.
 - **MC3 — CI queue (`ci_queue` per-checkout mutex) and `-UltraFast` profile:**
   - Per-checkout named mutex in `build.ps1` (re-entrancy via `FREEHAND_CI_QUEUE_LEASE`, `AbandonedMutexException`,
     `[queue]` stderr lines every 30s, `metrics.queue_wait_ms`, `duration_ms` measured after acquisition,
@@ -808,11 +861,9 @@ with `HEAD^{tree}` verification.
    per-worker fixture or once-per-controller temp template passed via `workerinput` (prebuilt before workers
    spawn) while keeping per-test mutable `tmp_path` repos and logs separate; calibrate worker count empirically —
    CPU contention will show up in wall time and `>= +5%` rule will reject oversubscription.
-3. **False coverage from xdist controller only:** `coverage run -m pytest -n N` without worker startup hook
-   silently reports near-zero/lower coverage and `warn` (non-fatal at 28%!). Mitigation: `COVERAGE_PROCESS_START`
-   + startup hook verified by a test checking worker-only line coverage and comparing combined coverage
-   plausibility against non-xdist baseline (coverage should INCREASE dramatically to realistic whole-core
-   coverage, never drop to controller-only numbers).
+3. **False coverage from xdist controller only:** `coverage run -m pytest -n N` alone misses worker execution.
+   Mitigation: `coverage_plugin` in controller and workers, a test of worker-only lines, and inspection of
+   combined coverage against the full-core baseline (not just the exit code of `coverage report`).
 4. **Glass selector:** AST planner misses dynamic path/string consumer and skips failing test; partial run
    hides regression. Mitigation: single authoritative green-full reference (never advanced on selective runs,
    so prior untested deltas are never forgotten — stricter than NotArtemonim's advancing baseline and protects
@@ -897,6 +948,28 @@ listed in the final report with exact test names:
    tests; every gated assertion still executes in Linux CI (`linux-posix`).
 3. No assertion changes in `tests/test_workbench.py` or `tests/test_server.py` for the two real Windows product
    bugs — those tests pass by fixing `src/freehand/`.
+4. MC2: `test_windows_integrated_terminal_input_resize_interrupt_and_close` waits for an executed command
+   after resize and checks `size-34 92` after that cursor. Interrupt and close checks remain mandatory.
+   `test_harness_scripts.py` shares one cleanup process with a fresh task query; the launch observer and fake
+   service poll more frequently. `UV_SHIM.run_build` runs the real fixture entry point in the shim process.
+   `tests/conftest.py` propagates a worker's final headless failure to the controller.
+5. MC2 review: `test_test_workers_resolution_precedence_metrics_argv_and_cache` uses the approved default 8,
+   not a regex reading the implementation. `test_duration_history_fails_safe_on_invalid_or_unreadable` directs
+   both paths to the same temporary cache: the injected read error must not overwrite real timing history.
+   A single selected worker uses serial pytest. Keep Windows-only console setup off POSIX. Timing checks use
+   independent expected windows and groups, config errors check the file and outcome rather than English prose,
+   and monitor failure tests exercise real stage dispatch. Publish timings only after the monitor succeeds.
+   `test_settings_polling_tolerates_concurrent_credential_saves_on_windows` checks the exact per-test home,
+   not the location of pytest's chosen base directory relative to the system temporary directory.
+6. `test_rest_tail_and_cancel_binding_validation`: the first MC2 Full failed the final PID check after two
+   successful cancel responses; the unchanged test passed in isolation. Looking up a numeric PID afterwards
+   cannot prove process identity. PID reuse is possible, not established. Check the original worker and child by
+   pre-cancel handles on Windows, with zero wait after settlement. Keep the immediate POSIX check. A live handle
+   at that point warrants investigation of cancellation, not more retries. The worker fixture publishes both
+   marker formats by replacing the destination with a closed sibling file (3/4 panel decision). Existence
+   alone did not guarantee a complete PID. Keep the existing waits and revisit only on new failure evidence.
+7. `test_duration_order_keeps_worksteal_capacity_and_contracts` checks the order of the supplied collection,
+   not the identity of a local variable with its own alias. No production changes follow from these test fixes.
 
 ## Verification Commands
 
@@ -930,8 +1003,8 @@ To be filled by root Techlead from raw measured runs (no estimates presented as 
     (3,613 passed / 61 skipped). Immediate identical Fast rerun: `status="ok"`, `duration_ms=2170`, `test`
     `cached` (15 ms) via `test-fast` stamp — Fast/Full stamps separated cleanly.
   - Do NOT compare MC1 3,674-test wall time against pre-overhaul 328-test wall time as an optimization ratio:
-    corpus grew **11.2x** in executed tests. MC2 speed calibration uses THIS full Windows `core` corpus
-    (3,674 nodeids) consistently at every point.
+    corpus grew **11.2x** in executed tests. MC2b must use the same then-current Windows `core` at every point,
+    not the historical MC1 totals (which include repeated collection skips across shards).
   - Triage of MC1 pre-commit QG incidents (all closed, no assertions/timeouts loosened):
     - 3-shard default `Full` during external machine load (Architect later confirmed another project loading
       PC) failed `coverage` at 1,445 s with 4 timeout failures (`test_ci` 30 s nested collect timeout,
@@ -948,14 +1021,28 @@ To be filled by root Techlead from raw measured runs (no estimates presented as 
     - Review finding `MC1-03` (`CHANGES_REQUIRED` round 4 -> fixed round 5 `PASS`): `symlink_or_skip` used
       `exc.winerror` directly, which is absent on POSIX `OSError` under monkeypatched `sys.platform`.
       Changed to `getattr(exc, "winerror", None)` in `tests/conftest.py` (no test assertion edits).
-- MC2 xdist + duration calibration series: `<record here>`.
+- MC2 infrastructure and two Windows product fixes: implemented and verified with managed Windows core tests.
+  - Initial Fast before review fixes: 3,633 passed, 54 skipped, 0 failed; 8 default workers, `--dist worksteal`.
+    Immediate replay: `test` cached. These are functional results only. Final gates on the commit tree include
+    Fast and replay, Full (measured core once, `coverage combine/json/report`, browser, security and build),
+    distinct `test-fast` and `coverage` stamps, and the isolated Python 3.12 runtime import check.
+  - `api/http.py`: rejected POSTs send JSON before a bounded drain. Socket tests verify 403/413 with late
+    body bytes, clean EOF, no ticket issuance on rejection and a working subsequent valid POST.
+  - `runtime/auth.py`: serialize Windows file access within a store and retry transient read denial within a
+    bounded interval. Tests exercise concurrent atomic saves, active-account reads and real settings polling.
+  - Review decision (3/4): report the temporary worker default as such without changing the selection algorithm
+    or the metrics schema. An initial test wrote synthetic samples into the checkout cache instead of the
+    temporary test cache. After isolation, all 3,686 timed items gained a second sample on the next fresh Fast;
+    replay left both the sample file and the `test-fast` stamp unchanged.
+- MC2b: **not calibrated**. Keep `8` / `ordering=False` / `1.5 GiB` provisionally. Measure only after CIQD.
 - MC5 Linux worker and overlap calibration series: `<record here>`.
 
 ## Checklist
 
 - [x] Advisor panel (3 valid votes, TARGETED_FIX consensus) and binding spec written.
-- [ ] MC1 Standard: full Windows `core`, 2 product Windows bug fixes, POSIX gating, Variant B′, separate stamps.
-- [ ] MC2 Standard: `pytest-xdist`, duration history/ordering, `.ci.local.json`, `-TestWorkers` 0..64, speedups, calibration.
+- [x] MC1 Standard: Windows `core`, 2 Windows product fixes, POSIX gating, Variant B′, separate stamps (`dd3e52e`).
+- [x] MC2 Standard: xdist, coverage, duration history, worker config, speedups and Windows HTTP/auth fixes.
+- [ ] MC2b after shared CIQD integration: `+5%` worker and duration-ordering experiments; publish measured defaults.
 - [ ] MC3 Standard: per-checkout CI queue mutex and `-UltraFast` with `-Run*` flags.
 - [ ] MC4 Standard: `test_impact` selective `-Fast` and shadow selection audit.
 - [ ] MC5 Standard: `linux-posix` Docker stage and Linux/overlap calibration.

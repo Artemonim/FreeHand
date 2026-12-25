@@ -42,8 +42,10 @@ marker = sys.argv[4] if len(sys.argv) > 4 else ""
 if marker:
     print(marker, flush=True)
 print("worker-error", file=sys.stderr, flush=True)
+pending = ready.with_name(f"{ready.name}.{os.getpid()}.tmp")
 if mode == "sleep":
-    ready.write_text(str(os.getpid()))
+    pending.write_text(str(os.getpid()))
+    pending.replace(ready)
     time.sleep(60)
     sys.exit(0)
 if mode == "tick":
@@ -56,7 +58,8 @@ if mode == "tick":
     out.flush()
     sys.exit(0)
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-ready.write_text(f"{os.getpid()} {child.pid}")
+pending.write_text(f"{os.getpid()} {child.pid}")
+pending.replace(ready)
 while not release.exists():
     time.sleep(0.03)
 if mode == "hold":
@@ -1498,14 +1501,23 @@ def test_rest_tail_and_cancel_binding_validation(web, tmp_path):
         assert status == 409, (status, refused)
         assert json.loads((controller.dir / "bash_jobs" / job_id / "meta.json").read_text(
             encoding="utf-8"))["state"] == "running"
-        assert all(pid_alive(pid) for pid in pids + foreign_pids)
+        assert len(set(pids)) == len(pids) == 2
+        assert len(set(foreign_pids)) == len(foreign_pids) == 2
+        assert all(pid_alive(pid) for pid in foreign_pids)
 
-        status, body = web.request(f"/api/sessions/{sid}/cancel-bash-job", {"job_id": job_id})
-        assert status == 200 and body == {"ok": True, "job_id": job_id}
-        wait_until(lambda: not controller.agent.has_background_jobs(), what="the job to settle")
-        status, again = web.request(f"/api/sessions/{sid}/cancel-bash-job", {"job_id": job_id})
-        assert status == 200 and again == {"ok": True, "job_id": job_id}
-        assert not any(pid_alive(pid) for pid in pids)
+        with process_handles(pids) as handles:
+            assert_processes_alive(pids, handles)
+            status, body = web.request(f"/api/sessions/{sid}/cancel-bash-job", {"job_id": job_id})
+            assert status == 200 and body == {"ok": True, "job_id": job_id}
+            wait_until(lambda: not controller.agent.has_background_jobs(), what="the job to settle")
+            status, again = web.request(f"/api/sessions/{sid}/cancel-bash-job", {"job_id": job_id})
+            assert status == 200 and again == {"ok": True, "job_id": job_id}
+            if WINDOWS:
+                import _winapi
+                for handle in handles:
+                    assert _winapi.WaitForSingleObject(handle, 0) == 0
+            else:
+                assert not any(pid_alive(pid) for pid in pids)
     finally:
         if events is not None and controller is not None:
             events.close(controller)

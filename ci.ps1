@@ -27,8 +27,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     $value = 0
     if ($i -ge $args.Count -or [string]$args[$i] -cnotmatch '\A[0-9]+\z' -or
         -not [int]::TryParse([string]$args[$i], [ref]$value) -or
-        ($value -eq 0 -and $token -ne '-StageTimeoutSec') -or
-        ($token -eq '-TestWorkers' -and $value -gt 16)) {
+        ($value -eq 0 -and $token -eq '-HeartbeatSec') -or
+        ($token -eq '-TestWorkers' -and $value -gt 64)) {
         [Console]::Error.WriteLine(('Missing or invalid integer for {0}. See .\ci.ps1 -Help.' -f $token))
         exit 2
     }
@@ -54,7 +54,8 @@ $setup
   -NoCache              Ignore hits and refresh successful checks
   -ForceAll             Clear stage stamps and imply -NoCache
   -Clean                Clear CI-owned cache data before running, preserving Enforcer history
-  -TestWorkers N        Parallel test shards, 1..16 (default 3)
+  -TestWorkers N        Parallel test workers, 0..64. Omit for .ci.local.json or auto.
+                        Explicit 0 forces auto and ignores the configured worker count.
   -HeartbeatSec N       Progress interval in seconds, positive (default 60)
   -StageTimeoutSec N    Stage limit in seconds (default 1800, 0 disables)
   -Help, -h, -?         Show this help
@@ -65,6 +66,51 @@ Report: .ci_cache/report.json    Stage logs: .ci_cache/logs/
     exit 0
 }
 
+function Read-CiLocalConfig([string]$Root) {
+    $path = Join-Path $Root '.ci.local.json'
+    try {
+        $json = [IO.File]::ReadAllText($path)
+        # * ConvertFrom-Json silently collapses duplicate keys, including escaped spellings.
+        $document = [Text.Json.JsonDocument]::Parse($json)
+        try {
+            if ($document.RootElement.ValueKind -ne 'Object') { throw 'Expected a JSON object.' }
+            $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $numeric = @('test_workers', 'linux_test_workers', 'linux_cpus')
+            $allowed = $numeric + @('schema_version', 'parallel_linux')
+            $allowedSet = [Collections.Generic.HashSet[string]]::new([string[]]$allowed, [StringComparer]::Ordinal)
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                if (-not $allowedSet.Contains($property.Name)) { throw ('Unknown key: {0}' -f $property.Name) }
+                if (-not $keys.Add($property.Name)) { throw ('Duplicate key: {0}' -f $property.Name) }
+            }
+        } finally {
+            $document.Dispose()
+        }
+        $data = ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate -ErrorAction Stop
+        if ($data -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
+        $v = $data['schema_version']
+        if (($v -isnot [int] -and $v -isnot [long]) -or $v -ne 1) { throw 'schema_version must be integer 1.' }
+        foreach ($key in $numeric) {
+            if (-not $data.Contains($key)) { continue }
+            $v = $data[$key]
+            if (($v -isnot [int] -and $v -isnot [long]) -or $v -lt 1 -or $v -gt 64) {
+                throw ('{0} must be an integer in 1..64.' -f $key)
+            }
+        }
+        if ($data.Contains('parallel_linux') -and $data['parallel_linux'] -isnot [bool]) {
+            throw 'parallel_linux must be a boolean.'
+        }
+        return $data
+    } catch [IO.FileNotFoundException] {
+        return [ordered]@{}
+    } catch [IO.DirectoryNotFoundException] {
+        return [ordered]@{}
+    } catch {
+        [Console]::Error.WriteLine(('Invalid .ci.local.json: {0}' -f $_.Exception.Message))
+        exit 2
+    }
+}
+
+$null = Read-CiLocalConfig -Root $PSScriptRoot
 $originalEnvironment = $env:UV_PROJECT_ENVIRONMENT
 $ciEnvironment = if ($originalEnvironment) {
     # * uv resolves relative project environments from the workspace root, even when CI is invoked elsewhere.

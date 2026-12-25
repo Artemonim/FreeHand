@@ -90,6 +90,8 @@ def files() -> list[str]:
     )
     selected = []
     for raw in sorted(set(paths.split(b"\0")) - {b""}):
+        if raw == b".ci.local.json":
+            continue
         path = Path(os.fsdecode(raw))
         if path in excluded or any(parent in excluded for parent in path.parents):
             continue
@@ -234,7 +236,7 @@ def tools() -> dict:
         ).strip()
         if not result[name]:
             raise ValueError(f"No version returned by {name}")
-    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest"):
+    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest", "pytest-xdist"):
         try:
             result[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError as exc:
@@ -285,7 +287,15 @@ def inventory() -> dict:
         creationflags=NO_WINDOW,
     )
     changes = subprocess.check_output(
-        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"],
+        [
+            "git",
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "--",
+            ":(top,exclude,literal).ci.local.json",
+        ],
         creationflags=NO_WINDOW,
     )
     chrome = find_chrome()
