@@ -21,6 +21,10 @@ class ImageLimitError(ValueError):
     """A stored attachment cannot fit the selected route's request."""
 
 
+class ImageCodecError(ValueError):
+    """The installed application cannot load its image codec."""
+
+
 class UndecodableImage(ValueError):
     """An inline block has no decodable frame. Native manual-edit handling can still report its header."""
 
@@ -57,15 +61,16 @@ def encode(data: bytes, **bounds: int) -> bytes | None:
     """Only Harbor lacks the application package. A broken installed codec must fail closed."""
     try:
         from freehand.images import UndecodableImage as DecodeError, webp
-    except ModuleNotFoundError as exc:
-        if exc.name not in ("freehand", "freehand.images") and (__package__ or exc.name != "PIL"):
-            raise
-        return None
-    try:
-        return webp(data, **bounds)
-    except DecodeError as exc:
-        # * Script-mode hosts may import runtime siblings outside the installed package namespace.
-        raise UndecodableImage(str(exc)) from exc
+        try:
+            return webp(data, **bounds)
+        except DecodeError as exc:
+            # * Script-mode hosts may import runtime siblings outside the installed package namespace.
+            raise UndecodableImage(str(exc)) from exc
+    except ImportError as exc:
+        if not __package__ and isinstance(exc, ModuleNotFoundError) and exc.name == "freehand":
+            return None
+        # * Pillow can also load a plugin lazily while decoding or saving the image.
+        raise ImageCodecError("Image codec unavailable. Check the Freehand installation and Pillow (PIL).") from exc
 
 
 def inline_bytes(url: str) -> bytes:

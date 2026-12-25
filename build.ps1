@@ -10,7 +10,7 @@
 .PARAMETER Action
     status     inspect the installed app, daemon, busy state, and autostart task
     build      produce desktop/dist/win-unpacked (does not stop the running app)
-    update     build (unless -SkipBuild), replace the install if idle, restart if it was open
+    update     build (unless -SkipBuild), sync the editable uv tool and replace Desktop if idle, restart if open
     autostart  create the current-user logon task when it is missing
 
 .PARAMETER SkipBuild
@@ -379,6 +379,111 @@ function Test-UnpackedBuild {
     return (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $daemon)
 }
 
+function Get-FreehandTool {
+    param([switch]$Verify)
+    $uv = Get-Command uv -ErrorAction SilentlyContinue
+    if (-not $uv -or $uv.CommandType -notin 'Application', 'ExternalScript') { throw 'uv is required on PATH' }
+    $tools = & $uv tool dir 2>$null
+    if ($LASTEXITCODE -ne 0 -or $tools -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($tools)) {
+        throw 'Cannot locate the uv tool directory. Check uv tool dir.'
+    }
+    $bin = & $uv tool dir --bin 2>$null
+    if ($LASTEXITCODE -ne 0 -or $bin -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($bin)) {
+        throw 'Cannot locate the uv executable directory. Check uv tool dir --bin.'
+    }
+    $prefix = Join-Path $tools 'freehand-ai'
+    $python = Join-Path $prefix 'Scripts\python.exe'
+    $hint = 'Check uv tool list --show-paths and run update from the existing editable freehand-ai checkout.'
+    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw $hint }
+    # * The receipt records install options. PEP 610 and the actual import must independently agree with it.
+    $probe = @'
+import filecmp, json, shutil, subprocess, sys, tomllib
+from importlib.metadata import distribution
+from importlib.util import find_spec
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+root, prefix, bin_dir = (Path(arg).resolve() for arg in sys.argv[1:4])
+
+def matches_checkout(value):
+    if value.startswith('file:'):
+        url = urlsplit(value)
+        if url.netloc not in ('', 'localhost') or url.query or url.fragment:
+            return False
+        value = url2pathname(url.path)
+    return Path(value).is_absolute() and Path(value).resolve() == root
+
+project = tomllib.loads((root / 'pyproject.toml').read_text('utf-8'))['project']
+if Path(sys.prefix).resolve() != prefix or project['name'] != 'freehand-ai':
+    sys.exit(1)
+receipt = tomllib.loads((prefix / 'uv-receipt.toml').read_text('utf-8'))
+tool = receipt['tool']
+request = tool.get('python')
+if (receipt.keys() != {'tool'} or tool.keys() - {'requirements', 'entrypoints', 'python', 'options'}
+        or tool.get('options')
+        or len(tool['requirements']) != 1 or len(tool['entrypoints']) != 1
+        or (request is not None and (not isinstance(request, str) or not request or request.startswith('-')))):
+    sys.exit(2)
+requirement, = tool['requirements']
+entry, = tool['entrypoints']
+if requirement['name'] != 'freehand-ai' or not matches_checkout(requirement['editable']):
+    sys.exit(1)
+if requirement.keys() - {'name', 'editable'}:
+    sys.exit(2)
+launcher = Path(shutil.which(str(bin_dir / 'freehand')) or '')
+if (entry['name'] not in ('freehand', 'freehand.exe') or entry.get('from', 'freehand-ai') != 'freehand-ai'
+        or not launcher.is_file() or Path(entry['install-path']) != launcher):
+    sys.exit(3)
+# * Different uv tool environments can share a bin directory. Each Windows launcher embeds its interpreter path.
+local_launcher = prefix / 'Scripts' / launcher.name
+if not local_launcher.is_file() or not filecmp.cmp(launcher, local_launcher, shallow=False):
+    sys.exit(3)
+dist = distribution('freehand-ai')
+source = json.loads(dist.read_text('direct_url.json'))
+if (not dist.locate_file('').resolve().is_relative_to(prefix) or source['dir_info']['editable'] is not True
+        or not source['url'].startswith('file:') or not matches_checkout(source['url'])
+        or Path(find_spec('freehand').origin).resolve() != root / 'src/freehand/__init__.py'):
+    sys.exit(1)
+if sys.argv[4] == '1':
+    from freehand import __version__, images
+    from PIL import features
+    if not callable(images.webp) or not features.check('webp') or dist.version != __version__:
+        sys.exit(1)
+    version = subprocess.run([str(launcher), '--version'], capture_output=True, check=True, text=True)
+    if version.stdout.strip() != 'freehand ' + __version__:
+        sys.exit(1)
+print(json.dumps({'python': request}))
+'@
+    $raw = & $python -IB -c $probe $RepoRoot $prefix $bin ([int][bool]$Verify) 2>$null
+    if ($LASTEXITCODE -eq 2) {
+        throw 'Custom uv tool requirements or options cannot be preserved automatically. Review uv-receipt.toml.'
+    }
+    if ($LASTEXITCODE -eq 3) {
+        throw 'Missing or mismatched freehand launcher. Check UV_TOOL_DIR and UV_TOOL_BIN_DIR for this checkout.'
+    }
+    if ($LASTEXITCODE -ne 0 -or $raw -isnot [string]) {
+        if ($Verify) { throw 'Cannot verify the updated editable freehand-ai tool, Pillow/WebP or freehand --version.' }
+        throw $hint
+    }
+    $settings = ConvertFrom-Json -InputObject $raw
+    return [pscustomobject]@{ Uv = $uv.Path; Python = $settings.python }
+}
+
+function Sync-FreehandTool {
+    param($Tool)
+    $options = @()
+    if ($Tool.Python) { $options = @('--python', $Tool.Python) }
+    # * Editable source changes do not refresh dependencies. Keep resolver diagnostics with private URLs off stdout.
+    & $Tool.Uv tool install --reinstall --editable $RepoRoot @options *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw ('uv tool install failed with exit {0}. Check the editable install.' -f $LASTEXITCODE)
+    }
+    $installed = Get-FreehandTool -Verify
+    if ($Tool.Python -cne $installed.Python) { throw 'uv changed the Python request. Review uv-receipt.toml.' }
+    Write-Field 'UV_TOOL' 'synced'
+}
+
 function Install-UnpackedApp {
     if (-not (Test-UnpackedBuild)) {
         throw ('Unpacked build is missing at {0}' -f $UnpackedDir)
@@ -561,6 +666,7 @@ function Invoke-Update {
     }
     if ($DryRun) {
         Write-Field 'BUILD' $(if ($SkipBuild) { 'skip' } else { 'would-build' })
+        Write-Field 'UV_TOOL' 'would-sync'
         Write-Field 'INSTALL_PLAN' 'would-replace'
         Write-Field 'RESTART_PLAN' $(if ($wasRunning -and -not $NoRestart) { 'would-restart' } else { 'leave-stopped' })
         Write-Field 'STATUS' 'ok'
@@ -579,6 +685,7 @@ function Invoke-Update {
         Write-Field 'BUILD' 'ready'
         return $BusyExitCode
     }
+    $tool = Get-FreehandTool
     try {
         Stop-Harness
     } catch {
@@ -590,6 +697,7 @@ function Invoke-Update {
         }
         throw
     }
+    Sync-FreehandTool $tool
     Install-UnpackedApp
     $auto = Register-HarnessAutostart
     Write-Field 'AUTOSTART' $auto

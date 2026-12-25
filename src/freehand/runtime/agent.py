@@ -2201,8 +2201,21 @@ class Agent:
             except (TypeError, ValueError, RecursionError):
                 self._keepalive_wire = None
 
+    def _pricing_route(self) -> tuple[str, bool]:
+        model = self.cfg.get("model")
+        coding = _providers.kimi_coding(self.cfg)
+        extra = self.cfg.get("request_extra")
+        if coding and isinstance(extra, dict):
+            model = extra.get("model", model)
+        return str(model), coding
+
     def _keepalive_prices(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
         override = self.cfg.get("pricing_per_token")
+        # * A host-only entry would also price unrelated paths on api.kimi.ai.
+        if _providers.kimi_coding({"api_base": _keepalive_request.chat_base(endpoint)}):
+            if isinstance(override, dict) and override:
+                return {"input": 0, "cached_input": 0, "output": 0, **copy.deepcopy(override)}
+            return _model_pricing.kimi_coding_pricing(str(body.get("model"))) or {}
         if isinstance(override, dict):
             return copy.deepcopy(override)
         host = urllib.parse.urlsplit(endpoint).hostname
@@ -2249,11 +2262,14 @@ class Agent:
                 request, reason = None, "request_unavailable"
         else:
             reason = "request_unavailable"
-        self.keepalive.retain(generation, _keepalive.Prefix(policy, request, mode, ended, tokens, self.cfg["model"],
-                                                           self.meta["turn"], prices, reason))
+        model, coding = self._pricing_route()
+        override = coding and bool(self.cfg.get("pricing_per_token"))
+        prefix = _keepalive.Prefix(policy, request, mode, ended, tokens, model, self.meta["turn"], prices, reason,
+                                   pricing_override=override)
+        self.keepalive.retain(generation, prefix)
         if reason and mode == "tools":
             try:
-                self.journal("keepalive", mode=mode, reason=reason, dispatched=False, model=self.cfg["model"])
+                self.journal("keepalive", mode=mode, reason=reason, dispatched=False, model=model)
             except OSError:
                 pass
             self.observe("keepalive")
@@ -2269,11 +2285,12 @@ class Agent:
         written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
-        priced = str(self.cfg.get("model"))
+        priced, coding = self._pricing_route()
         pr = self.cfg.get("pricing_per_token")
-        reported_cost = None if pr else _providers.usd_amount(u.get("cost_usd"))
+        reported_cost = _providers.reported_cost(u) if coding else _providers.usd_amount(u.get("cost_usd"))
         if not pr and reported_cost is None:
-            pr = PRICING.get(base_model(priced)) or cached_pricing(priced)
+            pr = (_model_pricing.kimi_coding_pricing(priced) if coding
+                  else PRICING.get(base_model(priced)) or cached_pricing(priced))
         m = self.meta
         if pr:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr

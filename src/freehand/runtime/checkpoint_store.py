@@ -19,6 +19,8 @@ else:
 
 
 FILENAME = "checkpoints.json"
+BLOCK_ID = re.compile(r"b[0-9a-f]{10}")
+CARD_ID = re.compile(r"c[0-9a-f]{10}")
 _BACKUP = ".state/checkpoints.last_good.json"
 
 
@@ -32,7 +34,7 @@ def _validate(data: Any) -> None:
     for block in data["blocks"]:
         if (not isinstance(block, dict) or block.keys() != {"id", "title", "content"}
                 or any(not isinstance(v, str) or not v.strip() for v in block.values())
-                or not re.fullmatch("b[0-9a-f]{10}", block["id"]) or block["id"] in seen):
+                or not BLOCK_ID.fullmatch(block["id"]) or block["id"] in seen):
             raise ValueError("invalid or duplicated checkpoint block")
         seen.add(block["id"])
         for value in block.values():
@@ -40,7 +42,7 @@ def _validate(data: Any) -> None:
     sources = set()
     for card in data.get("cards", []):
         if (not isinstance(card, dict) or card.keys() != {"id", "msg_ids", "sha256", "summary"}
-                or not isinstance(card["id"], str) or not re.fullmatch("c[0-9a-f]{10}", card["id"])
+                or not isinstance(card["id"], str) or not CARD_ID.fullmatch(card["id"])
                 or card["id"] in seen or not isinstance(card["msg_ids"], list) or not 1 <= len(card["msg_ids"]) <= 16
                 or not all(message_ids.valid(ref) and len(ref) <= 64 for ref in card["msg_ids"])
                 or len(set(card["msg_ids"])) != len(card["msg_ids"]) or sources.intersection(card["msg_ids"])
@@ -157,6 +159,9 @@ def edit(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         blocks[key] = {"id": key, "title": args["title"], "content": args["content"]}
     else:
         ids = args["ids"] if action == "merge" else [args["id"]]
+        if any(CARD_ID.fullmatch(key) for key in ids):
+            raise ValueError(f'{action} takes block IDs (b...). To remove a card (c...), '
+                             'use action="compact" with drop_cards.')
         if any(key not in blocks for key in ids):
             raise ValueError("unknown checkpoint block id")
         key = ids[0]

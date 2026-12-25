@@ -877,6 +877,23 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
     return interleaved or "openrouter.ai" in host, fill_empty
 
 
+def _prepare_chat_reasoning(msg: dict[str, Any], send: bool, fill: bool, coding: bool) -> None:
+    """Apply reasoning policy to an outgoing assistant copy, including a keep-alive suffix."""
+    if not send:
+        for key in ("reasoning_content", "reasoning", "reasoning_details"):
+            msg.pop(key, None)
+        return
+    details = msg.get("reasoning_details")
+    if coding and isinstance(details, list):
+        # * Kimi rejects the streaming index. OpenRouter needs the original details after a route switch back.
+        msg["reasoning_details"] = [
+            {key: value for key, value in item.items() if key != "index"} if isinstance(item, dict) else item
+            for item in details
+        ]
+    if fill and msg.get("tool_calls") and "reasoning_content" not in msg:
+        msg["reasoning_content"] = str(msg.get("reasoning") or "")
+
+
 def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     """Callers constructing wire fields treat unmapped and omitted efforts alike."""
     return chat_effort_mapping(effort, host, slug) or {}
@@ -958,6 +975,12 @@ def usd_amount(value: Any) -> float | None:
     if not math.isfinite(cost) or cost < 0:
         return None
     return cost
+
+
+def reported_cost(usage: dict[str, Any]) -> float | None:
+    """Prefer a valid USD amount, including zero, over the generic cost field."""
+    amount = usd_amount(usage.get("cost_usd"))
+    return amount if amount is not None else usd_amount(usage.get("cost"))
 
 
 def _chat_diag(err: Any) -> str:
@@ -1431,21 +1454,20 @@ class Chat:
         """Prepare the transcript using the request's reasoning policy."""
         host, _, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, items)
+        coding = kimi_coding(cfg)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = []
         for it in _fit_images(self.normalize_parts(self.sendable(items)), cfg):
             role = it.get("role")
             if role == "assistant":
-                m = dict(it) if send_reasoning else {
-                    k: v for k, v in it.items() if k not in ("reasoning_content", "reasoning", "reasoning_details")}
+                m = dict(it)
                 has_reasoning = bool(m.get("reasoning_content") or m.get("reasoning") or m.get("reasoning_details"))
                 if not m.get("content") and not m.get("tool_calls") and not (send_reasoning and has_reasoning):
                     continue                # nothing to send (a cut-off reply); most APIs reject it
                 if m.get("content") is None:
                     m["content"] = ""       # several OpenAI-compatible gateways reject null assistant content
-                if send_reasoning and fill_empty and m.get("tool_calls") and "reasoning_content" not in m:
-                    m["reasoning_content"] = str(m.get("reasoning") or "")
+                _prepare_chat_reasoning(m, send_reasoning, fill_empty, coding)
                 if mistral and m.get("tool_calls"):
                     m["tool_calls"] = [{**tc, "id": _mistral_id(tc.get("id"), id_map)} for tc in m["tool_calls"]]
                 messages.append(m)
@@ -1479,6 +1501,17 @@ class Chat:
         model = str(body.get("model") or cfg["model"])
         if model != cfg["model"]:
             host, _, slug = _chat_target(api_base, model)
+        # * A request_extra replacement bypasses history(). Keep the configured messages reusable across routes.
+        override = body["messages"]
+        if override is not messages and isinstance(override, list) and kimi_coding(cfg):
+            send, fill = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, override)
+            outgoing = override.copy()
+            for index, message in enumerate(override):
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    assistant = message.copy()
+                    _prepare_chat_reasoning(assistant, send, fill, coding=True)
+                    outgoing[index] = assistant
+            body["messages"] = outgoing
         provider = cfg.get("provider") or CHAT
         capabilities = model_caps.lookup(provider, api_base, model)
         fields = chat_effort_mapping(cfg.get("reasoning_effort"), host, slug, api_base=api_base,
@@ -1560,14 +1593,15 @@ class Chat:
             out["reasoning_content"] = msg.get("reasoning_content") or msg.get("reasoning")
         if msg.get("reasoning_details"):
             out["reasoning_details"] = msg["reasoning_details"]
-        return {"output": out, "usage": self.usage(data.get("usage") or {}), "model": data.get("model"),
+        usage = self.usage(data.get("usage") or {}, coding=kimi_coding(getattr(agent, "cfg", {})))
+        return {"output": out, "usage": usage, "model": data.get("model"),
                 "status": "incomplete" if choice.get("finish_reason") == "length" else "completed",
                 "refusal": {"type": "refusal"} if msg.get("refusal") or choice.get("finish_reason") == "content_filter"
                 else None,
                 "incomplete_details": {"reason": "length"} if choice.get("finish_reason") == "length" else None}
 
     @staticmethod
-    def usage(u: dict[str, Any], *, reported: bool = False) -> dict[str, Any]:
+    def usage(u: dict[str, Any], *, reported: bool = False, coding: bool = False) -> dict[str, Any]:
         details = u.get("prompt_tokens_details") or {}
         cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
         written = int(details.get("cache_write_tokens") or 0)
@@ -1578,7 +1612,7 @@ class Chat:
             "output_tokens_details": {"reasoning_tokens": int(
                 (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
         }
-        amount = usd_amount(u.get("cost"))
+        amount = reported_cost(u) if coding else usd_amount(u.get("cost"))
         if amount is None and reported:
             amount = usd_amount(u.get("cost_usd"))
         if amount is not None:
@@ -1596,6 +1630,7 @@ class Chat:
         started_reasoning = False
         refused = False
         side_usage = getattr(agent, "keepalive_usage", None)
+        coding = kimi_coding(getattr(agent, "cfg", {}))
         for _event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
                 done = True
@@ -1605,7 +1640,7 @@ class Chat:
             except json.JSONDecodeError:
                 continue
             if side_usage is not None and isinstance(chunk.get("usage"), dict):
-                side_usage(self.usage(chunk["usage"], reported=True))
+                side_usage(self.usage(chunk["usage"], reported=True, coding=coding))
             if chunk.get("error"):
                 _raise_chat_top(chunk["error"], chunk.get("choices"))
             for choice in chunk.get("choices") or []:
@@ -1614,9 +1649,9 @@ class Chat:
                     raise StreamFailure(failure["code"], json.dumps({"error": failure}))
             model = chunk.get("model") or model
             if chunk.get("usage"):
-                usage = chunk["usage"]
+                usage = {**usage, **chunk["usage"]} if coding else chunk["usage"]
                 if getattr(agent, "cache_probe", False):
-                    agent.probe_usage(self.usage(usage))
+                    agent.probe_usage(self.usage(usage, coding=coding))
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 refused = refused or bool(delta.get("refusal"))
@@ -1673,7 +1708,7 @@ class Chat:
             msg["reasoning_content"] = reasoning
         if reasoning_details:
             msg["reasoning_details"] = reasoning_details
-        return {"output": msg, "usage": self.usage(usage), "model": model,
+        return {"output": msg, "usage": self.usage(usage, coding=coding), "model": model,
                 "status": "incomplete" if finish == "length" else "completed",
                 "refusal": {"type": "refusal"} if refused or finish == "content_filter" else None,
                 "incomplete_details": {"reason": "length"} if finish == "length" else None}

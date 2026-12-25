@@ -159,6 +159,7 @@ class Prefix:
     pending: bool = False
     forecast: float | None = None
     ledger: Ledger = field(default_factory=Ledger)
+    pricing_override: bool = False
 
     def rates(self, tokens: int) -> Rates | None:
         above = self.prices.get("long_above", 272_000)
@@ -469,11 +470,9 @@ class Manager:
         output_details = usage.get("output_tokens_details")
         reasoning = _tokens(output_details.get("reasoning_tokens")) if isinstance(output_details, dict) else 0
         rates = prefix.rates(inp)
-        cost = prompt_cache.amount(usage.get("cost_usd"))
-        if cost is None:
-            cost = prompt_cache.amount(usage.get("cost"))
+        cost = providers.reported_cost(usage)
         source = "reported" if cost is not None else "unknown"
-        if cost is None and rates is not None and inp:
+        if rates is not None and inp and (cost is None or prefix.pricing_override):
             cost, source = rates.cost(inp, cached, written, out), "estimated"
         if error is None:
             incomplete = response.get("incomplete_details")

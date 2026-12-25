@@ -282,7 +282,7 @@ def test_t01_checkpoint_end_to_end_across_providers(tmp_path, monkeypatch, provi
 # ---- T02: keep_recent_turns retention and reasoning groups --------------------------------------------------------- #
 @pytest.mark.parametrize("keep", [0, 1, 2, 99])
 @pytest.mark.parametrize("provider", [RESPONSES, CHAT])
-def test_t02_keep_recent_turns_retains_exact_user_turns(tmp_path, monkeypatch, provider, keep):
+def test_t02_keep_recent_turns_retains_exact_model_groups(tmp_path, monkeypatch, provider, keep):
     root = tmp_path / "s"
     holder, pre = {}, {}
     summary = f"keep {keep} summary"
@@ -321,7 +321,9 @@ def test_t02_keep_recent_turns_retains_exact_user_turns(tmp_path, monkeypatch, p
     starts = human_indices(pre_items, human_texts)
     assert [item_text(pre_items[index]) for index in starts] == list(human_texts)
     protected = set(starts)
-    cut = starts[-min(keep, len(starts))] if keep and starts else len(pre_items)
+    # * In a1, view_image 2, a2, view_image 3, the first image immediately precedes a2 (including its reasoning).
+    first_image = next(i for i, item in enumerate(pre_items) if item_text(item).startswith("[harness] view_image "))
+    cut = {0: len(pre_items), 1: starts[-1] + 1, 2: first_image + 1, 99: 0}[keep]
     # * Processed views keep their anchor, with bytes only in the retained turns. The last view is pending.
     views = iter(e for e in journal_records(h, "tool_result") if e.get("tool") == "view_image")
     expected_kept = []
@@ -1723,3 +1725,347 @@ def test_t21_runtime_files_parse_on_python312_and_checkpointtool_imports_only_st
     stdlib = set(getattr(sys, "stdlib_module_names", ())) | {"__future__", "json", "typing"}
     assert modules - {"compaction"} <= stdlib
     assert {"json", "typing", "compaction"} <= modules
+
+
+# ---- T22–T25: MC2 keep_recent_turns group slicing and API diagnostic contracts ------------------------------------- #
+def _parallel_group(provider: str, i: int) -> list[dict]:
+    cmd_a = json.dumps({"command": f"echo {i}a", "description": "group step"})
+    cmd_b = json.dumps({"command": f"echo {i}b", "description": "group step"})
+    if provider == RESPONSES:
+        return [
+            {"type": "reasoning", "id": f"rs_g{i}", "summary": [], "encrypted_content": f"enc-group-{i}"},
+            say(f"group-{i}-text"),
+            {"type": "function_call", "id": f"fc_{i}a", "call_id": f"call_g{i}a",
+             "name": "bash", "arguments": cmd_a},
+            {"type": "function_call", "id": f"fc_{i}b", "call_id": f"call_g{i}b",
+             "name": "bash", "arguments": cmd_b},
+            {"type": "function_call_output", "call_id": f"call_g{i}a", "output": f"out-{i}a"},
+            {"type": "function_call_output", "call_id": f"call_g{i}b", "output": f"out-{i}b"},
+        ]
+    return [
+        {"role": "assistant", "content": f"group-{i}-text", "reasoning_content": f"think-group-{i}",
+         "tool_calls": [
+             {"id": f"call_g{i}a", "type": "function", "function": {"name": "bash", "arguments": cmd_a}},
+             {"id": f"call_g{i}b", "type": "function", "function": {"name": "bash", "arguments": cmd_b}},
+         ]},
+        {"role": "tool", "tool_call_id": f"call_g{i}a", "content": f"out-{i}a"},
+        {"role": "tool", "tool_call_id": f"call_g{i}b", "content": f"out-{i}b"},
+    ]
+
+
+def _stale_checkpoint_pair(provider: str, i: int) -> list[dict]:
+    args = json.dumps({"action": "add", "title": f"old{i}", "content": "stale"})
+    if provider == RESPONSES:
+        return [
+            call("checkpoint", 50 + i, action="add", title=f"old{i}", content="stale"),
+            {"type": "function_call_output", "call_id": f"call_checkpoint_{50 + i}",
+             "output": "stale checkpoint receipt"},
+        ]
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"stale_cp_{i}", "type": "function",
+             "function": {"name": "checkpoint", "arguments": args}},
+        ]},
+        {"role": "tool", "tool_call_id": f"stale_cp_{i}", "content": "stale checkpoint receipt"},
+    ]
+
+
+def _developer_note(provider: str, i: int) -> dict:
+    text = f"[harness] seed note {i}"
+    if provider == RESPONSES:
+        return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+    return {"role": "developer", "content": text}
+
+
+def _group_items_snapshot(provider: str, items: list[dict]) -> dict:
+    group_texts = {f"group-{i}-text" for i in range(12)}
+    if provider == RESPONSES:
+        return {
+            "texts": [item_text(x) for x in items if x.get("type") == "message"
+                      and x.get("role") == "assistant" and item_text(x) in group_texts],
+            "reasoning": [x.get("encrypted_content") for x in items
+                          if x.get("type") == "reasoning"
+                          and x.get("encrypted_content") in {f"enc-group-{i}" for i in range(12)}],
+            "calls": [x.get("call_id") for x in items
+                      if x.get("type") == "function_call" and str(x.get("call_id", "")).startswith("call_g")],
+            "outputs": [(x.get("call_id"), x.get("output")) for x in items
+                        if x.get("type") == "function_call_output"
+                        and str(x.get("call_id", "")).startswith("call_g")],
+        }
+    replies = [m for m in items if m.get("role") == "assistant" and m.get("content") in group_texts]
+    return {
+        "texts": [m["content"] for m in replies],
+        "reasoning": [m.get("reasoning_content") for m in replies],
+        "calls": [tc["id"] for m in replies for tc in (m.get("tool_calls") or [])],
+        "outputs": [(m.get("tool_call_id"), m.get("content")) for m in items
+                    if m.get("role") == "tool" and str(m.get("tool_call_id", "")).startswith("call_g")],
+    }
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("keep", [0, 1, 2])
+def test_t22_keep_recent_turns_slices_model_groups_after_early_user(tmp_path, monkeypatch, provider, keep):
+    """Two user anchors and 12 substantive groups: keep=N retains N model replies, not everything after a user."""
+    pre = [user_item(provider, "anchor human zero")]
+    for i in range(12):
+        if i == 2:
+            # * A second user message early in the run would preserve ten trailing groups under user-turn slicing.
+            pre.append(user_item(provider, "anchor human one"))
+        pre.extend(_parallel_group(provider, i))
+        pre.extend(_stale_checkpoint_pair(provider, i))
+        pre.append(_developer_note(provider, i))
+    expected_digests = [agent_module.user_digest(item, provider)
+                        for item in pre if item.get("role") == "user"]
+    assert len(expected_digests) == 2 and len(set(expected_digests)) == 2
+
+    holder: dict = {}
+
+    def compact_now(_body):
+        holder["pre_items"] = copy.deepcopy(agent.items)
+        return tool_call(provider, "checkpoint", 900, action="compact", keep_recent_turns=keep)
+
+    srv = SERVERS[provider]([compact_now, reply(provider, "sliced")])
+    try:
+        h, agent = seeded_session(tmp_path / "s", provider, srv, monkeypatch, pre,
+                                  complete=True, digests=expected_digests)
+        holder["h"] = h
+        origins_before = meta(h)["user_origins"]["digests"]
+        assert origins_before == expected_digests and len(origins_before) == 2
+        assert agent.run_turn(interactive=True) == ("replied", "sliced")
+    finally:
+        srv.close()
+
+    expected_indices = list(range(12 - keep, 12)) if keep else []
+    expected_snapshot = {
+        "texts": [f"group-{i}-text" for i in expected_indices],
+        "reasoning": [("enc-group-" if provider == RESPONSES else "think-group-") + str(i)
+                      for i in expected_indices],
+        "calls": [call_id for i in expected_indices for call_id in (f"call_g{i}a", f"call_g{i}b")],
+        "outputs": [(f"call_g{i}{suffix}", f"out-{i}{suffix}") for i in expected_indices for suffix in ("a", "b")],
+    }
+    wire_items = request_items(provider, srv.requests[1])
+    final_items = read_transcript(h)
+    assert_paired(provider, wire_items)
+    assert_paired(provider, final_items)
+    assert _group_items_snapshot(provider, wire_items) == expected_snapshot
+    assert _group_items_snapshot(provider, final_items) == expected_snapshot
+
+    for text in ("anchor human zero", "anchor human one"):
+        assert text in all_item_texts(final_items)
+        assert text in all_item_texts(wire_items)
+    wire_payload = json.dumps(wire_items, ensure_ascii=False)
+    assert "stale checkpoint receipt" not in wire_payload
+    assert "seed note" not in wire_payload
+
+    _, receipt = checkpoint_receipts(provider, wire_items)[0]
+    assert receipt["status"] == "ok"
+    assert receipt["compacted_items"] >= len(holder["pre_items"]) // 2
+    saved_origins = meta(h)["user_origins"]["digests"]
+    assert saved_origins == expected_digests and len(saved_origins) == 2
+    assert meta(h)["user_origins"]["complete"] is True
+
+
+def _assistant_text(provider: str, text: str) -> dict:
+    if provider == RESPONSES:
+        return say(text)
+    return {"role": "assistant", "content": text}
+
+
+def _checkpoint_tool_items(provider: str, call_id: str, args: dict, output: str) -> list[dict]:
+    if provider == RESPONSES:
+        raw = json.dumps(args)
+        return [
+            {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id,
+             "name": "checkpoint", "arguments": raw},
+            {"type": "function_call_output", "call_id": call_id, "output": output},
+        ]
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": call_id, "type": "function",
+             "function": {"name": "checkpoint", "arguments": json.dumps(args)}},
+        ]},
+        {"role": "tool", "tool_call_id": call_id, "content": output},
+    ]
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+def test_t23_repeated_native_compact_keeps_last_group_not_previous_text(tmp_path, monkeypatch, provider):
+    """Removing the intervening checkpoint pair makes two kept replies adjacent; hints split them on next compact."""
+    add_args = {"action": "add", "title": "old", "content": "body"}
+    seed_user = user_item(provider, "solo human")
+    expected_digest = agent_module.user_digest(seed_user, provider)
+    seed = [
+        seed_user,
+        _assistant_text(provider, "A text"),
+        *_checkpoint_tool_items(provider, "call_old_add_1", add_args, "old add receipt"),
+        _assistant_text(provider, "B text"),
+    ]
+    srv = SERVERS[provider]([
+        tool_call(provider, "checkpoint", 1, action="compact", keep_recent_turns=2),
+        tool_call(provider, "checkpoint", 2, action="compact", keep_recent_turns=1),
+        reply(provider, "repeated done"),
+    ])
+    try:
+        h, agent = seeded_session(tmp_path / "s", provider, srv, monkeypatch, seed,
+                                  complete=True, digests=[expected_digest])
+        origins = meta(h)["user_origins"]["digests"]
+        assert origins == [expected_digest] and len(origins) == 1
+        assert agent.run_turn(interactive=True) == ("replied", "repeated done")
+    finally:
+        srv.close()
+
+    after_first = all_item_texts(request_items(provider, srv.requests[1]))
+    after_second = all_item_texts(request_items(provider, srv.requests[2]))
+    assert "A text" in after_first and "B text" in after_first
+    assert "old add receipt" not in json.dumps(srv.requests[1], ensure_ascii=False)
+    assert "B text" in after_second and "A text" not in after_second
+    assert "solo human" in after_second
+    final_items = read_transcript(h)
+    assert_paired(provider, final_items)
+    assert "A text" not in all_item_texts(final_items) and "B text" in all_item_texts(final_items)
+    saved_origins = meta(h)["user_origins"]["digests"]
+    assert saved_origins == origins == [expected_digest] and len(saved_origins) == 1
+
+
+def _blocks_on_disk(h: Path) -> list[dict]:
+    path = h / "checkpoints.json"
+    if not path.is_file():
+        return []
+    return json.loads(path.read_text(encoding="utf-8")).get("blocks", [])
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+def test_t24_checkpoint_block_card_confusion_and_add_id_recover_via_submit(tmp_path, monkeypatch, provider):
+    """Real tool responses reject block IDs in drop_cards, card IDs in drop, and id on add, with safe retries."""
+    state: dict = {}
+    seed = [user_item(provider, "human seed"), _assistant_text(provider, "seed anchor reply")]
+
+    def step_add_with_id(_body):
+        return tool_call(provider, "checkpoint", 1, action="add", id="b1111111111", title="Plan", content="alpha")
+
+    def check_add_error(body):
+        _, receipt = checkpoint_receipts(provider, request_items(provider, body))[-1]
+        assert receipt["status"] == "error" and receipt["compacted_items"] == 0
+        assert "id" in receipt["error"] and "update" in receipt["error"]
+        assert _blocks_on_disk(state["h"]) == []
+        return tool_call(provider, "checkpoint", 2, action="add", title="Plan", content="alpha")
+
+    def check_retry_and_pass_block_to_drop_cards(body):
+        _, receipt = checkpoint_receipts(provider, request_items(provider, body))[-1]
+        assert receipt["status"] == "ok" and receipt["action"] == "add"
+        block_id = receipt["id"]
+        assert block_id.startswith("b") and len(block_id) == 11 and block_id != "b1111111111"
+        state["block_id"] = block_id
+        assert [b["id"] for b in _blocks_on_disk(state["h"])] == [block_id]
+        return tool_call(provider, "checkpoint", 3, action="compact", drop_cards=[block_id])
+
+    def check_drop_cards_block_error(body):
+        items = request_items(provider, body)
+        _, receipt = checkpoint_receipts(provider, items)[-1]
+        error = receipt["error"]
+        assert receipt["status"] == "error" and receipt["compacted_items"] == 0
+        assert 'action="drop"' in error and "block" in error.lower()
+        assert _blocks_on_disk(state["h"])[0]["id"] == state["block_id"]
+        assert "seed anchor reply" in all_item_texts(items)
+        return tool_call(provider, "checkpoint", 4, action="drop", id="c0123456789")
+
+    def check_card_id_in_block_drop(body):
+        _, receipt = checkpoint_receipts(provider, request_items(provider, body))[-1]
+        assert receipt["status"] == "error" and receipt["compacted_items"] == 0
+        assert "block" in receipt["error"].lower() and "compact" in receipt["error"]
+        assert len(_blocks_on_disk(state["h"])) == 1
+        return tool_call(provider, "checkpoint", 5, action="compact", drop_cards=["c0123456789"])
+
+    def check_unknown_card_error(body):
+        items = request_items(provider, body)
+        _, receipt = checkpoint_receipts(provider, items)[-1]
+        assert receipt["status"] == "error" and receipt["compacted_items"] == 0
+        assert "card" in receipt["error"].lower()
+        assert "seed anchor reply" in all_item_texts(items)
+        return tool_call(provider, "checkpoint", 6, action="drop", id=state["block_id"])
+
+    def check_block_drop_then_finish(body):
+        _, receipt = checkpoint_receipts(provider, request_items(provider, body))[-1]
+        assert receipt["status"] == "ok" and receipt["action"] == "drop" and receipt["id"] == state["block_id"]
+        assert _blocks_on_disk(state["h"]) == []
+        return reply(provider, "checkpoint contract ok")
+
+    script = [step_add_with_id, check_add_error, check_retry_and_pass_block_to_drop_cards,
+              check_drop_cards_block_error, check_card_id_in_block_drop, check_unknown_card_error,
+              check_block_drop_then_finish]
+    srv = SERVERS[provider](script)
+    try:
+        h, agent = seeded_session(tmp_path / "s", provider, srv, monkeypatch, seed, complete=True)
+        state["h"] = h
+        assert agent.run_turn(interactive=True) == ("replied", "checkpoint contract ok")
+    finally:
+        srv.close()
+
+    final_items = read_transcript(h)
+    assert_paired(provider, final_items)
+    assert "seed anchor reply" in all_item_texts(final_items)
+    assert _blocks_on_disk(h) == []
+
+    schema = checkpointtool.tool_spec()["parameters"]
+    assert schema["additionalProperties"] is False
+    assert "drop_blocks" not in schema["properties"]
+    with pytest.raises(ValueError):
+        checkpointtool.validate_arguments({"action": "compact", "drop_blocks": ["b1234567890"]})
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("order", ["bash_first", "bash_last", "two_adds", "add_then_compact"])
+def test_t25_mixed_checkpoint_rejects_all_side_effects_and_solo_retry_works(tmp_path, monkeypatch, provider, order):
+    """bash+checkpoint in either order or multiple checkpoints run nothing and pair errors before solo retry."""
+    holder: dict = {}
+    add_one = ("checkpoint", {"action": "add", "title": "M1", "content": "one"})
+    add_two = ("checkpoint", {"action": "add", "title": "M2", "content": "two"})
+
+    def mixed_response(_body):
+        bash = (holder["cmd"], {"command": "echo touched > solo_side_effect.txt", "description": "write marker"})
+        if order == "bash_first":
+            pair = (bash, add_one)
+        elif order == "bash_last":
+            pair = (add_one, bash)
+        elif order == "two_adds":
+            pair = (add_one, add_two)
+        else:
+            pair = (add_one, ("checkpoint", {"action": "compact"}))
+        return multi_call(provider, *pair)
+
+    def verify_nothing_ran(body):
+        h = holder["h"]
+        items = read_transcript(h)
+        assert_paired(provider, items)
+        wire_items = request_items(provider, body)
+        assert_paired(provider, wire_items)
+        assert not (Path(holder["agent"].cfg["workdir"]) / "solo_side_effect.txt").exists()
+        assert _blocks_on_disk(h) == []
+        receipts = checkpoint_receipts(provider, wire_items)
+        assert receipts and all(r["status"] == "error" for _, r in receipts)
+        if order in ("bash_first", "bash_last"):
+            errors = [r for r in journal_records(h, "tool_error") if r.get("tool") == holder["cmd"]]
+            assert errors
+            results = tool_result_map(provider, wire_items)
+            non_checkpoint_results = [v for k, v in results.items()
+                                      if k not in {cid for cid, _ in checkpoint_calls_in_items(provider, wire_items)}]
+            assert non_checkpoint_results and all(isinstance(v, str) and v for v in non_checkpoint_results)
+        return tool_call(provider, "checkpoint", 70, action="add", title="Solo", content="works")
+
+    def verify_solo_retry(body):
+        _, receipt = checkpoint_receipts(provider, request_items(provider, body))[-1]
+        assert receipt["status"] == "ok" and receipt["action"] == "add"
+        assert [b["title"] for b in _blocks_on_disk(holder["h"])] == ["Solo"]
+        return reply(provider, "mixed retry ok")
+
+    srv = SERVERS[provider]([mixed_response, verify_nothing_ran, verify_solo_retry])
+    try:
+        root = tmp_path / "s"
+        h, agent = start_session(root, provider, srv, monkeypatch)
+        holder.update(h=h, cmd=agent.command_tool, agent=agent)
+        assert agent.submit("go") == ("replied", "mixed retry ok")
+        assert_paired(provider, read_transcript(h))
+        assert not (Path(agent.cfg["workdir"]) / "solo_side_effect.txt").exists()
+        assert [b["title"] for b in _blocks_on_disk(h)] == ["Solo"]
+    finally:
+        srv.close()

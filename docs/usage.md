@@ -424,6 +424,18 @@ edits made concurrently while the agent is working from the agent's own changes.
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list, discovered capabilities and context windows by endpoint |
 
+## Updating an editable Windows installation
+
+For an operator maintaining both Desktop and an editable `freehand-ai` uv tool, run `.\run.ps1 update` only
+from that tool's checkout while Freehand is idle. The script checks the installed tool, launcher and editable
+source before shutdown. A missing or mismatched installation or unsupported custom options stop the update
+rather than silently replacing another installation. Check `uv tool list --show-paths` and the tool's receipt.
+
+`-DryRun` describes the plan without installing anything. `-SkipBuild` reuses the Desktop build but still
+refreshes CLI dependencies. After shutdown, the script reinstalls the editable tool and checks the launcher,
+version and Pillow WebP support before replacing Desktop. If this step fails, Desktop stays stopped and the
+existing Desktop files remain in place. Repair the tool and retry the update.
+
 ## Prices
 
 `pricing_per_token` in a session's `config.json` overrides the cost calculation with explicit token rates.
@@ -432,6 +444,26 @@ applied by the provider, such as Flex. If the provider omits the cost or reports
 the built-in prices (`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py)) or a price cached by
 `freehand models --sync`. When all sources are unavailable, the cost is unknown. With a ChatGPT sign-in, the displayed
 cost is an API-price estimate.
+
+For [Kimi Coding](https://www.kimi.com/code/docs/en/kimi-code/models.html) at `https://api.kimi.ai/coding/v1`,
+Freehand estimates the API equivalent, not the remaining subscription quota. Explicit rates win, followed by
+a valid reported `cost_usd` or `cost` (including zero). Otherwise Freehand looks up the requested model in
+`models.json`, including aliases such as `kimi-k3.1-pro` and `moonshotai/kimi-k3.1-pro`, before using the
+built-in rates below. All-zero subscription rows in the catalog do not price an equivalent API call.
+Subagent costs flow into team totals. Keep-alive requests use the same rates but have a separate ledger.
+
+| Coding model | Input | Cached input | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| `k3.2-flash` | 0.30 | 0.006 | 0.30 | 1.20 |
+| `k3.1-pro` | 2.00 | 0.20 | 2.00 | 10.00 |
+| `k3.1-pro-highspeed` | 4.00 | 0.20 | 4.00 | 20.00 |
+| `k3`, `k3-256k` | 3.00 | 0.30 | 3.00 | 15.00 |
+| `kimi-for-coding` (K2.8 Preview estimate) | 0.95 | 0.19 | 0.95 | 4.00 |
+| `kimi-for-coding-highspeed` (K2.7 Code Highspeed) | 1.90 | 0.38 | 1.90 | 8.00 |
+
+Rates are USD per million tokens. An exact Highspeed rate takes precedence. With only the base model in
+the catalog, Freehand estimates Highspeed at twice that rate. Missing cache-write rates use the input rate.
+Until K2.8 Preview has its own catalog rate, `kimi-for-coding` uses K2.7 Code as an estimate.
 
 ## Steering a running response
 

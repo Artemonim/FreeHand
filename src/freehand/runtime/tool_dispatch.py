@@ -360,9 +360,13 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
                                                    plan.call.args.get("fold_users", []))
             summary = _rolling.locate(agent.items, origins, provider, agent.log_dir / "journal.jsonl")
         updates = _context_updates.notices(origins, agent.items, protected)
+        old_hints = agent.meta.get("checkpoint_replies")
+        previous = _checkpointtool.bound_replies(history, old_hints)
+        continuations = continuations.union(updates, images.views, images.manual, images.labels)
         selected = _checkpointtool.build_prefix(
             history, plan.call.args.get("keep_recent_turns", 0),
-            complete=origins["complete"], originals=protected, continuations=continuations.union(updates),
+            complete=origins["complete"], originals=protected, continuations=continuations,
+            boundaries=frozenset(previous["starts"]) if previous else frozenset(),
             images=images, summary_index=summary.index if summary else None)
         for index in replays:
             selected.pop(index, None)
@@ -406,6 +410,7 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
             raise ValueError("checkpoint memory changed during compaction")
         details = _checkpointtool.receipt(removed, blocks=memory["blocks"], **changes.receipt(), **context_receipt,
                                           **({"updated_images": len(updated)} if updated else {}))
+        hints = _checkpointtool.reply_hints(history, selected, continuations, previous)
         if details["status"] == "ok":
             agent.bash_jobs.confirm_before_conversion()
             if not agent._last_good.exists():
@@ -427,6 +432,10 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
     agent._snapshot_origins()
     agent.meta["user_origins"] = draft
     try:
+        if hints:
+            agent.meta["checkpoint_replies"] = hints
+        else:
+            agent.meta.pop("checkpoint_replies", None)
         _manual_images.retain(agent.meta, original, agent.items, provider)
         agent._turn_notes(checkpoint=True)
         agent.save_transcript(good=False, checkpoint=True)
@@ -438,6 +447,10 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
         agent.items, agent.notes, agent.context_est = original, notes, estimate
         agent.edited_pending = agent.meta["transcript_edit_pending"] = False
         agent._restore_origins()
+        if old_hints is None:
+            agent.meta.pop("checkpoint_replies", None)
+        else:
+            agent.meta["checkpoint_replies"] = old_hints
         if cards_changed and agent.transcript_sha != old_sha:
             agent._discard_card_backup()
         if usage is not None:
@@ -599,13 +612,16 @@ def run_tools(agent: Any, calls: list[dict[str, Any]], deps: ToolDependencies) -
 
 
 def run_tool_series(agent: Any, calls: list[dict[str, Any]], deps: ToolDependencies) -> _Checkpoint | None:
+    # * Reject the whole response before any command or parallel wave can start, even if checkpoint comes last.
+    # * The normal error paths still pair every provider call with a result.
+    mixed_checkpoint = len(calls) > 1 and any(call.get("name") == "checkpoint" for call in calls)
     cursor = 0
     barrier = -1
     while cursor < len(calls):
         agent._check_cancel()
         first = agent._read_tool_call(cursor + 1, calls[cursor])
-        if first.name == "checkpoint" and len(calls) != 1:
-            first.error = "invoke checkpoint alone, without any other tool calls in the same response"
+        if mixed_checkpoint:
+            first.error = _checkpointtool.SOLO_ERROR
         cursor += 1
         wave = [first]
         if first.number - 1 != barrier and agent._parallel_subagent(first):

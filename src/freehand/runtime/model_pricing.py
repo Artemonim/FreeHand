@@ -10,8 +10,10 @@ from typing import Any
 
 try:
     from . import auth as _auth
+    from . import providers as _providers
 except ImportError:
     import auth as _auth
+    import providers as _providers
 
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
@@ -95,21 +97,86 @@ PRICING: dict[str, dict[str, Any]] = {
 }
 
 
-def cached_pricing(model: str) -> dict[str, Any] | None:
-    """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
+# * Coding estimates use Moonshot API equivalents. Subscription quota multipliers and legacy gateway rates differ.
+_KIMI_CODING_PRICING = {
+    "kimi-k3.2-flash": _per_million(0.30, 0.006, 0.30, 1.20),
+    "kimi-k3.1-pro-highspeed": _per_million(4.00, 0.20, 4.00, 20.00),
+    "kimi-k3": _per_million(3.00, 0.30, 3.00, 15.00),
+    "kimi-k2.7-code": _per_million(0.95, 0.19, 0.95, 4.00),
+    "kimi-k2.7-code-highspeed": _per_million(1.90, 0.38, 1.90, 8.00),
+}
+# * The final name supplies the fallback. K2.8 Preview uses a K2.7 Code estimate until it has a published rate.
+_KIMI_CODING_ALIASES = {
+    "kimi-k3-256k": ("kimi-k3-256k", "kimi-k3"),
+    "kimi-for-coding": ("kimi-k2.8-preview", "kimi-k2.8", "kimi-for-coding", "kimi-k2.7-code"),
+    "kimi-for-coding-highspeed": ("kimi-k2.7-code-highspeed",),
+}
+
+
+def _pricing_catalog() -> dict[str, Any]:
     try:
         data = json.loads((_auth.home() / "models.json").read_text(encoding="utf-8"))
-        models = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(models, dict):
-            return None
-        bm = base_model(model)
-        for key in (model, bm, bm.lower()):
-            entry = models.get(key)
-            if isinstance(entry, dict) and isinstance(entry.get("pricing"), dict):
-                return entry["pricing"]
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cached_pricing(model: str) -> dict[str, Any] | None:
+    """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
+    models = _pricing_catalog().get("models")
+    if not isinstance(models, dict):
+        return None
+    bm = base_model(model)
+    for key in (model, bm, bm.lower()):
+        entry = models.get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("pricing"), dict):
+            return entry["pricing"]
     return None
+
+
+def _kimi_rates(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    rates = {key: raw.get(key) for key in ("input", "cached_input", "output")}
+    rates["cache_write"] = raw.get("cache_write", rates["input"])
+    # * Plan rows with zero rates describe subscription billing and cannot price the equivalent API request.
+    if any(_providers.usd_amount(v) is None or v > 2**53 - 1 for v in rates.values()) or not any(rates.values()):
+        return None
+    return rates
+
+
+def _kimi_cached_pricing(catalog: dict[str, Any], name: str) -> dict[str, float] | None:
+    models, tables = catalog.get("models"), catalog.get("prompt_cache_pricing")
+    keys = [name, f"moonshotai/{name}"]
+    if name.startswith("kimi-k3"):
+        keys.append(name.removeprefix("kimi-"))
+    for key in keys:
+        for source in ("api.moonshot.ai", "moonshotai", "api.kimi.ai"):
+            entries = tables.get(source) if isinstance(tables, dict) else None
+            if isinstance(entries, dict) and (rates := _kimi_rates(entries.get(key))):
+                return rates
+        entry = models.get(key) if isinstance(models, dict) else None
+        if isinstance(entry, dict) and (rates := _kimi_rates(entry.get("pricing"))):
+            return rates
+    return None
+
+
+def kimi_coding_pricing(model: str) -> dict[str, Any] | None:
+    """Resolve short IDs only for the exact Coding endpoint, using one current catalog snapshot."""
+    name = model.lower().removeprefix("moonshotai/")
+    if name.startswith("k3"):
+        name = f"kimi-{name}"
+    aliases = _KIMI_CODING_ALIASES.get(name, (name,))
+    catalog = _pricing_catalog()
+    for candidate in dict.fromkeys((*aliases, name)):
+        if rates := _kimi_cached_pricing(catalog, candidate):
+            return rates
+    fallback = aliases[-1]
+    # * An exact Highspeed row can have its own cache-read rate. Only a base-row estimate needs scaling.
+    if fallback in ("kimi-k3.1-pro-highspeed", "kimi-k2.7-code-highspeed"):
+        if rates := _kimi_cached_pricing(catalog, fallback.removesuffix("-highspeed")):
+            return {key: 2 * value for key, value in rates.items()}
+    return _KIMI_CODING_PRICING.get(fallback) or PRICING.get(fallback)
 
 
 def base_model(model: Any) -> str:

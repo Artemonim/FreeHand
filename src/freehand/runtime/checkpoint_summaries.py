@@ -213,8 +213,12 @@ def _user(event: dict[str, Any], entry: dict[str, Any], active: str) -> tuple[st
 def _prepare(agent: Any, args: dict[str, Any], cards: list[dict[str, Any]], history: list[dict[str, Any]],
              selected: dict[int, dict[str, Any]], matched: dict[int, int]) -> Proposal:
     drop = set(args.get("drop_cards", []))
+    if any(checkpoint_store.BLOCK_ID.fullmatch(ref) for ref in drop):
+        raise ValueError('drop_cards received a block ID (b...). It accepts only card IDs (c...). '
+                         'Please use action="drop" for block IDs, one id per separate checkpoint call.')
     if drop.difference(c["id"] for c in cards):
-        raise ValueError("unknown checkpoint card id")
+        raise ValueError("Unknown checkpoint card ID. Use only existing card IDs (c...) returned by compact "
+                         "in drop_cards. User messages and folded requests cannot be dropped.")
     proposal = Proposal([c for c in cards if c["id"] not in drop], set(), len(drop))
     with agent._journal_lock:
         entries = history_reports.messages(agent.h)

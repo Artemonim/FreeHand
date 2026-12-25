@@ -27,6 +27,11 @@ class Unsupported(ValueError):
     pass
 
 
+def chat_base(url: str) -> str:
+    """The retained wire URL includes the Chat Completions resource path."""
+    return url.rstrip("/").removesuffix("/chat/completions")
+
+
 def _chat_tail(cfg: dict[str, Any], body: dict[str, Any], tail: list[dict[str, Any]]) -> None:
     if not tail:
         return
@@ -34,11 +39,7 @@ def _chat_tail(cfg: dict[str, Any], body: dict[str, Any], tail: list[dict[str, A
     send, fill = providers._chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug,
                                                  body["messages"] + tail)
     msg = tail[-1]
-    if not send:
-        for key in ("reasoning_content", "reasoning", "reasoning_details"):
-            msg.pop(key, None)
-    elif fill and msg.get("tool_calls"):
-        msg.setdefault("reasoning_content", str(msg.get("reasoning") or ""))
+    providers._prepare_chat_reasoning(msg, send, fill, providers.kimi_coding(cfg))
     if msg.get("tool_calls") and (host.endswith("mistral.ai") or slug.startswith(providers._MISTRAL_MODELS)):
         used = {f"\x00{i}": tc["id"] for i, tc in enumerate(
             tc for old in body["messages"] for tc in old.get("tool_calls") or [] if tc.get("id"))}
@@ -128,7 +129,8 @@ class Request:
 
 class Transport:
     def __init__(self, request: Request, cancel: threading.Event, dispatch: Callable[[bool], None], timeout: float):
-        self.cfg = {"api_base": request.url, "auth": request.auth, "stream_idle_timeout_ms": timeout * 1000}
+        base = chat_base(request.url) if request.provider == providers.CHAT else request.url
+        self.cfg = {"api_base": base, "auth": request.auth, "stream_idle_timeout_ms": timeout * 1000}
         self.user_agent = request.user_agent
         self._cancel = cancel
         self._abort: Callable[[], None] | None = None
@@ -170,8 +172,9 @@ class Transport:
             out = providers._post(self, request.url, request.headers, request.body,
                                   lambda response: provider.read_stream(response, self, allow_dsml=False))
             if isinstance(out, dict) and "choices" in out and isinstance(out.get("usage"), dict):
-                self.keepalive_usage(provider.usage(out["usage"], reported=True))
-            return provider.read_reply(out, allow_dsml=False)
+                coding = providers.kimi_coding(self.cfg)
+                self.keepalive_usage(provider.usage(out["usage"], reported=True, coding=coding))
+            return provider.read_reply(out, self, allow_dsml=False)
         out = providers._post(self, request.url, request.headers, request.body,
                               lambda response: providers.read_stream(response, self._on_stream))
         if isinstance(out, dict):

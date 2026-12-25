@@ -463,7 +463,13 @@ def test_failed_launch_removes_launch_task_and_keeps_autostart(tmp_path):
 
 
 def _harness_env(tmp_path: Path) -> dict[str, str]:
-    env = os.environ.copy()
+    import venv
+
+    import PIL
+
+    from freehand import __version__
+
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
     env["FREEHAND_HOME"] = str(tmp_path / "home")
     env["FREEHAND_HARNESS_INSTALL"] = str(tmp_path / "install")
     env["FREEHAND_HARNESS_UNPACKED"] = str(tmp_path / "unpacked")
@@ -472,6 +478,42 @@ def _harness_env(tmp_path: Path) -> dict[str, str]:
     startup.mkdir()
     env["FREEHAND_HARNESS_STARTUP"] = str(startup)
     (tmp_path / "home").mkdir()
+    # * The updater must never discover an operator's uv or tool environment, even on the lease probe path.
+    tools, bin_dir = tmp_path / "tools", tmp_path / "bin"
+    bin_dir.mkdir()
+    env.update(
+        HOME=str(tmp_path / "home"), USERPROFILE=str(tmp_path / "home"),
+        APPDATA=str(tmp_path / "roaming"), LOCALAPPDATA=str(tmp_path / "local"),
+        PATH=os.pathsep.join((str(bin_dir), str(Path(env["SYSTEMROOT"]) / "System32"))),
+        UV_TOOL_DIR=str(tools), UV_TOOL_BIN_DIR=str(bin_dir), UV_OFFLINE="1", HARNESS_PYTHON=sys.executable,
+    )
+    (bin_dir / "uv.ps1").write_text("""switch ($args[0..1] -join ' ') {
+    'python find' { $env:HARNESS_PYTHON }
+    'tool dir' { if ($args -contains '--bin') { $env:UV_TOOL_BIN_DIR } else { $env:UV_TOOL_DIR } }
+    'tool install' { }
+    default { exit 1 }
+}
+exit 0
+""", encoding="utf-8")
+    # * Use the suite's sources and codec in a private environment without invoking a package manager.
+    tool = tools / "freehand-ai"
+    venv.EnvBuilder().create(tool)
+    site = tool / "Lib/site-packages"
+    (site / "editable.pth").write_text(f"{ROOT / 'src'}\n{Path(PIL.__file__).parents[1]}\n", encoding="utf-8")
+    dist = site / f"freehand_ai-{__version__}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Name: freehand-ai\nVersion: {__version__}\n", encoding="utf-8")
+    (dist / "direct_url.json").write_text(
+        json.dumps({"url": ROOT.as_uri(), "dir_info": {"editable": True}}), encoding="utf-8")
+    launcher = bin_dir / "freehand.cmd"
+    launcher.write_text('@"%UV_TOOL_DIR%\\freehand-ai\\Scripts\\python.exe" -IB -m freehand %*\n', encoding="ascii")
+    shutil.copyfile(launcher, tool / "Scripts" / launcher.name)
+    (tool / "uv-receipt.toml").write_text(
+        '[tool]\n'
+        f'requirements = [{{ name = "freehand-ai", editable = {json.dumps(str(ROOT))} }}]\n'
+        f'entrypoints = [{{ name = "freehand", install-path = {json.dumps(str(launcher))} }}]\n',
+        encoding="utf-8",
+    )
     return env
 
 
@@ -608,6 +650,8 @@ class _FakeService:
         self.httpd = None
         self.thread = None
         self.url = ""
+        self.posts: list[str] = []
+        self.stop_flag: Path | None = None
 
     def __enter__(self):
         parent = self
@@ -634,6 +678,9 @@ class _FakeService:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length:
                     self.rfile.read(length)
+                parent.posts.append(self.path.split("?", 1)[0])
+                if parent.stop_flag is not None:
+                    parent.stop_flag.write_text("stopped", encoding="utf-8")
                 body = b"{}"
                 self.send_response(parent.post_status)
                 self.send_header("Content-Type", "application/json")
@@ -1113,3 +1160,189 @@ def test_update_lease_force_unknown_and_forced_shutdown(tmp_path):
         finally:
             app.terminate()
             app.wait(timeout=5)
+
+
+_UV_SYNC_STUB = r"""$sub = if ($args.Count -ge 2) { $args[0..1] -join ' ' } else { $args -join ' ' }
+switch ($sub) {
+    'python find' { Write-Output $env:HARNESS_PYTHON; exit 0 }
+    'tool dir' {
+        if ($args -contains '--bin') { Write-Output $env:UV_TOOL_BIN_DIR } else { Write-Output $env:UV_TOOL_DIR }
+        exit 0
+    }
+    'tool install' {
+        $markerPath = Join-Path $env:FREEHAND_HARNESS_INSTALL 'marker.txt'
+        $rawMarker = Get-Content -LiteralPath $markerPath -Raw -ErrorAction SilentlyContinue
+        $marker = if ($rawMarker) { $rawMarker.Trim() } else { 'missing' }
+        $stopped = Test-Path -LiteralPath $env:HARNESS_STOP_FLAG
+        $line = '{0} | marker={1} | stopped={2}' -f ($args -join ' '), $marker, $stopped
+        Add-Content -LiteralPath $env:HARNESS_UV_LOG -Value $line -Encoding utf8
+        if ($env:HARNESS_FAKE_UV_EXIT) { exit [int]$env:HARNESS_FAKE_UV_EXIT }
+        if ($env:HARNESS_FAKE_UV_BREAK_PIL -eq '1') {
+            $pth = Join-Path $env:UV_TOOL_DIR 'freehand-ai\Lib\site-packages\editable.pth'
+            Set-Content -LiteralPath $pth -Value $env:HARNESS_REPO_SRC -Encoding ascii
+        }
+        if ($env:HARNESS_FAKE_UV_CHANGE_PYTHON -eq '1') {
+            $receiptPath = Join-Path $env:UV_TOOL_DIR 'freehand-ai\uv-receipt.toml'
+            $text = Get-Content -LiteralPath $receiptPath -Raw
+            $updated = $text -replace 'python = "[^"]+"', 'python = "9.99"'
+            Set-Content -LiteralPath $receiptPath -Value $updated -Encoding utf8
+        }
+        exit 0
+    }
+    default { exit 1 }
+}
+"""
+
+
+def _sync_harness_env(root: Path) -> dict[str, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    env = _harness_env(root)
+    (Path(env["UV_TOOL_BIN_DIR"]) / "uv.ps1").write_text(_UV_SYNC_STUB, encoding="utf-8")
+    env["HARNESS_UV_LOG"] = str(root / "uv-install.log")
+    env["HARNESS_STOP_FLAG"] = str(root / "service-stop.flag")
+    env["HARNESS_REPO_SRC"] = str(ROOT / "src")
+    receipt = Path(env["UV_TOOL_DIR"]) / "freehand-ai" / "uv-receipt.toml"
+    text = receipt.read_text(encoding="utf-8")
+    receipt.write_text(text.replace("[tool]\n", '[tool]\npython = "3.13"\n', 1), encoding="utf-8")
+    return env
+
+
+def _idle_ping() -> dict:
+    return {"busy": False, "warming": False, "version": "0.1.4", "build": "old", "pid": 1}
+
+
+def _install_lines(env: dict[str, str]) -> list[str]:
+    log = Path(env["HARNESS_UV_LOG"])
+    if not log.is_file():
+        return []
+    return [line for line in log.read_text(encoding="utf-8-sig").splitlines() if line.startswith("tool install")]
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+def test_idle_update_syncs_uv_tool_after_shutdown_before_desktop_replace(tmp_path):
+    env = _sync_harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    svc = _FakeService(ping=_idle_ping())
+    svc.stop_flag = Path(env["HARNESS_STOP_FLAG"])
+    try:
+        with svc:
+            _write_web_json(tmp_path, svc.url)
+            result = _run("update", "-SkipBuild", "-NoRestart", env=env)
+        parsed = fields(result.stdout)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert parsed["STATUS"] == "ok" and parsed["UV_TOOL"] == "synced"
+        assert parsed["SHUTDOWN"] == "ok" and parsed["RESTART"] == "skipped"
+        assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "new"
+        assert "/api/shutdown" in svc.posts
+    finally:
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
+
+    installs = _install_lines(env)
+    assert len(installs) == 1
+    line = installs[0]
+    assert "--reinstall" in line and "--editable" in line and str(ROOT).lower() in line.lower()
+    assert "--python 3.13" in line and "marker=old" in line and "stopped=True" in line
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+@pytest.mark.parametrize("failure", ["install_exit", "pil_postcondition", "python_changed"])
+def test_uv_tool_sync_failure_keeps_desktop_marker_and_blocks_restart(tmp_path, failure):
+    env = _sync_harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    if failure == "install_exit":
+        env["HARNESS_FAKE_UV_EXIT"] = "9"
+    elif failure == "pil_postcondition":
+        env["HARNESS_FAKE_UV_BREAK_PIL"] = "1"
+    else:
+        env["HARNESS_FAKE_UV_CHANGE_PYTHON"] = "1"
+    svc = _FakeService(ping=_idle_ping())
+    svc.stop_flag = Path(env["HARNESS_STOP_FLAG"])
+    try:
+        with svc:
+            _write_web_json(tmp_path, svc.url)
+            result = _run("update", "-SkipBuild", "-NoRestart", env=env)
+        parsed = fields(result.stdout)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert parsed["STATUS"] == "failed" and parsed.get("REASON")
+        assert parsed.get("UV_TOOL") != "synced" and "RESTART" not in parsed
+        assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+        installs = _install_lines(env)
+        assert len(installs) == 1 and "stopped=True" in installs[0]
+    finally:
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+@pytest.mark.parametrize("case", ["foreign_editable", "shared_bin_launcher", "custom_options", "missing_python"])
+def test_uv_tool_identity_gate_fails_before_shutdown_and_sync(tmp_path, case):
+    env = _sync_harness_env(tmp_path)
+    _write_unpacked(tmp_path, marker="new")
+    _write_install(tmp_path, marker="old")
+    prefix = Path(env["UV_TOOL_DIR"]) / "freehand-ai"
+    receipt = prefix / "uv-receipt.toml"
+    text = receipt.read_text(encoding="utf-8")
+    if case == "foreign_editable":
+        changed = text.replace(json.dumps(str(ROOT)), json.dumps(str(tmp_path / "other-checkout")))
+        assert changed != text
+        receipt.write_text(changed, encoding="utf-8")
+    elif case == "shared_bin_launcher":
+        (Path(env["UV_TOOL_BIN_DIR"]) / "freehand.cmd").write_text("@echo foreign launcher\r\n", encoding="ascii")
+    elif case == "custom_options":
+        changed = text + '\n[tool.options]\nexclude-newer = "2024-03-25T00:00:00Z"\n'
+        assert changed != text
+        receipt.write_text(changed, encoding="utf-8")
+    else:
+        (prefix / "Scripts" / "python.exe").unlink()
+
+    svc = _FakeService(ping=_idle_ping())
+    svc.stop_flag = Path(env["HARNESS_STOP_FLAG"])
+    try:
+        with svc:
+            _write_web_json(tmp_path, svc.url)
+            result = _run("update", "-SkipBuild", "-NoRestart", env=env)
+        parsed = fields(result.stdout)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert parsed["STATUS"] == "failed" and parsed.get("REASON")
+        assert (tmp_path / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+        assert svc.posts == [], "identity gate must run before Stop-Harness shutdown requests"
+        assert not Path(env["HARNESS_STOP_FLAG"]).exists()
+        assert _install_lines(env) == []
+        assert not Path(env["HARNESS_UV_LOG"]).exists()
+    finally:
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])
+
+
+@pytest.mark.skipif(not PWSH or not WINDOWS, reason="Windows harness scripts")
+@pytest.mark.parametrize("mode", ["dryrun", "busy"])
+def test_uv_tool_dry_run_and_busy_do_not_sync(tmp_path, mode):
+    root = tmp_path / mode
+    env = _sync_harness_env(root)
+    _write_unpacked(root, marker="new")
+    _write_install(root, marker="old")
+    if mode == "busy":
+        # * Busy gates precede even an unusable tool environment.
+        (Path(env["UV_TOOL_DIR"]) / "freehand-ai" / "Scripts" / "python.exe").unlink()
+        ping = {**_idle_ping(), "busy": True}
+        args = ("update", "-SkipBuild", "-NoRestart")
+    else:
+        ping = _idle_ping()
+        args = ("update", "-SkipBuild", "-DryRun", "-NoRestart")
+    svc = _FakeService(ping=ping)
+    svc.stop_flag = Path(env["HARNESS_STOP_FLAG"])
+    try:
+        with svc:
+            _write_web_json(root, svc.url)
+            result = _run(*args, env=env)
+        parsed = fields(result.stdout)
+        assert (root / "install" / "marker.txt").read_text(encoding="utf-8") == "old"
+        assert _install_lines(env) == [] and not Path(env["HARNESS_UV_LOG"]).exists()
+        assert svc.posts == []
+        if mode == "busy":
+            assert result.returncode == 2 and parsed["STATUS"] == "busy" and "UV_TOOL" not in parsed
+        else:
+            assert result.returncode == 0 and parsed["STATUS"] == "ok"
+            assert parsed["UV_TOOL"] == "would-sync"
+    finally:
+        _cleanup_tasks(env["FREEHAND_HARNESS_TASK"])

@@ -95,6 +95,9 @@ See [Providers](usage.md#providers) for login commands and local server examples
 uses the effort levels advertised by `/models`. Without that information, the levels are
 `low`, `high` and `max` (default `high`). Unsupported standard levels map to the nearest available level.
 `off` and unknown values fall back to the default available when the effort is resolved, usually `high`.
+When you switch from OpenRouter, Freehand removes the streaming `index` from each `reasoning_details` entry
+only in the request sent to Kimi Coding. Switching back can reuse the original details in the transcript.
+See [Prices](usage.md#prices) for Kimi Coding cost estimates.
 
 `--connection ID_OR_NAME` selects a saved profile for one new headless session. `--provider` overrides the API.
 `--auth auto|chatgpt|api_key` overrides the authentication mode. Only the official OpenAI Responses endpoint
@@ -217,7 +220,8 @@ Web and Desktop message attachments have a fixed limit of 4,000,000 bytes per im
 The installed application uses Pillow to encode a new attachment or viewed image as WebP at quality 85.
 It uses the first frame, applies EXIF orientation, and omits metadata. The decoder safety limits are
 32,000,000 file bytes and 40,000,000 pixels. WebP can represent at most 16,383 pixels per side. A file that
-cannot be represented safely is refused. The standalone Harbor runtime sends the original bytes without Pillow.
+cannot be represented safely is refused. If the installed codec is unavailable, `view_image` returns a tool
+error so the agent can continue. The standalone Harbor runtime sends the original bytes without Pillow.
 
 By default the resolution stays unchanged. For a destination with a known limit, set `image_limits` in that
 connection's `config` or the session's `config.json`. A `model_options` entry can specify stricter `image_limits`
@@ -352,19 +356,22 @@ By default, the model can shorten its active history with `checkpoint`. To disab
 next turn unless their own `config.json` overrides it. The standalone runtime reads its local configuration only. Both
 `--no-tools` and `FREEHAND_DISABLE_TOOLS=1` disable the tool.
 
-Call `checkpoint` alone in a model reply. A session can keep several independent memory blocks, for example
-one for design decisions and another for outstanding work. Use the `action` field to manage them.
+Call `checkpoint` alone. If a reply includes another tool call (even a second `checkpoint`), none of the
+calls run. Retry the checkpoint in a separate reply. A session can keep several independent memory blocks,
+for example one for design decisions and another for outstanding work. Use the `action` field to manage them.
 
 | Action | Arguments and effect |
 | --- | --- |
-| `add` | Supply a nonempty `title` and `content`. The receipt returns the new block's short `id`. |
+| `add` | Supply only a nonempty `title` and `content`. Omit `id`; the receipt returns the generated block ID. |
 | `update` | Supply `id` and either or both of `title` and `content`. Omitted fields stay unchanged. |
 | `merge` | Supply at least two distinct `ids`. The first block keeps its ID. |
 | `drop` | Remove the block with the given `id`. |
 | `compact` | Shorten history and include current blocks and report cards in the paired tool result. |
 
 By default, `merge` keeps the first title and joins the contents in the given order with blank lines.
-Optional `title` and `content` override the merged values.
+Optional `title` and `content` override the merged values. Block IDs start with `b`; summary card IDs start
+with `c`. To remove one block, use `{"action":"drop","id":"b1122033453"}`. To remove cards, pass their IDs
+in `drop_cards` on `compact`. Neither operation deletes the originals from the session journal.
 
 The first four actions atomically replace `<session>/checkpoints.json`. Version 1 contains a `blocks` array
 of objects with `id`, `title` and `content`. The first card edit upgrades it to version 2 with a `cards` array
@@ -379,14 +386,22 @@ unchanged for caching. Only `compact` loads the combined snapshot. The older cal
 overwrite named blocks. Block edits and ordinary compacts make no separate model requests and never schedule
 [automatic compaction](#optional-context-compaction).
 
-`keep_recent_turns` is an optional non-negative integer for compaction (default `0`). Each user message
-survives, including repeated inputs. By default the selected recent turns also keep assistant replies and tool
-pairs. Messages delivered mid-turn belong to that turn. Compaction discards previous checkpoint exchanges,
-old harness notes and processed image captions even in recent turns and legacy sessions. Recent attachments
-stay inline. A pending `view_image` keeps its caption until processed. A processed view uses its journal
-reference as the label. Outside the retained turns, each verified attachment becomes a lightweight link
-with its message ID, path and dimensions. The original text and image hashes survive. A confirmed user
-message beginning with `[harness]` is ordinary input.
+`keep_recent_turns` takes a non-negative integer N and counts completed **model responses**, not user
+requests or the current response. After 170 tool rounds in one request, `{"action":"compact","keep_recent_turns":1}`
+keeps the last substantive round, not all 170. The default `0` keeps no previous rounds.
+
+A round with text or a non-checkpoint tool call counts once, including its reasoning, messages, parallel calls
+and all their results. Old checkpoint pairs and harness notes are removed; a checkpoint-only round does not
+count. Freehand remembers boundaries that would otherwise disappear on repeated compaction of the same history.
+After an API format conversion or a history rewrite, adjacent text replies with no intervening tool results
+may be indistinguishable. They count as one group rather than splitting a reply by guessing where it ends.
+
+Every user message survives, including repeated inputs and confirmed messages beginning with `[harness]`.
+User images stay inline for the last N user requests unless explicitly folded. Messages delivered mid-request
+do not start another request. Viewed images follow the retained model rounds. With a positive N, a pending
+`view_image` keeps its caption until processed. A processed view uses its journal reference as the label.
+Outside the retention window, each verified attachment becomes a lightweight link with its message ID, path
+and dimensions. The original text and image hashes survive.
 
 Two optional boolean arguments apply only to `compact`. Both default to `false`.
 
