@@ -253,6 +253,7 @@
     "Message to the model": "发给模型的消息",
     "Model and reasoning effort": "模型与推理强度",
     "Attach images or files": "附加图片或文件",
+    "Collapse input": "收起输入框", "Expand input": "展开输入框",
     "Session menu": "会话菜单",
     "Rename (Enter or F2)": "重命名（Enter 或 F2）",
     "Find in this conversation": "在此会话中查找",
