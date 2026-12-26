@@ -408,9 +408,24 @@ function Invoke-DesktopBuild {
         }
         & npm run app *>&1 | Tee-Object -FilePath $log | Out-Null
         if ($LASTEXITCODE -ne 0) { throw ('npm run app failed with {0}; see {1}' -f $LASTEXITCODE, $log) }
+        if ($IsWindows) {
+            # * A stopped pre-admission Desktop cannot advertise its protocol over HTTP.
+            $bundle = Join-Path $DesktopDir 'dist/win-unpacked'
+            $marker = Join-Path $bundle 'update-admission.json'
+            Get-AdmissionBuild $bundle | ConvertTo-Json -Compress | Set-Content -LiteralPath $marker -Encoding utf8
+        }
     } finally {
         Pop-Location
     }
+}
+
+function Get-AdmissionBuild {
+    param([Parameter(Mandatory)][string]$Directory)
+    $hashes = [ordered]@{ protocol = 1 }
+    foreach ($relative in @($AppExeName, $DaemonRel, 'resources/app.asar')) {
+        $hashes[$relative] = (Get-FileHash -LiteralPath (Join-Path $Directory $relative) -Algorithm SHA256).Hash
+    }
+    return $hashes
 }
 
 function Test-UnpackedBuild {
@@ -507,7 +522,7 @@ print(json.dumps({'python': request}))
         throw $hint
     }
     $settings = ConvertFrom-Json -InputObject $raw
-    return [pscustomobject]@{ Uv = $uv.Path; Python = $settings.python }
+    return [pscustomobject]@{ Uv = $uv.Path; Python = $settings.python; Prefix = $prefix; Bin = $bin }
 }
 
 function Sync-FreehandTool {
@@ -597,6 +612,7 @@ function Register-HarnessAutostart {
 }
 
 function Start-HarnessApp {
+    param([switch]$ProcessOnly)
     $exe = Get-AppExe
     if (-not (Test-Path -LiteralPath $exe)) { throw ('Cannot start missing {0}' -f $exe) }
     # * The Schedule service launches Desktop outside the updater's job so its daemon survives updater exit.
@@ -605,7 +621,8 @@ function Start-HarnessApp {
     try {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-        $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallRoot
+        $options = if ($ProcessOnly) { @{ Argument = '--freehand-update-restart' } } else { @{} }
+        $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallRoot @options
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -DontStopOnIdleEnd -ExecutionTimeLimit ([TimeSpan]::Zero)
         $task = Register-ScheduledTask -TaskName $launchName -Action $action -Principal $principal -Settings $settings
@@ -633,6 +650,7 @@ function Start-HarnessApp {
         }
     }
 
+    if ($ProcessOnly) { return $startedPid }
     do {
         $report = Get-ServiceReport
         if ($report.AppPid -ne $startedPid) { throw ('Desktop PID {0} did not stay running' -f $startedPid) }
@@ -754,11 +772,20 @@ function Invoke-Update {
     return 0
 }
 
+# * The one-shot worker loads the reviewed, staged functions without dispatching the ordinary updater.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 Write-Field 'ACTION' $Action
 Write-Field 'FORCE' $([int][bool]$Force)
 Write-Field 'DRY_RUN' $([int][bool]$DryRun)
 Write-Field 'SKIP_BUILD' $([int][bool]$SkipBuild)
+$admission = $null
 try {
+    if ($IsWindows -and $Action -ne 'status' -and -not $DryRun) {
+        $guard = Join-Path $env:USERPROFILE '.freehand-update'
+        [IO.Directory]::CreateDirectory($guard) | Out-Null
+        $admission = [IO.File]::Open((Join-Path $guard 'admission.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    }
     $code = switch ($Action) {
         'status' { Invoke-Status }
         'build' { Invoke-BuildOnly }
@@ -770,4 +797,6 @@ try {
     Write-Field 'REASON' (Protect-SecretText $_.Exception.Message)
     Write-Field 'STATUS' 'failed'
     exit 1
+} finally {
+    if ($admission) { $admission.Dispose() }
 }

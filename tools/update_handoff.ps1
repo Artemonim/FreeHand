@@ -1,0 +1,131 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+    Windows boundaries for the private update worker. Use run.ps1 for operator commands.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('identity', 'processes', 'register', 'remove', 'build', 'sync', 'install', 'restart')]
+    [string]$Operation,
+    [ValidatePattern('\A[a-f0-9]{32}\z')][string]$RequestId,
+    [string]$Interpreter
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+if (-not $IsWindows) { throw 'Update handoff requires Windows.' }
+
+# * The worker loads a frozen copy of the builder. Only the reviewed build inputs come from the advanced checkout.
+. (Join-Path $PSScriptRoot '../build.ps1')
+$RepoRoot = (Get-Location).ProviderPath
+$DesktopDir = Join-Path $RepoRoot 'desktop'
+$UnpackedDir = Join-Path $DesktopDir 'dist/win-unpacked'
+$current = [Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $current.User.Value
+$sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+
+function Get-InstalledProcesses {
+    $app = Get-AppExe
+    $daemon = Get-DaemonExe
+    foreach ($proc in Get-CimInstance Win32_Process -Filter "Name = 'Freehand.exe'") {
+        if (-not $proc.ExecutablePath) { throw 'Cannot identify a Freehand process.' }
+        $path = [IO.Path]::GetFullPath($proc.ExecutablePath)
+        if ($path -notin $app, $daemon) { continue }
+        $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
+        if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid -or $proc.SessionId -ne $sessionId -or
+            -not $proc.CommandLine) { throw 'Cannot bind the running installation to this user and session.' }
+        $role = if ($path -eq $app) {
+            if ($proc.CommandLine -match '\s--type=') { 'child' } else { 'app' }
+        } elseif ($proc.CommandLine -match '\sweb\s+--daemon\s*$') { 'daemon' } else { 'other' }
+        [ordered]@{ role = $role; pid = $proc.ProcessId; started = $proc.CreationDate.ToUniversalTime().Ticks }
+    }
+}
+
+function Invoke-WorkerTask {
+    if (-not $RequestId -or -not [IO.Path]::IsPathFullyQualified($Interpreter) -or
+        [IO.Path]::GetFileName($Interpreter) -ine 'pythonw.exe') { throw 'Invalid worker binding.' }
+    $name = 'Freehand-Update-{0}' -f $RequestId
+    $file = Join-Path $env:USERPROFILE ('.freehand-update/{0}/tools/update_handoff.py' -f $RequestId)
+    $arguments = '-ISB "{0}" worker --id {1}' -f $file, $RequestId
+    if ($Operation -eq 'remove') {
+        $task = Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq $name }
+        if (-not $task) { return }
+        $account = $task.Principal.UserId
+        if ($account -notmatch '^S-1-') {
+            $account = [Security.Principal.NTAccount]::new($account).Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+        }
+        if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $Interpreter -or
+            $task.Actions[0].Arguments -cne $arguments -or $task.Actions[0].WorkingDirectory -ne $RepoRoot -or
+            $account -ne $sid) { throw 'Task binding changed.' }
+        Unregister-ScheduledTask -InputObject $task -Confirm:$false
+        return
+    }
+    $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -DontStopOnIdleEnd -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $action = New-ScheduledTaskAction -Execute $Interpreter -Argument $arguments -WorkingDirectory $RepoRoot
+    $task = Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings
+    try {
+        Start-ScheduledTask -InputObject $task
+    } catch {
+        Unregister-ScheduledTask -InputObject $task -Confirm:$false
+        throw
+    }
+}
+
+if ($Operation -in 'register', 'remove') {
+    Invoke-WorkerTask
+    exit 0
+}
+if ($Operation -in 'build', 'sync', 'install', 'restart') {
+    # * Refuse direct calls from a checkout, where no reviewed request owns the replacement.
+    $snapshot = Split-Path $PSScriptRoot -Parent
+    $id = Split-Path $snapshot -Leaf
+    if ($id -cnotmatch '\A[a-f0-9]{32}\z' -or
+        (Split-Path $snapshot -Parent) -ne (Join-Path $env:USERPROFILE '.freehand-update')) {
+        throw 'A staged update worker is required.'
+    }
+    $state = Get-Content -LiteralPath (Join-Path $snapshot 'state.json') -Raw | ConvertFrom-Json
+    if ($state.id -cne $id -or $state.status -cne 'applying' -or $state.phase -cne $Operation) {
+        throw 'The request does not own this phase.'
+    }
+}
+if ($env:FREEHAND_HARNESS_INSTALL -or $env:FREEHAND_HARNESS_TASK -or $env:FREEHAND_HARNESS_UNPACKED -or
+    $env:FREEHAND_HARNESS_STARTUP -or $env:FREEHAND_BIN -or $env:FREEHAND_WEB_BUILD -or
+    $env:FREEHAND_DESKTOP_SMOKE -or $env:FREEHAND_DESKTOP_SMOKE_HOME) {
+    throw 'Update handoff supports only the standard per-user Desktop installation.'
+}
+switch ($Operation) {
+    'identity' {
+        $tool = Get-FreehandTool
+        [ordered]@{
+            sid = $sid
+            session = $sessionId
+            prefix = $tool.Prefix
+            bin = $tool.Bin
+            uv = $tool.Uv
+            install = $InstallRoot
+            home = Get-HarnessHome
+        } | ConvertTo-Json -Compress
+    }
+    'processes' {
+        ConvertTo-Json -Compress -InputObject @(Get-InstalledProcesses)
+    }
+    'build' {
+        Invoke-DesktopBuild
+        if (-not (Test-UnpackedBuild)) { throw 'Incomplete Desktop build.' }
+    }
+    'sync' { Sync-FreehandTool (Get-FreehandTool) }
+    'install' {
+        Install-UnpackedApp
+        Register-HarnessAutostart | Out-Null
+    }
+    'restart' {
+        $started = Start-HarnessApp -ProcessOnly
+        Write-Field 'APP_PID' $started
+    }
+}
+exit 0

@@ -107,6 +107,7 @@ class Controller:
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
         self.channels = SessionChannels(self.dir.name)             # independent events/jobs rings for multiplex SSE
         self.titling = False
+        self._title_worker: threading.Thread | None = None
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
@@ -362,6 +363,21 @@ class Controller:
             self.agent.keepalive.close()
             self.suggestions.cancel()
         self.agent.cancel(wait=False)
+
+    def update_busy(self) -> bool:
+        """Include the handoff from a finished turn to deferred writes and idle Keep-Alive."""
+        # * The turn clears busy inside this lock before applying pending settings and arming warming.
+        if not self.lock.acquire(blocking=False):
+            return True
+        try:
+            return bool(self.busy or self.queued or self.waiting or self.deferred or self.shell_proc is not None
+                        or self.elsewhere or self.agent.has_background_jobs()
+                        or (self.worker and self.worker.is_alive())
+                        or (self._title_worker and self._title_worker.is_alive())
+                        or (self._last_snap and not self._last_snap.is_set())
+                        or self.suggestions.saved.get("status") == "pending")
+        finally:
+            self.lock.release()
 
     def wait_closed(self) -> None:
         """The foreground and child observers may need the controller lock while finishing."""
@@ -1253,8 +1269,9 @@ class Controller:
             self.titling = True
             if first:
                 # * A pending model change can apply before the background thread starts.
-                threading.Thread(target=self.name, args=(dict(self.agent.cfg),),
-                                 name="freehand-title", daemon=True).start()
+                self._title_worker = threading.Thread(target=self.name, args=(dict(self.agent.cfg),),
+                                                      name="freehand-title", daemon=True)
+                self._title_worker.start()
         return status in ("replied", "done")
 
     def _bind_retry_snapshot(self, snap: dict[str, Any], retry_id: str) -> None:
@@ -1383,30 +1400,32 @@ class Controller:
             with self.agent.subagent_activity(self.cwd):
                 limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
                 rc, output = user_shell.run_shell(command, self.cwd, limit, started=started)
+            # * Sharing still writes the session after the child exits. It belongs to the same busy interval.
+            if cancel.is_set() or (box and box[0].returncode is not None and box[0].returncode < 0):
+                output += "\n[stopped]"
+            if share:
+                shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
+                with self.lock:
+                    if self.closed:
+                        share = False
+                    elif self.busy:
+                        self.agent.queue_message(shared, meta={"context_only": True})
+                    else:
+                        self._consume_journal()
+                        try:
+                            self.agent.add_user_context(shared)
+                        except (SessionBusy, SessionConfigError) as exc:
+                            output += f"\n[output was not shared: {exc}]"
+                            share, self.elsewhere = False, isinstance(exc, SessionBusy)
+                        else:
+                            self.mine()
+            event = {"type": "shell", "command": command, "rc": rc,
+                     "output": clip(output.rstrip("\n")), "shared": share}
+            self.emit(event)
+            return event
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None
-        if cancel.is_set() or (box and box[0].returncode is not None and box[0].returncode < 0):
-            output += "\n[stopped]"
-        if share:
-            shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
-            with self.lock:
-                if self.closed:
-                    share = False
-                elif self.busy:
-                    self.agent.queue_message(shared, meta={"context_only": True})
-                else:
-                    self._consume_journal()
-                    try:
-                        self.agent.add_user_context(shared)
-                    except (SessionBusy, SessionConfigError) as exc:
-                        output += f"\n[output was not shared: {exc}]"
-                        share, self.elsewhere = False, isinstance(exc, SessionBusy)
-                    else:
-                        self.mine()
-        event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
-        self.emit(event)
-        return event
 
     def changes(self, commit: str | None = None, to: str | None = None, *, undo: bool = False) -> dict[str, Any]:
         """Show a checkpoint diff or the files affected by undoing a continued turn."""

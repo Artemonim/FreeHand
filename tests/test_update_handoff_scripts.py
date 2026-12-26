@@ -1,0 +1,418 @@
+"""Task Scheduler bridge and run.ps1 boundary tests with real cmdlets fully isolated from the host."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PWSH = shutil.which("pwsh")
+WINDOWS = sys.platform == "win32"
+pytestmark = [
+    pytest.mark.skipif(not WINDOWS or not PWSH, reason="Windows PowerShell boundary tests"),
+]
+
+
+_SCHEDULER_WRAPPER = r'''
+param(
+    [Parameter(Mandatory)][string]$Bridge,
+    [Parameter(Mandatory)][string]$Operation,
+    [string]$RequestId,
+    [string]$Interpreter
+)
+Import-Module Microsoft.PowerShell.Management -ErrorAction Stop
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
+$PSModuleAutoLoadingPreference = 'None'
+$ErrorActionPreference = 'Stop'
+$logFile = Join-Path $env:TEST_SCHED_LOG_DIR 'scheduler-calls.jsonl'
+
+function Write-Call([string]$Kind, $Data) {
+    $obj = [ordered]@{ kind = $Kind; data = $Data }
+    $line = ($obj | ConvertTo-Json -Depth 8 -Compress) + "`n"
+    [IO.File]::AppendAllText($logFile, $line, [Text.UTF8Encoding]::new($false))
+}
+
+function New-ScheduledTaskPrincipal {
+    param([string]$UserId, $LogonType, $RunLevel)
+    Write-Call 'principal' ([ordered]@{ user = $UserId; logon = [string]$LogonType; level = [string]$RunLevel })
+    return [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
+}
+function New-ScheduledTaskSettingsSet {
+    param(
+        [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd,
+        $MultipleInstances, [TimeSpan]$ExecutionTimeLimit
+    )
+    Write-Call 'settings' ([ordered]@{
+        multiple = [string]$MultipleInstances; limit_ticks = $ExecutionTimeLimit.Ticks
+    })
+    return [pscustomobject]@{ MultipleInstances = $MultipleInstances; ExecutionTimeLimit = $ExecutionTimeLimit }
+}
+function New-ScheduledTaskAction {
+    param([string]$Execute, [string]$Argument, [string]$WorkingDirectory)
+    Write-Call 'action' ([ordered]@{ execute = $Execute; argument = $Argument; cwd = $WorkingDirectory })
+    return [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory }
+}
+function Register-ScheduledTask {
+    param($TaskName, $Action, $Principal, $Settings)
+    Write-Call 'register' ([ordered]@{
+        name = $TaskName; bound = @($PSBoundParameters.Keys); action = $Action; principal = $Principal
+    })
+    return [pscustomobject]@{
+        TaskName = $TaskName; TaskPath = '\'; Action = $Action; Actions = @($Action); Principal = $Principal
+    }
+}
+function Start-ScheduledTask {
+    param($InputObject)
+    Write-Call 'start' ([ordered]@{ name = $InputObject.TaskName })
+    if ($env:TEST_SCHEDULER_FAIL_START -eq '1') { throw 'Simulated Start-ScheduledTask refusal.' }
+}
+function Get-ScheduledTask {
+    param([string]$TaskPath)
+    Write-Call 'get' ([ordered]@{ path = $TaskPath })
+    $existingFile = Join-Path $env:TEST_SCHED_LOG_DIR 'existing.json'
+    if (Test-Path -LiteralPath $existingFile) {
+        $items = @(Get-Content -LiteralPath $existingFile -Raw | ConvertFrom-Json)
+        return $items
+    }
+    return @()
+}
+function Unregister-ScheduledTask {
+    param($InputObject, [switch]$Confirm)
+    Write-Call 'unregister' ([ordered]@{ name = $InputObject.TaskName; confirm = [bool]$Confirm })
+}
+
+$bound = @{ Operation = $Operation }
+if ($RequestId) { $bound['RequestId'] = $RequestId }
+if ($Interpreter) { $bound['Interpreter'] = $Interpreter }
+try {
+    & $Bridge @bound
+} catch {
+    [IO.File]::WriteAllText((Join-Path $env:TEST_SCHED_LOG_DIR 'error-type.txt'), $_.Exception.GetType().FullName)
+    throw
+}
+'''
+
+
+def _isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    profile = tmp_path / "profile"
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    empty_modules = tmp_path / "empty-modules"
+    for path in (profile, local, roaming, empty_modules):
+        path.mkdir(parents=True, exist_ok=True)
+    log_dir = tmp_path / "sched-log"
+    log_dir.mkdir(exist_ok=True)
+    env = {
+        "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+        "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+        "TEMP": str(tmp_path / "temp"), "TMP": str(tmp_path / "temp"),
+        "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(local), "APPDATA": str(roaming),
+        "FREEHAND_HOME": str(tmp_path / "fh-home"),
+        "PSModulePath": os.environ.get("PSModulePath", ""),
+        "PATH": os.environ.get("PATH", ""), "TEST_SCHED_LOG_DIR": str(log_dir),
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    }
+    (tmp_path / "temp").mkdir(exist_ok=True)
+    return env, log_dir
+
+
+def _run_bridge(
+    tmp_path: Path, operation: str, *, request_id: str | None = None,
+    interpreter: Path | None = None, bridge: Path | None = None,
+    fail_start: bool = False, existing: dict | None = None, extra_env: dict[str, str] | None = None,
+):
+    env, log_dir = _isolated_env(tmp_path)
+    poison_bin = tmp_path / "poison-bin"
+    poison_bin.mkdir(exist_ok=True)
+    npm_marker = tmp_path / "npm-called.txt"
+    uv_marker = tmp_path / "uv-called.txt"
+    (poison_bin / "npm.cmd").write_text(
+        f'@echo off\r\necho called > "{npm_marker}"\r\nexit /b 99\r\n', encoding="ascii",
+    )
+    (poison_bin / "uv.cmd").write_text(f'@echo off\r\necho called > "{uv_marker}"\r\nexit /b 99\r\n', encoding="ascii")
+    env["PATH"] = str(poison_bin) + os.pathsep + env["PATH"]
+    for extra_name in ("error-type.txt",):
+        extra_path = log_dir / extra_name
+        if extra_path.exists():
+            extra_path.unlink()
+    log_file = log_dir / "scheduler-calls.jsonl"
+    if log_file.exists():
+        log_file.unlink()
+    req = request_id or uuid.uuid4().hex
+    interp = interpreter or (tmp_path / "runtime" / "pythonw.exe")
+    interp.parent.mkdir(parents=True, exist_ok=True)
+    interp.touch(exist_ok=True)
+    if existing is not None:
+        (log_dir / "existing.json").write_text(json.dumps(existing), encoding="utf-8")
+    elif (log_dir / "existing.json").exists():
+        (log_dir / "existing.json").unlink()
+    if fail_start:
+        env["TEST_SCHEDULER_FAIL_START"] = "1"
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    wrapper = tmp_path / "scheduler_wrapper.ps1"
+    wrapper.write_text(_SCHEDULER_WRAPPER, encoding="utf-8")
+    cwd = tmp_path / "repo-cwd"
+    cwd.mkdir(parents=True, exist_ok=True)
+    target = str(bridge or (ROOT / "tools/update_handoff.ps1"))
+    cmd = [
+        str(PWSH), "-NoProfile", "-NonInteractive", "-File", str(wrapper),
+        "-Bridge", target, "-Operation", operation,
+    ]
+    if request_id is not None or operation in ("register", "remove"):
+        cmd += ["-RequestId", req]
+    cmd += ["-Interpreter", str(interp)]
+    result = subprocess.run(
+        cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    calls = []
+    if log_file.exists():
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    context = _current_identity(env, cwd)
+    context["npm_marker"] = str(npm_marker)
+    context["uv_marker"] = str(uv_marker)
+    err_file = log_dir / "error-type.txt"
+    context["error_type"] = err_file.read_text(encoding="utf-8") if err_file.exists() else ""
+    return result, calls, req, interp, cwd, context
+
+
+def _current_identity(env: dict[str, str], cwd: Path) -> dict[str, str]:
+    script = (
+        "$id = [Security.Principal.WindowsIdentity]::GetCurrent(); "
+        "[Console]::Out.Write($id.User.Value)"
+    )
+    out = subprocess.run(
+        [str(PWSH), "-NoProfile", "-NonInteractive", "-Command", script],
+        cwd=str(cwd), env=env, capture_output=True, text=True, timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return {"sid": out.stdout.strip()}
+
+
+def _expected_arguments(profile: Path, request_id: str) -> str:
+    file = profile / ".freehand-update" / request_id / "tools/update_handoff.py"
+    return f'-ISB "{file}" worker --id {request_id}'
+
+
+def _valid_task(sid: str, req: str, interp: Path, cwd: Path, profile: Path) -> dict:
+    return {
+        "TaskName": f"Freehand-Update-{req}", "TaskPath": "\\",
+        "Actions": [{
+            "Execute": str(interp), "Arguments": _expected_arguments(profile, req),
+            "WorkingDirectory": str(cwd),
+        }],
+        "Principal": {"UserId": sid},
+    }
+
+
+def test_scheduler_register_is_interactive_limited_demand_only_and_starts_once(tmp_path):
+    env, _ = _isolated_env(tmp_path)
+    profile = Path(env["USERPROFILE"])
+    result, calls, req, interp, cwd, ctx = _run_bridge(tmp_path, "register")
+    assert result.returncode == 0, result.stderr
+
+    kinds = [c["kind"] for c in calls]
+    assert kinds.count("register") == 1 and kinds.count("start") == 1 and kinds.count("unregister") == 0
+    assert "action" in kinds and "principal" in kinds and "settings" in kinds
+    action = next(c["data"] for c in calls if c["kind"] == "action")
+    principal = next(c["data"] for c in calls if c["kind"] == "principal")
+    settings = next(c["data"] for c in calls if c["kind"] == "settings")
+    register = next(c["data"] for c in calls if c["kind"] == "register")
+
+    assert principal == {"user": ctx["sid"], "logon": "Interactive", "level": "Limited"}
+    assert action["execute"] == str(interp)
+    assert action["argument"] == _expected_arguments(profile, req)
+    assert Path(action["cwd"]).resolve() == cwd.resolve()
+    assert settings["multiple"] == "IgnoreNew" and settings["limit_ticks"] == 0
+    assert "Trigger" not in register["bound"]
+    assert register["name"] == f"Freehand-Update-{req}"
+
+
+def test_scheduler_start_failure_unregisters_task_and_propagates_error(tmp_path):
+    result, calls, req, _, _, _ = _run_bridge(tmp_path, "register", fail_start=True)
+    assert result.returncode != 0
+    kinds = [c["kind"] for c in calls]
+    assert kinds.count("register") == 1 and kinds.count("start") == 1 and kinds.count("unregister") == 1
+    unregister = next(c["data"] for c in calls if c["kind"] == "unregister")
+    assert unregister == {"name": f"Freehand-Update-{req}", "confirm": False}
+
+
+def test_scheduler_remove_verifies_exact_binding_before_unregistering(tmp_path):
+    env, _ = _isolated_env(tmp_path)
+    profile = Path(env["USERPROFILE"])
+    # Compute expected working directory first from a benign registration run.
+    _, _, req, interp, cwd, ctx = _run_bridge(tmp_path, "register")
+    valid = _valid_task(ctx["sid"], req, interp, cwd, profile)
+
+    result, calls, *_ = _run_bridge(tmp_path, "remove", request_id=req, interpreter=interp, existing=valid)
+    assert result.returncode == 0, result.stderr
+    assert sum(1 for c in calls if c["kind"] == "unregister") == 1
+
+    other_sid = ctx["sid"][:-1] + ("0" if ctx["sid"][-1] != "0" else "1")
+    variants = {}
+    bad_arg = json.loads(json.dumps(valid))
+    bad_arg["Actions"][0]["Arguments"] += " --extra"
+    variants["wrong_arguments"] = bad_arg
+    bad_cwd = json.loads(json.dumps(valid))
+    bad_cwd["Actions"][0]["WorkingDirectory"] = str(tmp_path / "other-dir")
+    variants["wrong_cwd"] = bad_cwd
+    bad_owner = json.loads(json.dumps(valid))
+    bad_owner["Principal"]["UserId"] = other_sid
+    variants["wrong_owner"] = bad_owner
+    extra_action = json.loads(json.dumps(valid))
+    extra_action["Actions"] = [valid["Actions"][0], valid["Actions"][0]]
+    variants["two_actions"] = extra_action
+
+    for name, task in variants.items():
+        sub = tmp_path / name
+        sub.mkdir()
+        r, cs, *_ = _run_bridge(sub, "remove", request_id=req, interpreter=interp, existing=task)
+        assert r.returncode != 0, name
+        assert not [c for c in cs if c["kind"] == "unregister"], name
+
+    # Missing task is already clean: no removal and no error.
+    r, cs, *_ = _run_bridge(tmp_path / "absent", "remove", request_id=req, interpreter=interp, existing=None)
+    assert r.returncode == 0 and not [c for c in cs if c["kind"] == "unregister"]
+
+
+def _write_staged_bridge(tmp_path: Path, status: str = "applying", phase: str = "build") -> tuple[Path, dict[str, str]]:
+    profile = tmp_path / "profile"
+    req = uuid.uuid4().hex
+    snapshot = profile / ".freehand-update" / req
+    tools = snapshot / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "tools/update_handoff.ps1", tools / "update_handoff.ps1")
+    shutil.copyfile(ROOT / "build.ps1", snapshot / "build.ps1")
+    (snapshot / "state.json").write_text(
+        json.dumps({"id": req, "status": status, "phase": phase}), encoding="utf-8",
+    )
+    return tools / "update_handoff.ps1", {"req": req}
+
+
+@pytest.mark.parametrize("operation", ["build", "sync", "install", "restart"])
+def test_bridge_mutating_operations_refuse_direct_checkout_and_wrong_phase(tmp_path, operation: str):
+    # Direct checkout invocation has no staged request directory.
+    r, cs, _, _, _, ctx = _run_bridge(tmp_path / "direct", operation)
+    assert r.returncode != 0 and ctx["error_type"] == "System.Management.Automation.RuntimeException"
+    assert not Path(ctx["npm_marker"]).exists() and not Path(ctx["uv_marker"]).exists()
+    assert not [c for c in cs if c["kind"] in ("register", "start")]
+
+    # Staged snapshot without owning this exact applying phase also refuses before any switch body runs.
+    bridge, _meta = _write_staged_bridge(tmp_path / "mismatch", status="waiting", phase=operation)
+    r2, cs2, _, _, _, ctx2 = _run_bridge(tmp_path / "mismatch", operation, bridge=bridge)
+    assert r2.returncode != 0 and ctx2["error_type"] == "System.Management.Automation.RuntimeException"
+    assert not Path(ctx2["npm_marker"]).exists() and not Path(ctx2["uv_marker"]).exists()
+    assert not [c for c in cs2 if c["kind"] in ("register", "start")]
+
+
+@pytest.mark.parametrize("env_key", [
+    "FREEHAND_HARNESS_INSTALL", "FREEHAND_HARNESS_TASK", "FREEHAND_HARNESS_UNPACKED", "FREEHAND_BIN",
+])
+def test_bridge_rejects_harness_override_environments_even_in_owning_phase(tmp_path, env_key: str):
+    sub = tmp_path / env_key
+    bridge, _ = _write_staged_bridge(sub, status="applying", phase="build")
+    r, cs, _, _, _, ctx = _run_bridge(sub, "build", bridge=bridge, extra_env={env_key: str(sub / "override")})
+    assert r.returncode != 0 and ctx["error_type"] == "System.Management.Automation.RuntimeException"
+    assert not Path(ctx["npm_marker"]).exists() and not [c for c in cs if c["kind"] in ("register", "start")]
+
+
+def _run_runner(
+    tmp_path: Path, *args: str, fake_uv: bool = False, py_exit: int = 0,
+) -> tuple[subprocess.CompletedProcess, dict]:
+    env, _ = _isolated_env(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    uv_called = tmp_path / "uv-called.txt"
+    py_args_file = tmp_path / "python-args.txt"
+    if fake_uv:
+        fake_python = bin_dir / "fake-python.cmd"
+        fake_python.write_text(
+            f'@echo off\r\n'
+            f'> "{py_args_file}" echo %*\r\n'
+            f"exit /b {py_exit}\r\n",
+            encoding="ascii",
+        )
+        (bin_dir / "uv.ps1").write_text(
+            "param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)\n"
+            "if ($Rest.Count -lt 5 -or $Rest[0] -ne 'python' -or $Rest[1] -ne 'find' -or "
+            "$Rest[2] -ne '--offline' -or $Rest[3] -ne '--no-project') { exit 2 }\n"
+            f"Write-Output '{str(fake_python).replace(chr(39), chr(39) * 2)}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        env["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+    else:
+        # Poison uv shim: flag rejections must happen before uv or Python is invoked at all.
+        (bin_dir / "uv.cmd").write_text(
+            f'@echo off\r\necho called > "{uv_called}"\r\nexit /b 99\r\n', encoding="ascii",
+        )
+        env["PATH"] = str(bin_dir) + os.pathsep + os.path.join(env["SystemRoot"], "System32")
+    result = subprocess.run(
+        [str(PWSH), "-NoProfile", "-NonInteractive", "-File", str(ROOT / "run.ps1"), *args],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    info = {
+        "uv_called": uv_called.exists(),
+        "py_args": py_args_file.read_text(encoding="utf-8") if py_args_file.exists() else "",
+    }
+    return result, info
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["request-update", "-Target", "a" * 40],  # missing -Reviewed
+        ["request-update", "-Target", "integration/next", "-Reviewed"],  # moving branch name
+        ["request-update", "-Target", "a" * 12, "-Reviewed"],  # short SHA
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-Force"],
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-SkipBuild"],
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-NoRestart"],
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-DryRun"],
+        ["cancel-update"],  # missing id
+        ["cancel-update", "-Id", "short"],
+        ["cancel-update", "-Id", "A" * 32],
+        ["update-status", "-Id", "bad/id"],
+        ["update-status", "-Reviewed"],
+        ["update-status", "-Target", "a" * 40],
+        ["status", "-Target", "a" * 40],
+        ["update", "-Reviewed"],
+    ],
+)
+def test_run_ps1_rejects_invalid_handoff_flags_before_uv_or_python(tmp_path, args: list[str]):
+    result, info = _run_runner(tmp_path, *args)
+    assert result.returncode != 0
+    assert info["uv_called"] is False, f"uv invoked for rejected flags {args}"
+
+
+@pytest.mark.parametrize(
+    "args,py_exit,expected_fragment",
+    [
+        (["request-update", "-Target", "b" * 40, "-Reviewed"], 0, "--target"),
+        (["update-status"], 7, "update-status"),
+        (["update-status", "-Id", "c" * 32], 0, "update-status"),
+        (["cancel-update", "-Id", "d" * 32], 0, "cancel-update"),
+    ],
+)
+def test_run_ps1_forwards_handoff_actions_to_standalone_python_and_propagates_exit(
+    tmp_path, args: list[str], py_exit: int, expected_fragment: str,
+):
+    result, info = _run_runner(tmp_path, *args, fake_uv=True, py_exit=py_exit)
+    assert result.returncode == py_exit
+    # The fake uv only returns a Python path when --offline and --no-project were present.
+    parts = info["py_args"].strip().split()
+    assert parts[0] == "-ISB" and parts[1].endswith("tools\\update_handoff.py")
+    assert expected_fragment in parts
+    assert "-Force" not in parts and "-SkipBuild" not in parts and "-DryRun" not in parts

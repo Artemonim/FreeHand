@@ -18,8 +18,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+from freehand import update_admission
 from freehand.runtime import auth, filelock, privatefile, shellenv
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
@@ -166,7 +167,7 @@ def _ensure(cwd: Path) -> dict[str, Any]:
     raise RuntimeError(f"the background server did not start; see {log_path}{detail}")
 
 
-def serve(cwd: Path) -> int:
+def serve(cwd: Path, *, startup: BinaryIO | None = None) -> int:
     """Run as the background server: say where in web.json (readable by this account only), end when idle."""
     from freehand import __version__, server
     httpd, hub = server.make_server(cwd, 0)
@@ -197,6 +198,10 @@ def serve(cwd: Path) -> int:
     import signal
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     try:
+        # * Only a published, identifiable bundled daemon can hand its lifetime lease over to HTTP admission.
+        if startup is not None and update_admission.installed_daemon():
+            hub.update_service = True
+            startup.close()
         httpd.serve_forever()
     finally:
         httpd.server_close()

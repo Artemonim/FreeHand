@@ -46,7 +46,7 @@ const context = vm.createContext({
       ipcMain: { on() {}, handle() {} },
     };
     if (name === "node:fs") return { readFileSync() { throw new Error("No saved state"); }, mkdirSync() {},
-      writeFileSync() {} };
+      openSync: () => 3, writeFileSync() {} };
     if (name === "node:path" || name === "node:os") return require(name);
     if (name === "./package.json") return {};
     if (name === "./recovery") return {};
