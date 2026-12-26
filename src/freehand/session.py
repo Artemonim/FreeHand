@@ -57,7 +57,8 @@ USER_SETTINGS = ("bash_timeout_s", "shell_environment_policy", "retry_budget_s",
                  "request_max_retries", "stream_max_retries", "overload_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "command_shell", "send_reasoning",
-                 "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool", "session_history")
+                 "subagent", "file_tools", "bash_jobs", "checkpoint_tool", "todo_tool", "timer_tool",
+                 "session_history")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = routes.PROVIDER_SETTINGS
 CONNECTION_SETTINGS = routes.CONNECTION_SETTINGS

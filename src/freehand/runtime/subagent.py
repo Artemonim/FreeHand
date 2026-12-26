@@ -349,7 +349,9 @@ def jobs_spec() -> dict[str, Any]:
         "description": "Inspect background subagents with status, collect results with wait, or stop them with "
                        "cancel. After 300 seconds without observed progress on any provider, wait returns "
                        "status=timed_out and reason=no_progress. Wait timeouts leave jobs running. Wait again "
-                       "or cancel. Uncollected results arrive on the next step.",
+                       "or cancel. Uncollected results arrive on the next step. Wait returns waited_s and now. "
+                       "An early return with reason=followup or reason=timer leaves jobs running and shows a "
+                       "snapshot without collecting results.",
         "parameters": {
             "type": "object", "required": ["action"], "additionalProperties": False,
             "properties": {

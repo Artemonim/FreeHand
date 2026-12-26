@@ -237,7 +237,8 @@ def test_case_variant_leading_skill_and_builtin_commands_still_work(tmp_path, is
 
     deployed = srv.requests[0]["input"][0]["content"][0]["text"]
     assert str(skill) in deployed and "Deploy instructions." in deployed and deployed.endswith("/Deploy")
-    initialized = srv.requests[1]["input"][-1]["content"][0]["text"]
+    last_user = next(item for item in reversed(srv.requests[1]["input"]) if item.get("role") == "user")
+    initialized = last_user["content"][0]["text"]
     assert "AGENTS.md" in initialized and "<invoked_skill" not in initialized
     shown = [event["text"] for event in export.timeline(d) if event["kind"] == "user"]
     assert shown == ["/Deploy", "/INIT"]

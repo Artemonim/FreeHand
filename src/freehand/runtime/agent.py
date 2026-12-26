@@ -78,6 +78,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import subagent as _subagent
     from . import subagent_jobs as _subagent_jobs
     from . import subagent_usage as _subagent_usage
+    from . import timers as _timers
     from . import todotool as _todotool
     from . import tool_dispatch as _tool_dispatch
     from . import tools_registry as _tools_registry
@@ -116,6 +117,7 @@ except ImportError:                    # run as a script (container mode): its o
     import subagent as _subagent  # noqa: E402
     import subagent_jobs as _subagent_jobs
     import subagent_usage as _subagent_usage
+    import timers as _timers
     import todotool as _todotool
     import tool_dispatch as _tool_dispatch
     import tools_registry as _tools_registry
@@ -196,6 +198,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "file_tools": dict(_filetools.DEFAULTS),
     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
     "todo_tool": dict(_todotool.DEFAULTS),
+    "timer_tool": dict(_timers.DEFAULTS),
     "session_history": dict(_session_history.DEFAULTS),
     "retry_budget_s": None,
     "request_max_retries": 4,
@@ -249,6 +252,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
         "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
         "todo_tool": "enable a persistent plan for this session (default true)",
+        "timer_tool": "enable one-shot reminders and deadlines during active turns (default true)",
         "session_history": "enable read-only searches and original message retrieval in this session (default true)",
     },
 }
@@ -450,6 +454,9 @@ class Agent:
     def __init__(self, root: Path = H, *, keepalive_clock: Any = None, subagent_clock: Any = None) -> None:
         self.h = root
         self._run_started: float | None = None
+        self._step_started: float | None = None
+        self._resumed = False
+        self._resume_timers_pending = False
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
         self._last_good = self.state_dir / "transcript.last_good.json"
@@ -462,6 +469,7 @@ class Agent:
         self.cfg: dict[str, Any] = {**DEFAULT_CONFIG, "file_tools": dict(DEFAULT_CONFIG["file_tools"]),
                                     "checkpoint_tool": dict(_checkpointtool.DEFAULTS),
                                     "todo_tool": dict(_todotool.DEFAULTS),
+                                    "timer_tool": dict(_timers.DEFAULTS),
                                     "session_history": dict(_session_history.DEFAULTS),
                                     "bash_jobs": dict(_bash_jobs.DEFAULTS)}
         apply_vanilla(self.cfg)
@@ -472,6 +480,7 @@ class Agent:
         self._settings_models: str | None = None
         self._base_prompt = ""
         self._prompt_prefix = ""
+        self._timer_prompt = False
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self._first_image: dict[str, Any] | None = None
@@ -523,6 +532,7 @@ class Agent:
         self._session_stack = contextlib.ExitStack()
         self.subagent_jobs = _subagent_jobs.Manager(self, Cancelled, subagent_clock)
         self.bash_jobs = _bash_jobs.Manager(self)
+        self.timers = _timers.Manager(self, lambda: now(), lambda: monotonic())
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
@@ -577,6 +587,7 @@ class Agent:
             file_tools=self.cfg["file_tools"]["enabled"],
             checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
             todo_tool=self.todo_enabled,
+            timer_tool=self.timer_enabled,
             session_history=self.history_enabled,
         )
 
@@ -588,6 +599,10 @@ class Agent:
     @property
     def todo_enabled(self) -> bool:
         return self.cfg["todo_tool"]["enabled"] and not _subagent.tools_disabled() and not _shellenv.vanilla_enabled()
+
+    @property
+    def timer_enabled(self) -> bool:
+        return self.cfg["timer_tool"]["enabled"] and not _subagent.tools_disabled() and not _shellenv.vanilla_enabled()
 
     def todo_state(self, *, committed: list[dict[str, str]] | None = None) -> dict[str, Any]:
         """The saved plan can change between leases, independently of the transcript."""
@@ -642,6 +657,7 @@ class Agent:
             self._cancel.set()
             proc, resp, network_abort = self._proc, self._resp, self._network_abort
             job = self._proc_job
+        self.timers.stop()
         self.subagent_jobs.stop()
         self.bash_jobs.stop()
         self.keepalive.invalidate()
@@ -694,28 +710,65 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
+    def has_pending_followup(self) -> bool:
+        with self._inbox_lock:
+            return any(not origin.get("context_only") for origin in self._inbox_meta)
+
+    def _wake_waiters(self) -> None:
+        # * Each wait checks the live inbox while holding its own condition. Never invert that lock order.
+        for manager in (self.bash_jobs, self.subagent_jobs, self.timers):
+            with manager.changed:
+                manager.changed.notify_all()
+
+    def wait_wake(self, *, complete: bool = False) -> tuple[str, list[dict[str, Any]]]:
+        """Completed jobs still carry simultaneous timer events. An earlier wait can wake the entire batch."""
+        if not complete and self.has_pending_followup():
+            return "followup", []
+        if self.timer_enabled:
+            fired = self.timers.claim_due()
+            if fired or self.timers.awakened:
+                return ("" if complete else "timer"), fired
+        return "", []
+
+    def _message_receipt(self, received_at: float) -> _timers.MessageReceipt:
+        # * A tool batch can advance activity before the input that woke it reaches the model.
+        previous = self.meta.get("last_activity_at")
+        if previous is None:
+            previous = self.meta.get("t0", received_at) + self.meta.get("elapsed_s", 0)
+        return _timers.MessageReceipt(received_at, previous)
+
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
                       meta: dict[str, Any] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
+        receipt = self._message_receipt(now())
         self.keepalive.invalidate()
         origin = {k: v for k, v in (meta or {}).items()
                   if k in ("display", "source", "preamble", "context_only") and v is not None}
         with self._inbox_lock:
             self._inbox.append((text, list(images or [])))
-            self._inbox_meta.append(origin)
+            self._inbox_meta.append(dict(origin, _receipt=receipt))
             # Do not let a later text steer overtake an image waiting for the next call.
             steer = self._steer if not any(parts for _, parts in self._inbox) else None
+        if not origin.get("context_only"):
+            self._wake_waiters()
         if steer is not None:
             if origin:
                 steer(text, meta=origin)
             else:
                 steer(text)
 
-    def steer_head(self, consumed: int, text: str, meta: dict[str, Any]) -> bool:
+    def steer_receipt(self, consumed: int, text: str, meta: dict[str, Any]) -> _timers.MessageReceipt | None:
         """A late callback cannot overtake input already waiting for a full request."""
         with self._inbox_lock:
-            return (consumed < len(self._inbox) and self._inbox[consumed] == (text, [])
-                    and self._inbox_meta[consumed] == meta)
+            if (consumed < len(self._inbox) and self._inbox[consumed] == (text, [])
+                    and self._message_meta(self._inbox_meta[consumed]) == meta):
+                return self._inbox_meta[consumed]["_receipt"]
+            return None
+
+    @staticmethod
+    def _message_meta(origin: dict[str, Any]) -> dict[str, Any]:
+        # * Receipt time is private to delivery. The WebSocket and controller match the original metadata.
+        return {k: v for k, v in origin.items() if k != "_receipt"}
 
     def preview_steer(self, text: str, meta: dict[str, Any],
                       previous: dict[str, Any] | None) -> _context_updates.Delivery | None:
@@ -745,7 +798,9 @@ class Agent:
 
     def _deliver_prompt(self, text: str, images: list[dict[str, Any]] | None = None, *,
                         steering: list[dict[str, Any]] | None = None, preamble: dict[str, Any] | None = None,
-                        preview: _context_updates.Delivery | None = None, **fields: Any) -> None:
+                        preview: _context_updates.Delivery | None = None,
+                        _receipt: _timers.MessageReceipt | None = None, handed_off: bool = False,
+                        **fields: Any) -> None:
         """Publish a prompt and its updates together, including in a pending edit's rollback."""
         changes = _context_updates.Delivery()
         if not fields.get("context_only"):
@@ -759,6 +814,15 @@ class Agent:
         saved = changes if fields.get("context_only") else _context_updates.rollback(self, changes, text, preamble)
         updates = changes.items(self.provider)
         rollback = updates if saved is changes else saved.items(self.provider)
+        accepted_at = preview.accepted_at if preview else None
+        delivered = accepted_at if accepted_at is not None else now()
+        arrival = ""
+        prior_input = self.meta["user_origins"]["entries"] or self.meta["turn"] or (self._resumed and self.items)
+        if not fields.get("context_only") and prior_input:
+            arrival = self._arrival(_receipt or self._message_receipt(delivered), delivered,
+                                    steering=handed_off or bool(fields.get("queued")))
+            if self.edited_pending:
+                rollback = [*rollback, self.provider.note(arrival)]
         if self._checkpoint_id and not fields.get("queued") and not fields.get("context_only"):
             fields["checkpoint_id"] = self._checkpoint_id
         item = self._deliver_user(text, images, steering=steering, updates=rollback, **fields)
@@ -768,6 +832,31 @@ class Agent:
         changes.commit(self.meta["user_origins"])
         if self.edited_pending:
             saved.commit(self.meta["rollback_user_origins"])
+        if arrival:
+            self.append_note(arrival, target=steering)
+            if self.edited_pending:
+                _user_origins.note(self.meta["rollback_user_origins"], arrival)
+        if not fields.get("context_only"):
+            self._resumed = False
+            self._resume_timers_pending = False
+        # * Replaying an earlier WS confirmation must not overwrite a later one in the same chain.
+        if accepted_at is None:
+            self.meta["last_activity_at"] = delivered
+
+    def _arrival(self, receipt: _timers.MessageReceipt, delivered: float, *, steering: bool,
+                 suppress_resume: bool = False) -> str:
+        received, previous = receipt
+        stamp = _timers.local(received)
+        text = (_timers.STEERING if steering else "[harness] user message received ") + stamp
+        if delivered - received >= 60:
+            text += f" | delivered {_timers.local(delivered)}"
+        since = _timers.local(previous)
+        idle = (self._resumed and not suppress_resume) or received - previous >= 60 or stamp[:10] != since[:10]
+        if idle:
+            text += f" | idle {_timers.duration(received - previous)} since {since}"
+        if idle or not steering:
+            text += self.timers.summary(delivered)
+        return text
 
     def _deliver_user(self, text: str, images: list[dict[str, Any]] | None = None, *,
                       steering: list[dict[str, Any]] | None = None, updates: list[dict[str, Any]] | None = None,
@@ -924,15 +1013,18 @@ class Agent:
                         return False
                     del self._inbox[i]
                     del self._inbox_meta[i]
-                    return True
-            return False
+                    break
+            else:
+                return False
+        self._wake_waiters()
+        return True
 
     def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
         """Take queued messages with their image parts, in delivery order."""
         return [(text, images) for text, images, _ in self.take_pending_with_meta(limit)]
 
     def take_pending_with_meta(
-        self, limit: int | None = None, *, for_delivery: bool = False,
+        self, limit: int | None = None, *, for_delivery: bool = False, include_receipt: bool = False,
     ) -> list[tuple[str, list[dict[str, Any]], dict[str, Any]]]:
         """Take each message together with its own origin, even for identical expanded text."""
         with self._inbox_lock:
@@ -943,7 +1035,11 @@ class Agent:
             taken = [(text, images, self._inbox_meta[i]) for i, (text, images) in enumerate(self._inbox[:limit])]
             del self._inbox[:limit]
             del self._inbox_meta[:limit]
-            return returned + taken
+            if for_delivery:
+                return taken
+            if include_receipt:
+                return returned + taken
+            return [(text, images, self._message_meta(origin)) for text, images, origin in returned + taken]
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
@@ -1058,6 +1154,7 @@ class Agent:
                     "file_tools": self._optional_settings(data, "file_tools", _filetools.settings),
                     "checkpoint_tool": self._optional_settings(data, "checkpoint_tool", _checkpointtool.settings),
                     "todo_tool": self._optional_settings(data, "todo_tool", _todotool.settings),
+                    "timer_tool": self._optional_settings(data, "timer_tool", _timers.settings),
                     "session_history": self._optional_settings(data, "session_history", _session_history.settings),
                     "bash_jobs": self._optional_settings(data, "bash_jobs", _bash_jobs.settings)}
         self._config_stamp = stamp if stamp is not None else self._config_version()
@@ -1135,6 +1232,7 @@ class Agent:
                 raise ValueError("config.json must be a JSON object")
             for name, validate in (("file_tools", _filetools.settings), ("bash_jobs", _bash_jobs.settings),
                                    ("checkpoint_tool", _checkpointtool.settings), ("todo_tool", _todotool.settings),
+                                   ("timer_tool", _timers.settings),
                                    ("session_history", _session_history.settings)):
                 if only is not None and name != only:
                     continue
@@ -1182,6 +1280,9 @@ class Agent:
             self.prompt = self.prompt.replace("Using view_image or adding", "Adding")
             self.prompt = "".join(line for line in self.prompt.splitlines(keepends=True)
                                   if not line.startswith("Use view_image("))
+        self._timer_prompt = self.timer_enabled
+        if self._timer_prompt:
+            self.prompt += _timers.PROMPT_NOTE
         if _subagent.available(self):
             self.prompt += _subagent.PROMPT_NOTE
         if not disabled and self.cfg["file_tools"]["enabled"]:
@@ -1251,6 +1352,7 @@ class Agent:
         self._config_stamp = self._config_version()
         self.cfg, self.provider = target.cfg, target.provider
         self._base_prompt, self._prompt_prefix, self.prompt = target._base_prompt, target._prompt_prefix, target.prompt
+        self._timer_prompt = target._timer_prompt
 
     def _sync_route(self, meta: dict[str, Any]) -> None:
         """Follow the entire saved route, even when both services offer the same model and dialect."""
@@ -1380,18 +1482,24 @@ class Agent:
                 self.observe("log", message="Could not record the completed API switch in the journal.")
         return bool(before)
 
-    def append_note(self, text: str) -> None:
+    def append_note(self, text: str, *, target: list[dict[str, Any]] | None = None) -> None:
         """Add a developer message for Responses or a user message for Chat Completions."""
-        self.provider.add_note(self, text)
+        if target is None:
+            self.provider.add_note(self, text)
+        else:
+            target.append(self.provider.note(text))
         _user_origins.note(self.meta["user_origins"], text)
 
     def _pending_rollback(self) -> dict[str, Any] | None:
         return read_json(self._last_good, None) if self.edited_pending else None
 
-    def save_job_note(self, text: str, *, rollback_text: str | None = None) -> None:
+    def save_job_note(self, text: str, *, rollback_text: str | None = None, timer_events: bool = False) -> None:
         """Persist a background delivery in both possible histories before acknowledging the jobs."""
         self.append_note(text)
         self.save_transcript()
+        if timer_events:
+            # * Timer notes and tool results share the same idempotent rollback in timers.saving.
+            return
         # * An unvalidated edit can outlive the turn and process. Only the generated note belongs in both histories.
         rollback = self._pending_rollback()
         if rollback is not None:
@@ -1497,12 +1605,20 @@ class Agent:
 
     def save_transcript(self, good: bool = True, *, checkpoint: bool = False) -> None:
         # * A checkpoint draft has a shorter prefix, so only the original history can merge a competing edit.
-        if self.bash_jobs.staged and not good and not checkpoint:
+        if not good and not checkpoint and (self.bash_jobs.staged or self.timers.pending):
             self.load_transcript_if_edited(when="mid-turn")
         self.meta["transcript_edit_pending"] = self.edited_pending
-        with self.bash_jobs.saving():
-            raw = write_json(self.h / "transcript.json", {"items": self.items},
-                             expected_sha=self.transcript_sha if checkpoint else None)
+        with self.bash_jobs.saving(), self.timers.saving(good):
+            path = self.h / "transcript.json"
+            try:
+                raw = write_json(path, {"items": self.items}, expected_sha=self.transcript_sha if checkpoint else None)
+            except OSError:
+                # * A close failure after replacement must not merge the same unsaved timer tail twice.
+                if not self.timers.pending or not path.is_file():
+                    raise
+                raw = json_bytes({"items": self.items})
+                if path.read_bytes() != raw:
+                    raise
             self.saved_bytes = len(raw)
             self.transcript_sha = sha(raw)
             self.saved_len = len(self.items)
@@ -1510,7 +1626,7 @@ class Agent:
             self.meta.pop("model_retry", None)
             # * An edited transcript becomes "last good" only once the API has accepted it. A crashed turn never does.
             if good and not self.edited_pending:
-                shutil.copyfile(self.h / "transcript.json", self._last_good)
+                _atomicfile.write_bytes(self._last_good, raw)
 
     def _transcript_provider(self) -> str:
         """Cold resume reads the transcript before startup selects the configured adapter."""
@@ -2467,6 +2583,7 @@ class Agent:
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
+        self.compact_anchor()
         self.save_transcript()
         self.save_meta()
         chars, images = text_size(original)
@@ -2713,6 +2830,7 @@ class Agent:
             self._retain_session()
             try:
                 self._foreground_owner = threading.get_ident()
+                self.timers.reopen()
                 try:
                     with self._meta_lock:
                         _routes.recover(self.h)
@@ -2782,6 +2900,17 @@ class Agent:
                 self._prepared_retry = None
 
     # * Loop
+    def _clock_line(self, wall: float, tick: float) -> str:
+        run = tick - self._run_started if self._run_started is not None else 0
+        session = wall - self.meta["t0"]
+        return f"{_timers.local(wall)} | run {_timers.duration(run)} (session {_timers.duration(session)})"
+
+    def compact_anchor(self) -> None:
+        """A new tail anchor replaces the clocks discarded with the compacted history."""
+        wall = now()
+        self.append_note(f"[harness] compacted | est. ~{self.context_est:,} tokens | "
+                         + self._clock_line(wall, monotonic()) + self.timers.summary(wall))
+
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
@@ -2790,13 +2919,12 @@ class Agent:
         if self.edited_pending:
             estimate = f"; est. ~{self.context_est:,} tokens" if self.context_est is not None else ""
             edited = f" (transcript edited since{estimate})"
-        wall = now()
-        hhmm = time.strftime("%H:%M", time.localtime(wall))
-        run_min = max(0.0, monotonic() - self._run_started) / 60.0 if self._run_started is not None else 0.0
-        session_min = max(0.0, wall - m["t0"]) / 60.0
+        wall, tick = now(), monotonic()
         line = (f"[harness] turn {m['turn']} | prev request: {m['last_context_tokens']:,}{window} input tokens{edited}"
                 f" | total in {m['input_tokens']:,} (cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost}"
-                f" | {hhmm} | run {run_min:.1f}m (session {session_min:.1f}m)")
+                f" | {self._clock_line(wall, tick)}")
+        if self._step_started is not None and tick - self._step_started >= 60:
+            line += f" | step +{_timers.duration(tick - self._step_started)}"
         count = m.get("subagents_count") or 0
         if count > 0:
             duration_min = (m.get("subagents_duration_s") or 0.0) / 60.0
@@ -2832,6 +2960,9 @@ class Agent:
             self.state_loaded = True
             return bool(meta or self.items)
         resumed = self.load_state()
+        self._resumed = resumed
+        self._resume_timers_pending = resumed
+        self.timers.reopen()
         self.state_loaded = True
         self._restore_bash_jobs()
         previous = getattr(self, "provider", None)
@@ -2906,6 +3037,7 @@ class Agent:
             if self.read_only:
                 self.log(_legacy.CONTINUE)
                 return 2
+            self._run_started = monotonic()
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
@@ -2937,16 +3069,19 @@ class Agent:
             self.sync()
             self.load_transcript_if_edited(when="between turns")
             self.items.append(self._deliver_user(text, context_only=True))
+            self.meta["last_activity_at"] = now()
             self.save_transcript()
             self.save_meta()
 
     def submit(self, text: str | None, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, follow_up: bool = False,
                interactive: bool = True, display: str | None = None, source: str | None = None,
-               preamble: dict[str, Any] | None = None, context_only: bool = False) -> tuple[str, str]:
+               preamble: dict[str, Any] | None = None, context_only: bool = False,
+               _handoff: tuple[_timers.MessageReceipt, bool] | None = None) -> tuple[str, str]:
         """Add the person's message or continue a validated failed request (text=None). Return (status, summary or
         reply text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
+        received_at = now()
         prepared = self._prepared_submit == threading.get_ident()
         if (text is None) != (prepared and self._prepared_retry is not None):
             raise SessionConfigError("A retry requires a current failed request.")
@@ -2954,15 +3089,20 @@ class Agent:
         with self._session_lock(submitting=True):
             if not prepared:
                 self.sync()
+            # * Direct input uses the latest lease owner's activity. Queued input already has its snapshot.
+            receipt, handed_off = _handoff if follow_up and _handoff else (self._message_receipt(received_at), False)
             turn_started = False
             try:
-                if text is not None and not follow_up:
+                if text is not None and not follow_up and not context_only:
                     self.meta["run_cost_usd"] = 0.0
+                    self._run_started = monotonic()
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
                 if not context_only:
                     self._refresh_optional_tools()
+                if self._timer_prompt != self.timer_enabled:
+                    self._apply_prompt_notes()
                 if text is not None:
                     try:
                         self.load_transcript_if_edited(when="between turns")
@@ -2979,7 +3119,8 @@ class Agent:
                         fields["headless"] = True
                     if context_only:
                         fields["context_only"] = True
-                    self._deliver_prompt(text, images or [], preamble=preamble, **fields)
+                    self._deliver_prompt(text, images or [], preamble=preamble, _receipt=receipt,
+                                         handed_off=handed_off, **fields)
                     if not context_only:
                         refs = self.meta["user_origins"]["entries"][-1].get("attachments", []) if images else []
                         self.observe("user_delivered", pictures=[Path(r["path"]).name for r in refs])
@@ -3035,12 +3176,14 @@ class Agent:
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
-        if self.bash_jobs.staged:
+        if self.bash_jobs.staged or self.timers.pending:
             self.load_transcript_if_edited(when="mid-turn")
         self._close_interrupted_calls()
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
+        self.meta["last_activity_at"] = now()
+        self.timers.idle()
         self._cancel.clear()
         self.save_transcript()
         self.save_meta()
@@ -3140,6 +3283,9 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        if self._run_started is None:
+            # * A cold retry has no earlier monotonic baseline in this process.
+            self._run_started = monotonic()
         return _loop.run_turn(self, interactive, self._loop_deps())
 
     def _run_turn(self, interactive: bool) -> tuple[str, str]:

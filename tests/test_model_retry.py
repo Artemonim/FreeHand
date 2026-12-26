@@ -336,7 +336,8 @@ def test_legacy_cold_reopen_retry_reuses_failed_request_and_defers_origin_report
         [say("Next answer")],
         [say("Again")],
     ])
-    # * Keep the status-line harness note out so the origin report alone is compared structurally.
+    # * Without step status lines each new input adds one arrival clock, independently of the origin report.
+    clock = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d\d:\d\d")
     h = make_session(tmp_path, srv.url, status_line=False)
     try:
         agent = Agent(h)
@@ -358,7 +359,7 @@ def test_legacy_cold_reopen_retry_reuses_failed_request_and_defers_origin_report
         rid = agent.model_retry_id()
         assert rid
         tool_notes = request_notes(srv.requests[1], RESPONSES)
-        assert len(tool_notes) == 1
+        assert len(tool_notes) == 2 and clock.search(tool_notes[0]) and not clock.search(tool_notes[1])
         failed = srv.requests[2]
         failed_notes = request_notes(failed, RESPONSES)
         assert failed_notes == tool_notes
@@ -378,9 +379,11 @@ def test_legacy_cold_reopen_retry_reuses_failed_request_and_defers_origin_report
 
         assert agent.submit("follow up") == ("replied", "Next answer")
         ordinary = request_notes(srv.requests[4], RESPONSES)
-        assert ordinary[:len(failed_notes)] == failed_notes and len(ordinary) == len(failed_notes) + 1
+        assert ordinary[:len(failed_notes)] == failed_notes and len(ordinary) == len(failed_notes) + 2
+        assert clock.search(ordinary[-2]) and not clock.search(ordinary[-1])
         assert agent.submit("one more") == ("replied", "Again")
-        assert request_notes(srv.requests[5], RESPONSES) == ordinary
+        subsequent = request_notes(srv.requests[5], RESPONSES)
+        assert subsequent[:-1] == ordinary and clock.search(subsequent[-1])
     finally:
         srv.close()
 

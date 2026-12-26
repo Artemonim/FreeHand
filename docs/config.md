@@ -110,12 +110,12 @@ variable specifically for the destination if it needs one.
 
 ### Comparing tool configurations
 
-File tools, background commands, automatic command handoff, checkpoints, task plans and session history
+File tools, background commands, automatic command handoff, checkpoints, task plans, timers and session history
 lookup are on by default.
 Delegation stays off by default. When enabled, it supports automatic handoff on every provider.
 
 Run `freehand --vanilla -p "TASK"` or `freehand web --vanilla` to disable file tools,
-background commands, checkpoints, task plans, session history lookup and automatic subagent handoff for
+background commands, checkpoints, task plans, timers, session history lookup and automatic subagent handoff for
 this process. `freehand --vanilla web` works too. The switch preserves configured subagent routes and
 explicit background delegation.
 Use `--no-subagent` to disable delegation, or `--no-tools` to disable all tools, including shell and image access.
@@ -147,6 +147,40 @@ stays in place and the journal records its actual path. A background handoff kee
 Use `bash_jobs` with `status` or `tail` to inspect jobs, `wait` to collect results, or `cancel` to stop command trees.
 Uncollected results appear at the next model step. Completion alone never starts a model call. Jobs can run
 between interactive turns. Headless runs stop remaining jobs on exit, so wait for required work before replying.
+
+### Timers and cooperative waits
+
+The `timer` tool is enabled by default. Set `"timer_tool": {"enabled": false}` in `~/.freehand/config.json`
+to disable it. Managed sessions read this setting between turns unless the session has its own override.
+Standalone runtimes use the session configuration. `--vanilla`, `--no-tools` and `FREEHAND_DISABLE_TOOLS=1`
+also hide and disable the tool. Disabling it leaves saved timers on disk.
+
+Use `set` with a single-line `label` of 1–120 characters and one target. A relative `in_s` accepts 1–604800
+seconds. An absolute `at` accepts a future `YYYY-MM-DD HH:MM[:SS][ ±HH:MM]` or `YYYY-MM-DDTHH:MM[:SS][±HH:MM]`.
+An omitted offset uses the local time zone. Each session can have up to 32 active timers.
+
+```json
+{"action":"set","label":"Have a verified build ready","kind":"deadline","in_s":3600,"warn_before_s":900,
+ "note":"Check the test report and leave time to fix failures."}
+```
+
+The default kind is `reminder`. An optional positive `warn_before_s` smaller than the time remaining fires a
+single `warning` before the `due` event. Both carry the optional `note` of up to 2000 characters, even after
+compaction. `list` reports live `remaining_s`. Use `cancel` with the returned `id` or `all: true` to remove
+future warnings and deadlines. Timers are saved in `.state/timers.json` and stay with their original session
+when you fork. They use wall time, so deadlines still pass during system sleep.
+
+Use `wait` for the next event or supply an `id`. The optional `timeout_s` accepts 0–86400 seconds, with zero
+for a poll. A timeout is required when there are no active timers. Timer events and incoming steering messages
+can wake a blocking `timer`, `bash_jobs` or `subagent_jobs` wait. Each wait reports `waited_s` and local `now`.
+An early return has `status="ok"` and `reason="timer"` or `reason="followup"`. A snapshot can include completed
+jobs that remain available for collection. Running jobs and their progress timeouts continue unchanged.
+If jobs complete at the same instant, the normal result also includes `fired_timers`. Steering works with
+timers disabled. Messages queued for a separate turn and context-only shell output do not interrupt waits.
+
+Timers cannot interrupt generation or foreground commands. Run long work in the background near a deadline.
+Replying ends the turn even when timers are active. No idle process starts a new turn. The next run reports
+active timers and delivers elapsed events once, with `OVERDUE` for events more than 60 seconds late.
 
 ### Subagent routes
 
@@ -676,11 +710,13 @@ over the profile's model and provider-specific effort fields in `request_extra`.
 ### Status line
 
 By default, `"status_line": true` adds one `[harness]` line to the model's context after each model step.
-It shows the turn, context size, token totals, cost when known and local time (`HH:MM`).
-`run` measures minutes on a monotonic clock from the first step of this run, across user turns.
-Each new agent instance starts a new run, for example when you launch a new CLI or headless process.
-Reusing a live agent or controller continues the current run.
-`session` measures minutes since the original start (`t0`), including idle time between runs.
+It shows the turn, context size, token totals, cost when known and local time (`YYYY-MM-DD HH:MM:SS ±HH:MM`).
+`run` starts with each independent submission and continues across steering and retries in the same process.
+`step +` appears for steps lasting at least 60 seconds. Both use monotonic time. `session` measures time since
+the original start (`t0`), including pauses between runs. Durations use forms such as `42s`, `4m 12s` and `3h 26m`.
+Subsequent user messages have a separate arrival note. It includes delivery time after at least a minute in
+the inbox, and idle time after a minute of inactivity, a date change or a restart. Successful compaction adds
+a fresh clock, estimated context size and any active timers at the end of the shortened history.
 Once a subagent finishes, the line also shows cumulative usage as `subagents N (Z.Zm, $C)`,
 with `cost unknown` for partial or missing prices. Set `"status_line": false` to omit the line from model context.
 

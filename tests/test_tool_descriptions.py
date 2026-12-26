@@ -4,10 +4,18 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from fake_providers import FakeChat
-from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, default_tool_names, load_runtime, make_session, say)
+from fakes import (
+    BASE_TOOL_SETTINGS,
+    FakeResponses,
+    call,
+    default_tool_names,
+    load_runtime,
+    make_session,
+    say,
+)
 from test_progress_updates import agent
+
 from freehand.control import doing
 from freehand.runtime import shellenv, todotool
 from freehand.runtime.agent import tool_specs
@@ -111,9 +119,8 @@ def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_prov
         assert lookup["properties"]["offset"]["minimum"] == 0
         assert lookup["properties"]["window"]["minimum"] == 0
         if provider == "openai-responses":
-            assert command_spec.get("strict") is False and jobs_spec.get("strict") is False
-            assert checkpoint_spec.get("strict") is False
-            assert history_spec.get("strict") is False
+            for spec in (command_spec, jobs_spec, checkpoint_spec, history_spec, tools["timer"][0]):
+                assert spec.get("strict") is False
     finally:
         srv.close()
 
@@ -287,3 +294,121 @@ def test_activity_prefers_a_bounded_plain_text_description_and_keeps_command_fal
     assert doing(event, None)["text"] == "检查 回归测试"
     event["args"]["description"] = "x" * 500
     assert len(doing(event, None)["text"]) == 120
+
+
+def test_timer_schema_and_wait_early_return_contract_static_on_all_providers(tmp_path):
+    from freehand.runtime import timers as timers_mod
+
+    sub_cfg = {"enabled": True, "default_model": "r",
+               "models": {"r": {"provider": "Pi", "model": "test/model"}}}
+    for provider in ("openai-responses", "openai-chat"):
+        script = {"openai-responses": [[say("Done")]], "openai-chat": [{"content": "Done"}]}[provider]
+        srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
+        try:
+            a = agent(tmp_path / provider, srv, provider, subagent=sub_cfg)
+            assert a.timer_enabled and a.submit("hi")[0] == "replied"
+            specs = srv.requests[0]["tools"]
+            tools = {}
+            for spec in specs:
+                inner = spec.get("function", spec)
+                tools[inner["name"]] = (spec, inner)
+            outer, timer = tools["timer"]
+            schema = timer["parameters"]
+            assert schema["type"] == "object" and schema["additionalProperties"] is False
+            assert schema["required"] == ["action"]
+            props = schema["properties"]
+            assert set(props) == {"action", "label", "at", "in_s", "kind", "warn_before_s",
+                                  "note", "id", "all", "timeout_s"}
+            assert set(props["action"]["enum"]) == {"set", "list", "cancel", "wait"}
+            assert props["in_s"]["minimum"] == 1 and props["in_s"]["maximum"] == 604800
+            assert props["timeout_s"]["minimum"] == 0 and props["timeout_s"]["maximum"] == 86400
+            assert props["label"]["minLength"] == 1 and props["label"]["maxLength"] == 120
+            assert props["note"]["maxLength"] == 2000
+            assert set(props["kind"]["enum"]) == {"reminder", "deadline"}
+            assert props["warn_before_s"]["exclusiveMinimum"] == 0
+            assert "reason=followup" in timer["description"] and "reason=timer" in timer["description"]
+            assert "followup" in tools["bash_jobs"][1]["description"]
+            assert "timer" in tools["bash_jobs"][1]["description"]
+            assert "reason=followup" in tools["subagent_jobs"][1]["description"]
+            assert "reason=timer" in tools["subagent_jobs"][1]["description"]
+            if provider == "openai-responses":
+                assert outer.get("strict") is False
+            # * Static prompt notes omit dynamic clock values so cross-turn caching stays intact.
+            req0 = srv.requests[0]
+            if provider == "openai-responses":
+                instructions = req0["instructions"]
+            else:
+                system_parts = [m.get("content") for m in req0.get("messages", [])
+                                if m.get("role") in ("system", "developer")]
+                instructions = "\n".join(s if isinstance(s, str) else json.dumps(s) for s in system_parts)
+            assert a.prompt.count(timers_mod.PROMPT_NOTE) == 1
+            assert timers_mod.PROMPT_NOTE in instructions
+            assert "YYYY-MM-DD HH:MM:SS" in instructions
+            assert "<context>" in instructions
+            # * Field types and parameter guidance come from the timer contract, independent of tool_spec output.
+            assert props["label"]["type"] == "string" and props["note"]["type"] == "string"
+            assert props["at"]["type"] == "string" and props["id"]["type"] == "string"
+            assert props["all"]["type"] == "boolean"
+            assert props["in_s"]["type"] == "number" and props["warn_before_s"]["type"] == "number"
+            assert props["timeout_s"]["type"] == "number"
+            assert "description" in props["at"] and "description" in props["warn_before_s"]
+        finally:
+            srv.close()
+
+
+def test_timer_prompt_note_and_tool_follow_exact_gating_transitions(tmp_path, monkeypatch):
+    from freehand.runtime import timers as timers_mod
+
+    label = "timer-gating-secret-label"
+    srv = FakeResponses([[call("timer", 1, action="set", label=label, in_s=600)], [say("one")],
+                         [say("two")], [say("three")], [say("four")], [say("five")]])
+    try:
+        a = agent(tmp_path, srv, "openai-responses", timer_tool={"enabled": True},
+                  bash_jobs={"enabled": True, "auto_background": True})
+        h = a.h
+        assert a.timer_enabled and "timer" in [t["name"] for t in a.tools]
+        assert a.prompt.count(timers_mod.PROMPT_NOTE) == 1
+
+        assert a.submit("first turn") == ("replied", "one")
+        prompt_enabled = a.prompt
+        tid = next(iter(json.loads((h / ".state" / "timers.json").read_text())["timers"]))
+        req_t1 = srv.requests[0]
+        assert timers_mod.PROMPT_NOTE in req_t1["instructions"]
+        assert label not in req_t1["instructions"] and tid not in req_t1["instructions"]
+        assert label not in json.dumps(req_t1["tools"]) and tid not in json.dumps(req_t1["tools"])
+
+        # * Config disable removes only the static note without altering the rest of the prompt.
+        cfg_p = h / "config.json"
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg["timer_tool"] = {"enabled": False}
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+        assert a.submit("second turn") == ("replied", "two")
+        req_disabled = srv.requests[-1]
+        assert timers_mod.PROMPT_NOTE not in req_disabled["instructions"]
+        assert "timer" not in [s.get("function", s)["name"] for s in req_disabled["tools"]]
+        assert prompt_enabled.replace(timers_mod.PROMPT_NOTE, "") == req_disabled["instructions"]
+
+        # * Vanilla overrides an enabled timer_tool config.
+        monkeypatch.setenv(shellenv.ENV_VANILLA, "1")
+        assert a.submit("third turn") == ("replied", "three")
+        req_vanilla = srv.requests[-1]
+        assert "timer" not in [s.get("function", s)["name"] for s in req_vanilla["tools"]]
+        assert timers_mod.PROMPT_NOTE not in req_vanilla["instructions"]
+        monkeypatch.delenv(shellenv.ENV_VANILLA)
+
+        # * Re-enabling on disk confirms gating is evaluated per turn rather than cached at startup.
+        cfg["timer_tool"] = {"enabled": True}
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+        assert a.submit("fourth turn") == ("replied", "four")
+        req_reenabled = srv.requests[-1]
+        assert "timer" in [s.get("function", s)["name"] for s in req_reenabled["tools"]]
+        assert timers_mod.PROMPT_NOTE in req_reenabled["instructions"]
+        assert label not in req_reenabled["instructions"] and tid not in req_reenabled["instructions"]
+
+        monkeypatch.setenv(shellenv.ENV_DISABLE_TOOLS, "1")
+        assert a.submit("fifth turn") == ("replied", "five")
+        req_notools = srv.requests[-1]
+        assert req_notools["tools"] == [] and timers_mod.PROMPT_NOTE not in req_notools["instructions"]
+        monkeypatch.delenv(shellenv.ENV_DISABLE_TOOLS)
+    finally:
+        srv.close()

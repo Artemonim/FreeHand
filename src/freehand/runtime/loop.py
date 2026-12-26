@@ -44,11 +44,15 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
             agent.drain_subagents(cancel=status != "done")
             agent._check_cancel()
         completed = status == "replied" and agent.keepalive_idle
+        agent.meta["last_activity_at"] = agent.timers.wall()
+        if status in ("done", "replied"):
+            agent.timers.idle()
         return status, summary
     except BaseException:
         agent.drain_background_jobs(cancel=True)
         raise
     finally:
+        agent._step_started = None
         agent._overload_waits = None
         agent._keepalive_in_turn = False
         agent._keepalive_reply = agent._keepalive_wire = agent._keepalive_policy = None
@@ -58,8 +62,6 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
 
 def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str, str]:
     ModelError = deps.model_error
-    if agent._run_started is None:
-        agent._run_started = deps.monotonic()
     # Keep session-wide turn numbers while giving each run its own loop budget.
     start_turn = agent.meta["turn"]
     retry = agent._prepared_retry is not None
@@ -68,6 +70,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
     progress = deps.progress.Reminder() if agent.cfg.get("progress_updates") is True else None
     overflow_compacted = False
     while True:
+        agent._step_started = deps.monotonic()
         m = agent.meta
         if m["turn"] - start_turn >= int(agent.cfg.get("max_turns") or 10**9):
             return "stopped_max_turns", f"max_turns={agent.cfg.get('max_turns')} reached"
@@ -98,6 +101,12 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
             if not deps.subagent.tools_disabled():
                 agent.bash_jobs.deliver(reopen=reopen)
             reopen = False
+        # * An exact request retry already has its arrivals, but wall-clock timers may have elapsed since failure.
+        if agent.timer_enabled:
+            agent.timers.deliver()
+            if agent._resume_timers_pending:
+                agent.timers.resume()
+                agent._resume_timers_pending = False
         first_retry, retry = retry, False
         try:
             agent.observe("model_call", turn=m["turn"])
@@ -199,7 +208,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
             # A completed API request can still contain no answer. Retry without adding empty assistant turns
             # or extra harness notes to the context; the trace and usage keep every attempt.
             empty_replies += 1
-            agent.items.extend(item for item in new_items if item.get("role") == "user")
+            agent.items.extend(steering)
             agent.save_transcript()
             agent.save_meta()
             if empty_replies >= 3:
@@ -228,6 +237,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
         with (progress.tool_work(agent.has_background_jobs) if progress is not None
               else contextlib.nullcontext()):
             plan = agent._run_tools(calls)
+        agent.meta["last_activity_at"] = agent.timers.wall()
         block_edit = plan is not None and plan.block_edit
         if plan is None or block_edit or not agent._apply_checkpoint(plan, reply_start):
             agent.load_transcript_if_edited(when="mid-turn")
@@ -236,7 +246,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
             # * Accepted steering and other tools still require their ordinary durable delivery.
             if block_edit or steering or len(calls) != 1 or calls[0].get("name") != "checkpoint":
                 agent.save_transcript()
-                agent.save_meta()
+            agent.save_meta()
         agent.log(agent.status_line()[10:] + f" | {len(calls)} tool calls | {len(agent.items)} items")
         # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
         if not calls and resp.get("status") != "incomplete":

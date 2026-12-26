@@ -329,6 +329,9 @@ def test_t02_keep_recent_turns_retains_exact_model_groups(tmp_path, monkeypatch,
     expected_kept = []
     final_items = read_transcript(h)
     for index, item in enumerate(pre_items):
+        # * Arrival notices expire at compaction even inside the retained reply window.
+        if index - 1 in protected and item_text(item).startswith("[harness]"):
+            continue
         if item_text(item).startswith("[harness] view_image "):
             event = next(views)
             if index < cut or index < starts[-1]:
@@ -1456,7 +1459,8 @@ def test_t17_complete_history_preserves_tracked_image_original_bytes(tmp_path, m
     assert entries[0]["msg_id"] in item_text(final_items[0]) and "images/0001.webp" in item_text(final_items[0])
     assert saved_meta["user_origins"]["complete"] is True
     _, receipt = checkpoint_receipts(CHAT, request_items(CHAT, srv.requests[2]))[0]
-    assert receipt["status"] == "ok" and receipt["compacted_items"] == 1
+    # * Only the two human anchors survive. Both the assistant reply and the arrival notice expire.
+    assert receipt["status"] == "ok" and receipt["compacted_items"] == len(pre_items) - 2
 
 
 # ---- T18: manual edits before and after an accepted checkpoint ----------------------------------------------------- #
@@ -1694,7 +1698,7 @@ def test_probe_consecutive_400s_keep_single_rollback_and_single_notice(tmp_path,
         items = read_transcript(h)
         assert items[:len(pre["items"])] == pre["items"]
         assert "checkpoint" not in json.dumps(items, ensure_ascii=False)
-        notes = [item_text(item) for item in items if item.get("role") == "developer"]
+        notes = [item_text(item) for item in items[len(pre["items"]):] if item.get("role") == "developer"]
         assert len(notes) == 1 and "400" in notes[0]
         assert agent.submit("third") == ("replied", "recovered later")
     finally:

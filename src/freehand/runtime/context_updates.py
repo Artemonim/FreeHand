@@ -286,6 +286,7 @@ class Delivery:
     state: dict[str, Any] | None = None
     notices: list[tuple[str | dict[str, Any], str]] = field(default_factory=list)
     preamble: tuple[str, str, dict[str, str]] | None = None
+    accepted_at: float | None = None
 
     def items(self, provider: Any) -> list[dict[str, Any]]:
         # * Project files retain the same authority as the initial user context on both providers.

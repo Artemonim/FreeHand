@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand import connections, export, hooks, model_catalog, session, textutil, user_shell
-from freehand.runtime import attachments, filetools, legacy, message_ids, rolling, routes, subagent_usage
+from freehand.runtime import attachments, filetools, legacy, message_ids, rolling, routes, subagent_usage, timers
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     image_part, message_origin, plan_signs, sha)
 from freehand.sessions import history_cut, rewind
@@ -49,6 +49,7 @@ class _UserDelivery:
     event: dict[str, Any]
     delivered: bool = False
     initial: bool = False
+    handoff: tuple[timers.MessageReceipt, bool] | None = None
 
 
 def _returned_images(images: list[tuple[str, bytes]]) -> list[dict[str, str]]:
@@ -776,6 +777,7 @@ class Controller:
         self._require_writable()
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
+        receipt = self.agent._message_receipt(self.agent.timers.wall()) if mode == "queue" else None
         text = text.strip()
         if not text and not images:
             raise ControlError("The message is empty.")
@@ -804,6 +806,7 @@ class Controller:
                 self.waiting.append({"id": uuid.uuid4().hex, "text": text, "mode": mode, "images": attachments,
                                      "_origin": origin, "_previews": previews})
                 if mode == "queue":
+                    self.waiting[-1]["_receipt"] = receipt
                     self.deferred.append((text, list(images or [])))
                 else:
                     self.agent.queue_message(text, [p for p in parts if p], meta=origin)
@@ -999,8 +1002,9 @@ class Controller:
                         self._pending_problem = self.apply_pending()
                         if self._pending_problem:
                             break
-                    leftovers = self.agent.take_pending_with_meta(limit=1)
+                    leftovers = self.agent.take_pending_with_meta(limit=1, include_receipt=True)
                     message, parts, pending_origin = leftovers[0] if leftovers else (None, [], None)
+                    receipt = pending_origin.pop("_receipt", None) if pending_origin else None
                     mode = "steer"
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
                     if message is None and self.deferred:
@@ -1010,12 +1014,16 @@ class Controller:
                         parts = [p for p in parts if p]
                     if message:
                         entry = self.forget_waiting(message, mode)
+                        if mode == "queue" and entry:
+                            receipt = entry["_receipt"]
                         origin = entry.get("_origin") if entry else pending_origin
                         if mode == "steer" and entry and len(entry["images"]) == len(images):
                             images = [(item["name"], data) for item, (_, data) in zip(entry["images"], images)]
                         user_ui = _UserDelivery({"text": _display_text(message, origin), "images": len(images),
                                                  "queue_id": entry.get("id") if entry else None,
                                                  "pics": [p["image_url"] for p in parts]})
+                        if receipt is not None:
+                            user_ui.handoff = receipt, mode == "steer"
                         turn_args = {**(origin or {}), "user_ui": user_ui}
                     else:
                         break
@@ -1199,9 +1207,11 @@ class Controller:
         try:
             self._user_ui = user_ui
             try:
+                delivery = {"_handoff": user_ui.handoff} if user_ui and user_ui.handoff else {}
                 status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
                                                     on_cancel=stopped, follow_up=follow_up, preamble=preamble,
-                                                    context_only=context_only, **message_origin(display, source))
+                                                    context_only=context_only, **message_origin(display, source),
+                                                    **delivery)
             finally:
                 self._user_ui = None
         except attachments.DeliveryError as exc:

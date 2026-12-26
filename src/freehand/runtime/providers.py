@@ -39,12 +39,13 @@ from typing import Any, Callable, Iterator
 
 if __package__:
     from . import auth as _auth
-    from . import chat_dialects, model_caps
+    from . import chat_dialects, model_caps, timers
     from .shellenv import ENV_DISABLE_TOOLS
 else:
     import auth as _auth
     import chat_dialects
     import model_caps
+    import timers
     from shellenv import ENV_DISABLE_TOOLS
 
 
@@ -343,7 +344,8 @@ class Responses:
             if t == "reasoning":
                 if keep_reasoning and it.get("encrypted_content"):
                     kept.append({k: it[k] for k in ("type", "id", "summary", "encrypted_content", "content") if k in it})
-            elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
+            elif t == "message" and it.get("role") in ("user", "developer"):
+                # * Steering can include a separate arrival note. Neither item is assistant reply text.
                 kept.append(it)
             elif t == "message":
                 kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
@@ -402,7 +404,7 @@ class Responses:
         tools = []
         for spec in agent.tools:
             if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file",
-                                     "checkpoint", "todo", "session_history")
+                                     "checkpoint", "todo", "session_history", "timer")
                     or spec.get("name") in ("bash", "powershell", "cmd")
                     and "background" in spec.get("parameters", {}).get("properties", {})):
                 # * Strict mode would require every property and drop the optional ones.
@@ -500,8 +502,9 @@ class Responses:
             lock = threading.Lock()
             state: dict[str, Any] = {"current": None, "pending": None, "accepted": False, "early": None, "open": True}
             consumed: list[tuple[str, Any]] = []
+            confirmed_user_steer = False
 
-            def send_steer(text: str, meta: dict[str, Any]) -> bool:
+            def send_steer(text: str, meta: dict[str, Any], receipt: timers.MessageReceipt) -> bool:
                 # * A live continuation can be the last response. Include updates in the steer itself, but
                 # * commit their digests only if the service actually starts the continuation.
                 previous = next((preview.state for _, preview in reversed(consumed)
@@ -511,13 +514,18 @@ class Responses:
                     if preview is None:
                         state["open"] = False
                         return False
-                    wire = "\n\n".join([text, *(note for _, note in preview.notices)])
+                    segments = [text, *(note for _, note in preview.notices)]
+                    user_steer = not meta.get("context_only")
+                    if user_steer:
+                        segments.append(agent._arrival(receipt, agent.timers.wall(), steering=True,
+                                                       suppress_resume=confirmed_user_steer))
+                    wire = "\n\n".join(segments)
                     ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": wire})
                 except Exception:
                     # * An uncertain send cannot authorize a second steer ahead of the first one.
                     state["open"] = False
                     return False
-                state["pending"] = text, preview
+                state["pending"] = text, preview, user_steer
                 return True
 
             def steer(text: str, *, meta: dict[str, Any] | None = None) -> bool:
@@ -525,13 +533,14 @@ class Responses:
                     if not state["open"]:
                         return False
                     # * An ACK alone is not delivery. Only response.created advances the context snapshot.
-                    if state["early"] or state["pending"] or not agent.steer_head(len(consumed), text, meta or {}):
+                    receipt = agent.steer_receipt(len(consumed), text, meta or {})
+                    if state["early"] or state["pending"] or receipt is None:
                         state["open"] = False
                         return False
                     if state["current"] is None:
-                        state["early"] = text, meta or {}
+                        state["early"] = text, meta or {}, receipt
                         return True
-                    return send_steer(text, meta or {})
+                    return send_steer(text, meta or {}, receipt)
 
             output: list[dict[str, Any]] = []
             items: list[tuple[int, dict[str, Any]]] = []
@@ -566,7 +575,14 @@ class Responses:
                         if kind == "response.created":
                             with lock:
                                 if state["accepted"]:
-                                    text, preview = state["pending"]
+                                    text, preview, user_steer = state["pending"]
+                                    # * Replay consumes the agent's resume flag only after the chain ends.
+                                    if user_steer:
+                                        confirmed_user_steer = True
+                                    # * Time spent generating the continuation is not inbox delay.
+                                    preview.accepted_at = agent.timers.wall()
+                                    # * Later arrivals can precede publication of the whole response chain.
+                                    agent.meta["last_activity_at"] = preview.accepted_at
                                     output.append(self.user([{"type": "input_text", "text": text}]))
                                     consumed.append((text, preview))
                                     state.update(pending=None, accepted=False)

@@ -10,6 +10,11 @@ import hashlib
 import json
 from typing import Any
 
+if __package__:
+    from . import timers
+else:
+    import timers
+
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
 SUFFIX = "\n</summary>"
@@ -167,6 +172,10 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
     return calls, results
 
 
+def is_steering_clock(item: dict[str, Any]) -> bool:
+    return item.get("role") == "developer" and text(item.get("content")).startswith(timers.STEERING)
+
+
 def user_start(item: dict[str, Any]) -> bool:
     return (item.get("role") == "user" and not calls_and_results(item)[1]
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
@@ -202,6 +211,9 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int, *, use_previous: bool
         # * queued messages or an interrupted turn introduce new user boundaries before the first image request.
         if assistant:
             protected_from = None
+        elif protected_from is None and timers.events_in(item):
+            # * A queued follow-up must not push an unseen deadline into a truncated summary.
+            protected_from = i
         elif (protected_from is None and item.get("role") == "user" and isinstance(item.get("content"), list)
               and text(item["content"]).startswith(("[harness] view_image ", "[harness] session_history "))
               and any(isinstance(p, dict) and p.get("type") in ("input_image", "image_url", "image")
