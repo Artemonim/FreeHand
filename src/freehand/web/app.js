@@ -712,7 +712,9 @@ const syncLatest = () => {
   }
 };
 let lastScrollTop = 0;                                // where the page last put it, or the person did
+let composerClamp = null;
 const toBottom = () => {
+  composerClamp = null;
   view.stuck = true;
   view.unseenContent = false;
   log.scrollTop = log.scrollHeight;
@@ -720,6 +722,12 @@ const toBottom = () => {
   syncLatest();
 };
 function followScroll() {
+  // * A taller log can force the reader to its new bottom without a request to follow incoming text.
+  if (composerClamp) {
+    const automatic = log.scrollTop === composerClamp.expected;
+    if (!automatic || !view.composerCollapsed) composerClamp = null;
+    if (automatic) return;
+  }
   if (log.scrollTop < lastScrollTop - 1) view.stuck = fromBottom() < 8;      // up: let go, unless at the bottom
   else if (fromBottom() < 24) { view.stuck = true; view.unseenContent = false; }
   lastScrollTop = log.scrollTop;
@@ -3337,6 +3345,19 @@ function initPanelResize() {
     panel.append(handle);
   }
   let reading = null;
+  $("latest").addEventListener("click", () => {
+    if (fromBottom() < 2 || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      // * At the clamped bottom no scroll event refreshes the anchor for the next resize.
+      toBottom();
+      reading = readingPosition();
+      return;
+    }
+    composerClamp = null;
+    view.stuck = true;
+    view.unseenContent = false;
+    lastScrollTop = log.scrollTop;
+    log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+  });
   log.addEventListener("scroll", () => { reading = readingPosition(); }, { passive: true });
   log.addEventListener("load", () => restoreReading(reading), true);
   log.addEventListener("click", (event) => {
@@ -3366,7 +3387,9 @@ function drawSendButton() {
                         || pendingAttachments().length);
   const stop = busy && !typed;
   const send = $("send");
-  send.disabled = Boolean(view.loadingSession) || (stop && stopping) || Boolean(pendingAttachments().length);
+  send.hidden = Boolean(view.composerCollapsed && !stop);
+  send.disabled = send.hidden || Boolean(view.loadingSession) || (stop && stopping)
+    || Boolean(pendingAttachments().length);
   send.classList.toggle("stopping", stop && stopping);
   send.classList.toggle("empty", !busy && !typed);
   if (send.classList.contains("stop") !== stop || !send.firstChild) {
@@ -4887,6 +4910,7 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false, pendingCwd = undefined) {
+  if (view.composerCollapsed) setComposerCollapsed(false);
   cancelPacing();
   resetJobCards();
   if (!loading) silenceWarmReminder();
@@ -4922,6 +4946,7 @@ async function openSession(id, carry = false, owner = null, returnedDrafts = new
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
   const switching = view.session !== id;
+  if (switching && view.composerCollapsed) setComposerCollapsed(false);
   // * At startup the empty input has not yet received the new conversation's stored draft.
   if (switching && !carry && (view.session || input.value || view.images.length || view.files.length)) keepDraft();
   const load = stopListening();
@@ -5324,7 +5349,7 @@ function setInput(text, caret = text.length) {
   if (text !== input.value) view.popupDismissed = null;
   window.freehandSuggestions?.editing();
   view.settingInput = true;
-  input.focus();
+  focusComposer();
   input.setSelectionRange(0, input.value.length);
   const done = text ? document.execCommand("insertText", false, text) : document.execCommand("delete");
   if (!done) input.value = text;
@@ -5333,9 +5358,41 @@ function setInput(text, caret = text.length) {
   view.settingInput = false;
 }
 
-function grow() {
+function resizeInput() {
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, innerHeight * 0.4)}px`;
+}
+
+function setComposerCollapsed(collapsed) {
+  const top = log.scrollTop;
+  view.composerCollapsed = collapsed;
+  $("composer").classList.toggle("collapsed", collapsed);
+  const toggle = $("composer-toggle");
+  toggle.title = collapsed ? "Expand input" : "Collapse input";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-expanded", String(!collapsed));
+  toggle.replaceChildren(icon(collapsed ? "up" : "down"));
+  if (collapsed) {
+    hidePopup();
+    toggle.append(el("span", "", toggle.title));
+  } else resizeInput();
+  drawSendButton();
+  if (collapsed) {
+    composerClamp = !nearBottom() && log.scrollTop < top ? { top, expected: log.scrollTop } : null;
+  } else if (composerClamp && top === composerClamp.expected && !nearBottom()) {
+    log.scrollTop = composerClamp.top;
+    composerClamp.expected = log.scrollTop;
+  } else composerClamp = null;
+  if (composerClamp) lastScrollTop = composerClamp.expected;
+}
+
+function focusComposer() {
+  if (view.composerCollapsed) setComposerCollapsed(false);
+  input.focus();
+}
+
+function grow() {
+  if (!view.composerCollapsed) resizeInput();
   $("composer").classList.toggle("shell", input.value.startsWith("!"));
   drawSendButton();
   keepDraft();
@@ -5671,7 +5728,7 @@ function waitingNode(entry) {
         view.images.push(...images);
         drawThumbs();
         keepDraft();
-        input.focus();
+        focusComposer();
       } else {
         // A navigation during the request must return input to its own conversation, not discard it.
         drafts[sid] = message.text + (drafts[sid] ? "\n\n" + drafts[sid] : "");
@@ -5719,7 +5776,7 @@ function saveOriginalDraft(owner, text, images = [], files = []) {
 }
 
 async function send(mode = "steer") {
-  if (view.loadingSession || view.state?.legacy) return;
+  if (view.composerCollapsed || view.loadingSession || view.state?.legacy) return;
   if (view.opening === false) {
     notice("Select the folder again before sending.");
     return;
@@ -7023,6 +7080,7 @@ const rewind = guard(async (n, text) => {
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
+  if (done.text || done.pictures?.length) focusComposer();
   if (done.text) restoreUserMessage(done.text);
   if (done.pictures && done.pictures.length) await attachStored(done.pictures);   // its images, back with it
   if (!current()) return;
@@ -8502,6 +8560,11 @@ $("continue-session").addEventListener("click", continueSession);
 $("menu").append(icon("menu"));
 $("more").append(icon("moreVertical"));
 $("attach").append(icon("plus"));
+$("composer-toggle").append(icon("down"));
+$("composer-toggle").addEventListener("click", () => {
+  if (view.composerCollapsed) focusComposer();
+  else setComposerCollapsed(true);
+});
 $("new").prepend(icon("plus"));
 $("add-project").append(icon("plus"));
 $("new-conversation").append(icon("plus"));
@@ -8577,7 +8640,10 @@ input.addEventListener("paste", (event) => {
   if (files.length) { event.preventDefault(); attach(files); }
 });
 input.addEventListener("blur", () => setTimeout(hidePopup, 150));
-$("attach").addEventListener("click", () => $("file").click());
+$("attach").addEventListener("click", () => {
+  if (view.composerCollapsed) focusComposer();
+  $("file").click();
+});
 $("file").addEventListener("change", (event) => { attach([...event.target.files]); event.target.value = ""; });
 // Files dropped anywhere on the window attach to the message (the input lights up while they are over it).
 const carriesFiles = (event) => [...(event.dataTransfer?.types || [])].includes("Files");
@@ -8599,8 +8665,8 @@ document.addEventListener("drop", (event) => {
   event.preventDefault();                             // never let the window navigate to the file
   dragDepth = 0;
   $("composer").classList.remove("drop");
+  focusComposer();
   attach([...event.dataTransfer.files], event.shiftKey);    // with Shift, in the desktop app: their paths
-  input.focus();
 });
 const stop = () => {
   if (!view.state || !view.state.busy || view.state.stopping) return;
@@ -8675,13 +8741,6 @@ for (const kind of ["mouseenter", "focus"]) {
 }
 $("model").addEventListener("click", () => pickModelAndEffort());
 $("drawer-close").addEventListener("click", closeDrawer);
-$("latest").addEventListener("click", () => {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { toBottom(); return; }
-  view.stuck = true;                                  // what streams in meanwhile keeps to the bottom
-  view.unseenContent = false;
-  lastScrollTop = log.scrollTop;
-  log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
-});
 const find = $("find");
 function search(on) {
   find.parentNode.hidden = !on;
@@ -8867,7 +8926,7 @@ document.addEventListener("keydown", (event) => {
   const typing = pressable ? event.key !== " " : !takesKeys(active);
   if (!mod && !event.altKey && !dialog.open && !active?.closest(".pop") && typing
       && (event.key.length === 1 || event.keyCode === 229)) {
-    input.focus();                                    // the key itself then lands in the input
+    focusComposer();                                  // the key itself then lands in the input
     return;
   }
   if (composing(event)) return;                       // Esc that ends a composition (pinyin, kana) stops nothing

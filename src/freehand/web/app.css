@@ -640,6 +640,17 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
   box-shadow: 0 3px 14px rgba(0, 0, 0, .035); border: 1px solid var(--hair); container-type: inline-size;
   transition: border-color .15s; }
 #composer:focus-within { border-color: var(--faint); }
+#composer.collapsed { padding-top: 8px; }
+#composer.collapsed #input-wrap, #composer.collapsed #thumbs,
+#composer.collapsed ~ #hint #composer-shortcuts { display: none; }
+#composer.collapsed #composer-toggle { width: auto; gap: 4px; padding: 0 8px 0 5px; font-size: 13px;
+  color: var(--ink); white-space: nowrap; }
+@container (max-width: 360px) {
+  #composer.collapsed .bar .chip.branch, #composer.collapsed .bar #model { display: none; }
+}
+@container (max-width: 240px) {
+  #composer.collapsed #composer-toggle span { display: none; }
+}
 /* files held over the window: the input is ringed in the logo's colours turning round it, as Activity's count is
    while something works, and lit softly from behind, warm on the left and cool on the right as the context bar */
 @property --drop-turn { syntax: "<angle>"; inherits: false; initial-value: 0deg; }

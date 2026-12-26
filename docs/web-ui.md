@@ -12,6 +12,9 @@ add model tools, change messages, or introduce automatic agent workflows.
   until the current turn finishes. When idle, either sends immediately. **Shift-Enter** inserts a new line.
   The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
   stopping or a failed turn returns unstarted follow-ups to the input.
+- Click the down chevron beside **+** to collapse the message and its attachments while you read a reply.
+  Click **Expand input** or start typing to continue at the cursor. Collapsing keeps the draft and prevents
+  sending it while hidden. Switching conversations opens the input again.
 - The new-conversation page uses the README's outlined handwritten tagline beneath a large Freehand logo.
 
 ## Files and code
