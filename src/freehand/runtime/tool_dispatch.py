@@ -4,7 +4,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +69,7 @@ class _ToolCall:
     error: str | None
     prepared: list[_subagent._Call] | None = None
     job: _bash_jobs._Job | None = None
+    error_kind: str | None = None
 
     @property
     def display_args(self) -> dict[str, Any]:
@@ -111,12 +114,14 @@ def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDepe
                           object_pairs_hook=_todotool.unique_fields if reject_duplicates else None)
     except (ValueError, TypeError, RecursionError) as exc:
         args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
+        error_kind = "invalid_json"
     else:
         needs_model = _subagent.model_required(agent) if name == "subagent" else True
         error = call.get("invalid") or deps.invalid_arguments(
             name, args, subagent_model_required=needs_model,
             background_capable=agent.cfg["bash_jobs"]["enabled"])
-    parsed = _ToolCall(number, call.get("call_id"), name, args, error)
+        error_kind = "invalid_args" if error else None
+    parsed = _ToolCall(number, call.get("call_id"), name, args, error, error_kind=error_kind)
     if name == agent.command_tool and error is None and not _subagent.tools_disabled():
         parsed.job = agent._plan_bash(args)
     return parsed
@@ -148,6 +153,20 @@ def tool_start(agent: Any, call: _ToolCall) -> None:
     agent.observe("tool_start", name=call.name, args=args, output=output, call_id=call.call_id)
 
 
+def _runtime_error_kind(exc: Exception) -> str:
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(exc, InterruptedError):
+        return "interrupted"
+    return "runtime_error"
+
+
+def _journal_tool(agent: Any, call: _ToolCall, failed: bool, **fields: Any) -> None:
+    if failed:
+        fields["error_kind"] = call.error_kind or "unknown"
+    agent.journal("tool_error" if failed else "tool_result", tool=call.name, call_id=call.call_id, **fields)
+
+
 def tool_end(agent: Any, call: _ToolCall, result: str, *, cancelled: bool = False,
              append_result: bool = True, **metadata: Any) -> str:
     if call.name in ("subagent", "subagent_jobs", "bash_jobs"):
@@ -157,7 +176,16 @@ def tool_end(agent: Any, call: _ToolCall, result: str, *, cancelled: bool = Fals
             # * Display and replay see usage without adding telemetry to the provider tool result.
             metadata["usage"] = call.prepared[0].usage
             structured = dict(structured, usage=metadata["usage"])
-        agent.journal("tool_result", tool=call.name, result=structured, call_id=call.call_id)
+        if call.name == "bash_jobs":
+            # * A failed command inside a successful status query is not a failure of the query itself.
+            status = structured["status"]
+            if status == "timed_out":
+                call.error_kind = "timeout"
+            elif status == "cancelled":
+                call.error_kind = "interrupted"
+            elif status == "error" and not call.error_kind:
+                call.error_kind = "runtime_error"
+        _journal_tool(agent, call, call.name == "bash_jobs" and call.error_kind is not None, result=structured)
     if append_result:
         item = agent.provider.tool_result(call.provider_id, result)
         if call.name == "bash_jobs":
@@ -191,6 +219,7 @@ def run_image_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
     error = call.error
     if _subagent.tools_disabled():
         error = "view_image: tools are disabled for this process; nothing was run"
+        call.error_kind = "disabled"
     if not error:
         try:
             cwd = agent.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
@@ -212,8 +241,9 @@ def run_image_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
             raise RuntimeError(str(exc)) from exc
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             error = f"view_image: {exc}"
+            call.error_kind = _runtime_error_kind(exc)
     if error:
-        agent.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
+        _journal_tool(agent, call, True, error=error[:3000])
         agent._tool_end(call, error, ok=False)
         return
     agent._insert_result(agent.provider.tool_result(call.provider_id, result), image)
@@ -222,7 +252,10 @@ def run_image_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
 
 
 def run_history_tool(agent: Any, call: _ToolCall) -> None:
-    error = call.error if agent.history_enabled else "session_history is disabled"
+    error = call.error
+    if not agent.history_enabled:
+        error = "session_history is disabled"
+        call.error_kind = "disabled"
     parts = []
     if not error:
         try:
@@ -231,8 +264,10 @@ def run_history_tool(agent: Any, call: _ToolCall) -> None:
             response.encode("utf-8")
         except _session_history.HistoryError as exc:
             error = str(exc)
-        except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+            call.error_kind = "runtime_error"
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
             error = "session history is damaged or unavailable"
+            call.error_kind = _runtime_error_kind(exc)
     image = None
     binding = {}
     if error:
@@ -252,7 +287,7 @@ def run_history_tool(agent: Any, call: _ToolCall) -> None:
             binding = {"msg_id": reference, "anchor": anchor}
     # * Keep a receipt in the journal. Indexing the lookup's text again would replay stale copies recursively.
     details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
-    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **binding, **details)
+    _journal_tool(agent, call, bool(error), **binding, **details)
     agent._insert_result(agent.provider.tool_result(call.provider_id, response), image)
     if image is not None:
         _user_origins.tool_image(agent.meta["user_origins"], image, agent.provider.name)
@@ -260,12 +295,15 @@ def run_history_tool(agent: Any, call: _ToolCall) -> None:
 
 
 def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseException | None:
+    started = time.monotonic()
     stop = None
     error = call.error
     if _subagent.tools_disabled():
         error = f"{call.name}: tools are disabled for this process; nothing was run"
+        call.error_kind = "disabled"
     elif not agent.cfg["file_tools"]["enabled"]:
         error = f"{call.name}: file tools are disabled; nothing was run"
+        call.error_kind = "disabled"
     if not error:
         try:
             limit = int(agent.cfg.get("tool_output_max_chars") or 40000)
@@ -279,8 +317,10 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
                                          written=lambda path, data: _context_updates.written(agent, path, data))
         except (deps.cancelled, KeyboardInterrupt) as exc:
             error, stop = f"{call.name}: interrupted", exc
+            call.error_kind = "interrupted"
         except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
             error = f"{call.name}: {exc}"
+            call.error_kind = _filetools.error_kind(exc)
     if error:
         details = dict(path=call.display_args.get("path", ""), added=0, removed=0, diff="", summary=error,
                        status="cancelled" if stop is not None else "error", error=error)
@@ -298,7 +338,8 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
         else:
             details["diff"] = deps.truncate_middle(details["diff"], limit, str(output))
     result = details["summary"] + ("\n" + details["diff"] if details["diff"] else "")
-    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id, **details)
+    journal = {**details, **_filetools.payload_sizes(call.name, call.args)}
+    _journal_tool(agent, call, bool(error), duration_s=round(time.monotonic() - started, 3), **journal)
     agent._tool_end(call, result, cancelled=stop is not None, **details)
     return stop
 
@@ -308,7 +349,7 @@ def checkpoint_end(agent: Any, call: _ToolCall, details: dict[str, Any], *,
     ok = details["status"] != "error"
     logged = details.pop("journal_summary", details["summary"])
     journal = {**details, "summary": logged, **sizes}
-    agent.journal("tool_result" if ok else "tool_error", tool=call.name, call_id=call.call_id, ok=ok, **journal)
+    _journal_tool(agent, call, not ok, ok=ok, **journal)
     agent._tool_end(call, details["summary"], append_result=append_result, ok=ok, **details)
 
 
@@ -316,8 +357,10 @@ def run_checkpoint_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> 
     error = call.error
     if _subagent.tools_disabled() or not agent.cfg["checkpoint_tool"]["enabled"]:
         error = "checkpoint is disabled"
+        call.error_kind = "disabled"
     elif agent.edited_pending and not error and call.args.get("action", "compact") == "compact":
         error = "the API must accept the pending transcript edit before checkpointing"
+        call.error_kind = "runtime_error"
     if not error:
         try:
             if call.args.get("action", "compact") == "compact":
@@ -327,6 +370,7 @@ def run_checkpoint_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> 
                 saved = _checkpoint_store.edit(agent.h, call.args)
         except (OSError, ValueError, RecursionError, deps.session_busy) as exc:
             error = str(exc)
+            call.error_kind = _runtime_error_kind(exc)
         else:
             agent._checkpoint_end(call, _checkpointtool.receipt(**saved))
             return _Checkpoint(call, block_edit=True)
@@ -417,6 +461,7 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
                 deps.write_json(agent._last_good, {"items": agent.items[:before]})
             agent._check_cancel()
     except (OSError, ValueError, TypeError, RecursionError) as exc:
+        plan.call.error_kind = _runtime_error_kind(exc)
         agent._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
         return False
     if details["status"] == "noop":
@@ -462,6 +507,7 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
                 _atomicfile.write_bytes(path, raw)
             agent.saved_len, agent.saved_bytes = old_length, len(raw)
             agent.meta["transcript_sha"] = agent.transcript_sha = old_sha
+        plan.call.error_kind = _runtime_error_kind(exc)
         agent._checkpoint_end(plan.call, _checkpointtool.receipt(error=str(exc)))
         return False
     agent.request_ends = []
@@ -472,7 +518,10 @@ def apply_checkpoint(agent: Any, plan: _Checkpoint, before: int, deps: ToolDepen
 
 
 def run_todo_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
-    error = call.error if agent.todo_enabled else "todo is disabled"
+    error = call.error
+    if not agent.todo_enabled:
+        error = "todo is disabled"
+        call.error_kind = "disabled"
     if not error:
         try:
             owned = agent._foreground_owner == threading.get_ident()
@@ -480,6 +529,7 @@ def run_todo_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
                 todos = _todotool.run(agent.h, call.args)
         except (OSError, ValueError, deps.session_busy) as exc:
             error = f"todo: {exc}"
+            call.error_kind = _runtime_error_kind(exc)
     if error:
         receipt = {"status": "error", "error": error[:3000]}
         result = receipt
@@ -495,8 +545,7 @@ def run_todo_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
             result = receipt
     details = {"ok": not error, "summary": json.dumps(receipt, ensure_ascii=False), **receipt}
     response = json.dumps(result, ensure_ascii=False)
-    agent.journal("tool_error" if error else "tool_result", tool=call.name, call_id=call.call_id,
-                  text=response, **details)
+    _journal_tool(agent, call, bool(error), text=response, **details)
     agent._tool_end(call, response, **details)
 
 
@@ -522,6 +571,7 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
         try:
             if _subagent.tools_disabled() and call.name not in ("subagent", "subagent_jobs"):
                 result = error = f"{call.name}: tools are disabled for this process; nothing was run"
+                call.error_kind = "disabled"
             elif call.name == agent.command_tool:
                 warming = agent.keepalive.start_tools()
                 try:
@@ -544,6 +594,7 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
             elif call.name == "bash_jobs":
                 if not agent.cfg["bash_jobs"]["enabled"]:
                     result = error = "bash_jobs is disabled for this session"
+                    call.error_kind = "disabled"
                 else:
                     if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
                         warming = agent.keepalive.start_tools()
@@ -552,6 +603,7 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
                         stop = deps.cancelled()
             else:
                 result = error = f"unknown tool {call.name}"
+                call.error_kind = "unknown_tool"
         except _subagent.Interrupted as exc:
             result, stop = exc.result, exc.stop
         except (deps.cancelled, KeyboardInterrupt):
@@ -559,12 +611,13 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
             raise
         except Exception as exc:
             result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+            call.error_kind = _runtime_error_kind(exc)
         finally:
             agent.keepalive.stop_tools(warming)
     if error is not None and call.name == "bash_jobs":
         result = json.dumps({"status": "error", "reason": str(error)[:3000]}, ensure_ascii=False)
     elif error is not None and call.name not in ("subagent", "subagent_jobs"):
-        agent.journal("tool_error", tool=call.name, error=error[:3000], call_id=call.call_id)
+        _journal_tool(agent, call, True, error=error[:3000])
     agent._tool_end(call, result, cancelled=stop is not None)
     return stop
 
@@ -622,6 +675,7 @@ def run_tool_series(agent: Any, calls: list[dict[str, Any]], deps: ToolDependenc
         first = agent._read_tool_call(cursor + 1, calls[cursor])
         if mixed_checkpoint:
             first.error = _checkpointtool.SOLO_ERROR
+            first.error_kind = "invalid_args"
         cursor += 1
         wave = [first]
         if first.number - 1 != barrier and agent._parallel_subagent(first):

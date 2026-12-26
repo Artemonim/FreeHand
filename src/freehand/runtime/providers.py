@@ -276,6 +276,39 @@ def _tool_call(item: dict[str, Any], call_id: Any, response: dict[str, Any]) -> 
     return call
 
 
+def _chat_reasoning_items(message: dict[str, Any]) -> int:
+    # * A gateway can expose the same reasoning as blocks, text and signed tool calls.
+    details = message.get("reasoning_details")
+    if isinstance(details, list):
+        count = sum(1 for item in details if isinstance(item, dict) and item)
+        if count:
+            return count
+    if any(isinstance(message.get(key), str) and message[key] for key in ("reasoning_content", "reasoning")):
+        return 1
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list):
+        return 0
+    count = 0
+    for call in calls:
+        extra = call.get("extra_content") if isinstance(call, dict) else None
+        google = extra.get("google") if isinstance(extra, dict) else None
+        signature = google.get("thought_signature") if isinstance(google, dict) else None
+        if isinstance(signature, str) and signature:
+            count += 1
+    return count
+
+
+def reasoning_items(items: Any, *, messages: bool = False) -> int:
+    """Count wire input or normalized output without retaining any reasoning content."""
+    if isinstance(items, dict) and not messages:
+        return _chat_reasoning_items(items)
+    if not isinstance(items, list):
+        return 0
+    if messages:
+        return sum(_chat_reasoning_items(m) for m in items if isinstance(m, dict) and m.get("role") == "assistant")
+    return sum(1 for item in items if isinstance(item, dict) and item.get("type") == "reasoning")
+
+
 def _checked_reply(reply: dict[str, Any]) -> dict[str, Any]:
     """Reject non-Unicode file bodies before the response is recorded in a trace or replayed as history."""
     output = reply.get("output")
@@ -453,11 +486,11 @@ class Responses:
             except ws.HandshakeError as exc:
                 if exc.status in (401, 429) or exc.status >= 500:
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", error=exc)
             except (ws.Closed, OSError, TimeoutError) as exc:
                 agent._check_cancel()
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
-                agent.fallback_http(f"WebSocket connection failed ({exc}).")
+                agent.fallback_http(f"WebSocket connection failed ({exc}).", error=exc)
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -585,6 +618,9 @@ class Responses:
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
+                                # * The continuation uses its predecessor's ID. Keep its own count because
+                                # * the final result exposes the concatenated output of the entire chain.
+                                agent._continuation_reasoning = reasoning_items(final.get("output"))
                             last, streaming = final, False
                             ended = True
                         elif kind == "response.failed":
@@ -1560,6 +1596,8 @@ class Chat:
         except HTTPStatusError as exc:
             if (exc.status == 400 and "stream_options" in exc.body and body.get("stream_options")
                     and not getattr(agent, "cache_probe", False)):
+                if not getattr(agent, "title_only", False):
+                    agent._intercept_model_error(exc)
                 agent._no_stream_options = True
                 return post(self.body(agent))
             raise

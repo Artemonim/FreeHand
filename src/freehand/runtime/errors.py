@@ -32,6 +32,58 @@ NON_RETRYABLE_CODES = {
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 LOCAL_REFUSED_TRIES = 3          # * attempts at an address on this machine that refuses, before the turn says so
+OVERLOAD_SIGNALS = {"server_is_overloaded", "server_overloaded", "service_unavailable_error", "overloaded_error"}
+JOURNAL_CODES = NON_RETRYABLE_CODES | OVERLOAD_SIGNALS | {
+    "subscription_sharing_usage_unavailable",
+    "policy_capacity", "policy_capacity_unavailable", "validation_error", "rate_limit_error", "rate_limit_exceeded",
+    "server_error", "service_unavailable", "invalid_image", "invalid_image_url", "unknown_error",
+}
+_ERROR_TYPES = {
+    "HTTPStatusError", "StreamFailure", "StreamInterrupted", "StreamStalled", "ModelError", "HandshakeError",
+    "Closed", "AuthError", "NeedLogin", "JSONDecodeError", "ImageLimitError", "URLError", "TimeoutError",
+    "ConnectionError", "ConnectionRefusedError", "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+    "SSLError", "SSLEOFError", "SSLCertVerificationError", "HTTPException", "RemoteDisconnected", "OSError",
+}
+
+
+def _journal_code(exc: BaseException) -> str | None:
+    # * Provider codes and types are arbitrary input. Prefer a known terminal signal even if another
+    # * field reports overload, and never derive a code from the message or a nested diagnostic string.
+    candidates = [getattr(exc, "code", None)]
+    body = getattr(exc, "body", None)
+    if isinstance(body, str):
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict):
+            error = data.get("error")
+            if isinstance(error, dict):
+                candidates.extend((error.get("code"), error.get("type")))
+            else:
+                candidates.append(error)
+            candidates.extend((data.get("code"), data.get("type")))
+    codes = [code for code in candidates if isinstance(code, str) and code in JOURNAL_CODES]
+    if USAGE_LIMIT_CODE in codes:
+        return USAGE_LIMIT_CODE
+    return next((code for code in codes if code in NON_RETRYABLE_CODES), codes[0] if codes else None)
+
+
+def failure_fields(exc: BaseException) -> dict[str, Any]:
+    """Keep only structural evidence of a failed attempt, before retry handling wraps the exception."""
+    code = _journal_code(exc)
+    status = getattr(exc, "status", None)
+    if isinstance(exc, _providers.StreamFailure):
+        status = 429 if code == USAGE_LIMIT_CODE else 200
+    elif isinstance(exc, json.JSONDecodeError):
+        status = 200
+    elif type(status) is not int or not 100 <= status <= 599:
+        status = 0
+    kind = type(exc).__name__
+    if kind not in _ERROR_TYPES:
+        kind = "OSError" if isinstance(exc, OSError) else "ModelError"
+    message = kind + (f" HTTP {status}" if status else "") + (f" ({code})" if code else "")
+    return dict(status=status, code=code, error_type=kind, message=message)
 
 
 def _non_retryable_code(code: object) -> bool:

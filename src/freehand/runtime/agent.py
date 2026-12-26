@@ -151,7 +151,7 @@ RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
 OVERLOAD_DELAYS_S = (30, 90, 180)
 OVERLOAD_BUDGET_S = 900
-OVERLOAD_SIGNALS = {"server_is_overloaded", "server_overloaded", "service_unavailable_error", "overloaded_error"}
+OVERLOAD_SIGNALS = _errors.OVERLOAD_SIGNALS
 NETWORK_ERRORS = _errors.NETWORK_ERRORS
 NON_RETRYABLE_CODES = _errors.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = _errors.USAGE_LIMIT_CODE
@@ -492,6 +492,7 @@ class Agent:
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
             "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
+            "ws_fallbacks": 0, "retry_waits": 0, "last_error_code": None, "last_error_status": None,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
@@ -527,6 +528,11 @@ class Agent:
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
+        self._last_transport = "http"
+        self._reasoning_items_in = 0
+        self._continuation_reasoning: int | None = None
+        self._retry_waited = 0.0
+        self._pending_model_error: dict[str, Any] | None = None
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_meta: list[dict[str, Any]] = []
         self._returned_inbox: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
@@ -552,7 +558,7 @@ class Agent:
         self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
                                             lambda: self.observe("keepalive"), clock=keepalive_clock)
         self.keepalive_idle = False
-        self._keepalive_in_turn = False
+        self._in_turn = False
         self._keepalive_wire: tuple[dict[str, Any], str, dict[str, str]] | None = None
         self._keepalive_policy: _keepalive.Policy | None = None
         self._keepalive_reply: tuple[int, float, str | None, str] | None = None
@@ -1001,10 +1007,24 @@ class Agent:
         with self._journal_lock:
             rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
             path = self.log_dir / "journal.jsonl"
-            _message_ids.prepare_append(path)
-            with open(path, "a", encoding="utf-8") as f:
-                offset = f.tell()
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            boundary = _message_ids.prepare_append(path) or 0
+            offset = None
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    row = json.dumps(rec, ensure_ascii=False)
+                    offset = f.tell()
+                    f.write(row + "\n")
+            except OSError:
+                if offset == boundary and kind in ("model_error", "model_retry_wait", "transport_fallback"):
+                    # * A complete JSON object is readable even without LF. Only remove our own incomplete prefix.
+                    expected = row.encode("utf-8")
+                    with path.open("r+b") as stream:
+                        stream.seek(boundary)
+                        tail = stream.read(len(expected))
+                        if (0 < len(tail) < len(expected) and expected.startswith(tail)
+                                and stream.seek(0, 2) == boundary + len(tail)):
+                            stream.truncate(boundary)
+                raise
         if kind == "subagent_job" and fields.get("state") == "terminal":
             try:
                 self.subagent_totals(persist=True)
@@ -1893,12 +1913,60 @@ class Agent:
             return min(len(OVERLOAD_DELAYS_S), max(0, value)) if type(value) is int else default
         return min(100, max(0, int(default if value is None else value)))
 
+    def _model_route(self) -> dict[str, str]:
+        auth = self.meta.get("auth")
+        return dict(transport="websocket" if self._last_transport == "websocket" else "http",
+                    auth_kind=auth if auth in ("api_key", "chatgpt") else "none")
+
+    def _journal_diagnostic(self, kind: str, **fields: Any) -> None:
+        try:
+            self.journal(kind, **fields)
+        except (OSError, ValueError, RecursionError):
+            # * A diagnostic write must not change the retry budget or mask a provider failure.
+            self.observe("log", message=f"Cannot record {kind} in the session journal.")
+
+    def _model_error_context(self) -> dict[str, Any]:
+        tokens = self.meta.get("last_context_tokens")
+        return dict(**self._model_route(), input_tokens_last=tokens if type(tokens) is int else 0,
+                    retried_s=round(self._retry_waited, 2))
+
+    def _take_model_error(self, exc: BaseException | None = None) -> dict[str, Any]:
+        """Consume one attempt before a recovery (possibly a nested summary request) changes its context."""
+        fields, self._pending_model_error = self._pending_model_error, None
+        if fields is None:
+            if exc is None:
+                return {}
+            fields = _errors.failure_fields(exc)
+        fields.update(self._model_error_context())
+        if fields["error_type"] in ("AuthError", "NeedLogin"):
+            fields.update(transport="http", auth_kind="chatgpt")
+        return fields
+
+    def _journal_model_error(self, failure: dict[str, Any], *, terminal: bool) -> None:
+        self.meta.update(last_error_code=failure["code"], last_error_status=failure["status"])
+        self._journal_diagnostic("model_error", terminal=terminal, **failure)
+
+    def _intercept_model_error(self, exc: BaseException | None = None) -> dict[str, Any]:
+        failure = self._take_model_error(exc)
+        if failure:
+            self._journal_model_error(failure, terminal=False)
+        return failure
+
+    def _journal_retry_wait(self, layer: str, attempt: int, status: int | None, wait: float,
+                            failure: dict[str, Any]) -> None:
+        self.meta["retry_waits"] += 1
+        self._journal_diagnostic("model_retry_wait", layer=layer, attempt=attempt,
+                                 status=status if type(status) is int and 100 <= status <= 599 else None,
+                                 code=failure.get("code"), wait_s=round(wait, 2),
+                                 reason=failure.get("message", "Model request failed")[:300])
+
     def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
                  *, layer: str = "stream", max_retries: int | None = None) -> bool:
         # An explicitly configured legacy budget remains an additional cap on waits, not a request deadline.
         budget = self.cfg.get("retry_budget_s")
         if budget is not None and self._retry_waited + wait > float(budget):
             return False
+        self._journal_retry_wait(layer, attempt + 1, status, wait, self._intercept_model_error())
         self.log(f"model call failed ({reason}); retrying in {wait:g}s ({layer} retry {attempt + 1})")
         self.observe("retry", reason=reason, status=status, wait_s=wait, attempt=attempt + 1,
                      detail=detail[:2000], layer=layer, max_retries=max_retries,
@@ -1910,8 +1978,13 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
-    def fallback_http(self, detail: str) -> None:
+    def fallback_http(self, detail: str, *, error: Exception | None = None) -> None:
         self._ws_off = True
+        self._continuation_reasoning = None
+        failure = self._intercept_model_error(error)
+        self.meta["ws_fallbacks"] += 1
+        self._journal_diagnostic("transport_fallback", from_transport="websocket", to_transport="http",
+                                 detail=failure.get("message", "WebSocket retries exhausted")[:300])
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
@@ -1922,15 +1995,19 @@ class Agent:
         self._response_started = False
         self._response_retry_after: float | None = None
         self._last_transport = "http"
+        self._reasoning_items_in = 0
+        self._continuation_reasoning = None
         self._keepalive_reply = self._keepalive_wire = None
         self._keepalive_policy = None
         generation = self.keepalive.invalidate()
-        if self._keepalive_in_turn and not self._compacting and not self.keepalive.closed:
+        if self._in_turn and not self._compacting and not self.keepalive.closed:
             self._keepalive_policy = self.keepalive_policy()
         t1 = now()
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            if isinstance(exc, Exception) and not isinstance(exc, Cancelled):
+                self._pending_model_error = _errors.failure_fields(exc)
             if isinstance(exc, StreamFailure) and self._response_retry_after is not None:
                 exc.retry_after = max(self._response_retry_after, exc.retry_after or 0)
             self._keepalive_wire = None
@@ -2041,13 +2118,29 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
+        self._pending_model_error = None
+        self._retry_waited = 0.0
+        try:
+            return self._call_model()
+        except Cancelled:
+            self._intercept_model_error()
+            raise
+        except Exception as exc:
+            # * Only the caller knows whether a rejected history can be repaired or summarized.
+            recoverable = isinstance(exc, (ModelError, _auth.NeedLogin))
+            if recoverable and (self._in_turn or self._compacting):
+                raise
+            if recoverable or self._pending_model_error is not None:
+                self._journal_model_error(self._take_model_error(exc), terminal=not self._compacting)
+            raise
+
+    def _call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
         delayed = False
         waits = self._overload_waits if self._overload_waits is not None else []
         overload_limit = 0 if self._compacting else self._retry_limit("overload_max_retries")
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
-        self._retry_waited = 0.0
         last: Exception | None = None
         while True:
             self._check_cancel()
@@ -2058,6 +2151,7 @@ class Agent:
             except _auth.NeedLogin:
                 raise
             except _auth.AuthError as exc:
+                self._pending_model_error = _errors.failure_fields(exc)
                 self._check_cancel()
                 if delayed or retries >= limit or not self._backoff(
                         retry_delay(retries), f"sign-in refresh: {exc}", retries, max_retries=limit):
@@ -2081,6 +2175,7 @@ class Agent:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
                 if exc.status == 401 and kind == "chatgpt" and not refreshed and not delayed:
+                    self._intercept_model_error()
                     refreshed = force_refresh = True
                     continue
                 if last.terminal or _compaction.overflow(last) or (last.policy_capacity and exc.retry_after is None):
@@ -2154,6 +2249,7 @@ class Agent:
 
     def sending(self, body: dict[str, Any], key: str) -> None:
         """Capture the exact request, including any cache breakpoints on Chat message parts."""
+        self._reasoning_items_in = _providers.reasoning_items(body.get(key), messages=key == "messages")
         self._req = self.trace.request(body, key, self.meta["turn"])
 
     def _prompt_cache_block(self) -> dict[str, Any]:
@@ -2321,7 +2417,12 @@ class Agent:
         # * Intermediate WebSocket responses can be accounted before the main request commits its draft.
         committed = not self._compacting and not self.edited_pending
         accepted = m.get("pending_manual_images") if committed else None
+        continuation = self._continuation_reasoning
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     **self._model_route(), **({"ws_continuation": True} if continuation is not None else {}),
+                     reasoning_items_in=self._reasoning_items_in if continuation is None else 0,
+                     reasoning_items_out=(_providers.reasoning_items(resp.get("output")) if continuation is None
+                                          else continuation),
                      **({"accepted_images": accepted} if accepted else {}),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
@@ -2418,6 +2519,8 @@ class Agent:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
             # Keep the error out of model context; the person's original history remains authoritative.
+            if isinstance(exc, (ModelError, _auth.NeedLogin)):
+                self._intercept_model_error(exc)
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
             return False
@@ -2497,13 +2600,14 @@ class Agent:
         call = getattr(self._shell_call, "current", None)
         call_id = call.call_id if call else None
 
-        def reject(message: str) -> str:
+        def reject(message: str, error_kind: str = "invalid_args") -> str:
             if call_id is not None:
-                self.journal("tool_error", tool=self.command_tool, error=message[:3000], call_id=call_id)
+                self.journal("tool_error", tool=self.command_tool, error=message[:3000], call_id=call_id,
+                             error_kind=error_kind)
             return message
 
         if _subagent.tools_disabled():
-            return reject(f"{self.command_tool}: tools are disabled for this process; nothing was run")
+            return reject(f"{self.command_tool}: tools are disabled for this process; nothing was run", "disabled")
         options = self.cfg["bash_jobs"]
         if not call and options["enabled"] and ("background" in args or options.get("auto_background")):
             error = invalid_arguments(self.command_tool, args, background_capable=True)
@@ -2536,7 +2640,7 @@ class Agent:
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
-                return reject(f"{tool_name}: blocked by hook: {blocked}")
+                return reject(f"{tool_name}: blocked by hook: {blocked}", "disabled")
         if job:
             Path(cwd).mkdir(parents=True, exist_ok=True)
         t1 = now()

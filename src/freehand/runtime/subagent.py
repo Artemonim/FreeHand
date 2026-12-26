@@ -29,6 +29,7 @@ from typing import Any, Callable
 try:
     from . import atomicfile as _atomicfile
     from . import auth as _auth
+    from . import diagnostics as _diag
     from . import shellenv as _shellenv
     from . import subagent_audit as _audit
     from . import subagent_catalog as _catalog
@@ -38,6 +39,7 @@ try:
 except ImportError:
     import atomicfile as _atomicfile
     import auth as _auth
+    import diagnostics as _diag
     import shellenv as _shellenv
     import subagent_audit as _audit
     import subagent_catalog as _catalog
@@ -557,6 +559,7 @@ class _Call:
         self.timeout_kind = ""
         self.acp_progress: dict[str, Any] | None = None
         self.diagnostic_session: str | None = None
+        self.measurements: dict[str, Any] = {}
         self.require_status = False
         self.limit = DEFAULT_SUBAGENT["max_output_chars"]
         self.catalog_error = ""
@@ -1400,8 +1403,13 @@ def _freehand_stdout_session(state: _Call, attempt: dict[str, Any], sessions: Pa
     """Only the owned child's first record identifies a session when a timeout prevents a report."""
     if (state.provider != "Freehand" or state.status != "timed_out" or state.report is not None
             or not (attempt.get("timed_out") or state.exit_code == 124)
-            or state.cleanup_error or attempt.get("cleanup_error") or attempt.get("exit_code") is None
-            or "pid" not in attempt or "ended_ns" not in attempt
+            or state.cleanup_error or attempt.get("cleanup_error") or attempt.get("exit_code") is None):
+        return None
+    return _owned_freehand_session(state, attempt, sessions)
+
+
+def _owned_freehand_session(state: _Call, attempt: dict[str, Any], sessions: Path) -> str | None:
+    if ("pid" not in attempt or "ended_ns" not in attempt
             or not attempt.get("relay_run_dir") or not attempt.get("relay_stdout")):
         return None
     try:
@@ -1427,6 +1435,37 @@ def _freehand_stdout_session(state: _Call, attempt: dict[str, Any], sessions: Pa
         return sid
     except (OSError, ValueError, TypeError, RecursionError):
         return None
+
+
+def _diagnostic_identity(report: dict[str, Any], model: Any, cwd: Any) -> bool:
+    # * A partial report may omit fields, but a conflicting binding is never evidence for this child.
+    return (report.get("provider", "Freehand") == "Freehand" and report.get("model", model) == model
+            and ("cwd" not in report or (isinstance(report["cwd"], str) and isinstance(cwd, str)
+                                         and _same_dir(report["cwd"], cwd))))
+
+
+def _measure_child(agent: Any, state: _Call, before: dict[str, Any] | None) -> None:
+    """Use the child's own session even when an incomplete report cannot authorize a continuation."""
+    attempt = state.attempts[-1]
+    report = state.report or {}
+    if not report and "report" in attempt and _regular_file(Path(attempt["report"])):
+        # * A partial object without a status is ineligible for delivery, usage and resume.
+        report = _diag.read_meta(Path(attempt["report"]))
+        if state.status == "error":
+            state.measurements["error_code"] = _diag.failure_code(report, state.reason)
+    if state.provider != "Freehand":
+        return
+    sessions = _auth.home_path() / "sessions"
+    sid = report.get("session_id") or state.relay_session
+    if not sid:
+        sid = _owned_freehand_session(state, attempt, sessions)
+    if (not _diag.valid_session(sid) or sessions / sid == Path(agent.h)
+            or state.relay_session is not None and sid != state.relay_session
+            or not _diagnostic_identity(report, state.model, state.cwd)):
+        return
+    state.diagnostic_session = sid
+    prompt = _contract(state) if state.relay_session is not None else None
+    state.measurements.update(_diag.collect(sessions / sid, before, prompt))
 
 
 def _freehand_resumable_session(agent: Any, state: _Call, integrity: dict[str, Any]) -> str | None:
@@ -1649,6 +1688,7 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         # * Provider argv stays in the deleted envelope. Metadata keeps paths, not log text or secrets.
         return {
             **result, **state.start_meta, "reasoning": state.reasoning, "usage": state.usage,
+            "diagnostics": _diag.outcome(result, state.measurements, report),
             "requested_resume_id": state.resume_id,
             "job_id": state.job_id, "background": state.background,
             "relay_session_id": report.get("session_id") or freehand_sid or state.diagnostic_session,
@@ -1931,6 +1971,14 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
         agent._check_cancel()
         state.start_meta = dict(agent.info, session_id=agent.session_id, provider=state.provider, model=state.model,
                                 started_at=datetime.now(timezone.utc).isoformat())
+        state.start_meta["reasoning"] = _diag.reasoning(state.reasoning)
+        if state.provider == "Freehand":
+            state.start_meta["requested_resume_id"] = state.resume_id
+        if state.provider == "Freehand" and _diag.valid_session(state.relay_session):
+            directory = _auth.home_path() / "sessions" / state.relay_session
+            if directory != Path(agent.h):
+                state.start_meta.update(relay_session_id=state.relay_session,
+                                        diagnostics_baseline=_diag.baseline(directory))
         try:
             _write_json(state.call_dir / "meta.json", dict(state.start_meta, status="running"))
         except (OSError, ValueError) as exc:
@@ -1945,12 +1993,14 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
     finally:
         # * A shared audit can delay publication until the slowest child finishes.
         state.duration_s = time.monotonic() - started
+        before = state.start_meta.pop("diagnostics_baseline", {} if state.resume_id else None)
         if state.attempts:
             latest = state.attempts[-1]
             state.usage = _attempt_usage(state, latest)
             if state.resume_id and state.provider == "Freehand" and "pid" in latest and state.report is not None:
                 # * A report-less timeout provides no counters to replace the last observed baseline.
                 _update_resume_usage(agent, state)
+            _measure_child(agent, state, before)
     return None
 
 

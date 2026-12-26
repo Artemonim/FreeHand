@@ -141,12 +141,18 @@ def _tool_text(event: dict[str, Any]) -> str:
     return ""
 
 
+def is_bash_jobs_error(event: dict[str, Any]) -> bool:
+    """Structured bash_jobs failures retain their tool_result shape in history and replay."""
+    return (event.get("kind") == "tool_error" and event.get("tool") == "bash_jobs"
+            and isinstance(event.get("result"), dict))
+
+
 def _info(entry: Entry) -> dict[str, Any]:
     if isinstance(entry, history_reports.Report):
         event = entry.end
         return {k: event[k] for k in ("msg_id", "kind", "job_id", "batch_id", "index", "route", "status")
                 if k in event}
-    info = {"msg_id": entry["msg_id"], "kind": entry["kind"]}
+    info = {"msg_id": entry["msg_id"], "kind": "tool_result" if is_bash_jobs_error(entry) else entry["kind"]}
     if isinstance(entry.get("tool"), str):
         info["tool"] = entry["tool"][:64]
     if "attachments" in entry:

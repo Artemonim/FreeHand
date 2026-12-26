@@ -895,6 +895,19 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diag(args: argparse.Namespace) -> int:
+    from freehand import diag
+    if not 0 < args.days * 86400 < float("inf"):
+        print("freehand diag requires a positive, finite number of days.", file=sys.stderr)
+        return 2
+    groups = diag.collect(auth.home_path(), args.days, args.route, args.provider)
+    if args.json:
+        print(json.dumps({"days": args.days, "groups": groups}, allow_nan=False))
+    else:
+        print(diag.table(groups))
+    return 0
+
+
 def update_command(prefix: Path, package_file: Path) -> list[str] | None:
     """How to upgrade this installation, judged by what installed it; None for a source checkout."""
     if "site-packages" not in package_file.resolve().parts:
@@ -1016,6 +1029,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
     p.set_defaults(func=cmd_stats)
+    p = sub.add_parser("diag", help="compare completed subagent jobs from local metadata, read-only")
+    p.add_argument("--days", type=float, default=7, help="look back this many days (default 7)")
+    p.add_argument("--route", help="exact route alias, ignoring case")
+    p.add_argument("--provider", help="relay provider, e.g. Freehand or Codex")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print the report as JSON")
+    p.set_defaults(func=cmd_diag)
     sub.add_parser("doctor", help="offline environment and security self-check (no API calls)").set_defaults(
         func=cmd_doctor)
     p = sub.add_parser("gc", help="reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)")
@@ -1078,6 +1097,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_cli(args: argparse.Namespace, windows: bool) -> int:
+    # * Diagnostics must work on an absent or damaged home without initializing it or migrating settings.
+    if args.command == "diag":
+        return int(args.func(args))
     if windows:
         if args.command not in {None, "doctor", "web", "status", "login", "logout", "skills"}:
             return _headless_error("Use WSL2 for this command (`wsl --install`). Native Windows supports "

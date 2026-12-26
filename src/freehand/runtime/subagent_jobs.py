@@ -8,17 +8,17 @@ import math
 import re
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import message_ids
+    from . import auth, diagnostics, message_ids, subagent_progress, subagent_usage
     from . import subagent as relay
-    from . import subagent_progress
-    from . import subagent_usage
 else:
+    import auth
+    import diagnostics
     import message_ids
     import subagent as relay
     import subagent_progress
@@ -137,6 +137,7 @@ class _Job:
         self.indexed = False
         self.settled = False
         self.claimed = False
+        self.resume_overlap = False
         self.worker: Future = Future()
         self.tools_gate = agent.tools_gate
         self._cancel = threading.Event()
@@ -450,6 +451,7 @@ class Manager:
         self.pending = _Pending(agent)
         self.changed = threading.Condition()
         self.jobs: dict[str, _Job] = {}
+        self.resuming: set[_Job] = set()
         self.queue: deque[_Job] = deque()
         self.workers: set[threading.Thread] = set()
         self.limit = 1
@@ -579,6 +581,24 @@ class Manager:
                 if len(self.jobs) <= _RECENT_JOBS:
                     break
 
+    def _execute(self, job: _Job) -> BaseException | None:
+        call = job.call
+        if call.provider != "Freehand" or not call.relay_session:
+            return relay.execute(job, call, self.cancelled)
+        # * Concurrent attempts can see the same appended bytes, even if only one wins the child lease.
+        with self.changed:
+            for other in self.resuming:
+                if other.call.relay_session == call.relay_session:
+                    other.resume_overlap = job.resume_overlap = True
+            self.resuming.add(job)
+        try:
+            return relay.execute(job, call, self.cancelled)
+        finally:
+            with self.changed:
+                self.resuming.discard(job)
+                if job.resume_overlap:
+                    call.measurements.clear()
+
     def _process(self, job: _Job) -> None:
         call = job.call
         stop = None
@@ -589,7 +609,7 @@ class Manager:
                 relay._wait_gate(job)
                 if call.audit is not None and call.audit.before is None:
                     self.workspace.scan(job, call.audit, job.exclude, before=True)
-            stop = relay.execute(job, call, self.cancelled)
+            stop = self._execute(job)
             if (stop is None and call.audit and (job.background or len(call.audit.states) > 1)
                     and call.audit.before.strategy != "none"):
                 # * The process has exited, but only the final workspace audit can authorize a success.
@@ -1030,6 +1050,18 @@ class Manager:
                     terminal[key] = offset, event
         if unresolved:
             raise next(iter(unresolved.values()))
+        sessions: Counter[str] = Counter()
+        for path, meta in records.values():
+            if meta.get("provider") != "Freehand":
+                continue
+            # * Only an explicit new launch rules out a lost resume boundary on a legacy running marker.
+            if meta.get("requested_resume_id", "") is None and not meta.get("relay_session_id"):
+                report = diagnostics.read_meta(path.with_name("report.json"))
+                if diagnostics.valid_session(report.get("session_id")) and relay._diagnostic_identity(
+                        report, meta.get("model"), meta.get("cwd")):
+                    meta["relay_session_id"] = report["session_id"]
+            if diagnostics.valid_session(meta.get("relay_session_id")):
+                sessions[meta["relay_session_id"]] += 1
         for key, (path, meta) in records.items():
             previous = latest.get(key, {})
             # * A queued sibling can move to background before its first running document exists.
@@ -1062,7 +1094,20 @@ class Manager:
                 # * A crash between the terminal append and indexing leaves the running marker for retry.
                 if meta["background"] and result["status"] == "interrupted":
                     self.pending.update(add=(offset, result))
+                # * Only the local document gains diagnostics. Pending delivery hashes the original result.
+                sid = meta.get("relay_session_id")
+                before = meta.pop("diagnostics_baseline", None)
+                measurements = {}
+                if meta.get("provider") == "Freehand" and diagnostics.valid_session(sid) and sessions[sid] == 1:
+                    child = auth.home_path() / "sessions" / sid
+                    if child != self.agent.h:
+                        if meta.get("requested_resume_id", "") is None and before is None:
+                            measurements = diagnostics.collect(child, None)
+                        elif isinstance(before, dict):
+                            prompt = diagnostics.recovery_prompt(path.with_name("prompt.md"))
+                            measurements = diagnostics.collect(child, before, prompt)
                 relay._write_json(path, {**result, **meta, "status": result["status"], "result": result,
+                                         "diagnostics": diagnostics.outcome(result, measurements, {}),
                                          "usage": event.get("usage", subagent_usage.normalize())})
             except (OSError, ValueError, RecursionError) as exc:
                 if strict:

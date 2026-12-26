@@ -23,6 +23,42 @@ PROMPT_NOTE = ("\nPrefer write_file to create, overwrite or append to UTF-8 file
                "Use edit_file for precise text replacements, with enough context to match uniquely.\n")
 
 
+class FileToolError(ValueError):
+    """A file operation rejection with a stable category independent of paths and message text."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def error_kind(exc: Exception) -> str:
+    if isinstance(exc, FileToolError):
+        return exc.kind
+    if isinstance(exc, FileNotFoundError):
+        return "not_found"
+    if isinstance(exc, IsADirectoryError):
+        return "not_regular_file"
+    if isinstance(exc, InterruptedError):
+        return "interrupted"
+    if isinstance(exc, OSError):
+        return "io_error"
+    return "unknown"
+
+
+def payload_sizes(name: str, args: Any) -> dict[str, int]:
+    """Count supplied text even when only part of the proposed operation validates."""
+    fields = args if isinstance(args, dict) else {}
+    if name == "write_file":
+        content = fields.get("content")
+        return {"content_chars": len(content) if isinstance(content, str) else 0}
+    edits = fields.get("edits")
+    if not isinstance(edits, list):
+        return {"edit_count": 0, "edits_chars": 0}
+    chars = sum(len(edit[key]) for edit in edits if isinstance(edit, dict)
+                for key in ("old_text", "new_text") if isinstance(edit.get(key), str))
+    return {"edit_count": len(edits), "edits_chars": chars}
+
+
 def settings(raw: Any) -> dict[str, bool]:
     if not isinstance(raw, dict) or type(raw.get("enabled", DEFAULTS["enabled"])) is not bool:
         raise ValueError("file_tools must be an object with a boolean enabled setting")
@@ -95,7 +131,7 @@ def _replace(text: str, edit: dict[str, Any], index: int, eol: str) -> str:
     new = edit["new_text"].replace("\r\n", "\n").replace("\n", eol)
     start = normalized.find(old)
     if start < 0:
-        raise ValueError(f"edits[{index}]: 0 matches")
+        raise FileToolError("no_match", f"edits[{index}]: 0 matches")
     if not edit.get("replace_all") and normalized.find(old, start + 1) >= 0:
         count, lines, previous, line = 0, [], 0, 1
         while start >= 0:
@@ -106,8 +142,8 @@ def _replace(text: str, edit: dict[str, Any], index: int, eol: str) -> str:
                 previous = start
             start = normalized.find(old, start + 1)
         where = ", ".join(lines) + (", ..." if count > len(lines) else "")
-        raise ValueError(f"edits[{index}]: {count} matches found at lines {where}; "
-                         "pass more context or replace_all=true")
+        raise FileToolError("ambiguous_match", f"edits[{index}]: {count} matches found at lines {where}; "
+                            "pass more context or replace_all=true")
     if "\r\n" not in text:
         return text.replace(old, new)
     # * Each CRLF before an LF-based offset contributes one extra character in the original.
@@ -202,7 +238,7 @@ def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[
             raise
         info = None
     if info is not None and not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{label} is not a regular file")
+        raise FileToolError("not_regular_file", f"{label} is not a regular file")
     if not any(path.name.casefold() == n.casefold() for n in (*context_files.PROJECT_FILES, "SKILL.md")):
         written = None
     if name == "write_file":
@@ -232,11 +268,11 @@ def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[
 
     raw = path.read_bytes()
     if b"\0" in raw:
-        raise ValueError(f"{label} contains NUL bytes and cannot be edited as text")
+        raise FileToolError("binary_nul", f"{label} contains NUL bytes and cannot be edited as text")
     try:
         before = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise ValueError(f"{label} is not valid UTF-8") from None
+        raise FileToolError("invalid_utf8", f"{label} is not valid UTF-8") from None
     eol = "\r\n" if before.count("\r\n") * 2 > before.count("\n") else "\n"
     after = before
     for i, edit in enumerate(args["edits"]):

@@ -726,7 +726,9 @@ def test_invalid_tool_arguments_fail_before_launch(tmp_path, make_agent, name, a
         assert errors and errors[0]["tool"] == tool and arg_name in errors[0]["error"]
         assert arg_name in output
     else:
-        assert not errors
+        error, = errors
+        assert error["tool"] == expected_name and error["call_id"] == f"call_{expected_name}_1"
+        assert error["error_kind"] == "invalid_args"
         result = json.loads(output)
         assert result["status"] == "error" and result["reason"].strip()
         if arg_name is not None:

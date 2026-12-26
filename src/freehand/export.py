@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import __version__, session, usercommands
-from freehand.runtime import attachments, filetools, imagetool, legacy, subagent_usage
+from freehand.runtime import attachments, filetools, imagetool, legacy, session_history, subagent_usage
 from freehand.runtime.agent import COMMAND_TOOLS, image_mime
 from freehand.textutil import compaction_note, edit_note, viewed_note
 
@@ -263,6 +263,8 @@ def _paired_tools(d: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any] | No
         pending.clear()
 
     for ev in journal(d):
+        if session_history.is_bash_jobs_error(ev):
+            ev = dict(ev, kind="tool_result")
         kind = ev.get("kind")
         call_id = ev.get("call_id")
         key = (ev.get("turn"), call_id) if isinstance(call_id, str) and call_id else None
@@ -604,7 +606,7 @@ def _subagent_payload(result: Any) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(result, dict):
         return None, ""
     # * A journal envelope carries the object under result. A result object has status itself.
-    envelope = result.get("kind") == "tool_result" or (
+    envelope = result.get("kind") == "tool_result" or session_history.is_bash_jobs_error(result) or (
         result.get("tool") == "subagent" and "result" in result and "status" not in result)
     if envelope:
         inner = result.get("result")

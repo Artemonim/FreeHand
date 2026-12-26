@@ -35,7 +35,7 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
     completed = False
     agent._failed_request = False
     agent._overload_waits = []
-    agent._keepalive_in_turn = True
+    agent._in_turn = True
     try:
         status, summary = agent._run_turn(interactive)
         if status != "replied":
@@ -50,7 +50,7 @@ def run_turn(agent: Any, interactive: bool, deps: LoopDependencies) -> tuple[str
         raise
     finally:
         agent._overload_waits = None
-        agent._keepalive_in_turn = False
+        agent._in_turn = False
         agent._keepalive_reply = agent._keepalive_wire = agent._keepalive_policy = None
         if not completed:
             agent.keepalive.invalidate()
@@ -106,18 +106,27 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 checkpoint = deps.compaction.usage_checkpoint(agent) if enabled else None
                 resp = agent.call_model()
         except ModelError as exc:
+            failure = agent._take_model_error(exc)
             # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
             if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
+                agent._journal_model_error(failure, terminal=True)
                 agent._failed_request = True
                 return "error", agent.failure_text(exc)
             if deps.compaction.overflow(exc):
-                if not overflow_compacted and agent.compact_context(force=True):
+                # * A user interrupt during the summary still leaves one intercepted overflow attempt.
+                recovered = None
+                try:
+                    recovered = not overflow_compacted and agent.compact_context(force=True)
+                finally:
+                    agent._journal_model_error(failure, terminal=recovered is False)
+                if recovered:
                     overflow_compacted = True
                     continue
                 window = f" of {int(agent.cfg['context_window']):,}" if agent.cfg.get("context_window") else ""
                 return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                         f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
             if agent.edited_pending and exc.rejects_transcript_edit() and agent._last_good.is_file():
+                agent._journal_model_error(failure, terminal=False)
                 # * The rejection applies only to the submitted revision. Validate a newer edit separately.
                 if agent.load_transcript_if_edited(when="mid-turn"):
                     continue
@@ -134,12 +143,14 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 agent.save_meta()
                 continue
             if exc.status == 400 and deps.unpaired.search(exc.body) and agent.repair_tool_pairs():
+                agent._journal_model_error(failure, terminal=False)
                 continue
             image_rejected = ((exc.status in (400, 422)
                                and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
                                     or deps.image_input_error(exc.body)))
                               or (exc.status == 200 and deps.image_input_error(exc.body)))
             if image_rejected and agent._strip_images():
+                agent._journal_model_error(failure, terminal=False)
                 # A rejected image part poisons every later request, including crash resumes: drop the attachments
                 # and keep going rather than losing the run.
                 # strip_images already leaves the existing rejection marker in place of each image.
@@ -153,6 +164,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 continue
             if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
                     and agent.provider.strip_reasoning(agent.items)):
+                agent._journal_model_error(failure, terminal=False)
                 # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
                 agent.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
                                   "they were removed from your transcript. Error: " + exc.body[:1000])
@@ -160,6 +172,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 agent.save_transcript()
                 agent.save_meta()
                 continue
+            agent._journal_model_error(failure, terminal=True)
             if exc.code == deps.usage_limit_code:
                 return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                f"of it). Manage usage: {deps.auth.USAGE_URL}")
@@ -173,6 +186,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
             agent._failed_request = True
             return "error", agent.failure_text(exc)
         except deps.auth.NeedLogin as exc:
+            agent._journal_model_error(agent._take_model_error(exc), terminal=True)
             return "error", f"{exc}"
         accepted_edit = agent.edited_pending
         agent.edited_pending = False      # the API accepted what we sent
@@ -199,6 +213,9 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
             # A completed API request can still contain no answer. Retry without adding empty assistant turns
             # or extra harness notes to the context; the trace and usage keep every attempt.
             empty_replies += 1
+            failure = dict(**agent._model_error_context(), status=200, code=None, error_type="EmptyReply",
+                           message="Empty model reply")
+            agent._journal_model_error(failure, terminal=empty_replies >= 3)
             agent.items.extend(item for item in new_items if item.get("role") == "user")
             agent.save_transcript()
             agent.save_meta()
@@ -206,6 +223,7 @@ def run_turn_loop(agent: Any, interactive: bool, deps: LoopDependencies) -> tupl
                 return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
                                  "no final answer was received")
             delay = deps.retry_delay_s()
+            agent._journal_retry_wait("empty", empty_replies, None, delay, failure)
             agent.log(f"model returned no assistant text or tool calls; retrying in {delay:g}s "
                       f"({empty_replies}/2)")
             agent.observe("retry", reason="the model sent an empty reply", status=None, wait_s=delay,
