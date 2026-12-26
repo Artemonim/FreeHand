@@ -578,6 +578,13 @@ function Invoke-CiPipeline {
 
 function Write-CiReport {
     $report.metrics['test_workers'] = $workersInfo
+    # * Queue wait belongs to this invocation, even when every stage replays a cached result.
+    $report.metrics.Remove('queue_wait_ms')
+    $waitMs = 0L
+    if ($IsWindows -and $env:CI_QUEUE_WAIT_MS -cmatch '\A[0-9]+\z' -and
+        [long]::TryParse($env:CI_QUEUE_WAIT_MS, [ref]$waitMs)) {
+        $report.metrics['queue_wait_ms'] = $waitMs
+    }
     $report.finished_at_utc = [datetime]::UtcNow.ToString('o')
     $report.duration_ms = $clock.ElapsedMilliseconds
     $report.ci.passed = $report.status -ne 'fail'

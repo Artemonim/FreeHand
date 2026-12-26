@@ -11,15 +11,19 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from waiting import wait_until
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +150,45 @@ requires_windows_ci = pytest.mark.skipif(
     bool(CI_MISSING) or not WINDOWS,
     reason="Windows Bash cache identity requires Windows local CI prerequisites",
 )
+
+CIQ_SHIM = '''"""Run the real CI command without contacting the machine queue."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser(allow_abbrev=False)
+parser.add_argument("command", choices=["exec"])
+parser.add_argument("--project", required=True)
+parser.add_argument("--root", required=True)
+parser.add_argument("--label", required=True)
+args = sys.argv[1:]
+if "--" not in args:
+    parser.error("missing command separator")
+separator = args.index("--")
+parser.parse_args(args[:separator])
+child = args[separator + 1:]
+if not child:
+    parser.error("missing child command")
+if log := os.environ.get("FAKE_CIQ_LOG"):
+    with Path(log).open("a", encoding="utf-8") as stream:
+        print(json.dumps(args), file=stream)
+if code := os.environ.get("FAKE_CIQ_EXIT"):
+    sys.exit(int(code))
+os.environ["CI_QUEUE_WAIT_MS"] = os.environ.get("FAKE_CIQ_WAIT_MS", "0")
+# * A windowless child needs explicit handles for the launcher's separate output pipes.
+result = subprocess.run(
+    child,
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    creationflags=subprocess.CREATE_NO_WINDOW,
+)
+sys.exit(result.returncode)
+'''
+
 
 UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
 from datetime import datetime
@@ -595,7 +638,7 @@ LAUNCHER_TEMPLATE = """using System;
 using System.Diagnostics;
 using System.Text;
 
-public static class FakeUvLauncher
+public static class FakeToolLauncher
 {
     private static string Quote(string value)
     {
@@ -688,26 +731,35 @@ def ci_shims(tmp_path_factory):
     (psmodule / "PSScriptAnalyzer.psm1").write_text(FAKE_PSM1, encoding="utf-8")
     psmodules = directory / "psmodules"
     if WINDOWS:
-        source = directory / "launcher.cs"
-        source.write_text(
-            _launcher_source(sys.executable, str(uv_shim)), encoding="utf-8"
-        )
+        ciq_shim = directory / "ciq_shim.py"
+        ciq_shim.write_text(CIQ_SHIM, encoding="utf-8")
         compiler = _csharp_compiler()
         assert compiler is not None
-        result = subprocess.run(
-            [
-                str(compiler),
-                "/nologo",
-                "/target:exe",
-                "/out:uv.exe",
-                "launcher.cs",
-            ],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+        ciq_directory = directory / "ciq-bin"
+        ciq_directory.mkdir()
+        for tool, shim, out_dir in (
+            ("uv", uv_shim, directory),
+            ("ciq", ciq_shim, ciq_directory),
+        ):
+            source = directory / f"{tool}.cs"
+            source.write_text(
+                _launcher_source(sys.executable, str(shim)), encoding="utf-8"
+            )
+            result = subprocess.run(
+                [
+                    str(compiler),
+                    "/nologo",
+                    "/target:exe",
+                    f"/out:{out_dir / (tool + '.exe')}",
+                    source.name,
+                ],
+                cwd=directory,
+                env=_clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
         npm = directory / "npm.cmd"
         # * Keep the .cmd file ASCII: cmd expands the interpreter from env and the shim from its folder.
         npm.write_text(
@@ -719,6 +771,7 @@ def ci_shims(tmp_path_factory):
         return {
             "dir": directory,
             "uv": directory / "uv.exe",
+            "ciq": ciq_directory / "ciq.exe",
             "npm": npm,
             "psmodules": psmodules,
         }
@@ -736,11 +789,11 @@ def ci_shims(tmp_path_factory):
 
 
 def _clean_env() -> dict[str, str]:
-    """Copy the ambient environment without host Git config injection or checkout overrides."""
+    """Keep checkout overrides and the parent CI lease out of fixture processes."""
     env = os.environ.copy()
     for key in list(env):
         upper = key.upper()
-        if upper.startswith("GIT_CONFIG_") or upper in {
+        if upper.startswith(("GIT_CONFIG_", "CI_QUEUE_", "FAKE_CIQ_")) or upper in {
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
@@ -749,6 +802,9 @@ def _clean_env() -> dict[str, str]:
             "GIT_COMMON_DIR",
         }:
             env.pop(key)
+    env["CI_QUEUE_TEST_SESSION"] = "1"
+    # * Without CI_QUEUE_AUTH_TOKEN_FILE, a real client rejects this endpoint before profile lookup or network I/O.
+    env["CI_QUEUE_ENDPOINT"] = "127.0.0.1:1"
     return env
 
 
@@ -886,7 +942,12 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
         if upper.startswith("NPM_CONFIG_") or upper == "NODE_ENV":
             env.pop(key)
     path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
-    env[path_key] = str(shims["dir"]) + os.pathsep + env.get(path_key, "")
+    path_entries = [str(shims["dir"])]
+    if "ciq" in shims:
+        # * Keep uv/npm shims ahead of a ciq directory that may also contain host tool binaries.
+        path_entries.append(str(Path(shims["ciq"]).parent))
+    path_entries.append(env.get(path_key, ""))
+    env[path_key] = os.pathsep.join(path_entries)
     module_key = next(
         (key for key in env if key.upper() == "PSMODULEPATH"), "PSModulePath"
     )
@@ -4640,3 +4701,480 @@ def test_coverage_plugin_measures_serial_and_worker_runs(tmp_path):
     executed_b = combine_and_executed(env_b, cov_b, tmp_path / "cov-b.json")
     assert right_line in executed_b
     assert left_line not in executed_b
+
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_REAL_CIQ = shutil.which("ciq.exe") if WINDOWS else None
+_REAL_CIQD = shutil.which("ciqd.exe") if WINDOWS else None
+_ALL_SWITCHES = (
+    "-Fast",
+    "-SkipLaunch",
+    "-SkipBrowser",
+    "-SkipCoverage",
+    "-SkipSecurity",
+    "-SkipBuild",
+    "-NoCache",
+    "-ForceAll",
+    "-Clean",
+)
+_PS_FILE = (PWSH, "-NoProfile", "-NonInteractive", "-File")
+
+
+def _same_path(left: Path | str, right: Path | str) -> bool:
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(
+        os.path.realpath(right)
+    )
+
+
+def _option_value(tokens: list[str], option: str) -> str:
+    assert option in tokens and tokens.index(option) + 1 < len(tokens), option
+    return tokens[tokens.index(option) + 1]
+
+
+def _run_build_script(root: Path, env: dict[str, str], *args: str):
+    argv = [*_PS_FILE, str(root / "tools/ci/build.ps1"), *args]
+    return subprocess.run(
+        argv,
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        check=False,
+        creationflags=_NO_WINDOW,
+    )
+
+
+@pytest.mark.skipif(not WINDOWS, reason="ciq exec wrapper is Windows-only")
+@requires_ci
+def test_ci_windows_ciq_exec_contract_forwards_flags_and_label(tmp_path, ci_shims):
+    parent = tmp_path / "checkout with spaces"
+    parent.mkdir()
+    root = _make_fixture(parent)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    cases = [
+        (
+            _ALL_SWITCHES,
+            "Fast",
+            {"-TestWorkers": "0", "-StageTimeoutSec": "0", "-HeartbeatSec": "7"},
+        ),
+        (("-SkipLaunch",), "Full", {"-HeartbeatSec": "15"}),
+    ]
+    for switches, label, numbers in cases:
+        cli_args = [*switches, *[item for pair in numbers.items() for item in pair]]
+        log = tmp_path / "ciq-calls.jsonl"
+        ulog = tmp_path / "uv-calls.jsonl"
+        log.unlink(missing_ok=True)
+        ulog.unlink(missing_ok=True)
+        env = _base_env(
+            ci_shims,
+            bash,
+            FAKE_CIQ_LOG=str(log),
+            FAKE_CIQ_EXIT="0",
+            FAKE_UV_LOG=str(ulog),
+        )
+        result = _run_ci(root, env, *cli_args, timeout=120)
+        assert result.returncode == 0, result.stderr
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        logged = json.loads(lines[0])
+        assert logged[0] == "exec" and logged.count("--") == 1
+        separator = logged.index("--")
+        options = logged[1:separator]
+        assert _option_value(options, "--project") == "freehand"
+        assert _same_path(_option_value(options, "--root"), root)
+        assert _option_value(options, "--label") == label
+        tail = logged[separator + 1 :]
+        assert tail[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-File"]
+        assert _same_path(tail[4], root / "tools/ci/build.ps1")
+        forwarded = tail[5:]
+        assert all(value.lower() not in ("$true", "true") for value in forwarded)
+        present = [token for token in forwarded if token in _ALL_SWITCHES]
+        assert len(present) == len(switches) and set(present) == set(switches)
+        for flag, value in numbers.items():
+            assert _option_value(forwarded, flag) == value
+        # * FAKE_CIQ_EXIT stops before the child; fallback into build.ps1 would create these.
+        assert not (root / ".ci_cache/report.json").exists()
+        assert not ulog.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="ciq exit code contract is Windows-only")
+@requires_ci
+def test_ci_windows_ciq_exit_codes_propagate_without_ci_side_effects(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    log = tmp_path / "ciq-calls.jsonl"
+    ulog = tmp_path / "uv-calls.jsonl"
+    for code in range(120, 131):
+        log.unlink(missing_ok=True)
+        env = _base_env(
+            ci_shims,
+            bash,
+            FAKE_CIQ_LOG=str(log),
+            FAKE_CIQ_EXIT=str(code),
+            FAKE_UV_LOG=str(ulog),
+        )
+        result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+        assert result.returncode == code, result.stderr
+        calls = [
+            json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(calls) == 1 and calls[0][0] == "exec"
+        assert not (root / ".ci_cache/report.json").exists()
+        assert not (root / ".enforcer").exists() and not ulog.exists()
+
+
+@pytest.mark.skipif(
+    not WINDOWS, reason="ciq validation bypass contract is Windows-only"
+)
+@requires_ci
+def test_ci_windows_early_validation_paths_never_call_ciq(tmp_path, ci_shims):
+    base = tmp_path / "validation"
+    base.mkdir()
+    root = _make_fixture(base, project_environment=False)
+    log = tmp_path / "ciq-calls.jsonl"
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    env = _base_env(ci_shims, bash, FAKE_CIQ_LOG=str(log), FAKE_CIQ_EXIT="0")
+    missing = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert missing.returncode == 1 and not (root / ".ci_cache").exists()
+    assert not log.exists()
+
+    _write_fake_project_environment(root / ".ci_cache/venv313")
+    for help_flag in ("-Help", "-h", "-?"):
+        assert _run_ci(root, env, help_flag).returncode == 0
+        assert not log.exists()
+    for bad_args in (["-Unknown"], ["-TestWorkers", "-1"], ["-HeartbeatSec", "0"]):
+        assert _run_ci(root, env, *bad_args).returncode == 2, bad_args
+        assert not log.exists()
+    assert not (root / ".ci_cache/report.json").exists()
+    assert not (root / ".enforcer").exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows ciq client lookup contract")
+@requires_ci
+def test_ci_windows_missing_ciq_client_fails_closed_without_fallback(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    ulog = tmp_path / "uv-calls.jsonl"
+    env = _base_env(
+        ci_shims, _make_fake_bash(tmp_path / "bash/bash.exe"), FAKE_UV_LOG=str(ulog)
+    )
+    _set_env(env, "PATH", str(empty_bin))
+    assert shutil.which("ciq.exe", path=env["PATH"]) is None
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 1 and "ciq" in result.stderr.lower()
+    assert not (root / ".ci_cache/report.json").exists()
+    assert not (root / ".ci_cache/logs").exists()
+    assert not (root / ".enforcer").exists() and not ulog.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="queue_wait_ms report contract on Windows")
+@requires_ci
+def test_ci_windows_queue_wait_ms_report_and_env_isolation(
+    tmp_path, ci_shims, monkeypatch
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    parent_log = tmp_path / "parent-ciq.jsonl"
+    child_log = tmp_path / "child-ciq.jsonl"
+    monkeypatch.setenv("FAKE_CIQ_EXIT", "125")
+    monkeypatch.setenv("FAKE_CIQ_LOG", str(parent_log))
+    monkeypatch.setenv("FAKE_CIQ_WAIT_MS", "888888")
+    monkeypatch.setenv("CI_QUEUE_WAIT_MS", "888888")
+    monkeypatch.setenv("CI_QUEUE_LEASE_TOKEN", "parent-lease-sentinel")
+    monkeypatch.setenv("CI_QUEUE_INVOCATION_ID", "parent-invocation-sentinel")
+
+    args = ("-Fast", "-SkipLaunch", "-TestWorkers", "2")
+    first_env = _base_env(
+        ci_shims, bash, FAKE_CIQ_WAIT_MS="4321", FAKE_CIQ_LOG=str(child_log)
+    )
+    # * Key names only at the child boundary; parent lease/wait values never enter the child env.
+    forbidden = (
+        "FAKE_CIQ_EXIT",
+        "CI_QUEUE_WAIT_MS",
+        "CI_QUEUE_LEASE_TOKEN",
+        "CI_QUEUE_INVOCATION_ID",
+    )
+    assert all(key not in first_env for key in forbidden)
+    first = _run_ci(root, first_env, *args)
+    assert first.returncode == 0
+    report = _load_report(root)
+    _validate_report(report)
+    assert type(report["metrics"]["queue_wait_ms"]) is int
+    assert report["metrics"]["queue_wait_ms"] == 4321
+    assert len(child_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert not parent_log.exists()
+
+    # * A cache hit with no shim override publishes explicit 0 instead of a stale queue wait.
+    second_env = _base_env(ci_shims, bash)
+    second = _run_ci(root, second_env, *args)
+    assert second.returncode == 0
+    cached_report = _load_report(root)
+    _validate_report(cached_report)
+    assert all(
+        _stages(cached_report)[name]["status"] == "cached" for name in FAST_ACTIVE
+    )
+    assert type(cached_report["metrics"]["queue_wait_ms"]) is int
+    assert cached_report["metrics"]["queue_wait_ms"] == 0
+
+    # * Direct build.ps1 calls omit queue_wait_ms unless CI_QUEUE_WAIT_MS is a non-negative integer.
+    missing = _run_build_script(root, second_env, *args)
+    assert missing.returncode == 0, missing.stderr
+    assert "queue_wait_ms" not in _load_report(root)["metrics"]
+    bad_env = _base_env(ci_shims, bash)
+    for bad_value in ("-12", "abc", "12.5"):
+        _set_env(bad_env, "CI_QUEUE_WAIT_MS", bad_value)
+        bad = _run_build_script(root, bad_env, *args)
+        assert bad.returncode == 0, bad_value
+        bad_report = _load_report(root)
+        _validate_report(bad_report)
+        assert "queue_wait_ms" not in bad_report["metrics"]
+
+
+@pytest.mark.posix_only
+@requires_ci
+def test_ci_posix_direct_path_ignores_queue_wait_env(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    env = _base_env(ci_shims, _make_fake_bash(tmp_path / "bash/bash.exe"))
+    env["CI_QUEUE_WAIT_MS"] = "777"
+    result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert result.returncode == 0
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["profile"] == "Fast" and "queue_wait_ms" not in report["metrics"]
+
+
+@pytest.fixture
+def ephemeral_ciqd(tmp_path):
+    if not WINDOWS or not _REAL_CIQ or not _REAL_CIQD:
+        pytest.skip("Real ciq.exe and ciqd.exe on Windows are required")
+    from freehand.runtime import winprocess
+
+    token_file = tmp_path / "auth.token"
+    token_file.write_text(secrets.token_hex(32), encoding="ascii")
+    state_dir = tmp_path / "ciqd-state"
+    state_dir.mkdir()
+    ready_file = tmp_path / "ciqd-ready.txt"
+    daemon_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(("CI_QUEUE_", "FAKE_CIQ_"))
+    }
+    daemon_env["CI_QUEUE_TEST_SESSION"] = "1"
+    client_env = dict(daemon_env)
+    client_env.update(
+        CI_QUEUE_AUTH_TOKEN_FILE=str(token_file), CI_QUEUE_STATE_DIR=str(state_dir)
+    )
+    client_env.pop("CI_QUEUE_ENDPOINT", None)
+    stack = ExitStack()
+    log_paths = {}
+
+    def spawn(argv, run_env, cwd, name, stdin=None):
+        log_path = tmp_path / f"{name}.log"
+        with ExitStack() as streams:
+            if stdin is None:
+                stdin = streams.enter_context(open(os.devnull, "rb"))
+            handle = streams.enter_context(log_path.open("wb"))
+            proc = winprocess.start_stdio(
+                argv,
+                cwd=str(cwd),
+                env=run_env,
+                stdin=stdin,
+                stdout=handle,
+                stderr=handle,
+            )
+        # * LIFO runs terminate_tree before close so the job handle stays valid during termination.
+        stack.callback(proc.close)
+        stack.callback(proc.terminate_tree)
+        log_paths[proc.pid] = log_path
+        return proc
+
+    def run_ciq(*args):
+        return subprocess.run(
+            [_REAL_CIQ, *args],
+            env=client_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+            creationflags=_NO_WINDOW,
+        )
+
+    def logs_for(proc) -> str:
+        return log_paths[proc.pid].read_text(encoding="utf-8", errors="replace")[-2000:]
+
+    try:
+        daemon_argv = [_REAL_CIQD, "--foreground", "--test-instance"]
+        daemon_opts = [
+            "--endpoint",
+            "127.0.0.1:0",
+            "--auth-token-file",
+            str(token_file),
+        ]
+        spawn(
+            daemon_argv
+            + daemon_opts
+            + ["--state-dir", str(state_dir), "--ready-file", str(ready_file)],
+            daemon_env,
+            tmp_path,
+            "ciqd",
+        )
+        wait_until(
+            lambda: (
+                ready_file.is_file()
+                and bool(ready_file.read_text(encoding="utf-8").strip())
+            ),
+            timeout=20,
+            what="ciqd ready file",
+        )
+        endpoint = ready_file.read_text(encoding="utf-8").strip()
+        assert re.fullmatch(r"127\.0\.0\.1:\d+", endpoint)
+        client_env["CI_QUEUE_ENDPOINT"] = endpoint
+        yield SimpleNamespace(
+            run_ciq=run_ciq, spawn=spawn, logs_for=logs_for, client_env=client_env
+        )
+    finally:
+        # * ExitStack closes every callback even if one fails, and propagates errors.
+        stack.close()
+
+
+_HOLDER_SCRIPT = "import sys\nsys.exit(0 if sys.stdin.buffer.read(1) == b'1' else 3)\n"
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Real CIQD E2E runs on Windows")
+@requires_ci
+def test_ci_windows_real_ciqd_queue_wait_and_history_e2e(
+    tmp_path, ci_shims, ephemeral_ciqd
+):
+    queue = ephemeral_ciqd
+    holder_root = tmp_path / "holder-workspace"
+    holder_root.mkdir()
+    holder_exec = ["exec", "--project", "holder-probe", "--label", "holder"]
+    holder_child = [sys.executable, "-I", "-c", _HOLDER_SCRIPT]
+    holder_argv = [
+        _REAL_CIQ,
+        *holder_exec,
+        "--root",
+        str(holder_root),
+        "--",
+        *holder_child,
+    ]
+    r_fd, w_fd = os.pipe()
+    with os.fdopen(r_fd, "rb") as holder_stdin, os.fdopen(w_fd, "wb") as release_pipe:
+        holder = queue.spawn(
+            holder_argv, queue.client_env, holder_root, "holder", stdin=holder_stdin
+        )
+        holder_stdin.close()
+
+        def status_json():
+            result = queue.run_ciq("status", "--json")
+            if result.returncode != 0:
+                raise AssertionError(f"ciq status failed with exit {result.returncode}")
+            return json.loads(result.stdout)
+
+        def holder_holds_slot(status) -> bool:
+            return any(
+                s.get("project") == "holder-probe" and s.get("label") == "holder"
+                for s in status["slots"]
+            )
+
+        def holder_admitted() -> bool:
+            if holder.poll() is not None:
+                raise AssertionError(f"holder exited early: {queue.logs_for(holder)}")
+            return holder_holds_slot(status_json())
+
+        # * Admit the holder first so CI can never win the idle slot and deadlock the scenario.
+        wait_until(holder_admitted, timeout=30, what="holder lease admission")
+
+        parent = tmp_path / "real queue checkout"
+        parent.mkdir()
+        root = _make_fixture(parent)
+        ulog = tmp_path / "e2e-uv.jsonl"
+        shim_log = tmp_path / "e2e-shim-called.jsonl"
+        bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+        home = str(tmp_path / "freehand-home")
+        real_ciq_shims = {**ci_shims, "ciq": Path(_REAL_CIQ)}
+        env = _base_env(
+            real_ciq_shims,
+            bash,
+            FAKE_CIQ_LOG=str(shim_log),
+            FAKE_UV_LOG=str(ulog),
+            FREEHAND_HOME=home,
+        )
+        path_key = next(key for key in env if key.upper() == "PATH")
+        queue_keys = (
+            "CI_QUEUE_ENDPOINT",
+            "CI_QUEUE_AUTH_TOKEN_FILE",
+            "CI_QUEUE_STATE_DIR",
+            "CI_QUEUE_TEST_SESSION",
+        )
+        for key in queue_keys:
+            _set_env(env, key, queue.client_env[key])
+        found_ciq = shutil.which("ciq.exe", path=env[path_key])
+        found_uv = shutil.which("uv", path=env[path_key])
+        found_npm = shutil.which("npm", path=env[path_key])
+        assert found_ciq and _same_path(found_ciq, _REAL_CIQ)
+        assert found_uv and _same_path(found_uv, ci_shims["uv"])
+        assert found_npm and _same_path(found_npm, ci_shims["npm"])
+
+        ci_argv = [*_PS_FILE, str(root / "ci.ps1"), "-Fast", "-SkipLaunch"]
+        ci_proc = queue.spawn(ci_argv, env, root, "ci-run")
+
+        def freehand_queued() -> bool:
+            if ci_proc.poll() is not None:
+                raise AssertionError(
+                    f"CI exited before queuing: {queue.logs_for(ci_proc)}"
+                )
+            status = status_json()
+            return holder_holds_slot(status) and any(
+                item.get("project") == "freehand" and item.get("label") == "Fast"
+                for item in status["queue"]
+            )
+
+        wait_until(
+            freehand_queued, timeout=40, what="freehand ticket queued behind holder"
+        )
+        # * The holder is still unreleased, so the queued ticket cannot be admitted before we read status.
+        status = status_json()
+        ticket = next(
+            item for item in status["queue"] if item.get("project") == "freehand"
+        )
+        assert ticket["label"] == "Fast" and _same_path(ticket["workspace"], root)
+        assert ci_proc.poll() is None
+        assert {p.name for p in (root / ".ci_cache").iterdir()} == {"venv313"}
+        assert not ulog.exists() and not shim_log.exists()
+
+        release_pipe.write(b"1")
+        release_pipe.flush()
+        release_pipe.close()
+        assert holder.wait(timeout=30) == 0, queue.logs_for(holder)
+        assert ci_proc.wait(timeout=240) == 0, queue.logs_for(ci_proc)
+
+        final_status = status_json()
+        assert final_status["queue"] == []
+        assert all(slot["state"] == "idle" for slot in final_status["slots"])
+
+        report = _load_report(root)
+        _validate_report(report)
+        wait_ms = report["metrics"]["queue_wait_ms"]
+        assert type(wait_ms) is int and wait_ms > 0
+
+        # * Read two UTC calendar days so a midnight rollover cannot drop the finished lease.
+        hist_result = queue.run_ciq("history", "--days", "2", "--json")
+        assert hist_result.returncode == 0, hist_result.stderr
+        by_project = json.loads(hist_result.stdout)["by_project"]
+        assert by_project["freehand"]["leases"] == 1
+        assert type(by_project["freehand"]["max_wait_ms"]) is int
+        assert by_project["freehand"]["max_wait_ms"] == wait_ms
+        assert by_project["holder-probe"]["leases"] == 1
