@@ -43,6 +43,7 @@ Setup:
 if ($showHelp) {
     @"
 Usage: .\ci.ps1 [options]    Run FreeHand local CI (Full by default).
+Windows requires ciq.exe on PATH and a configured CIQD service.
 $setup
 
   -Fast                 Skip coverage, browser, security and package build
@@ -61,6 +62,7 @@ $setup
   -Help, -h, -?         Show this help
 
 Exit codes: 0 passed (including warnings), 1 failed, 2 invalid arguments.
+On Windows the ciq exit code is preserved, including queue errors 120-130.
 Report: .ci_cache/report.json    Stage logs: .ci_cache/logs/
 "@
     exit 0
@@ -131,7 +133,38 @@ if (-not $originalEnvironment) {
 }
 
 try {
-    & (Join-Path $PSScriptRoot 'tools/ci/build.ps1') @forward
+    $build = Join-Path $PSScriptRoot 'tools/ci/build.ps1'
+    if ($IsWindows) {
+        $ErrorActionPreference = 'Stop'
+        $ciq = Get-Command ciq.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $ciq) {
+            [Console]::Error.WriteLine('Windows CI requires ciq.exe. Install the CIQD client and add it to PATH.')
+            exit 1
+        }
+        $profileName = if ($forward.ContainsKey('Fast')) { 'Fast' } else { 'Full' }
+        # * Splat the separator as data so PowerShell preserves it for ciq.
+        $queueArgs = @(
+            'exec', '--project', 'freehand', '--root', $PSScriptRoot, '--label', $profileName, '--'
+            'pwsh', '-NoProfile', '-NonInteractive', '-File', $build
+            foreach ($flag in $switches + $numbers) {
+                $key = $flag.Substring(1)
+                if ($forward.ContainsKey($key)) {
+                    $flag
+                    if ($flag -in $numbers) { [string]$forward[$key] }
+                }
+            }
+        )
+        try {
+            # * Queue and child failures are exit codes even in shells that promote native errors.
+            $PSNativeCommandUseErrorActionPreference = $false
+            & $ciq.Source @queueArgs
+        } catch {
+            [Console]::Error.WriteLine(('Cannot start ciq.exe. Check the CIQD install: {0}' -f $_.Exception.Message))
+            exit 1
+        }
+    } else {
+        & $build @forward
+    }
 } finally {
     # * Keep the caller's interactive shell independent of the CI environment.
     if (-not $originalEnvironment) { $env:UV_PROJECT_ENVIRONMENT = $originalEnvironment }

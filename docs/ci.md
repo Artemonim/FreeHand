@@ -46,6 +46,36 @@ intentionally skipped for documentation-only PRs. Workflow files cannot change t
 The result gate only accepts skipped platform jobs after a successful documentation-only classification. A failure,
 cancellation, missing scope output or missing job result cannot pass the gate. Releases never use the docs exception.
 
+## Local CI and the Windows queue
+
+Run [ci.ps1](../ci.ps1) from the checkout you want to test, using PowerShell 7. On Windows, install the CIQD
+client (`ciq.exe` on `PATH`) and configure access to the local `ciqd` service. Run `ciq doctor` from the same
+shell to check connectivity. The client is a machine tool, not a FreeHand Python dependency.
+
+```powershell
+# Prepare the CI environment once per worktree.
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
+uv sync --locked --extra dev --group ci --python 3.13
+
+.\ci.ps1 -Fast -SkipLaunch   # Routine checks
+.\ci.ps1 -SkipLaunch         # Full checks, including browser, audits and packaging
+```
+
+On Windows, `ci.ps1` checks arguments, local configuration and the interpreter before requesting a slot.
+Use `ciq status --json` in another shell to see `freehand` waiting or running with label `Fast` or `Full` and the
+current worktree root. CI starts only after admission. The slot covers the whole run, including the isolated
+CLI smoke test if you omit `-SkipLaunch`. A missing client returns 1. Queue failures propagate the client's
+exit code (including 120–130); there is no unqueued retry. A failure before admission leaves any previous
+`.ci_cache/report.json` in place.
+
+The report records this run's wait in `metrics.queue_wait_ms`, even on a cache hit. `duration_ms` and stage
+timeouts exclude queueing. Compare with `ciq history --days 1` for recent activity. Linux and macOS run the
+build script directly and omit the wait metric. The Desktop helper `run.ps1` and direct `pytest` invocations
+do not request a slot. To diagnose `tests/test_local_ci.py` with `pytest` directly on Windows, first run
+`.\.ci_cache\venv313\Scripts\Activate.ps1` so the launch check finds the matching `freehand.exe` on `PATH`.
+The Windows queue integration test uses a temporary `ciqd --test-instance` with its own profile when both
+executables are available; it never uses the workstation service.
+
 ## Reproduce locally
 
 ```sh
