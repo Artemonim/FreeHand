@@ -261,7 +261,9 @@ def _model_groups(items: list[dict[str, Any]], continuations: set[int],
         # * A Chat assistant message stands alone. Responses may interleave several messages, reasoning,
         # * live steering and function calls before any results appear.
         chat = output and not item.get("type")
-        if group and not pending and (chat or index in boundaries or (not output and index not in continuations)):
+        # * A live steer and its separate developer clock belong to the same response chain.
+        continued = index in continuations or (index - 1 in continuations and compaction.is_steering_clock(item))
+        if group and not pending and (chat or index in boundaries or (not output and not continued)):
             yield group
             group = []
         if output:

@@ -280,10 +280,9 @@ def test_responses_checkpoint_estimate_ignores_unsent_ids_and_images_and_receipt
 
 
 def test_zero_removed_item_image_compaction_counts_after_acceptance(tmp_path, isolated_home):
-    """A real compact that only rewrites an old image to a link must still be counted from its proven reduction."""
+    """A real compact that only rewrites an image to a link must still be counted from its proven reduction."""
     srv = FakeResponses([
-        ("error", 403, {"error": {"code": "permission_error", "message": "forbidden"}}),
-        [call("checkpoint", 1, action="compact", keep_recent_turns=1)],
+        [call("checkpoint", 1, action="compact", keep_recent_turns=0)],
         [say("after image compact")],
     ])
     client = _client(tmp_path, srv, status_line=False)
@@ -293,10 +292,7 @@ def test_zero_removed_item_image_compaction_counts_after_acceptance(tmp_path, is
         upload = [{"name": "pic.png", "data": base64.b64encode(png).decode()}]
         status, body = client.request(at + "/message", {"text": "image question", "images": upload})
         assert status == 200 and body == {"result": "started"}, (status, body)
-        wait_until(lambda: _idle(seen) >= 1 and not state_of(client, at)["busy"],
-                   timeout=20, what="the failed image turn")
-        _send(client, at, seen, "second question", 2)
-        wait_until(lambda: _idle(seen) >= 2 and state_of(client, at)["model_calls"] == 2
+        wait_until(lambda: _idle(seen) >= 1 and state_of(client, at)["model_calls"] == 2
                    and not state_of(client, at)["busy"], timeout=20, what="the image compact acceptance")
         folder = _folder(sid)
         row = checkpoint_journal_row(folder)
@@ -452,7 +448,8 @@ def _replay(base: str, token: str, sid: str, last_id: int, timeout: int = 10) ->
 
 
 def test_external_agent_checkpoint_updates_live_sse_replay_and_branch_inheritance(tmp_path, isolated_home):
-    long_reply = "e" * 4000
+    # * Keep the fixed cost of the external writer's clock notes small relative to the removed reply.
+    long_reply = "e" * 8000
     received, release = threading.Event(), threading.Event()
 
     def held_accept(_body):

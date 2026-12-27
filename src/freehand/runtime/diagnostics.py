@@ -16,7 +16,7 @@ else:
 
 
 TOOLS = ("bash", "powershell", "cmd", "bash_jobs", "view_image", "checkpoint", "todo", "session_history",
-         "subagent", "subagent_jobs", "write_file", "edit_file", "unknown")
+         "subagent", "subagent_jobs", "timer", "write_file", "edit_file", "unknown")
 ERROR_KINDS = ("invalid_json", "invalid_args", "no_match", "ambiguous_match", "not_found", "not_regular_file",
                "binary_nul", "invalid_utf8", "disabled", "interrupted", "io_error", "unknown_tool", "timeout",
                "runtime_error", "unknown")

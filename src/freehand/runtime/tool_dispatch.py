@@ -85,6 +85,8 @@ class _ToolCall:
             # * Only committed items belong in the display. A proposal can be invalid or fail to save.
             action = self.args.get("action") if isinstance(self.args, dict) else None
             return {"action": action} if action in _todotool.ACTIONS else {}
+        if self.name == "timer":
+            return {"action": self.args["action"]} if not self.error else {}
         if self.name == "checkpoint":
             # * A failed proposal must not appear as committed memory in the display.
             keep = self.args.get("keep_recent_turns") if isinstance(self.args, dict) else None
@@ -109,7 +111,7 @@ class _Checkpoint:
 def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDependencies) -> _ToolCall:
     name = call.get("name")
     try:
-        reject_duplicates = name in ("todo", "checkpoint", "session_history")
+        reject_duplicates = name in ("todo", "checkpoint", "session_history", "timer")
         args = json.loads(call.get("arguments") or "{}",
                           object_pairs_hook=_todotool.unique_fields if reject_duplicates else None)
     except (ValueError, TypeError, RecursionError) as exc:
@@ -139,7 +141,7 @@ def parallel_subagent(agent: Any, call: _ToolCall) -> bool:
 def tool_start(agent: Any, call: _ToolCall) -> None:
     agent.meta["tool_calls"] += 1
     args = call.display_args
-    private = (*_filetools.NAMES, "view_image", "checkpoint", "todo", "session_history")
+    private = (*_filetools.NAMES, "view_image", "checkpoint", "todo", "session_history", "timer")
     logged = args if call.name in private else call.args
     # * Keep the original checkpoint proposal available after a later merge or drop, outside display arguments.
     original = {}
@@ -188,7 +190,7 @@ def tool_end(agent: Any, call: _ToolCall, result: str, *, cancelled: bool = Fals
         _journal_tool(agent, call, call.name == "bash_jobs" and call.error_kind is not None, result=structured)
     if append_result:
         item = agent.provider.tool_result(call.provider_id, result)
-        if call.name == "bash_jobs":
+        if call.name == "bash_jobs" and structured.get("reason") not in ("followup", "timer"):
             agent.bash_jobs.stage(call.display_args.get("action"), structured, item)
         agent._insert_result(item)
     agent.observe("tool_end", name=call.name, args=call.display_args, result=result, call_id=call.call_id,
@@ -382,6 +384,7 @@ def turn_notes(agent: Any, *, checkpoint: bool = False) -> None:
     agent.flush_notes()
     if checkpoint:
         agent.context_est = _compaction.context_tokens(agent)
+        agent.compact_anchor()
     elif agent.cfg.get("status_line", True):
         agent.append_note(agent.status_line())
 
@@ -591,6 +594,17 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
                 result = agent.subagent_jobs.tool(call.args)
                 if agent._cancel.is_set():
                     stop = deps.cancelled()
+            elif call.name == "timer":
+                if not agent.timer_enabled:
+                    call.error_kind = "disabled"
+                    raise ValueError("timer is disabled for this session")
+                if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
+                    warming = agent.keepalive.start_tools()
+                owned = agent._foreground_owner == threading.get_ident()
+                with contextlib.nullcontext() if owned else agent._session_lock():
+                    result = agent.timers.tool(call.args)
+                if agent._cancel.is_set():
+                    stop = deps.cancelled()
             elif call.name == "bash_jobs":
                 if not agent.cfg["bash_jobs"]["enabled"]:
                     result = error = "bash_jobs is disabled for this session"
@@ -611,10 +625,14 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
             raise
         except Exception as exc:
             result = error = f"{call.name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-            call.error_kind = _runtime_error_kind(exc)
+            call.error_kind = call.error_kind or _runtime_error_kind(exc)
         finally:
             agent.keepalive.stop_tools(warming)
-    if error is not None and call.name == "bash_jobs":
+    if call.name == "timer":
+        if error is not None:
+            result = json.dumps({"status": "error", "reason": str(error)[:3000]})
+        _journal_tool(agent, call, error is not None, result=json.loads(result))
+    elif error is not None and call.name == "bash_jobs":
         result = json.dumps({"status": "error", "reason": str(error)[:3000]}, ensure_ascii=False)
     elif error is not None and call.name not in ("subagent", "subagent_jobs"):
         _journal_tool(agent, call, True, error=error[:3000])
@@ -645,7 +663,8 @@ def run_subagent_wave(agent: Any, wave: list[_ToolCall], deps: ToolDependencies)
 
 def run_tools(agent: Any, calls: list[dict[str, Any]], deps: ToolDependencies) -> _Checkpoint | None:
     try:
-        return agent._run_tool_series(calls)
+        with agent.timers.batch():
+            return agent._run_tool_series(calls)
     except (deps.cancelled, KeyboardInterrupt):
         if agent._first_image is not None:
             agent.load_transcript_if_edited(when="mid-turn")

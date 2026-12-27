@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand.runtime import (atomicfile, auth, bash_jobs, checkpointtool, filelock, filetools, prompt_cache,
-                              session_history, subagent, todotool)
+                              session_history, subagent, timers, todotool)
 from freehand.runtime.agent import validate_session_config
 
 CONFIG_NAME = "config.json"
@@ -87,6 +87,8 @@ def _normalize_settings(data: dict, *, repair_kimi_auth: bool = False) -> dict:
             checkpointtool.settings(data["checkpoint_tool"])
         if "todo_tool" in data:
             todotool.settings(data["todo_tool"])
+        if "timer_tool" in data:
+            timers.settings(data["timer_tool"])
         if "session_history" in data:
             session_history.settings(data["session_history"])
         if "bash_jobs" in data:

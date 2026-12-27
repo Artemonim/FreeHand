@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import auth, diagnostics, message_ids, subagent_progress, subagent_usage
+    from . import auth, diagnostics, message_ids, subagent_progress, subagent_usage, timers
     from . import subagent as relay
 else:
     import auth
@@ -23,6 +23,7 @@ else:
     import subagent as relay
     import subagent_progress
     import subagent_usage
+    import timers
 
 
 NO_PROGRESS_S = 300
@@ -855,7 +856,7 @@ class Manager:
             raise ValueError("unknown background job or batch id")
         return matched
 
-    def _collect(self, jobs: list[_Job], action: str, *, status: str = "ok", reason: str = "") -> dict[str, Any]:
+    def _snapshot(self, jobs: list[_Job], action: str, *, status: str = "ok", reason: str = "") -> dict[str, Any]:
         completed, cancelled, running = [], [], []
         now = self.clock.monotonic()
         for job in jobs:
@@ -863,19 +864,24 @@ class Manager:
                 running.append(job.view(now))
                 continue
             result = job.event["result"]
-            if action == "wait":
-                job.delivered = True
             if action != "wait" and result["status"] == "cancelled":
                 cancelled.append(result)
             else:
                 completed.append(result)
         output = dict(status=status, running=running, completed=completed)
-        if action == "wait":
-            self._trim()
         if action != "wait":
             output["cancelled"] = cancelled
         if reason:
             output["reason"] = reason
+        return output
+
+    def _collect(self, jobs: list[_Job], action: str, *, status: str = "ok", reason: str = "") -> dict[str, Any]:
+        output = self._snapshot(jobs, action, status=status, reason=reason)
+        if action == "wait":
+            for job in jobs:
+                if job.ready:
+                    job.delivered = True
+            self._trim()
         return output
 
     def cancel(self, job_ids: list[str] | None = None) -> dict[str, Any]:
@@ -900,7 +906,19 @@ class Manager:
                 return self._collect(jobs, "wait", status="cancelled")
             remaining = [job for job in jobs if not job.ready]
             if not remaining or (wait_for == "any" and len(remaining) != len(jobs)):
-                return self._collect(jobs, "wait")
+                _, fired = self.agent.wait_wake(complete=True)
+                result = self._collect(jobs, "wait")
+                if fired:
+                    result["fired_timers"] = fired
+                return result
+            if timeout == 0:
+                return self._collect(jobs, "wait", status="timed_out", reason="timeout")
+            reason, fired = self.agent.wait_wake()
+            if reason:
+                result = self._snapshot([job for job in jobs if not job.delivered], "wait", reason=reason)
+                if fired:
+                    result["fired_timers"] = fired
+                return result
             now = self.clock.monotonic()
             silent = [job for job in remaining if job.silent(now) and now >= job.next_warning]
             if silent:
@@ -921,10 +939,13 @@ class Manager:
         with self.changed:
             jobs = self._select(ids, action)
             if action == "wait":
+                start = self.clock.monotonic()
                 result = self._wait(jobs, args.get("wait_for", "all"), args.get("timeout_s"))
+                result.update(waited_s=round(max(0, self.clock.monotonic() - start), 1),
+                              now=timers.local(self.agent.timers.wall()))
             else:
                 result = self._collect(jobs, "status")
-        if action == "wait" and result["completed"]:
+        if action == "wait" and result["completed"] and result.get("reason") not in ("timer", "followup"):
             self._acknowledge(result["completed"])
         return relay._dumps(result)
 

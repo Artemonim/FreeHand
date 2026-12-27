@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 
 import pytest
@@ -163,9 +163,13 @@ def _status_for_turn(items, turn):
 
 
 def _status_clock_fields(line):
-    match = re.search(r"\|\s+(\d{2}:\d{2})\s+\|\s+run\s+(\d+\.\d)m\s+\(session\s+(\d+\.\d)m\)", line)
+    match = re.search(r"\| (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d\d:\d\d) \| run ([^)]+) \(session ([^)]+)\)", line)
     assert match, line
-    return match.group(1), float(match.group(2)), float(match.group(3))
+    return match.groups()
+
+
+def _expected_local(wall):
+    return datetime.fromtimestamp(wall).astimezone().strftime("%Y-%m-%d %H:%M:%S %:z")
 
 
 def _status_subagent_tail(line):
@@ -180,16 +184,16 @@ def test_status_line_clock_follows_wall_and_monotonic_clocks_across_submissions(
         h, _, agent, clock = _clocked_agent(tmp_path, monkeypatch, srv.url)
         assert agent.submit("one") == ("replied", "one")
         first = _status_for_turn(transcript(h), 1)
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(first) == (expected_time, 0.0, 0.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(first) == (expected_time, "0s", "0s")
         assert "subagents" not in first
 
         clock["wall"] += 120.0
         clock["mono"] += 30.0
         assert agent.submit("two") == ("replied", "two")
         second = _status_for_turn(transcript(h), 2)
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(second) == (expected_time, 0.5, 2.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(second) == (expected_time, "0s", "2m")
         assert "subagents" not in second
     finally:
         srv.close()
@@ -210,8 +214,8 @@ def test_new_agent_instance_resets_run_but_keeps_session_age(tmp_path, monkeypat
         assert second.start() is True
         assert second.submit("three") == ("replied", "three")
         status = _status_for_turn(transcript(h), 3)
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(status) == (expected_time, 0.0, 60.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(status) == (expected_time, "0s", "1h")
         saved = json.loads((h / ".state" / "meta.json").read_text())
         assert saved["t0"] == BASE_WALL
         assert "_run_started" not in saved
@@ -230,9 +234,9 @@ def test_status_line_is_appended_at_each_model_step_and_run_grows_within_one_tur
 
         agent.observer = advance_clock
         assert agent.submit("run one command") == ("replied", "ok")
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(_status_for_turn(transcript(h), 1)) == (expected_time, 0.0, 0.0)
-        assert _status_clock_fields(_status_for_turn(transcript(h), 2)) == (expected_time, 0.5, 0.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(_status_for_turn(transcript(h), 1)) == (expected_time, "0s", "0s")
+        assert _status_clock_fields(_status_for_turn(transcript(h), 2)) == (expected_time, "30s", "0s")
     finally:
         srv.close()
 
@@ -245,8 +249,8 @@ def test_status_line_clamps_negative_clock_deltas_to_zero(tmp_path, monkeypatch)
         clock["wall"] = BASE_WALL - 600.0
         clock["mono"] = BASE_MONO - 600.0
         line = agent.status_line()
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(line) == (expected_time, 0.0, 0.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(line) == (expected_time, "0s", "0s")
     finally:
         srv.close()
 
@@ -264,7 +268,7 @@ def test_disabled_status_line_keeps_notes_out_of_transcript_but_logs_the_status(
         assert agent.submit("hello") == ("replied", "ok")
         assert not any(t.startswith("[harness] turn 1 |") for t in developer_texts(transcript(h)))
         logged = (h / "log" / "harness.log").read_text(encoding="utf-8")
-        assert re.search(r"run 0\.0m \(session 0\.0m\)", logged)
+        assert re.search(r"run 0s \(session 0s\)", logged)
     finally:
         srv.close()
 
@@ -331,11 +335,11 @@ def test_status_line_marks_edited_transcript_with_estimate_and_clears_on_accept(
     try:
         h, _, agent, clock = _clocked_agent(tmp_path, monkeypatch, srv.url)
         assert agent.submit("one") == ("replied", "one")
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
+        expected_time = _expected_local(clock["wall"])
         line = agent.status_line()
         assert "prev request: 1,000 input tokens" in line
         assert "transcript edited since" not in line
-        assert _status_clock_fields(line) == (expected_time, 0.0, 0.0)
+        assert _status_clock_fields(line) == (expected_time, "0s", "0s")
         assert "prev request:" in textutil.status_text(agent) and "input tokens" in textutil.status_text(agent)
 
         baseline = read_transcript(h)
@@ -350,8 +354,8 @@ def test_status_line_marks_edited_transcript_with_estimate_and_clears_on_accept(
         line = agent.status_line()
         assert "prev request: 1,000 input tokens" in line
         assert f"(transcript edited since; est. ~{estimate:,} tokens)" in line
-        expected_time = time.strftime("%H:%M", time.localtime(clock["wall"]))
-        assert _status_clock_fields(line) == (expected_time, 0.0, 1.0)
+        expected_time = _expected_local(clock["wall"])
+        assert _status_clock_fields(line) == (expected_time, "0s", "1m")
         assert _status_subagent_tail(line) == ("2", "1.5", "$0.16")
 
         saved_estimate = agent.context_est

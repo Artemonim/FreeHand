@@ -108,9 +108,15 @@ def test_http_model_call_matches_wire_sendable_reasoning_and_auth(
 def test_summary_call_has_compaction_purpose_and_usage_pair(tmp_path):
     usage = lambda body, k: {"input_tokens": 700 + 10 * k, "input_tokens_details": {"cached_tokens": 50 * k},
                              "output_tokens": 20 + k, "output_tokens_details": {"reasoning_tokens": 3}}
-    srv = FakeResponses([[say("one")], [say("two")], [say("three")], [say("s")], [say("s")],
-                         [say("after summary")]],
-                        usage=usage)
+    main_replies = iter(["one", "two", "three", "after summary"])
+
+    def respond(body):
+        # * Summary calls are tool-less; main turns carry tool specs regardless of the summary part count.
+        if not body.get("tools"):
+            return [say("s")]
+        return [say(next(main_replies, "unexpected extra main call"))]
+
+    srv = FakeResponses([respond] * 64, usage=usage)
     try:
         agent = _new_agent(tmp_path, srv, context_window=32000,
                            compaction={"enabled": False, "keep_recent_tokens": 20, "reserve_tokens": 5})
@@ -527,11 +533,19 @@ def _asymmetric_history(agent: Agent) -> None:
 
 
 def test_overflow_compaction_success_summary_purpose_and_nonterminal_overflow(tmp_path):
-    srv = FakeResponses([
+    main_steps = [
         [say("a")], [say("b")], [say("c")],
         ("error", 413, {"error": {"code": "context_length_exceeded", "message": "context window exceeds"}}),
-        [say("s")], [say("s")], [say("main answer after compaction")],
-    ])
+        [say("main answer after compaction")],
+    ]
+
+    def respond(body):
+        # * Only main turns with tool specs follow the 413 sequence; summary calls never consume 413 entries.
+        if not body.get("tools"):
+            return [say("s")]
+        return main_steps.pop(0) if main_steps else [say("unexpected extra main call")]
+
+    srv = FakeResponses([respond] * 64)
     try:
         agent = _new_agent(tmp_path, srv, context_window=32000,
                            compaction={"enabled": False, "keep_recent_tokens": 20, "reserve_tokens": 5})
@@ -1469,3 +1483,76 @@ def test_bash_jobs_missing_args_and_sessions_export_cli(tmp_path, monkeypatch, c
     assert receipts == ["error", "error"]
     paired_statuses = sorted(p[1]["result"]["status"] for p in paired)
     assert paired_statuses == ["error", "error"]
+
+
+def _assert_timer_terminals(agent: Agent, srv: FakeResponses, expected: dict[str, tuple[str | None, str]]) -> None:
+    rows = _rows(agent.h)
+    wire_outputs: dict[str, list] = {cid: [] for cid in expected}
+    for item in srv.requests[1]["input"]:
+        if item.get("type") == "function_call_output" and item.get("call_id") in wire_outputs:
+            wire_outputs[item["call_id"]].append(json.loads(item["output"]))
+    for cid, (error_kind, status) in expected.items():
+        calls = [r for r in rows if r.get("call_id") == cid and r["kind"] == "tool_call"]
+        terminals = [r for r in rows if r.get("call_id") == cid and r["kind"] in ("tool_result", "tool_error")]
+        assert len(calls) == 1 and calls[0]["tool"] == "timer"
+        # * Timer display arguments never carry the label into journal metadata.
+        assert "label" not in json.loads(calls[0]["args"])
+        assert len(terminals) == 1, (cid, terminals)
+        row = terminals[0]
+        assert row["result"]["status"] == status
+        if error_kind is None:
+            assert row["kind"] == "tool_result" and "error_kind" not in row
+        else:
+            assert row["kind"] == "tool_error" and row["error_kind"] == error_kind
+        assert len(wire_outputs[cid]) == 1 and wire_outputs[cid][0]["status"] == status
+        assert not _has_key(wire_outputs[cid][0], "error_kind")
+
+
+def test_timer_batch_error_kinds_wire_json_and_diagnostics(tmp_path):
+    missing_id = "timer_" + "0" * 32
+    batch = [
+        _tool_item("timer", "t_bad_json", "{"),
+        _tool_item("timer", "t_bad_args", {"action": "set", "label": "x", "in_s": 0}),
+        _tool_item("timer", "t_missing_cancel", {"action": "cancel", "id": missing_id}),
+        _tool_item("timer", "t_list_ok", {"action": "list"}),
+    ]
+    srv = FakeResponses([batch, [say("timer batch handled")]])
+    try:
+        agent = _new_agent(tmp_path, srv, name="timer-diag", timer_tool={"enabled": True})
+        assert agent.submit("exercise timer failures") == ("replied", "timer batch handled")
+    finally:
+        srv.close()
+
+    assert len(srv.requests) == 2
+    _assert_timer_terminals(agent, srv, {
+        "t_bad_json": ("invalid_json", "error"),
+        "t_bad_args": ("invalid_args", "error"),
+        "t_missing_cancel": ("runtime_error", "error"),
+        "t_list_ok": (None, "ok"),
+    })
+    # * The aggregator must read the real journal under the timer name, never double-count or invent compaction.
+    diag = diagnostics.collect(agent.h, None)
+    assert diag["tool_calls_by_name"] == {"timer": 4}
+    assert diag["tool_errors_by_name"] == {
+        "timer": {"total": 3, "by_kind": {"invalid_json": 1, "invalid_args": 1, "runtime_error": 1}},
+    }
+    assert diag["compactions"] == 0 and not _rows(agent.h, "compaction")
+
+
+def test_timer_disabled_list_error_kind_and_diagnostics(tmp_path):
+    srv = FakeResponses([
+        [_tool_item("timer", "t_off_list", {"action": "list"})],
+        [say("disabled timer handled")],
+    ])
+    try:
+        agent = _new_agent(tmp_path, srv, name="timer-off", timer_tool={"enabled": False})
+        assert agent.submit("list disabled timers") == ("replied", "disabled timer handled")
+    finally:
+        srv.close()
+
+    assert len(srv.requests) == 2
+    _assert_timer_terminals(agent, srv, {"t_off_list": ("disabled", "error")})
+    diag = diagnostics.collect(agent.h, None)
+    assert diag["tool_calls_by_name"] == {"timer": 1}
+    assert diag["tool_errors_by_name"] == {"timer": {"total": 1, "by_kind": {"disabled": 1}}}
+    assert diag["compactions"] == 0

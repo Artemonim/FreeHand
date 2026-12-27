@@ -13,6 +13,7 @@ try:
     from . import session_history as _session_history
     from . import shellenv as _shellenv
     from . import subagent as _subagent
+    from . import timers as _timers
     from . import todotool as _todotool
     from . import winshell as _winshell
 except ImportError:
@@ -23,6 +24,7 @@ except ImportError:
     import session_history as _session_history
     import shellenv as _shellenv
     import subagent as _subagent
+    import timers as _timers
     import todotool as _todotool
     import winshell as _winshell
 
@@ -32,6 +34,7 @@ VANILLA_TOOLS = {
     "bash_jobs": {"enabled": False, "auto_background": False},
     "checkpoint_tool": {"enabled": False},
     "todo_tool": {"enabled": False},
+    "timer_tool": {"enabled": False},
     "session_history": {"enabled": False},
 }
 
@@ -127,6 +130,7 @@ REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
 REQUIRED_ARGS["checkpoint"] = ()
 REQUIRED_ARGS["todo"] = ("action",)
+REQUIRED_ARGS["timer"] = ("action",)
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -142,7 +146,8 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     missing = [k for k in REQUIRED_ARGS.get(str(name), ())
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
-        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint", "todo", *_filetools.NAMES):
+        if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint", "todo", "timer",
+                    *_filetools.NAMES):
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return (f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. "
                 f"Received: {json.dumps(args)[:500]}")
@@ -169,6 +174,11 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
     if name == "todo":
         try:
             _todotool.validate_arguments(args)
+        except ValueError as exc:
+            return f"{name}: {exc}; nothing was run"
+    if name == "timer":
+        try:
+            _timers.validate_arguments(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
     if name == "subagent":
@@ -206,6 +216,7 @@ def compose_session_tools(
     file_tools: bool,
     checkpoint_tool: bool,
     todo_tool: bool,
+    timer_tool: bool,
     session_history: bool,
 ) -> list[dict[str, Any]]:
     """Compose one session's tool list in wire order from explicit availability."""
@@ -222,4 +233,6 @@ def compose_session_tools(
         specs.append(_todotool.tool_spec())
     if session_history:
         specs.append(_session_history.tool_spec())
+    if timer_tool:
+        specs.append(_timers.tool_spec())
     return specs

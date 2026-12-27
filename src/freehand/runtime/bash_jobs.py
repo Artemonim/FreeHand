@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Iterator, NamedTuple
 
 if __package__:
-    from . import atomicfile, subagent
+    from . import atomicfile, subagent, timers
 else:
     import atomicfile
     import subagent
+    import timers
 
 if os.name == "nt":
     if __package__:
@@ -58,7 +59,9 @@ def tool_spec() -> dict[str, Any]:
     return {
         "type": "function", "name": "bash_jobs",
         "description": "Inspect background commands with status or tail, collect results with wait, or stop "
-                       "command trees with cancel. Wait timeouts do not stop commands.",
+                       "command trees with cancel. Wait timeouts do not stop commands. Wait returns waited_s and "
+                       "now. An early return with reason=followup or reason=timer leaves jobs running and shows "
+                       "a snapshot without collecting results.",
         "parameters": {
             "type": "object", "required": ["action"], "additionalProperties": False,
             "properties": {
@@ -717,28 +720,34 @@ class Manager:
         except (OSError, ValueError, RecursionError, RuntimeError) as exc:
             self.agent.observe("log", message=f"Cannot acknowledge command results: {exc}")
 
-    def _wait(self, jobs: list[_Job], args: dict[str, Any]) -> tuple[str, str]:
+    def _wait(self, jobs: list[_Job], args: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
         timeout, idle = args.get("timeout_s"), args.get("idle_timeout_s")
         if timeout is None and idle is None:
             idle = 120
         deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
             if self.agent._cancel.is_set():
-                return "cancelled", ""
+                return "cancelled", "", []
             remaining = [job for job in jobs if not job.settled]
             if not remaining or args.get("wait_for") == "any" and len(remaining) < len(jobs):
-                return "ok", ""
+                _, fired = self.agent.wait_wake(complete=True)
+                return "ok", "", fired
+            if timeout == 0:
+                return "timed_out", "timeout", []
+            reason, fired = self.agent.wait_wake()
+            if reason:
+                return "ok", reason, fired
             now = time.monotonic()
             wake = min(now + _POLL, deadline) if deadline is not None else now + _POLL
-            if idle is not None and timeout != 0:
+            if idle is not None:
                 for job in remaining:
                     silent_at = job.last_progress + idle
                     if silent_at > now:
                         wake = min(wake, silent_at)
                     elif (deadline is None or silent_at < deadline) and self._silent(job):
-                        return "timed_out", "idle_timeout"
+                        return "timed_out", "idle_timeout", []
             if deadline is not None and now >= deadline:
-                return "timed_out", "timeout"
+                return "timed_out", "timeout", []
             self.changed.wait(wake - now)
 
     @staticmethod
@@ -757,35 +766,36 @@ class Manager:
         keys = ("job_id", "tool", "state", "status", "exit_code", "reason", "duration_s", "idle_s", "bytes_written")
         return dict({key: event[key] for key in keys if key in event}, output_log=event["log_path"])
 
+    def _snapshot(self, events: list[dict[str, Any]], action: str, lines: int, status: str, reason: str) -> dict:
+        result: dict[str, Any] = dict(status=status, running=[], completed=[], cancelled=[])
+        if reason:
+            result["reason"] = reason
+        limit = self._limit(TAIL_BYTES) // max(1, len(events))
+        for event in events:
+            entry = self._summary(event)
+            try:
+                entry.update(self._output(event, lines, limit))
+            except (OSError, ValueError, RuntimeError) as exc:
+                entry.update(tail="", truncated=True, output_error=str(exc)[:500])
+            if event["state"] != "terminal":
+                result["running"].append(entry)
+            elif event["status"] == "cancelled" and action != "wait":
+                result["cancelled"].append(entry)
+            else:
+                result["completed"].append(entry)
+        return result
+
     def _collect(self, jobs: list[_Job], action: str, lines: int, status: str = "ok", reason: str = "",
                  *, defer: bool = False, acknowledge_completed: bool = False) -> dict:
         with self.collecting:
             with self.changed:
                 once = action == "wait" or (action == "cancel" and (defer or acknowledge_completed))
                 selected = [(job, job.view()) for job in jobs if not once or self._uncollected(job)]
-            result: dict[str, Any] = dict(status=status, running=[], completed=[], cancelled=[])
-            if reason:
-                result["reason"] = reason
-            collected = []
-            limit = self._limit(TAIL_BYTES) // max(1, len(selected))
-            for job, event in selected:
-                entry = self._summary(event)
-                try:
-                    entry.update(self._output(event, lines, limit))
-                except (OSError, ValueError, RuntimeError) as exc:
-                    entry.update(tail="", truncated=True, output_error=str(exc)[:500])
-                if event["state"] != "terminal":
-                    result["running"].append(entry)
-                elif event["status"] == "cancelled" and action != "wait":
-                    result["cancelled"].append(entry)
-                    if action == "cancel":
-                        collected.append(job)
-                else:
-                    result["completed"].append(entry)
-                    if action == "wait" or acknowledge_completed:
-                        collected.append(job)
+            result = self._snapshot([event for _, event in selected], action, lines, status, reason)
             if not defer:
-                self._acknowledge([job for job in collected if job.id not in self.staged])
+                self._acknowledge([job for job, event in selected if job.id not in self.staged
+                                   and event["state"] == "terminal" and (action == "wait" or acknowledge_completed
+                                   or action == "cancel" and event["status"] == "cancelled")])
             return result
 
     def tail(self, job_id: str, tail_lines: int = TAIL_LINES, max_bytes: int = TAIL_BYTES) -> dict[str, Any]:
@@ -828,13 +838,25 @@ class Manager:
         elif action == "cancel":
             result = self.cancel(ids, lines, defer=defer, acknowledge_completed=True)
         else:
-            status, reason = "ok", ""
             jobs = self._select(ids, action)
             if action == "wait":
+                start = self.agent.timers.monotonic()
+                events = None
                 with self.changed:
                     jobs = [job for job in jobs if self._uncollected(job)]
-                    status, reason = self._wait(jobs, args)
-            result = self._collect(jobs, action, lines, status, reason, defer=defer)
+                    status, reason, fired = self._wait(jobs, args)
+                    if reason in ("timer", "followup"):
+                        events = [job.view() for job in jobs if self._uncollected(job)]
+                if events is not None:
+                    result = self._snapshot(events, action, lines, status, reason)
+                else:
+                    result = self._collect(jobs, action, lines, status, reason, defer=defer)
+                result.update(waited_s=round(max(0, self.agent.timers.monotonic() - start), 1),
+                              now=timers.local(self.agent.timers.wall()))
+                if fired:
+                    result["fired_timers"] = fired
+            else:
+                result = self._collect(jobs, action, lines, defer=defer)
         return _encode(result).decode()
 
     def stage(self, action: str, result: dict[str, Any], item: dict[str, Any]) -> None:

@@ -137,3 +137,114 @@ class FakeResponsesWS:
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+class FakeMultiSteerWS:
+    """Scripted Responses WebSocket for sequential steers, refusals and response.created synchronization.
+
+    Each script entry is a list of output items (one completed response) or a dict:
+    {"output": [...], "steers": [{"accept": bool, "output": [...]}, ...]}.
+    * steer_waits puts the global index of the next steer right before the server blocks reading it.
+    """
+
+    def __init__(self, script):
+        from fakes import SERVER_POLL_INTERVAL
+
+        self.script = list(script)
+        self.creates: list[dict] = []
+        self.steers: list[dict] = []
+        self.steer_waits: queue.Queue = queue.Queue()
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                raw_key = (self.headers["Sec-WebSocket-Key"] + GUID).encode()
+                accept = base64.b64encode(hashlib.sha1(raw_key).digest())
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept.decode())
+                self.end_headers()
+                self.wfile.flush()
+                inbox: queue.Queue = queue.Queue()
+
+                def reader():
+                    try:
+                        while True:
+                            op, data = _read_frame(self.rfile)
+                            if op == 8:
+                                break
+                            if op == 1:
+                                inbox.put(json.loads(data))
+                    except (OSError, ValueError):
+                        # * Closed socket or EOF frame terminates the reader loop before waking the writer.
+                        return
+                    finally:
+                        inbox.put(None)
+
+                threading.Thread(target=reader, daemon=True).start()
+
+                def send(ev):
+                    self.wfile.write(_frame(ev))
+                    self.wfile.flush()
+
+                counter = 0
+                while True:
+                    msg = inbox.get()
+                    if msg is None or msg.get("type") != "response.create":
+                        return
+                    srv.creates.append(msg)
+                    raw = srv.script.pop(0) if srv.script else [{"type": "message", "role": "assistant",
+                                                                "content": [{"type": "output_text",
+                                                                             "text": "script exhausted"}]}]
+                    spec = raw if isinstance(raw, dict) else {"output": raw}
+                    steers = spec.get("steers", [])
+
+                    def segment_events(items):
+                        nonlocal counter
+                        counter += 1
+                        resp = {"id": f"wsresp{counter}", "status": "completed", "model": "fake", "output": items,
+                                "usage": {"input_tokens": 100 + counter, "output_tokens": 5}}
+                        return list(stream_events(resp))
+
+                    events = segment_events(spec.get("output", []))
+                    for ev in events[:-1]:
+                        send(ev)
+                    failed = False
+                    for followup in steers:
+                        srv.steer_waits.put(len(srv.steers))
+                        try:
+                            steer = inbox.get(timeout=15)
+                        except queue.Empty:
+                            return
+                        if not steer or steer.get("type") != "response.steer":
+                            return
+                        srv.steers.append(steer)
+                        if not followup.get("accept", True):
+                            send({"type": "response.steer.failed", "steer": {"id": f"rejected{len(srv.steers)}"}})
+                            send(events[-1])
+                            failed = True
+                            break
+                        send({"type": "response.steer.accepted",
+                              "steer": {"id": f"steer{len(srv.steers)}",
+                                        "previous_response_id": steer.get("previous_response_id")}})
+                        send(events[-1])
+                        events = segment_events(followup.get("output", []))
+                        for ev in events[:-1]:
+                            send(ev)
+                    if not failed:
+                        send(events[-1])
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()

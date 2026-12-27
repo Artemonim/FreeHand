@@ -16,6 +16,9 @@ Keep original user messages verbatim, including any initial <context> block. The
 and warns about missing or changed originals. It reports item and image counts, added images and an estimate
 for edited history alone. You can also add an image manually as {image_part}.
 
-The status line gives the turn, cumulative tokens and cost, and elapsed time. "prev request" reports input usage
-from the previous completed main request. An edited or compacted transcript can have a different estimated size.
+The status line gives the authoritative local clock (YYYY-MM-DD HH:MM:SS ±HH:MM). The initial <context> records
+session start only. Use the latest clock for ordinary time checks and skip date or Get-Date. "run" measures this
+run, "session" includes pauses, and "step" appears for steps lasting at least a minute. The line also gives the
+turn, cumulative tokens and cost. "prev request" reports input usage from the previous completed main request.
+An edited or compacted transcript can have a different estimated size.
 When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.

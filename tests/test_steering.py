@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 from fake_ws import FakeResponsesWS
@@ -33,7 +34,9 @@ def test_a_message_sent_while_the_model_writes_steers_the_running_response(tmp_p
         srv.close()
     assert status == "replied" and reply.endswith("Steered.")
     assert len(srv.creates) == 1 and srv.steers[0]["previous_response_id"] == "resp1"
-    assert srv.steers[0]["input"] == "stop, say steered" and "stream" not in srv.creates[0]
+    message, clock = srv.steers[0]["input"].split("\n\n", 1)
+    assert message == "stop, say steered" and "stream" not in srv.creates[0]
+    assert re.match(r"\[harness\] [^\n]*\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d\d:\d\d", clock)
     kinds = [(i.get("type"), i.get("role")) for i in transcript(h)
              if i.get("type") == "message" and i.get("role") != "developer"]
     assert kinds[-3:] == [("message", "assistant"), ("message", "user"), ("message", "assistant")]
