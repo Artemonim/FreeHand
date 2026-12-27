@@ -60,7 +60,10 @@ const context = vm.createContext({
       app, BrowserWindow: FakeWindow, screen,
       ipcMain: { on: (channel, handler) => listeners.set(channel, handler), handle() {} },
     };
-    if (name === "node:fs") return { readFileSync() { throw new Error("No saved state"); } };
+    if (name === "node:fs") return {
+      mkdirSync() {}, openSync: () => 3,
+      readFileSync() { throw new Error("No saved state"); },
+    };
     if (name === "node:path" || name === "node:os") return require(name);
     if (name === "./package.json") return {};
     if (name === "./recovery") return {};

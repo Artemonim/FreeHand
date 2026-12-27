@@ -15,6 +15,7 @@ Whoever can call this API can run commands as you, so three things keep it to th
 from __future__ import annotations
 
 import csv
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -28,10 +29,10 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from freehand import (__version__, cache_service, connections, export, model_catalog, session, titles, usercommands,
-                      workbench)
+from freehand import (__version__, cache_service, connections, export, model_catalog, session, titles, update_admission,
+                      usercommands, workbench)
 from freehand.api import http, mux, sse
 from freehand.api.http import BODY_MAX, IMAGE_MAX, SETTINGS, ApiError, _api_parts, unexpected
 from freehand.api.sse import PING_S
@@ -249,6 +250,10 @@ class Hub:
         self.cache_probe = cache_service.CacheService(self.cwd)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
+        self.update_service = False
+        self._admission_lock = threading.Lock()
+        self._admitted = 0
+        self.draining = False
 
     def issue_ticket(self, scope: str, held: str = "") -> str:
         """A value for one GET scope, so an image/PDF/EventSource URL does not have to carry the session token.
@@ -298,8 +303,63 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return self.cache_probe.busy() or any(c.busy or c.agent.has_background_jobs()
+            return self.cache_probe.busy() or any(c.busy or c.shell_proc is not None or c.agent.has_background_jobs()
                                                   for c in self.controllers.values())
+
+    def update_busy(self) -> bool:
+        with self._admission_lock:
+            if self.draining or self._admitted:
+                return True
+        return self._settling()
+
+    def _settling(self) -> bool:
+        """A session can still be publishing its last writes after releasing the agent lease."""
+        with self.lock:
+            if self.closed or self._opening or self._closing:
+                return True
+            controllers = list(self.controllers.values())
+        with self._signin_lock:
+            pending = self._chatgpt_signin
+            if pending and not (pending[0]["done"] or pending[0]["error"]):
+                return True
+        # * A stopped Keep-Alive can still be publishing the final billed ping after clearing its active flag.
+        if any(t.name == "freehand-keepalive" for t in threading.enumerate()):
+            return True
+        return bool(model_catalog._models_warming) or any(c.update_busy() for c in controllers)
+
+    @contextmanager
+    def admit(self) -> Iterator[None]:
+        try:
+            lease = update_admission.reader()
+        except update_admission.Updating as exc:
+            raise ApiError(409, str(exc), code="updating") from None
+        with lease:
+            with self._admission_lock:
+                if self.draining:
+                    raise ApiError(409, "Freehand is shutting down.", code="updating")
+                self._admitted += 1
+            try:
+                yield
+            finally:
+                with self._admission_lock:
+                    self._admitted -= 1
+
+    @contextmanager
+    def drain_for_update(self) -> Iterator[None]:
+        """Reserve shutdown before probing the worker's lease, which can disappear at any moment."""
+        with self._admission_lock:
+            if self.draining or self._admitted:
+                raise ApiError(409, "The service cannot confirm update admission.")
+            self.draining = True
+        try:
+            if not update_admission.closed() or self._settling():
+                raise ApiError(409, "The service cannot confirm update admission.")
+            yield
+        except BaseException:
+            # * A successful callback starts asynchronous shutdown. Only a refusal can reopen this server.
+            with self._admission_lock:
+                self.draining = False
+            raise
 
     def warming(self) -> bool:
         """True when a loaded session is sending keep-alive pings to a model."""
@@ -336,6 +396,11 @@ class Hub:
         return self.folder(data.get("cwd"))
 
     def controller(self, sid: str) -> Controller:
+        # * SSE streams may stay open indefinitely. Only opening their controllers can run session hooks.
+        with self.admit():
+            return self._controller(sid)
+
+    def _controller(self, sid: str) -> Controller:
         while True:
             with self.lock:
                 if self.closed:
@@ -898,13 +963,25 @@ class Handler(BaseHTTPRequestHandler):
         http.handle_get(self)
 
     def get(self, path: str, query: dict[str, str]) -> None:
-        http.get(self, path, query)
+        parts = _api_parts(path)
+        # * A page already delivered before admission closed needs its saved drafts before state.js runs.
+        bootstrap = path == "/api/workbench/bootstrap.js" or (
+            path == "/api/ticket" and query.get("scope") == "/api/workbench/bootstrap.js")
+        if bootstrap or parts in (["api", "ping"], ["api", "state"]) or (
+                len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "events"):
+            return http.get(self, path, query)
+        with self.hub.admit():
+            http.get(self, path, query)
 
     def do_POST(self) -> None:
         http.handle_post(self)
 
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
-        return http.post(self, parts, data)
+        if parts == ["api", "shutdown"] and "update_pid" in data:
+            return http.post(self, parts, data)
+        # * Keep the lease through !command result sharing, and until asynchronous work is visible to ping.
+        with self.hub.admit():
+            return http.post(self, parts, data)
 
     def events(self, c: Controller, after: int | None = None, jobs_after: int | None = None) -> None:
         sse.stream(self, c, after=after, jobs_after=jobs_after, ping_s=self.ping_interval())

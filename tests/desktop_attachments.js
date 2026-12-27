@@ -31,6 +31,7 @@ const context = vm.createContext({
       } },
     };
     if (name === "node:fs") return {
+      mkdirSync() {}, openSync: () => 3,
       readFileSync() { throw Error("No saved state"); },
       promises: { async stat(file) {
         stats.push(file);

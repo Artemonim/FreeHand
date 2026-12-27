@@ -1,0 +1,1199 @@
+"""End-to-end and integration contracts for the one-shot update worker on disposable repositories."""
+from __future__ import annotations
+
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import pytest
+
+from freehand import update_admission
+from freehand.runtime import filelock
+from waiting import wait_until
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = sys.platform == "win32"
+PWSH_NAME = "pwsh.exe"
+
+_CSHARP_SHIM = r"""
+using System;
+using System.Diagnostics;
+using System.Text;
+
+public static class PwshBoundaryShim {
+    private static string Quote(string value) {
+        return "\"" + value.Replace("\"", "\\\"") + "\"";
+    }
+    public static int Main(string[] args) {
+        if (args.Length < 4 || args[2] != "-File") return 64;
+        string python = Environment.GetEnvironmentVariable("FAKE_BRIDGE_PYTHON");
+        string script = Environment.GetEnvironmentVariable("FAKE_BRIDGE_SCRIPT");
+        StringBuilder command = new StringBuilder();
+        command.Append(Quote(script)).Append(" --bridge ").Append(Quote(args[3]));
+        for (int i = 4; i < args.Length; i++) command.Append(" ").Append(Quote(args[i]));
+        ProcessStartInfo psi = new ProcessStartInfo(python, command.ToString());
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        using (Process child = Process.Start(psi)) {
+            string stdout = child.StandardOutput.ReadToEnd();
+            string stderr = child.StandardError.ReadToEnd();
+            child.WaitForExit();
+            Console.Out.Write(stdout);
+            Console.Out.Flush();
+            Console.Error.Write(stderr);
+            Console.Error.Flush();
+            return child.ExitCode;
+        }
+    }
+}
+"""
+
+_FAKE_BRIDGE = r'''"""Simulated PowerShell/Task Scheduler/installer boundary for disposable update tests."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+sys.path.insert(0, os.environ["FAKE_ADMISSION_SRC"])
+from freehand import update_admission
+from freehand.runtime import filelock
+
+
+def save_json(path, value):
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    tmp.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def git_head(root):
+    out = subprocess.run(
+        ["git", "--no-optional-locks", "rev-parse", "--verify", "HEAD"], cwd=root,
+        capture_output=True, text=True, timeout=15,
+    )
+    return out.stdout.strip() if out.returncode == 0 else "unknown"
+
+
+def bundle(dir_path):
+    rels = ("Freehand.exe", "resources/freehand/freehand.exe", "resources/app.asar")
+    files = {}
+    for rel in rels:
+        p = Path(dir_path) / rel
+        files[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    marker = {"protocol": 1, **files}
+    (Path(dir_path) / "update-admission.json").write_text(json.dumps(marker), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bridge", required=True)
+    parser.add_argument("-Operation", dest="op", required=True)
+    parser.add_argument("-RequestId", dest="request_id")
+    parser.add_argument("-Interpreter", dest="interpreter")
+    args = parser.parse_args()
+    bdir = Path(os.environ["FAKE_BOUNDARY_DIR"])
+    cfg = json.loads((bdir / "config.json").read_text(encoding="utf-8"))
+    root = Path(cfg["root"])
+    state_path = bdir / "state.json"
+    with filelock.hold(bdir / "state.lock"):
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        op = args.op
+        mutating = op in ("build", "sync", "install", "restart")
+        event = {
+            "op": op, "request_id": args.request_id, "bridge": str(Path(args.bridge).resolve()),
+            "head": git_head(root) if mutating else None, "gate_closed": update_admission.closed(),
+        }
+        if op in ("build", "sync", "install"):
+            # Real bridge refuses a phase not owned by a staged applying request.
+            staged_root = Path(cfg["profile"]) / ".freehand-update"
+            bridge_path = Path(args.bridge).resolve()
+            if not bridge_path.is_relative_to(staged_root.resolve()):
+                sys.stderr.write("bridge outside snapshot")
+                return 41
+            req_id = bridge_path.parent.parent.name
+            staged = json.loads((bridge_path.parent.parent / "state.json").read_text(encoding="utf-8"))
+            if staged["id"] != req_id or staged["status"] != "applying" or staged["phase"] != op:
+                return 42
+            event["phase_ok"] = True
+        with (bdir / "events.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event) + "\n")
+
+        if op == "identity":
+            print(json.dumps({
+                "sid": "S-1-5-21-synthetic", "session": 1, "prefix": cfg["prefix"], "bin": cfg["bin"],
+                "uv": cfg["uv"], "install": cfg["install"], "home": cfg["home"],
+            }))
+            return 0
+        if op == "processes":
+            rows = []
+            if state.get("app_running"):
+                rows.append({"role": "app", "pid": state["app_pid"], "started": state["app_started"]})
+            if state.get("daemon_running"):
+                rows.append({"role": "daemon", "pid": state["daemon_pid"], "started": state["daemon_started"]})
+            print(json.dumps(rows))
+            return 0
+        if op == "register":
+            req = args.request_id or ""
+            if len(req) != 32 or not args.interpreter or Path(args.interpreter).name.lower() != "pythonw.exe":
+                return 43
+            staged_script = Path(cfg["profile"]) / ".freehand-update" / req / "tools/update_handoff.py"
+            if not staged_script.is_file():
+                return 44
+            tasks = state.setdefault("tasks", {})
+            if req in tasks:
+                return 45
+            tasks[req] = {"interpreter": args.interpreter, "cwd": str(root), "started": 1}
+            save_json(state_path, state)
+            return 0
+        if op == "remove":
+            state.setdefault("tasks", {}).pop(args.request_id or "", None)
+            save_json(state_path, state)
+            return 0
+        if op == "restart":
+            if state.get("fail_restart"):
+                return 9
+            state["app_running"] = True
+            state["app_pid"] = state.get("app_pid", 610000) + 1
+            state["app_started"] = state.get("app_started", 1000) + 1
+            state["daemon_running"] = True
+            web = cfg["web"]
+            save_json(Path(cfg["home"]) / "web.json", web)
+            save_json(state_path, state)
+            print(f"APP_PID={state['app_pid']}")
+            return 0
+
+        if state.get("fail_phase") == op:
+            sys.stderr.write(os.environ.get("FAKE_FAIL_SECRET", "synthetic failure"))
+            return 9
+        if op == "build":
+            unpacked = root / "desktop/dist/win-unpacked"
+            content = f"bundle-for-{event['head']}\n".encode("utf-8")
+            for rel in ("Freehand.exe", "resources/freehand/freehand.exe", "resources/app.asar"):
+                target = unpacked / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content + rel.encode("ascii"))
+            bundle(unpacked)
+        elif op == "sync":
+            Path(cfg["receipt"]).write_text("synced\n", encoding="utf-8")
+        elif op == "install":
+            unpacked = root / "desktop/dist/win-unpacked"
+            install = Path(cfg["install"])
+            for rel in ("Freehand.exe", "resources/freehand/freehand.exe", "resources/app.asar"):
+                target = install / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((unpacked / rel).read_bytes())
+            shutil_copy = unpacked / "update-admission.json"
+            (install / "update-admission.json").write_bytes(shutil_copy.read_bytes())
+            if state.get("corrupt_install"):
+                with (install / "Freehand.exe").open("ab") as corrupted:
+                    corrupted.write(b"corrupted-copy")
+        save_json(state_path, state)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _load_worker(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git_env(env: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in env.items() if not k.upper().startswith("GIT_")} | {
+        "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
+class FakeClock:
+    """Monotonic and wall clock advanced only by worker sleeps, with synchronous external hooks."""
+
+    def __init__(self, wall: float = 1_800_000_000.0):
+        self.wall = wall
+        self.mono = 1000.0
+        self.hooks = []
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.mono
+
+    def sleep(self, seconds):
+        self.mono += seconds
+        if seconds >= 1.0:
+            self.wall += seconds
+        for hook in list(self.hooks):
+            hook(seconds)
+        threading.Event().wait(0)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class HandoffRig:
+    def __init__(self, tmp_path: Path, monkeypatch, shim_dir: Path):
+        self.base_dir = tmp_path
+        self.profile = tmp_path / "profile"
+        self.local = tmp_path / "local"
+        self.roaming = tmp_path / "roaming"
+        self.home = tmp_path / "fh-home"
+        self.temp = tmp_path / "temp"
+        self.root = tmp_path / "repos" / "primary"
+        self.candidate = tmp_path / "repos" / "candidate"
+        self.bdir = tmp_path / "boundary"
+        self.fakebin = tmp_path / "fakebin"
+        for path in (self.profile, self.local, self.roaming, self.home, self.temp, self.root,
+                     self.bdir, self.fakebin, self.root.parent):
+            path.mkdir(parents=True, exist_ok=True)
+        self.root = self.root.resolve()
+        self.candidate = self.candidate.resolve()
+        self.prefix = tmp_path / "uv-tools" / "freehand-ai"
+        self.bin_dir = tmp_path / "uv-bin"
+        self.install = self.local / "Programs" / "freehand-desktop"
+        for path in (self.prefix, self.bin_dir, self.install):
+            path.mkdir(parents=True, exist_ok=True)
+        self.uv = tmp_path / "uv-tools" / "uv.exe"
+        self.uv.write_bytes(b"synthetic uv")
+        self.receipt = self.prefix / "uv-receipt.toml"
+        self.receipt.write_text("initial receipt\n", encoding="utf-8")
+        (self.bin_dir / "freehand.exe").write_bytes(b"initial launcher")
+        self._write_bundle(self.install, "initial-install")
+
+        # Native shim named pwsh.exe prevents PowerShell auto-loading or touching Task Scheduler.
+        shutil.copyfile(shim_dir / PWSH_NAME, self.fakebin / PWSH_NAME)
+        script = self.bdir / "fake_bridge.py"
+        script.write_text(_FAKE_BRIDGE, encoding="utf-8")
+        cfg = {
+            "root": str(self.root), "profile": str(self.profile), "home": str(self.home),
+            "prefix": str(self.prefix), "bin": str(self.bin_dir), "uv": str(self.uv),
+            "install": str(self.install), "receipt": str(self.receipt), "web": {},
+        }
+        (self.bdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.save_state({
+            "tasks": {}, "app_running": False, "app_pid": 610001, "app_started": 1001,
+            "daemon_running": False, "daemon_pid": os.getpid(), "daemon_started": 2001, "fail_phase": None,
+        })
+
+        for key in list(os.environ):
+            if key.startswith(("FREEHAND_HARNESS_", "GIT_")) or key in ("FREEHAND_BIN", "FREEHAND_WEB_BUILD"):
+                monkeypatch.delenv(key, raising=False)
+        env_updates = {
+            "USERPROFILE": str(self.profile), "HOME": str(self.profile), "LOCALAPPDATA": str(self.local),
+            "APPDATA": str(self.roaming), "FREEHAND_HOME": str(self.home),
+            "TEMP": str(self.temp), "TMP": str(self.temp),
+            "PATH": str(self.fakebin) + os.pathsep + os.environ.get("PATH", ""),
+            "FAKE_BRIDGE_SCRIPT": str(script), "FAKE_BRIDGE_PYTHON": str(Path(sys.executable).resolve()),
+            "FAKE_BOUNDARY_DIR": str(self.bdir), "FAKE_ADMISSION_SRC": str(ROOT / "src"),
+        }
+        for key, value in env_updates.items():
+            monkeypatch.setenv(key, value)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+        self._make_git_pair()
+        self._start_service()
+
+    def _write_bundle(self, directory: Path, tag: str) -> None:
+        for rel in ("Freehand.exe", "resources/freehand/freehand.exe", "resources/app.asar"):
+            target = directory / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(f"{tag}:{rel}\n".encode("utf-8"))
+        rels = ("Freehand.exe", "resources/freehand/freehand.exe", "resources/app.asar")
+        hashes = {rel: hashlib.sha256((directory / rel).read_bytes()).hexdigest() for rel in rels}
+        (directory / "update-admission.json").write_text(json.dumps({"protocol": 1, **hashes}), encoding="utf-8")
+
+    def git(self, cwd: Path, *args: str) -> str:
+        out = subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=cwd, env=_git_env(self.env),
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        assert out.returncode == 0, f"git {args}: {out.stderr}"
+        return out.stdout.strip()
+
+    def _make_git_pair(self) -> None:
+        self.git(self.root, "init", "-b", "dev")
+        self.git(self.root, "config", "user.name", "Synthetic Test")
+        self.git(self.root, "config", "user.email", "synthetic@example.invalid")
+        self.git(self.root, "config", "core.autocrlf", "false")
+        (self.root / ".gitignore").write_text("dist/\n__pycache__/\n*.pyc\n", encoding="utf-8")
+        for name in _load_worker(ROOT / "tools/update_handoff.py", "worker_paths_for_copy").SNAPSHOT:
+            src = ROOT / name
+            dst = self.root / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+        (self.root / "release-marker.txt").write_text("base release\n", encoding="utf-8")
+        self.git(self.root, "add", ".")
+        self.git(self.root, "commit", "-m", "base")
+        self.base = self.git(self.root, "rev-parse", "HEAD")
+
+        self.git(self.root, "worktree", "add", "-b", "integration/next", str(self.candidate))
+        self.git(self.candidate, "config", "core.autocrlf", "false")
+        (self.candidate / "release-marker.txt").write_text("reviewed release\n", encoding="utf-8")
+        (self.candidate / "reviewed-feature.txt").write_text("candidate content\n", encoding="utf-8")
+        self.git(self.candidate, "add", ".")
+        self.git(self.candidate, "commit", "-m", "target")
+        self.target = self.git(self.candidate, "rev-parse", "HEAD")
+        self.tree = self.git(self.candidate, "rev-parse", "HEAD^{tree}")
+
+    def save_state(self, state: dict) -> None:
+        (self.bdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    def read_state(self) -> dict:
+        return json.loads((self.bdir / "state.json").read_text(encoding="utf-8"))
+
+    def update_state(self, **changes) -> dict:
+        state = self.read_state()
+        state.update(changes)
+        self.save_state(state)
+        return state
+
+    def events(self, op: str | None = None) -> list[dict]:
+        path = self.bdir / "events.jsonl"
+        if not path.exists():
+            return []
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [row for row in rows if op is None or row["op"] == op]
+
+    def _start_service(self) -> None:
+        rig = self
+        self.service = {
+            "busy": False, "warming": False, "settling": False, "session_busy": False,
+            "shutdown_status": 200, "token": "synthetic-token-" + uuid.uuid4().hex,
+            "build": "synthetic-build-1", "shutdowns": [], "keep_service_on_shutdown": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def reply(self, status: int, payload: dict):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                s = rig.service
+                if self.path == "/api/ping":
+                    self.reply(200, {
+                        "pid": os.getpid(), "build": s["build"], "admission": 1,
+                        "busy": s["busy"], "warming": s["warming"], "settling": s["settling"],
+                    })
+                elif self.path == "/api/state":
+                    rows = [{"id": "synthetic-session", "busy": s["session_busy"]}] if s["session_busy"] else []
+                    self.reply(200, {"sessions": rows, "pinned": [], "no_project": {"sessions": []}, "projects": []})
+                else:
+                    self.reply(404, {})
+
+            def do_POST(self):
+                if self.path != "/api/shutdown":
+                    self.reply(404, {})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                s = rig.service
+                s["shutdowns"].append({
+                    "body": body, "head": rig.git(rig.root, "rev-parse", "HEAD"),
+                    "gate_closed": update_admission.closed(), "token_header": self.headers.get("Authorization"),
+                })
+                status = s["shutdown_status"]
+                if status == 200 and not s["keep_service_on_shutdown"]:
+                    rig.update_state(daemon_running=False)
+                    (rig.home / "web.json").unlink(missing_ok=True)
+                self.reply(status, {"ok": True} if status == 200 else {"code": "refused"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        port = self.httpd.server_address[1]
+        token = self.service["token"]
+        self.web = {
+            "url": f"http://127.0.0.1:{port}/?token={token}", "token": token, "pid": os.getpid(),
+            "build": self.service["build"], "version": "synthetic", "started": time.time(),
+        }
+        cfg = json.loads((self.bdir / "config.json").read_text(encoding="utf-8"))
+        cfg["web"] = self.web
+        (self.bdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def set_service(self, *, daemon: bool, app: bool = False) -> None:
+        self.update_state(daemon_running=daemon, app_running=app)
+        web_path = self.home / "web.json"
+        if daemon:
+            web_path.write_text(json.dumps(self.web), encoding="utf-8")
+        else:
+            web_path.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=10)
+
+
+@pytest.fixture(scope="session")
+def pwsh_shim(tmp_path_factory):
+    if not WINDOWS:
+        pytest.skip("Windows update worker")
+    csc = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not csc.is_file():
+        pytest.skip("Framework C# compiler unavailable")
+    out = tmp_path_factory.mktemp("update-pwsh-shim")
+    source = out / "PwshShim.cs"
+    exe = out / PWSH_NAME
+    source.write_text(_CSHARP_SHIM, encoding="ascii")
+    result = subprocess.run(
+        [str(csc), "/nologo", "/target:exe", f"/out:{exe}", str(source)],
+        cwd=out, capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return out
+
+
+@pytest.fixture()
+def rig(tmp_path, monkeypatch, pwsh_shim):
+    value = HandoffRig(tmp_path, monkeypatch, pwsh_shim)
+    yield value
+    value.close()
+
+
+def _module_for(rig: HandoffRig, name: str = "worker_under_test", source_dir: Path | None = None):
+    path = (source_dir or rig.root) / "tools/update_handoff.py"
+    return _load_worker(path, f"{name}_{uuid.uuid4().hex}")
+
+
+def _fields(text: str) -> dict[str, str]:
+    result = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            result[key] = value
+    return result
+
+
+def _stage_request(mod, rig: HandoffRig, host, status: str = "queued", phase: str = "handoff", clock=None):
+    request_id = uuid.uuid4().hex
+    directory = mod.folder(request_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in mod.SNAPSHOT:
+        dst = directory / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(mod.SOURCE / name, dst)
+    pins = mod.release(rig.root, rig.target)
+    active_clock = clock or mod.time
+    now = active_clock.time()
+    ttl = mod.PENDING_SECONDS if status == "waiting" else mod.HANDSHAKE_SECONDS
+    record = mod.save(
+        {"id": request_id, "root": mod.digest(mod.identity(rig.root)), "binding": host.binding(), **pins},
+        status=status, phase=phase, reason="", head=pins["base"], was_running=None,
+        created=now, expires=now + ttl,
+    )
+    mod.atomic(mod.admission.directory() / "latest.json", {"id": request_id})
+    if status == "queued":
+        # Simulate the foreground requester completing ready -> waiting under queue.lock.
+        def acknowledge_ready(seconds):
+            if seconds >= 1.0:
+                return
+            with mod.queue():
+                current = mod.read(rig.root, request_id, owner=True)
+                if current["status"] == "ready":
+                    mod.save(current, status="waiting", phase="idle",
+                             expires=mod.time.time() + mod.PENDING_SECONDS)
+        active_clock.hooks.append(acknowledge_ready)
+    return record
+
+
+def _open_pulse(path: Path):
+    """Open a delete-on-close pulse without setting delete-on-close on the tester's handle."""
+    import _winapi
+    import msvcrt
+
+    handle = _winapi.CreateFile(str(path), 0xC0000000, 7, _winapi.NULL, 3, 0, _winapi.NULL)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, "r+b", buffering=0)
+
+
+def _run_staged_worker(mod, rig: HandoffRig, request_id: str):
+    host = _make_host(mod, rig)
+    host.bridge = mod.folder(request_id) / "tools/update_handoff.ps1"
+    return mod.run_worker(host, request_id)
+
+
+def _desktop_pulse_responder(rig: HandoffRig, mode: dict | None = None):
+    """Synchronous simulated renderer for in-process worker runs; returns hook and state."""
+    mode = mode if mode is not None else {}
+    state = {"seen_len": 0, "quits": 0, "quit_gate_closed": False}
+
+    def respond():
+        folder = update_admission.directory()
+        for path in folder.glob("prepare-*"):
+            try:
+                with _open_pulse(path) as stream:
+                    stream.seek(0)
+                    data = stream.read(128)
+                    if len(data) < state["seen_len"] or not data[: state["seen_len"]]:
+                        state["seen_len"] = 0
+                    new = data[state["seen_len"]:]
+                    if not new:
+                        continue
+                    state["seen_len"] = len(data)
+                    if new == b" quit":
+                        state["quits"] += 1
+                        state["quit_gate_closed"] = update_admission.closed()
+                        rig.update_state(app_running=False)
+                    elif new == b" check":
+                        reply = mode.get("confirm_reply", b" ready")
+                        if reply is None:
+                            continue
+                        stream.write(reply)
+                        state["seen_len"] += len(reply)
+                    else:
+                        reply = mode.get("initial_reply", b" ready")
+                        if reply is None:
+                            continue
+                        stream.write(reply)
+                        state["seen_len"] += len(reply)
+            except (FileNotFoundError, PermissionError):
+                continue
+
+    return respond, state
+
+
+def _make_host(mod, rig: HandoffRig):
+    return mod.Windows(rig.root)
+
+
+# --- Group 1: real staged worker process, stop before FF, order and was_running ---
+
+
+@pytest.mark.parametrize("was_running", [True, False])
+def test_real_snapshot_worker_success_order_pins_and_restart_policy(rig: HandoffRig, was_running: bool):
+    mod = _module_for(rig, "enqueue_entry")
+    mod.time = FakeClock()
+    rig.set_service(daemon=True, app=was_running)
+    pythonw = Path(sys.executable).resolve().with_name("pythonw.exe")
+
+    # Request through the real staged-free CLI script and real release/binding checks.
+    req_proc = subprocess.Popen(
+        [str(pythonw), "-ISB", str(rig.root / "tools/update_handoff.py"), "request-update",
+         "--target", rig.target, "--reviewed"],
+        cwd=str(rig.root), env=rig.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    worker_proc = None
+    stop_pulse = threading.Event()
+    pulse_state = {}
+
+    def pulse_loop():
+        seen_len = 0
+        while not stop_pulse.is_set():
+            for path in update_admission.directory().glob("prepare-*"):
+                try:
+                    with _open_pulse(path) as stream:
+                        stream.seek(0)
+                        data = stream.read(128)
+                        if len(data) < seen_len:
+                            seen_len = 0
+                        new = data[seen_len:]
+                        if not new:
+                            continue
+                        seen_len = len(data)
+                        if new == b" quit":
+                            pulse_state["quit_gate"] = update_admission.closed()
+                            rig.update_state(app_running=False)
+                        elif new in (b" check",):
+                            stream.write(b" ready")
+                            seen_len += 6
+                        else:
+                            stream.write(b" ready")
+                            seen_len += 6
+                except (FileNotFoundError, PermissionError):
+                    continue
+            stop_pulse.wait(0.01)
+
+    pulse_thread = threading.Thread(target=pulse_loop, daemon=True)
+    pulse_thread.start()
+    try:
+        wait_until(
+            lambda: (mod.admission.directory() / "latest.json").is_file() or req_proc.poll() is not None,
+            timeout=20, what="staged request",
+        )
+        assert (mod.admission.directory() / "latest.json").is_file(), (
+            "request-update exited before staging", req_proc.communicate(timeout=5),
+        )
+        latest = json.loads((mod.admission.directory() / "latest.json").read_text(encoding="utf-8"))["id"]
+        wait_until(
+            lambda: latest in rig.read_state().get("tasks", {}), timeout=15, what="scheduler registration",
+        )
+        snapshot = mod.admission.directory() / latest
+        assert (snapshot / "tools/update_handoff.py").is_file()
+        assert (snapshot / "tools/update_handoff.ps1").is_file()
+
+        worker_proc = subprocess.Popen(
+            [str(pythonw), "-ISB", str(snapshot / "tools/update_handoff.py"), "worker", "--id", latest],
+            cwd=str(rig.root), env=rig.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        req_out, req_err = req_proc.communicate(timeout=40)
+        assert req_proc.returncode == 0, (req_out, req_err)
+        req_fields = _fields(req_out)
+        assert req_fields["ID"] == latest and req_fields["STATUS"] == "waiting"
+        work_out, work_err = worker_proc.communicate(timeout=60)
+        assert worker_proc.returncode == 0, (
+            work_out, work_err, (snapshot / "state.json").read_text(encoding="utf-8"), rig.events(),
+        )
+    finally:
+        stop_pulse.set()
+        pulse_thread.join(timeout=5)
+        if worker_proc and worker_proc.poll() is None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=10)
+        if req_proc.poll() is None:
+            req_proc.kill()
+            req_proc.wait(timeout=10)
+        else:
+            req_proc.communicate()
+
+    # Independent git and receipt oracle.
+    record = json.loads((mod.admission.directory() / latest / "state.json").read_text(encoding="utf-8"))
+    assert record["status"] == "succeeded" and record["phase"] == "done"
+    assert record["base"] == rig.base and record["target"] == rig.target and record["tree"] == rig.tree
+    assert record["was_running"] is was_running and record["head"] == rig.target
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert rig.git(rig.root, "rev-parse", "HEAD^{tree}") == rig.tree
+    assert rig.git(rig.root, "symbolic-ref", "HEAD") == "refs/heads/dev"
+    assert rig.git(rig.root, "status", "--porcelain=v1", "--untracked-files=all") == ""
+
+    # Stop and shutdown happened at base under exclusive admission before any build saw target HEAD.
+    assert len(rig.service["shutdowns"]) == 1
+    shutdown = rig.service["shutdowns"][0]
+    assert shutdown["head"] == rig.base and shutdown["gate_closed"] is True
+    assert shutdown["body"] == {"update_pid": os.getpid(), "build": rig.service["build"]}
+
+    ops = [row["op"] for row in rig.events() if row["op"] in {"build", "sync", "install", "restart"}]
+    expected_ops = ["build", "sync", "install", "restart"] if was_running else ["build", "sync", "install"]
+    assert ops == expected_ops
+    for row in rig.events():
+        if row["op"] in {"build", "sync", "install"}:
+            assert row["head"] == rig.target and row["gate_closed"] is True and row.get("phase_ok") is True
+        if row["op"] == "restart":
+            assert row["head"] == rig.target and row["gate_closed"] is False
+            assert rig.install.joinpath("update-admission.json").is_file()
+
+    state = rig.read_state()
+    assert state["tasks"] == {}, "one-shot task removed at worker startup"
+    assert state["app_running"] is was_running
+    assert (rig.home / "web.json").exists() is was_running
+    assert not update_admission.closed(), "exclusive gate released after success"
+    if was_running:
+        assert pulse_state.get("quit_gate") is True
+        assert not list(update_admission.directory().glob("prepare-*")), "temporary pulse cleaned up"
+
+
+# --- Group 2: busy / lease / contention safety and pin vetoes ---
+
+
+@pytest.mark.parametrize(
+    "block_kind,expected_reason,promote_after_release",
+    [
+        ("busy", "busy", False), ("warming", "warming", False), ("settling", "settling", False),
+        ("session_row", "session", False), ("lease", "session", False), ("reader", "in-use", True),
+    ],
+)
+def test_worker_never_interrupts_active_work_and_retries_after_release(
+    rig: HandoffRig, block_kind: str, expected_reason: str, promote_after_release: bool,
+):
+    mod = _module_for(rig, "busy_worker")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=False)
+    record = _stage_request(mod, rig, host)
+    lease_ctx = None
+
+    if block_kind in ("busy", "warming", "settling"):
+        rig.service["busy" if block_kind == "busy" else block_kind] = True
+    elif block_kind == "session_row":
+        rig.service["session_busy"] = True
+    elif block_kind == "lease":
+        session_dir = rig.home / "sessions" / "synthetic-lease"
+        session_dir.mkdir(parents=True)
+        lease_ctx = filelock.hold(filelock.session_lock_path(session_dir))
+        lease_ctx.__enter__()
+    elif block_kind == "reader":
+        lease_ctx = update_admission.reader()
+        lease_ctx.__enter__()
+
+    released = []
+
+    def release_once(seconds):
+        if released or seconds < 1.0:
+            return
+        current = mod.read(rig.root, record["id"], owner=True)
+        assert current["status"] == "waiting" and current["reason"] == expected_reason
+        assert current["head"] == rig.base and rig.service["shutdowns"] == []
+        released.append(True)
+        if promote_after_release:
+            if block_kind in ("busy", "warming", "settling"):
+                rig.service[block_kind] = False
+            elif block_kind == "session_row":
+                rig.service["session_busy"] = False
+            elif lease_ctx is not None:
+                lease_ctx.__exit__(None, None, None)
+        else:
+            # Withdraw through the real cancellation transaction once safety was observed.
+            mod.inspect_request(host, record["id"], cancel=True)
+
+    clock.hooks.append(release_once)
+    try:
+        result = _run_staged_worker(mod, rig, record["id"])
+    finally:
+        if not released and lease_ctx is not None:
+            lease_ctx.__exit__(None, None, None)
+
+    assert released, f"{expected_reason} must trigger retry rather than immediate promotion"
+    if promote_after_release:
+        assert result["status"] == "succeeded" and result["target"] == rig.target
+        assert result["was_running"] is False
+        assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+        assert len(rig.service["shutdowns"]) == 1 and rig.service["shutdowns"][0]["head"] == rig.base
+    else:
+        assert result["status"] == "cancelled"
+        assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+        assert rig.service["shutdowns"] == [] and not rig.events("build")
+        assert not update_admission.closed()
+
+
+@pytest.mark.parametrize("mutation", ["dirty_primary", "dirty_candidate", "moved_candidate", "wrong_branch"])
+def test_pin_and_cleanliness_vetoes_prevent_stop_and_ff(rig: HandoffRig, mutation: str):
+    mod = _module_for(rig, "pins_worker")
+    mod.time = FakeClock()
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=False)
+    record = _stage_request(mod, rig, host)
+
+    if mutation == "dirty_primary":
+        (rig.root / "untracked-local-file.txt").write_text("local work", encoding="utf-8")
+    elif mutation == "dirty_candidate":
+        (rig.candidate / "candidate-untracked.txt").write_text("candidate work", encoding="utf-8")
+    elif mutation == "moved_candidate":
+        (rig.candidate / "moved.txt").write_text("moved branch", encoding="utf-8")
+        rig.git(rig.candidate, "add", "moved.txt")
+        rig.git(rig.candidate, "commit", "-m", "moved")
+    elif mutation == "wrong_branch":
+        rig.git(rig.root, "checkout", "-b", "other-branch")
+
+    result = _run_staged_worker(mod, rig, record["id"])
+    assert result["status"] == "failed"
+    assert result["reason"] in {"dirty-checkout", "candidate-changed", "wrong-branch"}
+    expected_head = rig.git(rig.root, "rev-parse", "HEAD")
+    assert rig.service["shutdowns"] == []
+    assert not rig.events("build") and not rig.events("install")
+    assert result["head"] == expected_head
+    assert not update_admission.closed(), "gate released after pin veto"
+
+
+@pytest.mark.parametrize("bad_target_kind", ["branch_name", "short_sha", "non_descendant", "same_as_base"])
+def test_request_update_rejects_unpinned_or_invalid_release_without_scheduling(rig: HandoffRig, bad_target_kind: str):
+    mod = _module_for(rig, "request_entry")
+    mod.time = FakeClock()
+    if bad_target_kind == "branch_name":
+        target = "integration/next"
+    elif bad_target_kind == "short_sha":
+        target = rig.target[:12]
+    elif bad_target_kind == "non_descendant":
+        tree = rig.git(rig.candidate, "rev-parse", "HEAD^{tree}")
+        target = rig.git(rig.root, "commit-tree", tree, "-m", "unrelated root")
+    else:
+        # Build a clean checkout of integration/next at base by renaming the old branch and creating a fresh
+        # branch ref: no reset, force or update-ref can mask dirty-state or worktree protection defects.
+        target = rig.base
+        rig.git(rig.candidate, "branch", "-m", "integration/next", "parked-reviewed-target")
+        rig.git(rig.candidate, "checkout", "-b", "integration/next", rig.base)
+        assert rig.git(rig.candidate, "symbolic-ref", "HEAD") == "refs/heads/integration/next"
+        assert rig.git(rig.candidate, "rev-parse", "HEAD") == target
+
+    rc = mod.main(["request-update", "--target", target, "--reviewed"])
+    assert rc == 1
+    assert not rig.events("register"), "invalid release never registers a task"
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert rig.git(rig.candidate, "status", "--porcelain=v1") == ""
+    if bad_target_kind == "same_as_base":
+        assert rig.git(rig.candidate, "rev-parse", "HEAD") == target
+
+
+# --- Group 7: single-flight, cancel/expiry, worker death, partial failure and retry ---
+
+
+def test_single_flight_concurrent_requests_schedule_only_one(rig: HandoffRig):
+    mod = _module_for(rig, "single_flight")
+    host = _make_host(mod, rig)
+    real_task = host.task
+    first_registered = threading.Event()
+    second_done = threading.Event()
+    calls = []
+
+    def task_boundary(operation: str, request_id: str) -> None:
+        calls.append((operation, request_id))
+        if operation == "register":
+            real_task(operation, request_id)
+            first_registered.set()
+            # Hold the first enqueue after task registration until the overlapping request has been refused.
+            second_done.wait(timeout=15)
+
+    host.task = task_boundary  # External Task Scheduler boundary wrapper; business logic untouched.
+    outcomes: list = []
+
+    def first_enqueue():
+        try:
+            outcomes.append(("ok", mod.enqueue(host, rig.target)))
+        except mod.Refused as exc:
+            outcomes.append(("err", type(exc).__name__, str(exc)))
+
+    t1 = threading.Thread(target=first_enqueue)
+    t1.start()
+    assert first_registered.wait(timeout=15)
+    second_error = None
+    try:
+        with pytest.raises(mod.Refused) as caught:
+            mod.enqueue(host, rig.target)
+        second_error = str(caught.value)
+    finally:
+        second_done.set()
+    latest = mod.latest()
+    assert latest is not None
+    mod.inspect_request(host, latest, cancel=True)
+    t1.join(timeout=20)
+    assert not t1.is_alive()
+
+    assert second_error == "already-requested"
+    assert sum(1 for op, _ in calls if op == "register") == 1
+    assert len(list(mod.admission.directory().glob("*/state.json"))) == 1
+    assert len(outcomes) == 1 and outcomes[0][0] == "ok" and outcomes[0][1]["id"] == latest
+    assert outcomes[0][1]["status"] == "cancelled"
+
+
+def test_single_flight_enqueue_wins_handshake_then_second_refused(rig: HandoffRig):
+    mod = _module_for(rig, "single_flight_handshake")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    request_box = {}
+
+    def drive_handshake():
+        wait_until(lambda: len(rig.events("register")) == 1, timeout=15, what="register call")
+        latest = mod.latest()
+        if latest:
+            request_box["id"] = latest
+            worker = threading.Thread(target=mod.run_worker, args=(host, latest), daemon=True)
+            worker.start()
+            request_box["worker"] = worker
+
+    driver = threading.Thread(target=drive_handshake)
+    driver.start()
+    try:
+        first = mod.enqueue(host, rig.target)
+    finally:
+        driver.join(timeout=15)
+    assert first["status"] == "waiting"
+    request_id = request_box["id"]
+    with pytest.raises(mod.Refused) as caught:
+        mod.enqueue(host, rig.target)
+    assert str(caught.value) == "already-requested"
+    assert len(rig.events("register")) == 1
+
+    cancelled = mod.inspect_request(host, request_id, cancel=True)
+    assert cancelled["status"] == "cancelled"
+    request_box["worker"].join(timeout=10)
+    assert not request_box["worker"].is_alive()
+    assert mod.run_worker(host, request_id)["status"] == "cancelled"
+
+
+def test_cancel_is_idempotent_and_closed_during_applying(rig: HandoffRig, capsys):
+    mod = _module_for(rig, "cancel_worker")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=False)
+    record = _stage_request(mod, rig, host)
+
+    with filelock.hold(mod.folder(record["id"]) / "worker.lock"):
+        assert mod.main(["cancel-update", "--id", record["id"]]) == 0
+        assert _fields(capsys.readouterr().out)["STATUS"] == "cancelled"
+    assert mod.main(["cancel-update", "--id", record["id"]]) == 0
+    assert _fields(capsys.readouterr().out)["STATUS"] == "cancelled"
+    assert mod.main(["cancel-update", "--id", record["id"]]) == 0
+    assert _fields(capsys.readouterr().out)["STATUS"] == "cancelled"
+    assert _run_staged_worker(mod, rig, record["id"])["status"] == "cancelled"
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert rig.service["shutdowns"] == [] and not rig.events("install")
+
+    applying = _stage_request(mod, rig, host, status="applying", phase="build")
+    with filelock.hold(mod.folder(applying["id"]) / "worker.lock"):
+        assert mod.main(["cancel-update", "--id", applying["id"]]) == 1
+        assert _fields(capsys.readouterr().out)["REASON"] == "too-late"
+        assert mod.read(rig.root, applying["id"], owner=True)["status"] == "applying"
+
+
+def test_cancel_during_desktop_ack_releases_pause_and_prevents_ff(rig: HandoffRig):
+    mod = _module_for(rig, "cancel_ack_worker")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host)
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    cancels = []
+
+    def cancel_on_first_wait(seconds):
+        respond()
+        if not cancels and seconds == 0.1 and pulse_state["seen_len"] > 0:
+            current = mod.read(rig.root, record["id"], owner=True)
+            if current["phase"] == "idle":
+                cancels.append(mod.inspect_request(host, record["id"], cancel=True))
+
+    clock.hooks.append(cancel_on_first_wait)
+    result = _run_staged_worker(mod, rig, record["id"])
+    assert cancels and result["status"] == "cancelled"
+    assert rig.service["shutdowns"] == []
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not list(update_admission.directory().glob("prepare-*"))
+    assert rig.read_state()["app_running"] is True, "cancelled Desktop remains open and enabled"
+
+
+@pytest.mark.parametrize("status", ["ready", "waiting"])
+def test_expired_handshake_and_pending_request_allow_fresh_request(rig: HandoffRig, status: str):
+    mod = _module_for(rig, "expiry_worker")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True if status == "waiting" else False, app=False)
+    record = _stage_request(mod, rig, host)
+    if status == "ready":
+        # Ready is still pre-acknowledgement and bounded by its 60-second handshake deadline.
+        record["status"] = "ready"
+        record["phase"] = "handoff"
+        record["expires"] = clock.time() - 1
+        mod.save(record)
+        expired = mod.inspect_request(host, record["id"])
+        assert expired["status"] == "expired" and expired["reason"] == "deadline"
+    else:
+        rig.service["busy"] = True
+
+        def advance_past_deadline(seconds):
+            if seconds >= 1.0 and clock.time() <= record["expires"]:
+                with mod.queue():
+                    current = mod.read(rig.root, record["id"], owner=True)
+                clock.wall = current["expires"] + 1
+
+        clock.hooks.append(advance_past_deadline)
+        expired = _run_staged_worker(mod, rig, record["id"])
+        assert expired["status"] == "expired" and expired["reason"] == "deadline"
+
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert rig.service["shutdowns"] == []
+    # Previous terminal state no longer blocks another approved request through enqueue's state check.
+    fresh_id = None
+
+    def drive():
+        nonlocal fresh_id
+        wait_until(lambda: mod.latest() != record["id"], timeout=10, what="fresh latest id")
+        fresh_id = mod.latest()
+        with mod.queue():
+            rec = mod.read(rig.root, fresh_id, owner=True)
+            mod.save(rec, status="cancelled", reason="operator")
+
+    thread = threading.Thread(target=drive)
+    thread.start()
+    fresh = mod.enqueue(host, rig.target)
+    thread.join(timeout=10)
+    assert fresh["id"] == fresh_id and fresh["status"] == "cancelled"
+
+
+def test_dead_worker_applying_becomes_interrupted_with_actual_head_and_no_lockout(rig: HandoffRig):
+    mod = _module_for(rig, "dead_worker")
+    mod.time = FakeClock()
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=False, app=False)
+    record = _stage_request(mod, rig, host, status="applying", phase="ff")
+    record["head"] = rig.base  # Stale pre-FF checkpoint before worker died.
+    mod.save(record)
+
+    # Real process holds worker.lock and is killed; OS lock release is the oracle of death.
+    script = rig.bdir / "lock_holder.py"
+    script.write_text(
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from pathlib import Path\n"
+        "from freehand.runtime import filelock\n"
+        "with filelock.hold(Path(sys.argv[2]) / 'worker.lock'):\n"
+        "    print('held', flush=True)\n"
+        "    sys.stdin.buffer.read(1)\n",
+        encoding="utf-8",
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-I", str(script), str(ROOT / "src"), str(mod.folder(record["id"]))],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        holder.kill()
+        holder.communicate(timeout=10)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=10)
+
+    # Advance real dev to the approved target while no worker is alive (partial promotion aftermath).
+    rig.git(rig.root, "merge", "--ff-only", rig.target)
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+
+    status = mod.inspect_request(host, record["id"])
+    assert status["status"] == "interrupted" and status["reason"] == "worker-exited"
+    assert status["head"] == rig.target, "status refresh records actual HEAD, not stale pre-FF checkpoint"
+    assert not update_admission.closed(), "dead worker holds no exclusive admission lock"
+    # Repeating the same promotion is impossible because base == target now; a new target C can be requested.
+    (rig.candidate / "next-release.txt").write_text("next release\n", encoding="utf-8")
+    rig.git(rig.candidate, "add", "next-release.txt")
+    rig.git(rig.candidate, "commit", "-m", "next target")
+    next_target = rig.git(rig.candidate, "rev-parse", "HEAD")
+    pins = mod.release(rig.root, next_target)
+    assert pins["base"] == rig.target and pins["target"] == next_target
+
+
+@pytest.mark.parametrize(
+    "fail_phase,expect_ff", [("shutdown", False), ("build", True), ("sync", True), ("install", True)],
+)
+def test_partial_failure_records_head_keeps_no_secrets_and_releases_admission(
+    rig: HandoffRig, fail_phase: str, expect_ff: bool,
+):
+    mod = _module_for(rig, "failure_worker")
+    mod.time = FakeClock()
+    host = _make_host(mod, rig)
+    secret_marker = "SYNTHETIC-SECRET-TOKEN-9f8e7d"
+    rig.service["token"] = "token-" + secret_marker
+    port = rig.httpd.server_address[1]
+    rig.web["token"] = rig.service["token"]
+    rig.web["url"] = f"http://127.0.0.1:{port}/?token={rig.service['token']}"
+    cfg = json.loads((rig.bdir / "config.json").read_text(encoding="utf-8"))
+    cfg["web"] = rig.web
+    (rig.bdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    rig.set_service(daemon=True, app=False)
+    os.environ["FAKE_FAIL_SECRET"] = secret_marker
+
+    if fail_phase == "shutdown":
+        rig.service["shutdown_status"] = 409
+    else:
+        rig.update_state(fail_phase=fail_phase)
+
+    record = _stage_request(mod, rig, host)
+    try:
+        result = _run_staged_worker(mod, rig, record["id"])
+    finally:
+        os.environ.pop("FAKE_FAIL_SECRET", None)
+
+    assert result["status"] == "failed"
+    expected_head = rig.target if expect_ff else rig.base
+    assert result["head"] == expected_head and result["head"] != "unknown"
+    assert rig.git(rig.root, "rev-parse", "HEAD") == expected_head
+    if expect_ff:
+        assert rig.git(rig.root, "rev-parse", "HEAD^{tree}") == rig.tree
+        assert result["phase"] == fail_phase
+    # Fixed reason codes only; bearer token, URL and raw child stderr never cross into state.json.
+    raw_state = (mod.folder(record["id"]) / "state.json").read_text(encoding="utf-8")
+    assert secret_marker not in raw_state and rig.service["token"] not in raw_state
+    assert "://" not in result["reason"]
+    assert not update_admission.closed()
+    # No automatic rollback, reset or cleanup of the checkout happened after partial failure.
+    assert rig.git(rig.root, "status", "--porcelain=v1") == ""
+
+
+def test_in_process_real_retry_after_refused_shutdown(rig: HandoffRig):
+    mod = _module_for(rig, "real_retry_worker")
+    mod.time = FakeClock()
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=False)
+    rig.service["shutdown_status"] = 409
+    first = _stage_request(mod, rig, host)
+    failed = _run_staged_worker(mod, rig, first["id"])
+    assert failed["status"] == "failed" and failed["reason"] == "service-refused"
+
+    rig.service["shutdown_status"] = 200
+    result_box = []
+
+    def run_first_retry():
+        result_box.append(mod.enqueue(host, rig.target))
+
+    t = threading.Thread(target=run_first_retry)
+    t.start()
+    try:
+        wait_until(lambda: len(rig.events("register")) >= 1, timeout=15, what="second register")
+        new_id = mod.latest()
+        assert new_id and new_id != first["id"]
+        worker_result = _run_staged_worker(mod, rig, new_id)
+        t.join(timeout=20)
+    finally:
+        if t.is_alive():
+            t.join(timeout=5)
+    assert result_box and result_box[0]["id"] == new_id and result_box[0]["status"] in {"waiting", "succeeded"}
+    assert worker_result["status"] == "succeeded"
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert not update_admission.closed()
+
+def test_restart_failure_after_install_leaves_gate_open_and_target_head(rig: HandoffRig):
+    mod = _module_for(rig, "restart_failure_worker")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(fail_restart=True)
+    record = _stage_request(mod, rig, host)
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    result = _run_staged_worker(mod, rig, record["id"])
+    assert result["status"] == "failed" and result["reason"] == "restart-failed"
+    assert result["phase"] == "restart" and result["was_running"] is True
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert rig.git(rig.root, "rev-parse", "HEAD^{tree}") == rig.tree
+    assert len(rig.events("restart")) == 1, "no blind restart retry or rollback"
+    assert pulse_state["quits"] == 1
+    assert not update_admission.closed(), "admission already released before Desktop restart"
+
+def test_install_copy_hash_mismatch_blocks_restart_and_records_target_head(rig: HandoffRig):
+    mod = _module_for(rig, "copy_mismatch_worker")
+    mod.time = FakeClock()
+    rig.set_service(daemon=False, app=False)
+    rig.update_state(corrupt_install=True)
+    _stage_request(mod, rig, _make_host(mod, rig))
+
+    result = _run_staged_worker(mod, rig, mod.latest())
+    assert result["status"] == "failed" and result["reason"] == "installation-changed"
+    assert result["phase"] == "install" and result["head"] == rig.target
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert not rig.events("restart")
+    assert not update_admission.closed()

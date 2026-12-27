@@ -95,6 +95,12 @@ uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
   `.\run.ps1` with no arguments defaults to `update`—always pass `.\run.ps1 status` for read-only checks) or
   rebuilding/restarting Desktop are operator actions performed when FreeHand is idle; agents never run
   `.\run.ps1 update` against the active FreeHand instance serving their own session.
+  Prepare and verify the candidate in `integration/next` without moving live `dev`. The first installation of
+  [update handoff](docs/update-handoff.md) is manual and external. On a compatible Windows install, only with
+  explicit operator approval for the exact checked commit, an agent may request the independent worker from
+  live `dev` with `.\run.ps1 request-update -Target <full-SHA> -Reviewed`. Return the ID and finish the turn;
+  do not wait on your own lease. Only the worker can promote that SHA automatically, after closing admission,
+  confirming idle and stopping the bound processes. Never bypass a refusal, use force or clean up a pending release.
 - **No blind short kills on long suites:** monitor CI heartbeats and stage logs in `.ci_cache/logs/`.
   Keep actively progressing runs alive. Check `.ci_cache/report.json` for the final result and stage scope.
 - **Threat-model boundary (local single-user tool):** FreeHand runs as a local single-user CLI/Desktop/Web tool. A

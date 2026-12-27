@@ -12,18 +12,13 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from freehand import __version__, session
-from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers, shellenv, winshell
-from freehand.textutil import clean
+from freehand import __version__, update_admission
 
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
 SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
-KEY_SERVICES = {name: (spec["label"], spec["provider"], spec["api_key_env"])
-                for name, spec in session.SERVICES.items()}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand web` here and trust the folder.")
 USAGE_HINT = ("Use `freehand web` for the browser, `freehand -p TASK` for a headless run, "
@@ -32,9 +27,16 @@ CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the ba
               "'echo freehand-check && cat check_token.txt' right now, then reply with its output.")
 
 
+def _key_services() -> dict[str, tuple[str, str, str]]:
+    # * An editable launch must acquire admission before importing session and the agent runtime.
+    from freehand import session
+    return {name: (spec["label"], spec["provider"], spec["api_key_env"]) for name, spec in session.SERVICES.items()}
+
+
 def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, str]:
     """Two direct calls: one that needs some reasoning, then one that sends its encrypted reasoning back."""
     import urllib.request
+    from freehand.runtime import agent as runtime
 
     def call(items: list[dict[str, Any]]) -> dict[str, Any]:
         body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
@@ -63,6 +65,7 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
 
 
 def plan_line() -> str:
+    from freehand.runtime import auth
     return f"Using ChatGPT plan · Manage usage: {auth.USAGE_URL}"
 
 
@@ -78,7 +81,7 @@ def key_target(args: argparse.Namespace) -> tuple[str, str | None, str] | None:
     """What `login`/`logout` act on when it is an API key: (label, provider or None, variable name)."""
     if args.key_env:
         return args.key_env, None, args.key_env
-    return KEY_SERVICES.get(args.service)
+    return _key_services().get(args.service)
 
 
 def save_key(label: str, provider: str | None, name: str, key: str, default: bool = False,
@@ -86,8 +89,10 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     """Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential there is or
     *default* is set, make its provider (and service preset) the one new sessions use. Returns what to tell the
     person, and whether another provider/service is still the default."""
+    from freehand import session
+    from freehand.runtime import auth, providers
     store = auth.Store()
-    others = store.has_login() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = store.has_login() or any(providers.api_key(v[2]) for v in _key_services().values())
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
     if provider is None:
@@ -108,6 +113,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
 
 
 def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
+    from freehand import session
     try:
         key = read_secret(f"{label} API key (not shown): ")
     except (EOFError, KeyboardInterrupt):
@@ -127,9 +133,12 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     return 0
 
 
-def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
+def remote_sign_in(port: int | None = None) -> str | None:
     """On a machine reached over SSH, or in a container, the browser that signs in is on another computer, and the
     sign-in ends at 127.0.0.1 on this one, which that browser cannot reach. What to do about it, or None here."""
+    from freehand.runtime import auth
+    if port is None:
+        port = auth.DEFAULT_PORT
     if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return (f"This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from "
                 f"your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there.")
@@ -140,6 +149,8 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
 
 
 def cmd_login(args: argparse.Namespace) -> int:
+    from freehand import session
+    from freehand.runtime import auth, providers
     target = key_target(args)
     if target:
         return login_key(args, *target)
@@ -169,6 +180,7 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
+    from freehand.runtime import auth
     store = auth.Store()
     target = key_target(args)
     if target:
@@ -188,6 +200,8 @@ def cmd_logout(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     """Every credential Freehand could use, without showing any of them."""
+    from freehand import session
+    from freehand.runtime import auth, providers
     store = auth.Store()
     acct = store.active()
     signed_in = bool(acct and acct.get("refresh_token"))
@@ -202,7 +216,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("Not signed in with ChatGPT (`freehand login`).")
     saved = store.api_keys()
-    names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
+    names = sorted({v[2] for v in _key_services().values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
     for name, where in found:
         print(f"API key {name}: {where}")
@@ -215,7 +229,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     """The models of the provider new sessions use (or --provider), with whatever credential a session would."""
-    from freehand import connections
+    from freehand import connections, session
+    from freehand.runtime import agent as runtime, auth, providers
     if getattr(args, "sync", False):
         try:
             count = session.sync_catalog(url=args.catalog_url or None)
@@ -267,6 +282,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
+    from freehand.runtime import providers
     if prov_name == providers.RESPONSES:
         return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
     return [str(i.get("content") or "") for i in items if i.get("role") == "tool"]
@@ -275,6 +291,8 @@ def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
 def cmd_check(args: argparse.Namespace) -> int:
     """Live check of a provider or the ChatGPT sign-in: model list, then a tiny agent run that streams, calls bash,
     carries reasoning and harness status messages across requests, and finishes."""
+    from freehand import session
+    from freehand.runtime import agent as runtime, auth, providers
     ok = True
 
     def report(passed: bool, text: str) -> None:
@@ -391,14 +409,21 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if ok and rc == 0 else 1
 
 
+def _json_error(message: str) -> None:
+    print(json.dumps({"type": "result", "status": "error", "summary": message}), flush=True)
+
+
 def _headless_error(message: str, *, as_json: bool) -> int:
+    from freehand.textutil import clean
     print(clean(message), file=sys.stderr, flush=True)
     if as_json:
-        print(json.dumps({"type": "result", "status": "error", "summary": message}), flush=True)
+        _json_error(message)
     return 2
 
 
 def _windows_auth_hint(cfg: dict[str, Any], problem: str) -> str:
+    from freehand import session
+    from freehand.runtime import providers
     provider = str(cfg.get("provider") or providers.RESPONSES)
     alternative = " For a compatible endpoint, use --provider openai-chat with --api-base and --model."
     if session.legacy.unsupported(cfg) or providers.kimi_coding(cfg) or cfg.get("auth") == "chatgpt":
@@ -413,6 +438,7 @@ def _windows_utf8(stream: Any) -> None:
 
 
 def _command_shell_problem(kind: str) -> str | None:
+    from freehand.runtime import shellenv, winshell
     if not isinstance(kind, str) or kind not in ("bash", *winshell.WINDOWS_COMMAND_SHELLS):
         return f"Unknown command shell {kind!r}."
     if sys.platform != "win32":
@@ -430,6 +456,7 @@ def _command_shell_problem(kind: str) -> str | None:
 
 
 def _saved_command_shell(path: Path) -> str:
+    from freehand.runtime import agent as runtime
     agent = runtime.Agent(path)
     agent.load_config(require_snapshot=True)
     return agent.command_shell
@@ -439,7 +466,9 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
               resume: str | None = None, settings: dict[str, Any] | None = None, prepared: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
-    from freehand import connections, headless, usercommands
+    from freehand import connections, headless, session, usercommands
+    from freehand.runtime import agent as runtime, shellenv
+    from freehand.textutil import clean
     if (cont or resume is not None) and {"connection", "connection_id", "auth"}.intersection(overrides):
         return _headless_error("--connection and --auth are only for new sessions. "
                                "Omit them with --resume or --continue.", as_json=as_json)
@@ -529,6 +558,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
+    from freehand import session
     if args.action in ("rm", "export"):
         d = session.find(args.id) if args.id else None
         if d is None:
@@ -573,6 +603,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
 def cmd_trace(args: argparse.Namespace) -> int:
     """What every model call of a session was sent and got back, from its log/trace (see runtime/calltrace.py)."""
+    from freehand import session
     from freehand.runtime import calltrace
     if args.id:
         d = session.find(args.id)
@@ -629,6 +660,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
 def cmd_skills(args: argparse.Namespace) -> int:
     """The skills a session started here would be told about, and where they are looked for."""
+    from freehand import session
     cwd = Path.cwd()
     trusted = session.trust(cwd) is True
     found = session.skills(cwd, project=trusted)
@@ -645,9 +677,9 @@ def cmd_skills(args: argparse.Namespace) -> int:
 
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
-    from freehand import daemon, server
+    from freehand import daemon, server, session
     if args.daemon:
-        return daemon.serve(Path.cwd())
+        return daemon.serve(Path.cwd(), startup=args.startup)
     if args.background:
         # * A desktop launch can reuse a running daemon without constructing another Web server.
         try:
@@ -723,6 +755,8 @@ def _proxy_display(value: str) -> str:
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Offline environment and security self-check: zero API calls, zero cost."""
     import stat
+    from freehand import session
+    from freehand.runtime import auth, shellenv
 
     windows = sys.platform == "win32"
     ok = True
@@ -787,6 +821,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_gc(args: argparse.Namespace) -> int:
     """Reclaim disk space under ~/.freehand (old trash, orphan traces, stale snapshots, rotated logs, old outputs)."""
+    from freehand import session
+    from freehand.runtime import auth, shellenv
     home = auth.home()
     cutoff = time.time() - max(0.0, float(args.days)) * 86400.0
     dry = bool(args.dry_run)
@@ -897,6 +933,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_diag(args: argparse.Namespace) -> int:
     from freehand import diag
+    from freehand.runtime import auth
     if not 0 < args.days * 86400 < float("inf"):
         print("freehand diag requires a positive, finite number of days.", file=sys.stderr)
         return 2
@@ -940,22 +977,54 @@ class _CommandParser(argparse.ArgumentParser):
         self.exit(2, f"freehand: error: {USAGE_HINT}\n")
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    windows = sys.platform == "win32"
-    if windows:
-        _windows_utf8(sys.stdout)
-        _windows_utf8(sys.stderr)
-    parser = _CommandParser(prog="freehand", description=USAGE_HINT)
-    parser.add_argument("--version", action="version", version=f"freehand {__version__}")
-    parser.add_argument("--command-shell", choices=("bash", *winshell.WINDOWS_COMMAND_SHELLS),
-                        help="command shell for a new Windows session (default: Bash)")
+def _output_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK once; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
                         "(text, tool_start, tool_end, context_edit, ..., then result)")
     parser.add_argument("-c", "--continue", dest="cont", action="store_true",
                         help="with -p, send TASK to the most recent session in this directory")
+
+
+def _command_parser(*, output_only: bool = False) -> _CommandParser:
+    if sys.platform == "win32":
+        _windows_utf8(sys.stdout)
+        _windows_utf8(sys.stderr)
+    parser = _CommandParser(prog="freehand", description=USAGE_HINT, add_help=not output_only)
+    if output_only:
+        _output_options(parser)
+    else:
+        parser.add_argument("--version", action="version", version=f"freehand {__version__}")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw == ["--version"]:
+        # * Both installers probe the version while holding exclusive admission.
+        _command_parser().parse_args(raw)
+    try:
+        with update_admission.startup() as startup:
+            return _admitted_cli(raw, startup)
+    except update_admission.Updating as exc:
+        # * The full parser and textutil depend on the runtime being replaced.
+        args, _ = _command_parser(output_only=True).parse_known_args(raw)
+        print(exc, file=sys.stderr, flush=True)
+        if args.task is not None and args.json:
+            _json_error(str(exc))
+        return 75
+
+
+def _admitted_cli(raw: list[str], startup: BinaryIO | None) -> int:
+    from freehand import session
+    from freehand.runtime import agent as runtime, auth, providers, shellenv, winshell
+
+    windows = sys.platform == "win32"
+    parser = _command_parser()
+    key_services = _key_services()
+    parser.add_argument("--command-shell", choices=("bash", *winshell.WINDOWS_COMMAND_SHELLS),
+                        help="command shell for a new Windows session (default: Bash)")
+    _output_options(parser)
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
                         help="with -p, resume by ID (prefix) or use the latest session in this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true", help=argparse.SUPPRESS)
@@ -979,7 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vanilla", action="store_true", help=vanilla_help)
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Sign in with ChatGPT or save an API key for OpenAI, OpenRouter or Kimi Coding")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *key_services])
     p.add_argument("--key-env", metavar="NAME", help="save a key for a custom service under this variable name")
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
@@ -987,7 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
     p.set_defaults(func=cmd_login)
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *key_services])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
@@ -1045,7 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
         func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
-    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. openrouter, kimi-coding)")
+    p.add_argument("service", nargs="?", choices=[*key_services], help="service preset (e.g. openrouter, kimi-coding)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
@@ -1080,6 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
     previous = {key: os.environ.get(key) for key in flags}
     os.environ.update(dict.fromkeys(flags, "1"))
     try:
+        args.startup = startup
         return _run_cli(args, windows)
     except KeyboardInterrupt:
         # * Headless preflight and stdin can be interrupted before a session stream exists.
@@ -1097,6 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_cli(args: argparse.Namespace, windows: bool) -> int:
+    from freehand import session
     # * Diagnostics must work on an absent or damaged home without initializing it or migrating settings.
     if args.command == "diag":
         return int(args.func(args))
@@ -1133,7 +1204,7 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
 
 def _prepare_new_print(cwd: Path, settings: dict, overrides: dict) -> tuple[dict, dict]:
     """Validate the new route for both ordinary launches and continuations without history."""
-    from freehand import connections
+    from freehand import connections, session
     overrides = overrides.copy()
     if "connection" in overrides:
         settings = connections.select_for_session(settings, overrides.pop("connection"))

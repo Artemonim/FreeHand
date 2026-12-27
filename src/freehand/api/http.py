@@ -16,7 +16,7 @@ import re
 import socket
 import time
 import urllib.parse
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import Any
 
 from freehand import __version__, connections, export, model_catalog, modelicons, session, titles, ui_state
@@ -150,14 +150,18 @@ def handle_get(host: Any) -> None:
                 host.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
                 return
         data, kind = static[url.path]
-        if url.path == "/":
-            data = host.theme_page(data)
-        host.reply(200, data, kind, {
-            "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
-                                       # site icons of web links in replies (md.js `webIcon`)
-                                       "https://www.google.com https://*.gstatic.com; "
-                                       "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
-                                       "frame-ancestors 'none'"})
+        try:
+            with host.hub.admit() if url.path == "/" else nullcontext():
+                if url.path == "/":
+                    data = host.theme_page(data)
+                host.reply(200, data, kind, {
+                    "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
+                                               # * Web link icons in replies (md.js webIcon).
+                                               "https://www.google.com https://*.gstatic.com; "
+                                               "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
+                                               "frame-ancestors 'none'"})
+        except ApiError as exc:
+            host.reply(exc.status, b"Freehand is updating. Reload later.\n", "text/plain; charset=utf-8")
         return
     if url.path == "/api/events":
         # * The multiplex stream takes only its dedicated single-use ticket: bearer or path tickets never pass.
@@ -227,7 +231,8 @@ def get(host: Any, path: str, query: dict[str, str]) -> None:
     elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
         host.json({"build": hub.build, "version": __version__,
                    "busy": hub.busy() or hub.workbench.terminals_running(),
-                   "warming": hub.warming(), "pid": os.getpid()})
+                   "warming": hub.warming(), "pid": os.getpid(),
+                   **({"admission": 1, "settling": hub.update_busy()} if hub.update_service else {})})
     elif parts == ["api", "schemas"]:          # read-only JSON Schemas for the REST payloads and SSE envelope
         host.json({"schemas": schemas.SCHEMAS})
     elif len(parts) == 3 and parts[:2] == ["api", "schemas"]:
@@ -485,9 +490,13 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
     if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
         if hub.on_shutdown is None:
             raise ApiError(404, "Not found.")
-        if hub.busy() or hub.workbench.terminals_running() or hub.warming():
-            raise ApiError(409, "Something is running here.")
-        hub.on_shutdown()
+        updating = "update_pid" in data
+        if updating and (not hub.update_service or data != {"update_pid": os.getpid(), "build": hub.build}):
+            raise ApiError(409, "The service cannot confirm update admission.")
+        with hub.drain_for_update() if updating else nullcontext():
+            if hub.busy() or hub.workbench.terminals_running() or hub.warming():
+                raise ApiError(409, "Something is running here.")
+            hub.on_shutdown()
         return {"ok": True}
     if parts == ["api", "trust"]:
         session.set_trust(hub.folder(data.get("cwd")), bool(data.get("trusted")))

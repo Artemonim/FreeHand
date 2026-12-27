@@ -45,6 +45,169 @@ let serviceBin = null, restarting = null, serviceStale = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
 
+// * The bundled CLI takes its own lease. Keep this one across lookup, recovery and the initial server handoff.
+const updateDir = process.platform === "win32" && app.isPackaged && !SMOKE
+  ? path.join(os.homedir(), ".freehand-update") : null;
+let startupLease = null, desktopUpdate = null;
+function admitDesktop() {
+  if (!updateDir) return true;
+  try {
+    fs.mkdirSync(updateDir, { recursive: true });
+    startupLease = fs.openSync(path.join(updateDir, "admission.lock"), "a+");
+    return true;
+  } catch {
+    // * A concurrent replacement can also make the bundled CLI temporarily unavailable. Never offer recovery.
+    return false;
+  }
+}
+
+// * Runs in the page. A send awaiting folder trust owns the only copy of its attachments, even on an idle server.
+async function updateRenderer(mode) {
+  if (document.readyState !== "complete") return "busy";
+  if (!window.freehandSavedState || typeof window.freehandStorage?.flush !== "function"
+      || typeof view.sending !== "boolean") return "refused";
+  const idle = () => view.overview
+    && view.sending === false && view.sendNav === null && view.loadingSession === null && !view.failedSession
+    && view.opening === null && draftKey() !== null && !view.replaying && attachmentReads.length === 0
+    && !document.body.inert && !document.querySelector('dialog[open], [contenteditable="true"]');
+  if (!idle()) return "busy";
+  if (mode === "probe") return "ready";
+  if (mode === "save") {
+    keepDraft();
+    saveDrafts();
+    if (await window.freehandStorage.flush() !== true) return "unsaved";
+  }
+  if (!idle()) return "busy";
+  // * saveDrafts tolerates storage errors. Only acknowledge data that reached the page's storage mirror.
+  if (window.freehandStorage.error !== "" || draftsTouched.size
+      || (JSON.parse(localStorage.getItem("freehand.drafts"))[draftKey()] || "") !== input.value
+      || localStorage.getItem("freehand.draftImages") !== JSON.stringify(draftImages)
+      || localStorage.getItem("freehand.draftFiles") !== JSON.stringify(draftFiles)) return "unsaved";
+  return "ready";
+}
+
+function updateBound(hold) {
+  return desktopUpdate === hold && !hold.revoked && win && win === hold.window
+    && !app.isQuitting && !restarting && !win.isDestroyed()
+    && win.isEnabled() === !hold.disabled && !win.webContents.isDestroyed() && !win.webContents.isLoadingMainFrame()
+    && new URL(win.webContents.getURL()).origin === allowedOrigin;
+}
+
+function replyUpdate(hold, result) {
+  // * Open an existing pulse only. Compare and append on the same handle so a late reply cannot ACK another try.
+  const fd = fs.openSync(hold.file, "r+");
+  try {
+    const suffix = " " + result;
+    if (fs.readFileSync(fd, "utf8") !== hold.message) return false;
+    if (fs.writeSync(fd, suffix, hold.message.length, "ascii") !== suffix.length) {
+      throw new Error("Incomplete Desktop update response");
+    }
+    hold.message += suffix;
+    return true;
+  } finally { fs.closeSync(fd); }
+}
+
+function releaseUpdate(hold, reason) {
+  if (!hold || desktopUpdate !== hold) return;
+  if (reason && app.isQuitting && hold.message.endsWith(" quit")) return;
+  if (reason && !hold.message.endsWith(" refused")) {
+    try { replyUpdate(hold, reason); } catch (error) {
+      // * Never reopen input on an unreadable, possibly still valid stop authorization. Retry until expiry.
+      if (error.code !== "ENOENT" && hold.message === hold.request + " ready check ready") {
+        hold.revoked = true;
+        return;
+      }
+    }
+  }
+  if (hold.disabled && !hold.window.isDestroyed()) {
+    try { hold.window.setEnabled(true); } catch {
+      // * Keep the main-process retry alive if restoring the native window fails during a transition.
+      hold.revoked = true;
+      return;
+    }
+  }
+  clearInterval(hold.poll);
+  clearTimeout(hold.timer);
+  desktopUpdate = null;
+}
+
+async function prepareUpdate(hold, confirm) {
+  const inspect = (mode) => hold.window.webContents.executeJavaScript(`(${updateRenderer})("${mode}")`);
+  try {
+    if (!updateBound(hold)) return releaseUpdate(hold, "busy");
+    if (!confirm) {
+      // * Do not disable a window that is waiting for input, including a trust dialog.
+      const ping = await callService("/api/ping");
+      if (ping.pid !== hold.daemon || ping.admission !== 1) return releaseUpdate(hold, "refused");
+      if (!updateBound(hold) || ping.busy || ping.warming || ping.settling) return releaseUpdate(hold, "busy");
+      const status = await inspect("probe");
+      if (status !== "ready") return releaseUpdate(hold, status === "busy" ? "busy" : "refused");
+      if (!updateBound(hold) || fs.readFileSync(hold.file, "utf8") !== hold.message) {
+        return releaseUpdate(hold, "refused");
+      }
+      hold.disabled = true;
+      hold.window.setEnabled(false);
+      if (!updateBound(hold)) return releaseUpdate(hold, "refused");
+    }
+    const result = await inspect(confirm ? "check" : "save");
+    if (!updateBound(hold)) return releaseUpdate(hold, "refused");
+    if (result !== "ready") return releaseUpdate(hold, ["busy", "unsaved"].includes(result) ? result : "refused");
+    if (!replyUpdate(hold, "ready")) releaseUpdate(hold);
+  } catch { releaseUpdate(hold, "refused"); }
+}
+
+function finishAdmission() {
+  if (startupLease === null) return;
+  const file = path.join(updateDir, `prepare-${process.pid}`);
+  let previous = "";
+  // * This timer belongs to the main process. A hung or replaced renderer cannot keep the window disabled.
+  const poll = () => {
+    try {
+      if (!desktopUpdate && !fs.existsSync(file)) return;
+      const message = fs.readFileSync(file, "utf8");
+      if (desktopUpdate && !message.startsWith(desktopUpdate.request)) releaseUpdate(desktopUpdate);
+      if (!desktopUpdate) {
+        const request = /^([a-f0-9]{32}) ([1-9]\d*)$/.exec(message);
+        if (!request || previous === message) return;
+        previous = message;
+        const hold = { file, request: message, message, daemon: Number(request[2]), window: win, disabled: false };
+        desktopUpdate = hold;
+        // * The worker rejects an ACK older than 90 seconds, even if a stalled process retains the pulse.
+        hold.timer = setTimeout(() => releaseUpdate(hold), 120_000);
+        hold.poll = setInterval(poll, 100);
+        void prepareUpdate(hold, false);
+        return;
+      }
+      const hold = desktopUpdate;
+      if (hold.revoked || (hold.disabled && !updateBound(hold))) return releaseUpdate(hold, "refused");
+      if (message === hold.message) return;
+      if (!hold.disabled) return releaseUpdate(hold, "refused");
+      if (hold.message === hold.request + " ready" && message === hold.message + " check") {
+        hold.message = message;
+        void prepareUpdate(hold, true);
+        return;
+      }
+      if (hold.message !== hold.request + " ready check ready" || message !== hold.message + " quit") {
+        return releaseUpdate(hold, "refused");
+      }
+      hold.message = message;
+      try {
+        fs.closeSync(fs.openSync(path.join(updateDir, "admission.lock"), "r"));
+      } catch (error) {
+        if (error.code === "EBUSY" && fs.readFileSync(file, "utf8") === message) return app.quit();
+      }
+      releaseUpdate(hold, "refused");
+    } catch (error) { releaseUpdate(desktopUpdate, error.code === "ENOENT" ? null : "refused"); }
+  };
+  fs.watchFile(file, { persistent: false, interval: 500 }, poll);
+  for (const event of ["did-start-loading", "render-process-gone", "unresponsive", "destroyed"]) {
+    win?.webContents.on(event, () => releaseUpdate(desktopUpdate, "refused"));
+  }
+  poll();
+  fs.closeSync(startupLease);
+  startupLease = null;
+}
+
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
@@ -121,6 +284,7 @@ function startServer(bin) {
     run.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4000); });
     run.on("close", (code) => {
       clearTimeout(timer);
+      if (code === 75) return reject(Object.assign(new Error("Update in progress"), { updating: true }));
       if (SMOKE && code !== 0) return reject(new Error("Service launcher failed"));
       try {
         const server = JSON.parse(out.split("\n")[0]);
@@ -175,7 +339,7 @@ function showServiceUpdate() {
 
 // Asks the page to do something its own keys also do: "new", "settings", "find" (sessions), "findtext", "findnext",
 // "findprev" (the conversation), "sidebar", or "folder" with a path.
-const tell = (name, value) => { if (win) win.webContents.send("command", name, value); };
+const tell = (name, value) => { if (win && !desktopUpdate?.disabled) win.webContents.send("command", name, value); };
 
 async function pickFolder() {
   if (SMOKE) return null;
@@ -264,6 +428,7 @@ function createWindow(url) {
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event, target) => {
+    if (desktopUpdate?.disabled) return event.preventDefault();
     let targetOrigin = "";
     try { targetOrigin = new URL(target).origin; } catch { targetOrigin = ""; }
     if (targetOrigin !== allowedOrigin) {
@@ -391,7 +556,9 @@ if (SMOKE) {
     process.env.FREEHAND_WEB_IDLE_S = "30";
   }
 }
-if (!app.requestSingleInstanceLock()) {
+if (!admitDesktop()) {
+  app.exit(75);
+} else if (!app.requestSingleInstanceLock()) {
   if (SMOKE) finishSmoke("instance startup");
   else app.quit();
 } else {
@@ -402,6 +569,7 @@ if (!app.requestSingleInstanceLock()) {
     if (app.dock && !app.isPackaged && !SMOKE) app.dock.setIcon(DOCK_ICON);
     buildMenu();
     await launchWithRecovery();
+    finishAdmission();
     createTray();
   });
 }
@@ -432,6 +600,7 @@ async function replayRecovery() {
 }
 async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
+  if (desktopUpdate) throw new Error("Update in progress");
   restarting = (async () => {
     const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
     if (win) await win.webContents.executeJavaScript(
@@ -471,9 +640,13 @@ async function launchWithRecovery() {
         if (!SMOKE) keepServer(serviceBin);
         if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
         return;
-      } catch (failure) { error = failure.message; }
+      } catch (failure) {
+        if (failure.updating && !SMOKE) return app.exit(75);
+        error = failure.message;
+      }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
     if (SMOKE) return finishSmoke(serviceBin ? "local service startup" : "CLI lookup");
+    if (process.argv?.includes("--freehand-update-restart")) return app.exit(1);
     const answer = await dialog.showMessageBox({ type: "error", title: "Freehand recovery",
       message: "The local service could not start",
       detail: error + "\n\nConversations and credentials were not removed.",
