@@ -153,9 +153,7 @@ requires_windows_ci = pytest.mark.skipif(
 
 CIQ_SHIM = '''"""Run the real CI command without contacting the machine queue."""
 import argparse
-import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 
@@ -173,6 +171,9 @@ child = args[separator + 1:]
 if not child:
     parser.error("missing child command")
 if log := os.environ.get("FAKE_CIQ_LOG"):
+    import json
+    from pathlib import Path
+
     with Path(log).open("a", encoding="utf-8") as stream:
         print(json.dumps(args), file=stream)
 if code := os.environ.get("FAKE_CIQ_EXIT"):
@@ -191,23 +192,19 @@ sys.exit(result.returncode)
 
 
 UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
-from datetime import datetime
 import json
 import os
 from pathlib import Path
-import runpy
-import shutil
-import subprocess
 import sys
-import traceback
 
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
+# * Each probe starts a fresh interpreter. Keep build and subprocess imports off the version, lock and sync paths.
 def run_tool(argv):
+    import subprocess
+
     # * A windowless Windows child needs explicit handles for the caller's protocol streams.
-    return subprocess.run(argv, stdout=sys.stdout, stderr=sys.stderr, creationflags=NO_WINDOW).returncode
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(argv, stdout=sys.stdout, stderr=sys.stderr, creationflags=flags).returncode
 
 
 def log(argv):
@@ -232,6 +229,8 @@ def tool(name):
     sibling = Path(sys.executable).parent / (name + suffix)
     if sibling.is_file():
         return str(sibling)
+    import shutil
+
     found = shutil.which(name)
     if found:
         return found
@@ -290,6 +289,10 @@ def run_coverage(args):
 
 
 def run_build(args):
+    from datetime import datetime
+    import runpy
+    import traceback
+
     script = Path(args[0]).resolve()
     clock = os.environ.get("FAKE_UV_BUILD_CLOCK")
     saved_argv = sys.argv[:]
@@ -392,10 +395,12 @@ def main():
         return 1
     hang = os.environ.get("FAKE_UV_HANG_STAGE")
     if hang and stage == hang:
+        import subprocess
+
         seconds = os.environ.get("FAKE_UV_HANG_SEC", "120")
         child = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(" + seconds + ")"],
-            creationflags=NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         pidfile = os.environ.get("FAKE_UV_PIDFILE")
         if pidfile:
@@ -507,10 +512,7 @@ if __name__ == "__main__":
 '''
 
 NPM_SHIM = '''"""Boundary npm shim for local CI contract tests."""
-import json
 import os
-from pathlib import Path
-import shutil
 import sys
 
 SAFE_ENV_KEYS = {
@@ -530,10 +532,14 @@ PACKAGES = (
 
 def log(args):
     path = os.environ.get("FAKE_NPM_LOG")
+    env_path = os.environ.get("FAKE_NPM_ENV_LOG")
+    if not path and not env_path:
+        return
+    import json
+
     if path:
         with open(path, "a", encoding="utf-8") as stream:
             print(json.dumps(args), file=stream)
-    env_path = os.environ.get("FAKE_NPM_ENV_LOG")
     if env_path:
         record = {
             "args": args,
@@ -556,6 +562,10 @@ def unsafe_audit_env():
 
 
 def install_node_modules():
+    import json
+    from pathlib import Path
+    import shutil
+
     modules = Path("node_modules")
     if modules.exists():
         shutil.rmtree(modules)
@@ -598,6 +608,8 @@ def main():
     ):
         print("> " + args[1])
         return 0
+    import json
+
     if args[:2] == ["audit", "--json"]:
         # * Offline and production npm audit runs can return an empty success; model that failure mode.
         if unsafe_audit_env():
