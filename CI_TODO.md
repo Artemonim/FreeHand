@@ -970,6 +970,14 @@ listed in the final report with exact test names:
    alone did not guarantee a complete PID. Keep the existing waits and revisit only on new failure evidence.
 7. `test_duration_order_keeps_worksteal_capacity_and_contracts` checks the order of the supplied collection,
    not the identity of a local variable with its own alias. No production changes follow from these test fixes.
+8. `test_expired_handshake_and_pending_request_allow_fresh_request[ready|waiting]` (Fix Now, 4/4): Fast hit
+   its 1,800 s timeout at 99%. The active worker's previous request had expired; its fresh request stayed queued.
+   The driver thread's exact failure is unknown. If it exits without cancelling, the simulated 0.2 s polls never
+   advance wall time, so the handshake cannot expire. Deliver the cancellation at the first wait after registration
+   instead of racing publication in another thread. Check the new ID, registration, queued state and operator
+   reason. Preserve expiry, unchanged HEAD, no shutdowns, returned ID and cancellation checks. Separate single-flight
+   tests exercise concurrency. Revisit on recurrence or a stall with real clocks; do not change shared clocks or
+   product deadlines on this evidence.
 
 ## Verification Commands
 
@@ -1034,6 +1042,18 @@ To be filled by root Techlead from raw measured runs (no estimates presented as 
     or the metrics schema. An initial test wrote synthetic samples into the checkout cache instead of the
     temporary test cache. After isolation, all 3,686 timed items gained a second sample on the next fresh Fast;
     replay left both the sample file and the `test-fast` stamp unchanged.
+- MC2 follow-up (2026-12-27): `7a011ca` defers unused imports in the external test shims. Single Windows
+  `-Fast -SkipLaunch -NoCache -TestWorkers 8` observations before and after: `test` 527,982 → 494,289 ms,
+  profile 552,525 → 508,491 ms, queue wait 0 → 26,422 ms (separate); both 3,986 passed / 55 skipped. Not a
+  calibration pair: different trees, one run each, no JUnit identity proof. No worker or ordering decision.
+- **Open — Contain:** `test_settings_polling_tolerates_concurrent_credential_saves_on_windows` reported at least
+  five HTTP 200 contract violations during one eight-worker Full. The first had one ChatGPT row without a true
+  presence flag. Three isolated passes and a Full pass on identical bytes do not explain it. Six instrumented
+  probes saw 448 transient read denials, all recovered, no missing-file errors and 706/706 valid HTTP responses.
+  There is no evidence tying the false status to those denials. Keep the existing assertions and load. Record
+  only counts and flags for failed polls, not response contents. File metadata is sampled **after** the response.
+  Stop calibration on recurrence, preserve the failure and check home identity and writer progress before changing
+  production locking or retries; speculative retries could slow every poll of an empty home.
 - MC2b: **not calibrated**. Keep `8` / `ordering=False` / `1.5 GiB` provisionally. Measure only after CIQD.
 - MC5 Linux worker and overlap calibration series: `<record here>`.
 

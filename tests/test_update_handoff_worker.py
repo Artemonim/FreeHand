@@ -1016,22 +1016,28 @@ def test_expired_handshake_and_pending_request_allow_fresh_request(rig: HandoffR
 
     assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
     assert rig.service["shutdowns"] == []
-    # Previous terminal state no longer blocks another approved request through enqueue's state check.
+    # * Short handshake sleeps do not advance wall time, so deliver cancellation on the first wait.
     fresh_id = None
 
-    def drive():
+    def cancel_on_first_wait(_seconds):
         nonlocal fresh_id
-        wait_until(lambda: mod.latest() != record["id"], timeout=10, what="fresh latest id")
-        fresh_id = mod.latest()
-        with mod.queue():
-            rec = mod.read(rig.root, fresh_id, owner=True)
-            mod.save(rec, status="cancelled", reason="operator")
+        try:
+            assert fresh_id is None
+            with mod.queue():
+                fresh_id = mod.latest()
+                assert fresh_id and fresh_id != record["id"]
+                assert fresh_id in rig.read_state()["tasks"]
+                rec = mod.read(rig.root, fresh_id, owner=True)
+                assert rec["status"] == "queued"
+                mod.save(rec, status="cancelled", reason="operator")
+        except Exception as exc:
+            # * enqueue converts ordinary exceptions into a failed handoff, masking the original error.
+            pytest.fail(f"Fresh request cancellation failed: {exc!r}")
 
-    thread = threading.Thread(target=drive)
-    thread.start()
+    clock.hooks[:] = [cancel_on_first_wait]
     fresh = mod.enqueue(host, rig.target)
-    thread.join(timeout=10)
     assert fresh["id"] == fresh_id and fresh["status"] == "cancelled"
+    assert fresh["reason"] == "operator"
 
 
 def test_dead_worker_applying_becomes_interrupted_with_actual_head_and_no_lockout(rig: HandoffRig):

@@ -401,8 +401,37 @@ def test_settings_polling_tolerates_concurrent_credential_saves_on_windows(tmp_p
     non200: list = []
     non200_count = 0
     contract_errors: list = []
+    contract_error_count = 0
     polls = 0
     max_writer_writes = 800
+
+    def record_violation(payload, rows=None) -> None:
+        nonlocal contract_error_count
+        contract_error_count += 1
+        if len(contract_errors) >= 5:
+            return
+        with lock:
+            writes = write_count[0]
+        done = writer_done.is_set()
+        # * A post-response metadata check can itself hit Windows sharing errors during replacement.
+        try:
+            store.path.stat()
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        except OSError:
+            exists = None
+        contract_errors.append({
+            "violation": "unexpected_shape" if rows is None else "chatgpt_not_signed_in",
+            "poll": polls,
+            "writes": writes,
+            "writer_done": done,
+            "rows": len(rows) if rows is not None else None,
+            "present": any(row.get("present") is True for row in rows) if rows is not None else None,
+            "payload_home_ok": isinstance(payload, dict) and payload.get("home") == str(home),
+            "env_home_ok": os.environ.get("FREEHAND_HOME") == str(home),
+            "file_exists": exists,
+        })
 
     def run_writer() -> None:
         try:
@@ -444,24 +473,24 @@ def test_settings_polling_tolerates_concurrent_credential_saves_on_windows(tmp_p
                 and isinstance(data.get("signin"), dict)
                 and "done" in data["signin"]
             ):
-                if len(contract_errors) < 5:
-                    contract_errors.append({"violation": "unexpected_shape", "body": data})
+                record_violation(data)
             else:
                 chatgpt_rows = [
                     c for c in data["credentials"] if isinstance(c, dict) and c.get("id") == "chatgpt"
                 ]
                 # * Writers always persist a non-empty refresh token, so ChatGPT must never flicker signed out.
                 if not (len(chatgpt_rows) == 1 and chatgpt_rows[0].get("present") is True):
-                    if len(contract_errors) < 5:
-                        contract_errors.append({
-                            "violation": "chatgpt_not_signed_in",
-                            "chatgpt_row_count": len(chatgpt_rows),
-                            "chatgpt_rows": chatgpt_rows,
-                        })
+                    record_violation(data, chatgpt_rows)
     finally:
         stop_writer.set()
         writer.join(timeout=15)
         client.close()
+
+    # * Pytest can truncate assertion details, including the first failed poll.
+    if contract_errors:
+        print(f"violations={contract_error_count} polls={polls} writes={write_count[0]} non200={non200_count}")
+        for sample in contract_errors:
+            print(sample)
 
     assert not writer.is_alive(), "credential writer thread did not finish"
     assert writer_errors == [], f"concurrent credential writer raised: {writer_errors[:5]}"
