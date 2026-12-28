@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+# * The active worktree owns the CI report even when the hooks directory is shared.
+HOOK_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$HOOK_DIR/..")
+REPO_ROOT_WIN=$REPO_ROOT
+if command -v cygpath >/dev/null 2>&1; then
+    REPO_ROOT_WIN=$(cygpath -m "$REPO_ROOT")
+fi
+
+set -- "$REPO_ROOT_WIN/tools/ci/pre_commit_ci_guard.py" --repo-root "$REPO_ROOT_WIN"
+for interpreter in \
+    "$REPO_ROOT/.ci_cache/venv313/Scripts/python.exe" \
+    "$REPO_ROOT/.ci_cache/venv313/bin/python" \
+    "$REPO_ROOT/.venv/Scripts/python.exe" \
+    "$REPO_ROOT/.venv/bin/python"
+do
+    if [ -x "$interpreter" ]; then
+        exec "$interpreter" "$@"
+    fi
+done
+for interpreter in python python3; do
+    if command -v "$interpreter" >/dev/null 2>&1; then
+        exec "$interpreter" "$@"
+    fi
+done
+if command -v py >/dev/null 2>&1; then
+    exec py -3 "$@"
+fi
+echo "Commit blocked. Install Python 3.12+ or prepare the local CI environment." >&2
+exit 1

@@ -76,6 +76,29 @@ do not request a slot. To diagnose `tests/test_local_ci.py` with `pytest` direct
 The Windows queue integration test uses a temporary `ciqd --test-instance` with its own profile when both
 executables are available; it never uses the workstation service.
 
+## Local Git hooks
+
+Run local CI in the worktree where you plan to commit. Before its first stage, the runner sets the repository's
+local `core.hooksPath` to `.githooks` if the hook is present and the local setting is empty or `.git/hooks`.
+It skips setup when `GIT_DIR` is set. A custom local path is preserved. To keep a global hooks directory,
+set it locally before running CI and arrange to call [pre-commit](../.githooks/pre-commit) there.
+Linked worktrees share the local setting. Check the active hook with `git hook list pre-commit` on Git 2.55.
+
+After the initial commit, the hook requires a passing `.ci_cache/report.json` for the current `HEAD`.
+`ci.tested_content_fingerprint` records paths and Git blob IDs at inventory time. Both the working files and
+Git's proposed commit must match that snapshot. This includes non-ignored untracked inputs, but not submodules,
+`.gitmodules`, `.ci_cache`, `.enforcer` or `.ci.local.json`. Stage `*.sh` files and hooks with LF endings.
+If the hook blocks a commit, check both `git diff` and `git diff --cached`. Separate unrelated work rather than
+staging it just to pass. Rerun `./ci.ps1 -Fast -SkipLaunch` on the intended files; use Full when required.
+This guards against mistakes in a local checkout, not deliberate edits to reports or bypassing hooks.
+
+Automatic push is a separate, machine-local choice. CI never enables it. On Git 2.55 the operator can use a
+local `includeIf` for `onbranch:dev` pointing to `autopush.config` beside the repository's Git config. The local
+`hook.freehand-autopush` has event `post-commit` and command
+`git push --no-follow-tags --recurse-submodules=no origin HEAD`. Verify the destination and the CI hook first.
+Check `git hook list post-commit` on `dev` and on a development branch. Do not publish `integration/next` or
+feature branches this way. A fast-forward does not trigger `post-commit`; a failed push leaves the commit local.
+
 ## Reproduce locally
 
 ```sh

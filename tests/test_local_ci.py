@@ -849,6 +849,7 @@ def _make_fixture(
         "tools/ci/coverage_plugin.py",
         "tools/ci/duration_plugin.py",
         "tools/ci/inputs.py",
+        "tools/ci/pre_commit_ci_guard.py",
         "tools/ci/windows_headless.py",
         "tools/ci/self_check.ps1",
         ".vscode/settings.json",
@@ -5178,3 +5179,170 @@ def test_ci_windows_real_ciqd_queue_wait_and_history_e2e(
         assert type(by_project["freehand"]["max_wait_ms"]) is int
         assert by_project["freehand"]["max_wait_ms"] == wait_ms
         assert by_project["holder-probe"]["leases"] == 1
+
+
+_HOOK_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hook_git_env(base_dir: Path, base: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip operator GIT_* state, pin global/system git config to empty, prefer real python."""
+    source = base if base is not None else os.environ
+    env = {
+        key: value
+        for key, value in source.items()
+        if not key.upper().startswith("GIT_")
+    }
+    global_cfg = base_dir / "hook-test-empty-gitconfig"
+    if not global_cfg.exists():
+        global_cfg.write_bytes(b"")
+    path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    env[path_key] = (
+        str(Path(sys.executable).parent) + os.pathsep + env.get(path_key, "")
+    )
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=str(global_cfg),
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return env
+
+
+def _hook_git(repo: Path, env: dict[str, str], *args: str, check: bool = False):
+    result = subprocess.run(
+        [GIT, "--no-optional-locks", *args],
+        cwd=repo,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+        creationflags=_HOOK_NO_WINDOW,
+    )
+    if check and result.returncode != 0:
+        raise AssertionError(f"git {args} exited {result.returncode}: {result.stderr}")
+    return result
+
+
+def _local_hooks_path(root: Path, env: dict[str, str]) -> str | None:
+    result = _hook_git(root, env, "config", "--local", "--get", "core.hooksPath")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+@requires_ci
+def test_ci_repo_hooks_path_setup_protects_operator_overrides(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    hook_file = root / ".githooks/pre-commit"
+    _copy(ROOT / ".githooks/pre-commit", hook_file)
+    hook_file.chmod(0o755)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    env = _hook_git_env(tmp_path, _base_env(ci_shims, bash))
+    # * Red first stage fails self-check sync after Enable-RepoGitHooksPath, before any other stage runs.
+    env["FAKE_UV_SYNC_CHECK_STALE"] = "1"
+
+    assert _local_hooks_path(root, env) is None
+    first_red = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert first_red.returncode != 0, first_red.stdout + first_red.stderr
+    assert _local_hooks_path(root, env) == ".githooks"
+
+    _hook_git(
+        root, env, "config", "--local", "core.hooksPath", ".git/hooks", check=True
+    )
+    default_dir_red = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert default_dir_red.returncode != 0
+    assert _local_hooks_path(root, env) == ".githooks"
+
+    _hook_git(
+        root, env, "config", "--local", "core.hooksPath", "custom-hooks", check=True
+    )
+    custom_red = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert custom_red.returncode != 0
+    assert _local_hooks_path(root, env) == "custom-hooks"
+
+    _hook_git(
+        root, env, "config", "--local", "core.hooksPath", ".git/hooks", check=True
+    )
+    git_dir_env = dict(env, GIT_DIR=str(root / ".git"))
+    git_dir_red = _run_ci(root, git_dir_env, "-Fast", "-SkipLaunch")
+    assert git_dir_red.returncode != 0
+    assert _local_hooks_path(root, env) == ".git/hooks"
+
+    hook_file.unlink()
+    _hook_git(root, env, "config", "--local", "--unset-all", "core.hooksPath")
+    assert _local_hooks_path(root, env) is None
+    no_hook_red = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert no_hook_red.returncode != 0
+    assert _local_hooks_path(root, env) is None
+
+
+@requires_ci
+def test_ci_passing_report_allows_hook_commit_then_drift_blocks(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    hook_file = root / ".githooks/pre-commit"
+    _copy(ROOT / ".githooks/pre-commit", hook_file)
+    hook_file.chmod(0o755)
+    _copy(ROOT / ".gitattributes", root / ".gitattributes")
+    _copy(ROOT / ".gitignore", root / ".gitignore")
+
+    env = _hook_git_env(
+        tmp_path, _base_env(ci_shims, _make_fake_bash(tmp_path / "bash/bash.exe"))
+    )
+    for key, value in (
+        ("user.name", "Fixture Test"),
+        ("user.email", "fixture@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ):
+        _hook_git(root, env, "config", "--local", key, value, check=True)
+    _hook_git(root, env, "add", "-A", check=True)
+    assert _hook_git(
+        root, env, "ls-files", "--eol", "--", ".githooks/pre-commit"
+    ).stdout.startswith("i/lf ")
+    base = _hook_git(root, env, "commit", "-m", "fixture baseline")
+    assert base.returncode == 0, base.stderr
+    base_head = _hook_git(root, env, "rev-parse", "HEAD", check=True).stdout.strip()
+
+    ci = _run_ci(root, env, "-Fast", "-SkipLaunch")
+    assert ci.returncode == 0, ci.stdout + ci.stderr
+    report = _load_report(root)
+    _validate_report(report)
+    assert report["ci"]["passed"] is True and report["ci"]["head"] == base_head
+    assert isinstance(report["ci"]["tested_content_fingerprint"], str)
+    assert report["ci"]["tested_content_fingerprint"].strip()
+    assert _local_hooks_path(root, env) == ".githooks"
+
+    # * Drop the fake venv interpreter stub so the hook uses its PATH python fallback.
+    # * Check drift while HEAD still equals ci.head so stale_head cannot mask the drift reason.
+    shutil.rmtree(root / ".ci_cache/venv313")
+    tree_before = _hook_git(
+        root, env, "rev-parse", "HEAD^{tree}", check=True
+    ).stdout.strip()
+
+    tracked = root / "desktop/package.json"
+    original = tracked.read_bytes()
+    tracked.write_bytes(original + b"\n")
+    drifted = _hook_git(root, env, "commit", "--allow-empty", "-m", "drift after CI")
+    assert drifted.returncode != 0 and "content_drift" in drifted.stderr, drifted.stderr
+    assert _hook_git(root, env, "rev-parse", "HEAD").stdout.strip() == base_head
+    tracked.write_bytes(original)
+
+    extra = root / "hook-drift.txt"
+    extra.write_bytes(b"new file after CI\n")
+    untracked_drift = _hook_git(
+        root, env, "commit", "--allow-empty", "-m", "untracked after CI"
+    )
+    assert untracked_drift.returncode != 0 and "content_drift" in untracked_drift.stderr
+    assert _hook_git(root, env, "rev-parse", "HEAD").stdout.strip() == base_head
+    extra.unlink()
+
+    first = _hook_git(
+        root, env, "commit", "--allow-empty", "-m", "hook accepts CI report"
+    )
+    assert first.returncode == 0, first.stderr
+    head1 = _hook_git(root, env, "rev-parse", "HEAD", check=True).stdout.strip()
+    assert head1 != base_head
+    assert (
+        _hook_git(root, env, "rev-parse", "HEAD^{tree}").stdout.strip() == tree_before
+    )

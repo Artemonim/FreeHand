@@ -68,6 +68,9 @@ uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
 - Commit only your own changes; leave unrelated or pre-existing changes untouched unless explicitly asked to
   include them.
 - Do not push or tag unless asked.
+- **Git hooks:** The `git push` restriction does not apply to standard Git hooks.
+  The [local CI hook](docs/ci.md#local-git-hooks) checks the tested content before commit. On machines configured
+  for automatic push, a `post-commit` hook pushes `dev` only. Fast-forward updates do not trigger it.
 
 ## Fork & Self-Hosting Policy
 

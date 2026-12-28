@@ -486,6 +486,7 @@ function Get-Inventory($Timer) {
     $report.metrics.tools = $info.tools
     $report.ci.head = $info.head
     $report.ci.dirty = $info.dirty
+    $report.ci['tested_content_fingerprint'] = $info.tested_content_fingerprint
     if ($info.synchronized -isnot [bool] -or -not $info.synchronized) {
         throw @'
 CI environment is out of sync. Run from the repository root in PowerShell:
@@ -576,6 +577,21 @@ function Invoke-CiPipeline {
     }
 }
 
+function Enable-RepoGitHooksPath {
+    if (Test-Path Env:GIT_DIR) { return }
+    if (-not [IO.File]::Exists((Join-Path $root '.githooks/pre-commit'))) { return }
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $current = & git -C $root config --local --get core.hooksPath 2>$null
+        if ($LASTEXITCODE -notin 0, 1) { throw 'Cannot read local core.hooksPath.' }
+        if ($current -and $current -cnotin '.git/hooks', '.git\hooks') { return }
+        & git -C $root config --local core.hooksPath .githooks 2>$null
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot set local core.hooksPath.' }
+    } catch {
+        [Console]::Error.WriteLine(('Git hook setup skipped. {0}' -f (Protect-CiText $_.Exception.Message)))
+    }
+}
+
 function Write-CiReport {
     $report.metrics['test_workers'] = $workersInfo
     # * Queue wait belongs to this invocation, even when every stage replays a cached result.
@@ -631,6 +647,7 @@ $sensitiveValues = @(
 )
 $exitCode = 1
 try {
+    Enable-RepoGitHooksPath
     Invoke-CiPipeline
     Write-CiReport
     if ($report.ci.passed) { $exitCode = 0 }

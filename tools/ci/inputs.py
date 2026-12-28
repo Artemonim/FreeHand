@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import Counter
-import configparser
 import hashlib
 import importlib.metadata
 import json
@@ -14,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+
+import pre_commit_ci_guard
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,45 +60,9 @@ def config() -> dict:
     return data
 
 
-def submodules() -> set[Path]:
-    """Read path entries only. A submodule's contents belong to a different repository."""
-    modules = ROOT / ".gitmodules"
-    if not modules.is_file():
-        return set()
-    parser = configparser.RawConfigParser(
-        strict=False, inline_comment_prefixes=("#", ";")
-    )
-    parser.read_string(modules.read_text(encoding="utf-8-sig"))
-    result = set()
-    for section in parser.sections():
-        value = parser.get(section, "path", fallback="")
-        if value:
-            result.add(Path(json.loads(value) if value.startswith('"') else value))
-    return result
-
-
 def files() -> list[str]:
-    """Enumerate the working tree, including untracked files and omitting tracked deletions."""
-    excluded = submodules() | {
-        Path(".ci_cache"),
-        Path(".enforcer"),
-        Path(".gitmodules"),
-    }
-    paths = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=ROOT,
-        creationflags=NO_WINDOW,
-    )
-    selected = []
-    for raw in sorted(set(paths.split(b"\0")) - {b""}):
-        if raw == b".ci.local.json":
-            continue
-        path = Path(os.fsdecode(raw))
-        if path in excluded or any(parent in excluded for parent in path.parents):
-            continue
-        if (ROOT / path).is_file():
-            selected.append(path.as_posix())
-    return selected
+    """Enumerate the same working-tree inputs as the commit guard."""
+    return pre_commit_ci_guard.working_tree_files(ROOT)
 
 
 def ci_python() -> list[str]:
@@ -302,6 +267,9 @@ def inventory() -> dict:
     return {
         "head": head.stdout.strip() if not head.returncode else None,
         "dirty": bool(changes),
+        "tested_content_fingerprint": pre_commit_ci_guard.compute_working_tree_fingerprint(
+            ROOT
+        ),
         "synchronized": sync.returncode == 0,
         "tools": versions,
         "windows_test_inputs": windows_test_inputs() if WINDOWS else None,
