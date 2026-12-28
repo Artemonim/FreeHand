@@ -148,8 +148,11 @@ also exits with 75 if it reaches that check late. After an interrupted replaceme
 the installation change and exit with 75. Follow the recovery steps below before retrying. The exact `--version`
 probe remains available to both installers. Windows itself can refuse to load a launcher during replacement.
 
-The worker stops the identified service and asks the matching Desktop process to quit. It verifies exit and
-rechecks the installation and release before `git merge --ff-only` with the approved SHA. It checks HEAD and tree,
+The worker stops the identified service and asks the matching Desktop process to quit. Process enumeration retries
+brief transient Windows WMI lookup failures during process teardown or startup while still failing closed immediately
+on confirmed owner or session mismatches, and stop waits for exiting Electron child processes even if the main app
+exits first. It verifies exit and rechecks the installation and release before `git merge --ff-only` with the approved
+SHA. It checks HEAD and tree,
 builds Desktop, refreshes and verifies the editable tool and launcher, copies and verifies the app, then releases
 admission. A previously open Desktop is launched separately and verified by PID, ping and overview. A daemon
 without an open Desktop stays stopped. A new CLI launch or Web request can resume after the installation check.
