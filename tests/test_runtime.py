@@ -16,13 +16,14 @@ import pytest
 import freehand
 from conftest import python_command
 from edit_helpers import make_png
-from fakes import (BASE_TOOL_SETTINGS, FakeResponses, call, developer_texts, expected_prompt, load_runtime,
-                   make_session, meta, run_runner, say, send_sse, transcript)
+from fakes import (BASE_TOOL_SETTINGS, SERVER_POLL_INTERVAL, FakeResponses, call, developer_texts, expected_prompt,
+                   load_runtime, make_session, meta, run_runner, say, send_sse, transcript)
 
 
 def serve(handler_cls):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                     daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 

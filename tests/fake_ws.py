@@ -12,7 +12,7 @@ import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fakes import stream_events
+from fakes import SERVER_POLL_INTERVAL, stream_events
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -132,7 +132,8 @@ class FakeResponsesWS:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
 
     def close(self):
         self.httpd.shutdown()
@@ -148,8 +149,6 @@ class FakeMultiSteerWS:
     """
 
     def __init__(self, script):
-        from fakes import SERVER_POLL_INTERVAL
-
         self.script = list(script)
         self.creates: list[dict] = []
         self.steers: list[dict] = []

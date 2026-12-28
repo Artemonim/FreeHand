@@ -18,7 +18,7 @@ import pytest
 
 from edit_helpers import expected_webp, make_png
 from fake_providers import FakeChat
-from fakes import FakeAuth, FakeResponses, call, say
+from fakes import SERVER_POLL_INTERVAL, FakeAuth, FakeResponses, call, say
 from waiting import wait_until
 from freehand import export, model_catalog, server, session
 from freehand.runtime import auth, subagent
@@ -29,7 +29,8 @@ class Client:
         tmp_path.mkdir(exist_ok=True)
         self.httpd, self.hub = server.make_server(tmp_path)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
 
     def request(self, path, body=None, headers=None, token=True):
         send = {"Authorization": f"Bearer {self.hub.token}"} if token else {}
@@ -1300,7 +1301,8 @@ def test_interrupt_does_not_wait_for_slow_snapshot_and_emits_stopping(tmp_path, 
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
     port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                     daemon=True).start()
     try:
         session.save_setting("api_base", f"http://127.0.0.1:{port}/v1")
         session.set_trust(tmp_path, True)

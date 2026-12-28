@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from edit_helpers import expected_webp
-from fakes import FakeResponses, say, send_sse, stream_events
+from fakes import SERVER_POLL_INTERVAL, FakeResponses, say, send_sse, stream_events
 from waiting import wait_until
 from test_server import Client
 from freehand import server, session
@@ -91,7 +91,8 @@ class Stalls:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
 
     def close(self):
         self.stop.set()
