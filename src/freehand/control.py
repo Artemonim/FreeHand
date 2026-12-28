@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from freehand import connections, export, hooks, model_catalog, session, textutil, user_shell
+from freehand import connections, export, hooks, model_catalog, session, textutil, ui_state, update_resume, user_shell
 from freehand.runtime import attachments, filetools, legacy, message_ids, rolling, routes, subagent_usage, timers
 from freehand.runtime.agent import (COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError,
                                     image_part, message_origin, plan_signs, sha)
@@ -43,6 +43,13 @@ _ContextStamp = tuple[str, tuple[tuple[int, int, int], ...]]
 
 
 @dataclass
+class _UpdateTurn:
+    request: dict[str, Any]
+    drafts: str
+    revision: dict[str, Any] | None = None
+
+
+@dataclass
 class _UserDelivery:
     """The worker retains the delivery outcome even after submit releases its observer payload."""
 
@@ -50,6 +57,7 @@ class _UserDelivery:
     delivered: bool = False
     initial: bool = False
     handoff: tuple[timers.MessageReceipt, bool] | None = None
+    accepted: Future[str] | None = None
 
 
 def _returned_images(images: list[tuple[str, bytes]]) -> list[dict[str, str]]:
@@ -85,6 +93,7 @@ class Controller:
         self.stopping = False
         self._interrupted_event: dict[str, Any] | None = None
         self._user_ui: _UserDelivery | None = None
+        self._update_turn: _UpdateTurn | None = None
         self.worker: threading.Thread | None = None
         self.queued: list[str] = []
         self.waiting: list[dict[str, Any]] = []
@@ -731,6 +740,8 @@ class Controller:
             if pictures := (data.get("pictures") or []):
                 event["pictures"] = pictures
             self.emit(event)
+            if user_ui.accepted is not None:
+                user_ui.accepted.set_result("started")
             if user_ui.initial:
                 self.observe("usage", {})
                 with self.lock:
@@ -813,6 +824,8 @@ class Controller:
                 raise ControlError("This conversation is closed.")
             self.agent.keepalive.invalidate()
             if self.busy:
+                # * Withdrawal or a failed queued delivery must not revive an earlier update request.
+                self._update_turn = None
                 parts = [image_part(data) for _, data in images or []]
                 # * A busy worker can still be waiting for the lease. Only delivered images belong on disk.
                 attachments = [{"name": name, "picture": f"{uuid.uuid4().int:04d}{export.image_suffix(data)}"}
@@ -860,6 +873,116 @@ class Controller:
         self._warm_turn = uuid.uuid4().hex if can_arm else None
         self._warm_armed = bool(self._warm_turn and self._warm_repeat)
         self.asked_at = time.time()
+
+    def _update_session(self, request: dict[str, Any]) -> None:
+        info = session.header(self.dir)
+        sid = request["resume"]["session"]
+        if (self.dir != session.sessions_dir() / sid or info.get("id") != sid or info.get("interactive") is not True
+                or info.get("archived") or not self.cwd.is_dir() or Path(info["cwd"]) != self.cwd
+                or Path(self.agent.cfg["workdir"]) != self.cwd
+                or session.project_path(info) is not None and session.trust(self.cwd) is not True):
+            raise update_resume.Unavailable("stale")
+
+    def bind_update(self, request: dict[str, Any]) -> str:
+        """Only a command of this daemon's live submission can ask it to attest completion."""
+        with self.lock:
+            if (self.closed or self.stopping or not self.busy or self.agent.read_only
+                    or self.queued or self.waiting or self.deferred or self.shell_proc is not None
+                    or self.agent.has_pending_input() or self.agent.update_cursor() != request["resume"]["cursor"]):
+                raise update_resume.Unavailable("stale")
+            self._update_session(request)
+            with ui_state.draft_guard(self.dir.name) as (draft, revisions):
+                if draft:
+                    raise update_resume.Unavailable("draft")
+                self._update_turn = _UpdateTurn(request, update_resume.digest(revisions))
+            return "bound"
+
+    def _update_revision(self, request: dict[str, Any], drafts: str) -> dict[str, Any] | None:
+        """Compare completed turns, not the in-flight transcript containing the request tool call."""
+        meta = self.agent.meta
+        entries = meta["user_origins"]["entries"]
+        stamp, journal = self._context_stamp(), self._journal_size()
+        if (not entries or entries[-1].get("msg_id") != request["resume"]["cursor"].split(":")[1]
+                or not stamp or not journal or meta.get("status") != "idle" or self.agent.edited_pending
+                or not self.agent.items or self.agent.transcript_sha != meta.get("transcript_sha")):
+            return None
+        try:
+            disk = json.loads((self.dir / ".state" / "meta.json").read_text("utf-8"))
+            if (not isinstance(disk, dict) or any(disk.get(k) != meta[k] for k in ("session_id", "status", "turn"))
+                    or disk.get("transcript_sha") != self.agent.transcript_sha
+                    or sha((self.dir / "transcript.json").read_bytes()) != self.agent.transcript_sha):
+                return None
+        except (OSError, ValueError, RecursionError):
+            return None
+        # * Compare the transcript by content, not the inode that a normal startup refresh can replace.
+        state = update_resume.digest([request["resume_binding"], drafts, stamp[0], stamp[1][1:],
+                                      meta["session_id"], meta["turn"]])
+        return {"state": state, "journal": journal, "transcript": self.agent.transcript_sha}
+
+    def _same_update_revision(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        if before["state"] != after["state"]:
+            return False
+        if (before["transcript"] != after["transcript"]
+                and self.agent.resume_context_change != (before["transcript"], after["transcript"])):
+            return False
+        offset = before["journal"]
+        if type(offset) is not int or not 0 < offset <= after["journal"]:
+            return False
+        # * Settling background jobs and Keep-Alive can append after the turn. A new user, rewind, Stop or
+        # * model retry supersedes the receipt even if it leaves the same transcript on disk.
+        if offset != after["journal"]:
+            passive = ("keepalive", "user_origin_check", "bash_job", "subagent_job")
+            with (self.dir / "log" / "journal.jsonl").open("rb") as stream:
+                stream.seek(offset)
+                for line in stream:
+                    event = json.loads(line)
+                    if not line.endswith(b"\n") or not isinstance(event, dict) or event.get("kind") not in passive:
+                        return False
+                return stream.tell() == after["journal"]
+        return True
+
+    def resume_update(self, request: dict[str, Any]) -> str:
+        """Acquire on the actual turn thread so no foreground writer can slip between validation and submit."""
+        message = update_resume.message(request)
+        accepted: Future[str] = Future()
+
+        def resume() -> None:
+            with contextlib.ExitStack() as lease:
+                try:
+                    checkpoint_id = message_ids.new_id()
+                    with self.lock:
+                        if self.closed or self.stopping or self.update_busy():
+                            raise update_resume.Unavailable("busy")
+                        lease.enter_context(self.agent.submission(checkpoint_id=checkpoint_id))
+                        self._update_session(request)
+                        if (self.update_busy() or self.pending or self.agent.has_pending_input()
+                                or self.agent.keepalive.state().get("active")):
+                            raise update_resume.Unavailable("busy")
+                        if session.credentials_problem(self.agent.cfg):
+                            raise update_resume.Unavailable("unavailable")
+                        with ui_state.draft_guard(self.dir.name) as (draft, revisions):
+                            if draft:
+                                raise update_resume.Unavailable("draft")
+                            revision = self._update_revision(request, update_resume.digest(revisions))
+                            if not revision or not self._same_update_revision(request["resume_revision"], revision):
+                                raise update_resume.Unavailable("stale")
+                            update_resume.claim(request, self.dir.parent.parent)
+                        self.agent.keepalive.invalidate()
+                        self._begin_work()
+                        self.worker = threading.current_thread()
+                        self._said = ""
+                    user_ui = _UserDelivery({"text": message, "images": 0}, initial=True, accepted=accepted)
+                    self.work(message, [], {"user_ui": user_ui, "prepared": (checkpoint_id, lease)})
+                except Exception as exc:
+                    if accepted.done():
+                        raise
+                    accepted.set_exception(exc)
+                finally:
+                    if not accepted.done():
+                        accepted.set_result("unavailable")
+
+        threading.Thread(target=resume, name="freehand-turn", daemon=True).start()
+        return accepted.result()
 
     def retry_model(self, retry_id: str) -> str:
         """Acknowledge only after the worker owns the validated session, without an optimistic user event."""
@@ -1029,6 +1152,7 @@ class Controller:
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
                     if message:
+                        self._update_turn = None
                         entry = self.forget_waiting(message, mode)
                         if mode == "queue" and entry:
                             receipt = entry["_receipt"]
@@ -1047,6 +1171,7 @@ class Controller:
             if self.tail:
                 self.tail.set()
             with self.lock:
+                update, self._update_turn = self._update_turn, None
                 self.mine()
                 stopped_early = self.stopping
                 self.busy = False
@@ -1078,6 +1203,12 @@ class Controller:
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+                if update and update.revision and completed and not (stopped_early or self.closed or problem):
+                    try:
+                        update_resume.confirm(update.request, update.revision)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        # * The worker reports an unconfirmed turn; receipt failure cannot break the completed reply.
+                        pass
 
     def apply_pending(self, *, leased: bool = False) -> str | None:
         """Commit one resolved route between turns. Never look up the profile again at delivery."""
@@ -1105,7 +1236,8 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, follow_up: bool = False,
              display: str | None = None, source: str | None = None, preamble: dict[str, Any] | None = None,
-             context_only: bool = False, user_ui: _UserDelivery | None = None) -> bool:
+             context_only: bool = False, user_ui: _UserDelivery | None = None,
+             prepared: tuple[str, contextlib.ExitStack] | None = None) -> bool:
         asked = display if display is not None else export.without_skills(text)
         if context_only:
             user_ui = None
@@ -1115,8 +1247,8 @@ class Controller:
                 if user_ui is None:
                     return False
                 raise Cancelled()
-            checkpoint_id = message_ids.new_id()
-            with self.agent.submission(checkpoint_id=checkpoint_id):
+            checkpoint_id = prepared[0] if prepared else message_ids.new_id()
+            with prepared[1].pop_all() if prepared else self.agent.submission(checkpoint_id=checkpoint_id):
                 completed = self._turn_locked(text, images, asked, follow_up, display, source, preamble, context_only,
                                               checkpoint_id=checkpoint_id, user_ui=user_ui)
                 with self.lock:
@@ -1282,6 +1414,12 @@ class Controller:
                 self._title_worker = threading.Thread(target=self.name, args=(dict(self.agent.cfg),),
                                                       name="freehand-title", daemon=True)
                 self._title_worker.start()
+        if self._update_turn and status in ("replied", "done"):
+            with self.lock:
+                update = self._update_turn
+                turn_id = checkpoint_id or snap.get("retry_id")
+                if update and not self.pending and update.request["resume"]["cursor"].split(":")[0] == turn_id:
+                    update.revision = self._update_revision(update.request, update.drafts)
         return status in ("replied", "done")
 
     def _bind_retry_snapshot(self, snap: dict[str, Any], retry_id: str) -> None:
@@ -1301,7 +1439,7 @@ class Controller:
             self.save_messages(records)
         except (OSError, ValueError, SnapshotError) as exc:
             # * The receipt survives a restart. Revoke it under the lease before a tool can escape this undo.
-            self._invalidate_file_retry()
+            self._invalidate_model_retry()
             self.agent.log(f"Could not bind the retry to its message checkpoint: {exc}")
 
     def _retry_commit(self, retry_id: str) -> str | None:
@@ -1396,6 +1534,7 @@ class Controller:
                 raise ControlError("This conversation is closed.")
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
+            self._update_turn = None
             self.invalidate_suggestion()
             self.shell_proc, self.shell_cancel = box, cancel
 
@@ -1469,6 +1608,17 @@ class Controller:
         return self._restore_last(paths)
 
     def _invalidate_file_retry(self) -> None:
+        self._invalidate_model_retry()
+        self._update_turn = None
+        if not update_resume.revoke_file_resume(self.dir):
+            # * Never wait on the worker queue under the snapshot and session locks. A non-passive event
+            # * invalidates the confirmed revision even if the worker still holds an older receipt.
+            try:
+                self.agent.journal("update_resume_revoked")
+            except OSError as exc:
+                raise SnapshotError("Could not invalidate the pending update continuation.") from exc
+
+    def _invalidate_model_retry(self) -> None:
         # * A partial restore must never leave a retry for tools whose files were undone.
         with self.agent._meta_lock:
             if "model_retry" in self.agent.meta:

@@ -487,6 +487,10 @@ def post(host: Any, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
             if isinstance(exc, error):
                 raise
             raise error(str(exc)) from None
+    if parts in (["api", "update-resume", "bind"], ["api", "update-resume", "start"]):
+        if not hub.update_service:
+            raise ApiError(404, "Not found.")
+        return {"result": hub.update_turn(data, start=parts[-1] == "start")}
     if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
         if hub.on_shutdown is None:
             raise ApiError(404, "Not found.")

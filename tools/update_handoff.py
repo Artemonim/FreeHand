@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, BinaryIO, Iterator
 import uuid
@@ -24,11 +23,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(SOURCE / "src"))
 
 from freehand import update_admission as admission
+from freehand import update_resume
 from freehand.runtime import filelock
+from freehand.update_resume import REQUEST_ID, SHA, atomic, digest, identity, queue
 
 CANDIDATE = "refs/heads/integration/next"
-SHA = re.compile(r"[0-9a-f]{40}")
-REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 HANDSHAKE_SECONDS = 60
 PENDING_SECONDS = 1800
 POLL_SECONDS = 3
@@ -37,8 +36,9 @@ DESKTOP_CONFIRM_SECONDS = 5
 DESKTOP_HOLD_SECONDS = 90
 STOP_SECONDS = 30
 START_SECONDS = 45
+CONFIRM_TURN_SECONDS = 10
 SNAPSHOT = ("tools/update_handoff.py", "tools/update_handoff.ps1", "build.ps1", "src/freehand/__init__.py",
-            "src/freehand/update_admission.py", "src/freehand/runtime/__init__.py",
+            "src/freehand/update_admission.py", "src/freehand/update_resume.py", "src/freehand/runtime/__init__.py",
             "src/freehand/runtime/filelock.py", "src/freehand/runtime/winprocess.py")
 CANCELLABLE = {"queued", "ready", "waiting"}
 LIVE = CANCELLABLE | {"applying"}
@@ -59,18 +59,9 @@ def require(condition: Any, reason: str) -> None:
         raise Refused(reason)
 
 
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
 def file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def identity(path: Path) -> list[Any]:
-    info = path.stat()
-    return [os.path.normcase(str(path.resolve())), info.st_dev, info.st_ino]
 
 
 def execute(argv: list[str], root: Path, *, gate: BinaryIO | None = None) -> str:
@@ -184,6 +175,7 @@ class Desktop:
     stream: BinaryIO
     expected: bytes
     deadline: float
+    ready: bool = False
 
     def read(self) -> bytes:
         require(time.monotonic() < self.deadline, "desktop-timeout")
@@ -191,9 +183,12 @@ class Desktop:
         return self.stream.read(128)
 
     def check(self) -> None:
+        ready, self.ready = self.ready, False
         require(self.read() == self.expected, "desktop-changed")
+        self.ready = ready
 
     def send(self, command: bytes) -> None:
+        self.ready = False
         self.check()
         require(self.stream.write(command) == len(command), "desktop-unavailable")
         self.expected += command
@@ -208,6 +203,7 @@ class Desktop:
             message = self.read()
             if message == self.expected + b" ready":
                 self.expected = message
+                self.ready = True
                 return
             if message == self.expected + b" busy":
                 raise Busy("desktop-busy")
@@ -280,10 +276,12 @@ class Windows:
             actual = bundle(Path(os.environ["LOCALAPPDATA"]) / "Programs/freehand-desktop")
             require(expected == actual, "copy-verification-failed")
 
-    def restart(self) -> int:
+    def restart(self) -> tuple[int, int | None]:
         output = self.shell("restart")
         pid, = re.findall(r"^APP_PID=(\d+)\r?$", output, re.MULTILINE)
-        return int(pid)
+        # * Missing launch evidence vetoes only the optional turn, not the installation.
+        ticks = re.findall(r"^APP_LAUNCH_STARTED=([1-9][0-9]{0,18})\r?$", output, re.MULTILINE)
+        return int(pid), int(ticks[0]) if len(ticks) == 1 else None
 
 
 def home_path() -> Path:
@@ -334,6 +332,32 @@ class Service:
     app: Process | None
     daemon: Process | None
     state: Record | None = field(repr=False)
+
+
+@dataclass
+class Attempt:
+    """Only the live worker knows which external operations it actually attempted."""
+
+    prepared: Service | None = None
+    previous: Service | None = None
+    shutdown_sent: bool = False
+    stopped: bool = False
+    advanced: bool = False
+    installed: str | None = None
+    restart_pid: int | None = None
+    restart_started: int | None = None
+    restarted: Service | None = None
+
+    def capture_preparation(self, desktop: Desktop, service: Service) -> None:
+        # * A pin check can fail after save but before confirmation. Reject a revoked or expired pause on unwind.
+        if self.shutdown_sent or not desktop.ready:
+            return
+        try:
+            desktop.check()
+        except (Refused, OSError, ValueError):
+            # * Preserve the original update failure; only its notification loses authorization.
+            return
+        self.prepared = service
 
 
 def probe(host: Windows, *, restarting: bool = False) -> Service:
@@ -395,7 +419,7 @@ def wait_for_exit(host: Windows, service: Service, *, closing_app: bool = False)
         time.sleep(0.5)
 
 
-def stop(host: Windows, service: Service, desktop: Desktop | None) -> None:
+def stop(host: Windows, service: Service, desktop: Desktop | None, attempt: Attempt) -> None:
     if service.daemon:
         state = service.state
         require(state and service == probe(host), "service-changed")
@@ -403,7 +427,14 @@ def stop(host: Windows, service: Service, desktop: Desktop | None) -> None:
         if service.app:
             require(desktop, "desktop-unavailable")
             desktop.check()
-        reply = service_call(state, "/api/shutdown", {"update_pid": service.daemon.pid, "build": state["build"]})
+        attempt.shutdown_sent = True
+        try:
+            body = {"update_pid": service.daemon.pid, "build": state["build"]}
+            reply = service_call(state, "/api/shutdown", body)
+        except Busy:
+            # * Only an explicit HTTP 409 rules out an accepted shutdown with a lost reply.
+            attempt.shutdown_sent = False
+            raise
         require(reply.get("ok") is True, "shutdown-not-confirmed")
         wait_for_exit(host, service)
     if service.app and service.app in host.processes():
@@ -413,27 +444,19 @@ def stop(host: Windows, service: Service, desktop: Desktop | None) -> None:
     require(not host.processes() and not (home_path() / "web.json").exists(), "shutdown-incomplete")
 
 
-def restart(host: Windows) -> None:
-    pid = host.restart()
+def restart(host: Windows, attempt: Attempt) -> Service:
+    attempt.restart_pid, attempt.restart_started = host.restart()
     deadline = time.monotonic() + START_SECONDS
     while True:
         try:
             service = probe(host, restarting=True)
-            require(service.app and service.app.pid == pid, "restart-pid-changed")
+            require(service.app and service.app.pid == attempt.restart_pid, "restart-pid-changed")
             if service.daemon:
-                return
+                return service
         except Busy:
             pass
         require(time.monotonic() < deadline, "restart-timeout")
         time.sleep(0.5)
-
-
-def atomic(path: Path, value: Record) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(stream.name, path)
 
 
 def folder(request_id: str) -> Path:
@@ -443,14 +466,11 @@ def folder(request_id: str) -> Path:
 
 def save(record: Record, **changes: Any) -> Record:
     record.update(changes)
+    if "resume" in record and (record["status"] in {"cancelled", "expired", "interrupted"}
+                               or record["status"] == "failed" and record["phase"] == "handoff"):
+        record.update(resume_status="skipped", resume_reason="update-" + record["status"])
     atomic(folder(record["id"]) / "state.json", record)
     return record
-
-
-def queue():
-    directory = admission.directory()
-    directory.mkdir(exist_ok=True)
-    return filelock.hold(directory / "queue.lock")
 
 
 def latest() -> str | None:
@@ -468,6 +488,9 @@ def read(root: Path, request_id: str, *, owner: bool = False, previous: bool = F
     require(record["id"] == request_id and (bound or previous), "wrong-request")
     status = record["status"]
     if status not in LIVE:
+        if (not owner and record.get("resume_status") in ("pending", "reopening", "ready")
+                and not update_resume.worker_alive(directory)):
+            return save(record, resume_status="skipped", resume_reason="worker-exited")
         return record
     require(request_id == latest(), "superseded")
     if status in CANCELLABLE and not record["created"] <= time.time() < record["expires"]:
@@ -501,16 +524,44 @@ def check_pins(host: Windows, record: Record) -> None:
     require(all(record[key] == value for key, value in pins.items()), "release-changed")
 
 
-def enqueue(host: Windows, target: str) -> Record:
+def desktop_identity(service: Service) -> Record:
+    require(service.app and service.daemon and service.state, "desktop-required")
+    version = service.state.get("version")
+    require(isinstance(version, str) and update_resume.APP_VERSION.fullmatch(version), "unknown-version")
+    return {"app": [service.app.pid, service.app.started], "daemon": [service.daemon.pid, service.daemon.started],
+            "build": digest(service.state["build"]), "version": version}
+
+
+def resume_source(host: Windows) -> tuple[Service, Record]:
+    directory = Path(os.environ.get("FREEHAND_SESSION", ""))
+    cursor = os.environ.get("FREEHAND_UPDATE_TURN", "")
+    require(directory.is_absolute() and update_resume.SESSION.fullmatch(directory.name)
+            and update_resume.CURSOR.fullmatch(cursor) and directory.is_dir()
+            and directory.parent.resolve() == (home_path() / "sessions").resolve(), "desktop-turn-required")
+    # * The requesting turn is active. This identification probe grants no authority to stop or update.
+    try:
+        service = probe(host, restarting=True)
+    except Busy as exc:
+        raise Refused("desktop-unavailable") from exc
+    return service, {"version": update_resume.VERSION, "session": directory.name, "cursor": cursor,
+                     "origin": desktop_identity(service)}
+
+
+def enqueue(host: Windows, target: str, *, auto_resume: bool = False) -> Record:
     # * Scheduling is distinct from authorization. The worker cannot advance until the requester sees its ACK.
     with admission.reader():
         pins = release(host.root, target)
         binding = host.binding()
+        if auto_resume:
+            service, ticket = resume_source(host)
+            challenge = uuid.uuid4().hex
         with queue():
             previous = latest()
             if previous:
                 prior = read(host.root, previous, previous=True)
                 require(prior["status"] not in LIVE, "already-requested")
+                if prior.get("resume_status") in ("pending", "reopening", "ready", "claimed"):
+                    require(not update_resume.worker_alive(folder(previous)), "already-requested")
             request_id = uuid.uuid4().hex
             directory = folder(request_id)
             directory.mkdir()
@@ -520,10 +571,31 @@ def enqueue(host: Windows, target: str) -> Record:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, destination)
             created = time.time()
-            record = save({"id": request_id, "root": digest(identity(host.root)), "binding": binding, **pins},
-                          status="queued", phase="handoff", reason="", head=pins["base"], was_running=None,
-                          created=created, expires=created + HANDSHAKE_SECONDS)
+            record = {"id": request_id, "root": digest(identity(host.root)), "binding": binding, **pins}
+            if auto_resume:
+                record.update(resume=ticket, resume_status="pending", resume_reason="")
+                try:
+                    record["resume_binding"] = update_resume.binding(record, home_path())
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise Refused("desktop-turn-required") from exc
+                record["resume_proof"] = update_resume.proof(record, challenge)
+            save(record, status="queued", phase="handoff", reason="", head=pins["base"], was_running=None,
+                 created=created, expires=created + HANDSHAKE_SECONDS)
             atomic(admission.directory() / "latest.json", {"id": request_id})
+        if auto_resume:
+            try:
+                body = {"id": request_id, "challenge": challenge}
+                reply = service_call(service.state, "/api/update-resume/bind", body)
+            except (OSError, ValueError, Busy, Refused, http.client.HTTPException):
+                reply = {}
+            if reply != {"result": "bound"}:
+                # * Never schedule an update with a silently downgraded continuation request.
+                reason = "resume-draft" if reply.get("result") == "draft" else "desktop-turn-required"
+                with queue():
+                    record = read(host.root, request_id)
+                    if record["status"] == "queued":
+                        save(record, status="failed", reason=reason)
+                    return record
         try:
             host.task("register", request_id)
             while True:
@@ -550,9 +622,12 @@ def checkpoint(host: Windows, record: Record, phase: str, **changes: Any) -> Non
         save(record, phase=phase, head=actual_head(host.root), **changes)
 
 
-def promote(host: Windows, record: Record, gate: BinaryIO, service: Service, desktop: Desktop | None) -> None:
+def promote(host: Windows, record: Record, gate: BinaryIO, service: Service, desktop: Desktop | None,
+            attempt: Attempt) -> None:
     """Stop before the pinned fast-forward. No branch lookup, rollback or fallback to a forced updater."""
-    stop(host, service, desktop)
+    attempt.previous = service
+    stop(host, service, desktop, attempt)
+    attempt.stopped = True
     checkpoint(host, record, "pre-ff")
     check_leases()
     require(not host.processes(), "process-changed")
@@ -562,14 +637,123 @@ def promote(host: Windows, record: Record, gate: BinaryIO, service: Service, des
     require(record["head"] == record["base"], "base-changed")
     with admission.replacing():
         git(host.root, "merge", "--ff-only", "--no-edit", "--no-autostash", record["target"], gate=gate)
+        attempt.advanced = True
         verify_head(host.root, record)
         for phase in ("build", "sync", "install"):
             checkpoint(host, record, phase)
             host.install(phase, gate)
             verify_head(host.root, record)
+        if record.get("resume_revision") and record["was_running"]:
+            try:
+                attempt.installed = host.binding()
+            except (Refused, OSError, ValueError, KeyError, TypeError):
+                # * An optional recovery witness cannot turn an otherwise verified install into a failure.
+                attempt.installed = None
 
 
-def try_update(host: Windows, request_id: str) -> Record:
+def check_delivery(host: Windows, record: Record) -> None:
+    """Under queue.lock, never act on an old snapshot or on behalf of another request."""
+    require(latest() == record["id"] and read(host.root, record["id"], owner=True) == record, "stale")
+    require(record["resume_binding"] == update_resume.binding(record, home_path()), "stale")
+
+
+def verify_base(host: Windows, record: Record) -> None:
+    # * A changed integration worktree can veto promotion without affecting the installed release.
+    require(record["head"] == record["base"], "base-changed")
+    require(host.binding() == record["binding"], "installation-changed")
+    require(check_checkout(host.root, "refs/heads/dev", host.root / ".git") == record["base"], "base-changed")
+    require(not (admission.directory() / "generation.pending").exists(), "replacement-incomplete")
+
+
+def failure_service(host: Windows, record: Record, attempt: Attempt) -> Service:
+    """Under shared admission, choose exactly one known-good Desktop or decline. Never repair an install."""
+    phase = record["phase"]
+    if phase in ("idle", "stop"):
+        require(not attempt.shutdown_sent, "shutdown-uncertain")
+        verify_base(host, record)
+        return probe(host, restarting=True)
+    require(attempt.stopped and record["was_running"] is True, "desktop-not-stopped")
+    if phase == "restart":
+        # * Task Scheduler can start the app even if no reply survives. Never dispatch a second launch.
+        require(attempt.restart_pid and record["reason"] != "restart-pid-changed", "restart-unconfirmed")
+        require(attempt.installed and host.binding() == attempt.installed, "installation-changed")
+        require(not (admission.directory() / "generation.pending").exists(), "replacement-incomplete")
+        verify_head(host.root, record)
+        running = probe(host, restarting=True)
+        require(running.app and running.app.pid == attempt.restart_pid, "restart-pid-changed")
+        return running
+    require(phase in ("pre-ff", "ff") and not attempt.advanced and not attempt.restart_pid, "partial-install")
+    verify_base(host, record)
+    check_leases()
+    require(not host.processes() and not (home_path() / "web.json").exists(), "desktop-changed")
+    with queue():
+        check_delivery(host, record)
+        save(record, resume_status="reopening")
+    try:
+        running = restart(host, attempt)
+    except (Refused, OSError, ValueError, http.client.HTTPException) as exc:
+        raise Refused("reopen-unconfirmed") from exc
+    verify_base(host, record)
+    return running
+
+
+def deliver_resume(host: Windows, record: Record, attempt: Attempt) -> Record:
+    """One attempt only. Losing an acknowledgement cannot undo a claim or change the installation outcome."""
+    result = "unconfirmed"
+    try:
+        require(record["resume_status"] == "pending", "stale")
+        if record["phase"] in ("idle", "stop") and not attempt.shutdown_sent:
+            require(attempt.prepared, "editor-unconfirmed")
+        if record["phase"] == "idle":
+            # * A failed probe can precede the requesting turn's final save. Hold no admission or queue lock here.
+            deadline = time.monotonic() + CONFIRM_TURN_SECONDS
+            while not record.get("resume_revision") and time.monotonic() < deadline and time.time() < record["expires"]:
+                time.sleep(0.2)
+                with queue():
+                    current = read(host.root, record["id"], owner=True)
+                    if "resume_revision" in current:
+                        record["resume_revision"] = current["resume_revision"]
+                    require(current == record and latest() == record["id"], "stale")
+        else:
+            require(attempt.previous and record["resume"]["origin"] == desktop_identity(attempt.previous),
+                    "desktop-changed")
+        require(record.get("resume_revision"), "turn-unconfirmed")
+        with admission.reader():
+            service = attempt.restarted if record["status"] == "succeeded" else failure_service(host, record, attempt)
+            require(service, "desktop-changed")
+            if record["phase"] in ("idle", "stop"):
+                require(service == attempt.prepared, "desktop-changed")
+            else:
+                require(service.app and service.app.pid == attempt.restart_pid
+                        and service.app.started == attempt.restart_started, "launch-unconfirmed")
+            destination = desktop_identity(service)
+            update_resume.check_result(record, destination)
+            require(service == probe(host, restarting=True), "desktop-changed")
+            challenge = uuid.uuid4().hex
+            with queue():
+                check_delivery(host, record)
+                record.update(resume_status="ready", resume_destination=destination)
+                save(record, resume_proof=update_resume.proof(record, challenge))
+            body = {"id": record["id"], "challenge": challenge}
+            reply = service_call(service.state, "/api/update-resume/start", body)
+            if reply.get("result") in ("started", "busy", "draft", "stale", "unavailable"):
+                result = reply["result"]
+    except (Refused, update_resume.Unavailable, Busy) as exc:
+        result = str(exc)
+    except (admission.Updating, OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        # ! Never copy an HTTP exception, session data or a process response into the worker receipt.
+        result = "delivery-failed"
+    with queue():
+        current = read(host.root, record["id"], owner=True)
+        if current.get("resume_status") == "claimed" and result == "started":
+            return save(current, resume_status="started", resume_reason="")
+        if current.get("resume_status") in ("pending", "reopening", "ready"):
+            reason = "unconfirmed" if result == "started" else result
+            return save(current, resume_status="skipped", resume_reason=reason)
+        return current
+
+
+def try_update(host: Windows, request_id: str, attempt: Attempt) -> Record:
     """Admit only the idle interval confirmed again under the exclusive OS lease."""
     before = probe(host)
     with ExitStack() as stack:
@@ -587,6 +771,8 @@ def try_update(host: Windows, request_id: str) -> Record:
             record = read(host.root, request_id, owner=True)
             if record["status"] != "waiting":
                 return record
+        if desktop and "resume" in record:
+            stack.callback(attempt.capture_preparation, desktop, before)
         check_pins(host, record)
         service = probe(host)
         if service != before:
@@ -605,11 +791,11 @@ def try_update(host: Windows, request_id: str) -> Record:
             if desktop:
                 desktop.check()
             save(record, status="applying", phase="stop", reason="", was_running=service.app is not None)
-        promote(host, record, gate, service, desktop)
+        promote(host, record, gate, service, desktop, attempt)
     # * Desktop needs a new launch lease. The last installation check must finish before admission reopens.
     if record["was_running"]:
         checkpoint(host, record, "restart")
-        restart(host)
+        attempt.restarted = restart(host, attempt)
     checkpoint(host, record, "done", status="succeeded")
     return record
 
@@ -621,6 +807,7 @@ def run_worker(host: Windows, request_id: str) -> Record:
             record = read(host.root, request_id, owner=True)
             if record["status"] != "queued":
                 return record
+        attempt = Attempt()
         try:
             # * Removing the demand-only definition does not stop its running instance. There is no logon trigger.
             host.task("remove", request_id)
@@ -639,12 +826,18 @@ def run_worker(host: Windows, request_id: str) -> Record:
                     time.sleep(0.2)
                     continue
                 try:
-                    return try_update(host, request_id)
+                    record = try_update(host, request_id, attempt)
+                    if record["status"] != "succeeded":
+                        return record
+                    break
                 except Busy as exc:
+                    # * Only a refusal after stop authorization belongs to a terminal attempt.
+                    if attempt.previous is None:
+                        attempt = Attempt()
                     with queue():
                         record = read(host.root, request_id, owner=True)
                         if record["status"] == "applying":
-                            return save(record, status="failed", reason=str(exc), head=actual_head(host.root))
+                            raise
                         if record["status"] != "waiting":
                             return record
                         if record["reason"] != str(exc):
@@ -652,20 +845,27 @@ def run_worker(host: Windows, request_id: str) -> Record:
                     time.sleep(POLL_SECONDS)
         except Exception as exc:
             # ! External errors can contain a complete command, URL or credentials. Expose only a phase and code.
-            reason = str(exc) if isinstance(exc, Refused) else "unknown"
+            reason = str(exc) if isinstance(exc, (Refused, Busy)) else "unknown"
             with queue():
                 record = read(host.root, request_id, owner=True)
-                if record["status"] in LIVE:
-                    save(record, status="failed", reason=reason, head=actual_head(host.root))
-                return record
+                if record["status"] not in LIVE:
+                    return record
+                accepted = record["status"] in ("waiting", "applying")
+                save(record, status="failed", reason=reason, head=actual_head(host.root))
+                if not accepted:
+                    return record
+        # * No status inspection, late worker or failed delivery can enter this branch a second time.
+        return deliver_resume(host, record, attempt) if "resume" in record else record
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    request = commands.add_parser("request-update", help="request a reviewed integration/next fast-forward")
+    request = commands.add_parser("request-update", allow_abbrev=False,
+                                  help="request a reviewed integration/next fast-forward")
     request.add_argument("--target", required=True, help="operator-approved full commit SHA")
     request.add_argument("--reviewed", action="store_true", required=True, help="confirm checks for this exact commit")
+    request.add_argument("--auto-resume", action="store_true", help="continue or report failure in Desktop")
     for name in ("update-status", "cancel-update", "worker"):
         command = commands.add_parser(name)
         command.add_argument("--id", required=name != "update-status", help="32 lowercase hexadecimal digits")
@@ -679,13 +879,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if record["status"] in {"succeeded", "cancelled", "expired"} else 1
         host = Windows(SOURCE)
         if args.action == "request-update":
-            record = enqueue(host, args.target.lower())
+            record = enqueue(host, args.target.lower(), auto_resume=args.auto_resume)
         else:
             record = inspect_request(host, args.id, cancel=args.action == "cancel-update")
-        for field in PUBLIC:
-            value = record[field]
+        for key in PUBLIC + ("resume_status", "resume_reason"):
+            value = record.get(key)
             if value is not None:
-                print(f"{field.upper()}={int(value) if isinstance(value, bool) else value}")
+                print(f"{key.upper()}={int(value) if isinstance(value, bool) else value}")
         return int(args.action == "request-update" and record["status"] != "waiting")
     except Exception as exc:
         if args.action != "worker":

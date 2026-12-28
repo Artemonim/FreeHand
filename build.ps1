@@ -612,7 +612,10 @@ function Register-HarnessAutostart {
 }
 
 function Start-HarnessApp {
-    param([switch]$ProcessOnly)
+    param(
+        [switch]$ProcessOnly,
+        [ValidatePattern('\A[a-f0-9]{32}\z', Options = 'None')][string]$LaunchId
+    )
     $exe = Get-AppExe
     if (-not (Test-Path -LiteralPath $exe)) { throw ('Cannot start missing {0}' -f $exe) }
     # * The Schedule service launches Desktop outside the updater's job so its daemon survives updater exit.
@@ -622,6 +625,10 @@ function Start-HarnessApp {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
         $options = if ($ProcessOnly) { @{ Argument = '--freehand-update-restart' } } else { @{} }
+        if ($LaunchId) {
+            if (-not $ProcessOnly) { throw 'A launch ID requires a handoff restart.' }
+            $options.Argument += ' --freehand-update-id={0}' -f $LaunchId
+        }
         $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallRoot @options
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -DontStopOnIdleEnd -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -638,6 +645,15 @@ function Start-HarnessApp {
         if ($apps.Count -gt 1) { throw 'Cannot identify the launched Desktop process among multiple instances' }
         $startedPid = [string]$apps[0].ProcessId
         Write-Field 'STARTED_PID' $startedPid
+        # * A manual launch can win Electron's single-instance lock. Only attest the scheduled command's CIM row.
+        if ($LaunchId) {
+            $app = $apps[0]
+            $arguments = '\s{0}\s*\z' -f [regex]::Escape($options.Argument)
+            if ($app.CommandLine -cmatch $arguments -and $app.PSObject.Properties['CreationDate'] -and
+                $app.CreationDate -is [datetime]) {
+                Write-Field 'APP_LAUNCH_STARTED' $app.CreationDate.ToUniversalTime().Ticks
+            }
+        }
     } catch {
         throw ('Desktop launch via scheduled task {0} failed. {1}' -f $launchName, $_.Exception.Message)
     } finally {

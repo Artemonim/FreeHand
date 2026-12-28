@@ -418,3 +418,476 @@ def test_run_ps1_forwards_handoff_actions_to_standalone_python_and_propagates_ex
     assert parts[0] == "-ISB" and parts[1].endswith("tools\\update_handoff.py")
     assert expected_fragment in parts
     assert "-Force" not in parts and "-SkipBuild" not in parts and "-DryRun" not in parts
+
+
+# --- AutoResume switch parsing and forwarding (Group 1) ---
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["update", "-AutoResume"],
+        ["status", "-AutoResume"],
+        ["update-status", "-AutoResume"],
+        ["update-status", "-Id", "a" * 32, "-AutoResume"],
+        ["cancel-update", "-Id", "a" * 32, "-AutoResume"],
+        ["request-update", "-Target", "a" * 40, "-AutoResume"],
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-AutoResume", "-Force"],
+        ["request-update", "-Target", "a" * 40, "-Reviewed", "-AutoResume", "-DryRun"],
+    ],
+)
+def test_auto_resume_rejected_without_request_update_or_approval(tmp_path, args: list[str]):
+    result, info = _run_runner(tmp_path, *args)
+    assert result.returncode != 0
+    assert info["uv_called"] is False and not info["py_args"], "flag veto must precede uv and Python"
+
+
+def test_run_ps1_auto_resume_opt_in_only_adds_auto_resume_argument(tmp_path):
+    target = "e" * 40
+    result, info = _run_runner(
+        tmp_path / "opt-in", "request-update", "-Target", target, "-Reviewed", "-AutoResume", fake_uv=True,
+    )
+    assert result.returncode == 0, result.stderr
+    parts = info["py_args"].split()
+    assert parts[0] == "-ISB" and parts[2:4] == ["request-update", "--target"] and target in parts
+    assert "--auto-resume" in parts and parts.count("--auto-resume") == 1
+
+    plain, plain_info = _run_runner(
+        tmp_path / "plain", "request-update", "-Target", target, "-Reviewed", fake_uv=True,
+    )
+    assert plain.returncode == 0 and "--auto-resume" not in plain_info["py_args"].split()
+    status, status_info = _run_runner(tmp_path / "status", "update-status", fake_uv=True)
+    assert status.returncode == 0 and "--auto-resume" not in status_info["py_args"].split()
+
+
+# --- Staged restart gate and Start-HarnessApp launch attestation (Group 7) ---
+
+
+_RESTART_WRAPPER = r'''
+param(
+    [Parameter(Mandatory)][string]$Bridge,
+    [Parameter(Mandatory)][string]$Scenario,
+    [string]$CallMode = 'bridge',
+    [string]$LaunchId,
+    [switch]$ProcessOnly
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$logDir = $env:TEST_SCHED_LOG_DIR
+$global:RtRuntimePath = Join-Path $logDir 'runtime.json'
+$global:RtScenario = Get-Content -LiteralPath $Scenario -Raw | ConvertFrom-Json
+$global:RtSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$global:RtSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+
+function Write-RowObject($row) {
+    $props = [ordered]@{
+        ProcessId = [int]$row.process_id
+        ExecutablePath = $row.path
+        CommandLine = $row.command_line
+        SessionId = $global:RtSession
+    }
+    $obj = [pscustomobject]$props
+    if ($row.creation_mode -eq 'ticks') {
+        $created = [datetime]::new([long]$row.creation_ticks, [DateTimeKind]::Utc)
+        $obj | Add-Member -NotePropertyName CreationDate -NotePropertyValue $created
+    } elseif ($row.creation_mode -eq 'string') {
+        $obj | Add-Member -NotePropertyName CreationDate -NotePropertyValue ([string]$row.creation_ticks)
+    }
+    return $obj
+}
+if (-not (Test-Path -LiteralPath $global:RtRuntimePath)) {
+    $initial = @($global:RtScenario.initial | ForEach-Object { Write-RowObject $_ })
+    ConvertTo-Json -InputObject $initial -Depth 5 | Set-Content -LiteralPath $global:RtRuntimePath -Encoding UTF8
+}
+function Read-Runtime {
+    $raw = Get-Content -LiteralPath $global:RtRuntimePath -Raw
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+    return @(ConvertFrom-Json -InputObject $raw)
+}
+function Write-Call([string]$Kind, $Data) {
+    $line = ([ordered]@{ kind = $Kind; data = $Data } | ConvertTo-Json -Depth 8 -Compress) + "`n"
+    $logPath = Join-Path $env:TEST_SCHED_LOG_DIR 'restart-calls.jsonl'
+    [IO.File]::AppendAllText($logPath, $line, [Text.UTF8Encoding]::new($false))
+}
+function Start-Sleep { param($Milliseconds, $Seconds) }
+function Get-Process {
+    param([string]$Name, $ErrorAction)
+    foreach ($row in @(Read-Runtime)) {
+        if ($row -and $row.ExecutablePath) {
+            [pscustomobject]@{ Id = [int]$row.ProcessId; Path = $row.ExecutablePath }
+        }
+    }
+}
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter)
+    foreach ($row in @(Read-Runtime)) {
+        if (-not $row) { continue }
+        if ($Filter -match 'ProcessId = ([0-9]+)') {
+            if ([int]$row.ProcessId -eq [int]$Matches[1]) { Write-Output $row }
+        } else {
+            Write-Output $row
+        }
+    }
+}
+function Invoke-CimMethod {
+    param($InputObject, [string]$MethodName)
+    return [pscustomobject]@{ ReturnValue = 0; Sid = $global:RtSid }
+}
+function New-ScheduledTaskPrincipal {
+    param([string]$UserId, $LogonType, $RunLevel)
+    return [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
+}
+function New-ScheduledTaskSettingsSet {
+    param(
+        [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd,
+        [switch]$MultipleInstances, $ExecutionTimeLimit
+    )
+    return [pscustomobject]@{ ExecutionTimeLimit = $ExecutionTimeLimit }
+}
+function New-ScheduledTaskAction {
+    param([string]$Execute, [string]$Argument, [string]$WorkingDirectory)
+    Write-Call 'action' ([ordered]@{ execute = $Execute; argument = $Argument; cwd = $WorkingDirectory })
+    return [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory }
+}
+function Register-ScheduledTask {
+    param($TaskName, $Action, $Principal, $Settings)
+    Write-Call 'register' ([ordered]@{ name = $TaskName })
+    return [pscustomobject]@{ TaskName = $TaskName; TaskPath = '\'; Action = $Action; Actions = @($Action) }
+}
+function Start-ScheduledTask {
+    param($InputObject)
+    Write-Call 'start' ([ordered]@{ name = $InputObject.TaskName })
+    $launched = @($global:RtScenario.launched | ForEach-Object { Write-RowObject $_ })
+    if ($launched.Count) {
+        $all = @((Read-Runtime) + $launched)
+        ConvertTo-Json -InputObject $all -Depth 5 | Set-Content -LiteralPath $global:RtRuntimePath -Encoding UTF8
+    }
+}
+function Unregister-ScheduledTask {
+    param($InputObject, [switch]$Confirm)
+    Write-Call 'unregister' ([ordered]@{ name = $InputObject.TaskName })
+}
+try {
+    if ($CallMode -eq 'start-app') {
+        . (Join-Path (Split-Path $Bridge -Parent) '../build.ps1')
+        $bound = @{}
+        if ($ProcessOnly) { $bound['ProcessOnly'] = $true }
+        if ($LaunchId) { $bound['LaunchId'] = $LaunchId }
+        $pidValue = Start-HarnessApp @bound
+        Write-Field 'RETURN_PID' $pidValue
+    } else {
+        & $Bridge -Operation restart
+    }
+} catch {
+    $message = $_.Exception.GetType().FullName + ': ' + $_.Exception.Message
+    [IO.File]::WriteAllText((Join-Path $logDir 'restart-error.txt'), $message)
+    exit 1
+}
+'''
+
+
+def _app_ticks() -> int:
+    from datetime import date
+    days = (date(2026, 6, 1) - date(1, 1, 1)).days
+    return days * 86_400 * 10_000_000 + (12 * 3600 + 34 * 60 + 56) * 10_000_000 + 7_890_000
+
+
+def _run_restart_boundary(
+    tmp_path: Path, *, state: dict | None = None, initial: list[dict] | None = None,
+    launched: list[dict] | None = None, mode: str = "bridge", launch_id: str | None = None,
+    process_only: bool = False, latest_id: str | None = None, hold_worker_lock: bool = True,
+    extra_files: dict[str, str] | None = None,
+):
+    from freehand.runtime import filelock
+
+    profile = tmp_path / "profile"
+    local = tmp_path / "local"
+    home = tmp_path / "fh-home"
+    for path in (profile, local, home):
+        path.mkdir(parents=True, exist_ok=True)
+    req = (state or {}).get("id") or uuid.uuid4().hex
+    snapshot = profile / ".freehand-update" / req
+    tools = snapshot / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "tools/update_handoff.ps1", tools / "update_handoff.ps1")
+    shutil.copyfile(ROOT / "build.ps1", snapshot / "build.ps1")
+
+    install_exe = local / "Programs" / "freehand-desktop" / "Freehand.exe"
+    install_exe.parent.mkdir(parents=True, exist_ok=True)
+    install_exe.write_bytes(b"synthetic desktop")
+
+    base_state = {
+        "id": req, "status": "applying", "phase": "restart", "was_running": True,
+        "base": "a" * 40, "head": "a" * 40,
+    }
+    if state:
+        base_state.update(state)
+    (snapshot / "state.json").write_text(json.dumps(base_state), encoding="utf-8")
+    queue = profile / ".freehand-update"
+    (queue / "latest.json").write_text(json.dumps({"id": latest_id or req}), encoding="utf-8")
+    (snapshot / "worker.lock").touch(exist_ok=True)
+    for flag, target in (
+        ("generation.pending", queue / "generation.pending"),
+        ("web.json", home / "web.json"),
+    ):
+        if extra_files and flag in extra_files:
+            target.write_text(extra_files[flag], encoding="utf-8")
+
+    log_dir = tmp_path / "sched-log"
+    log_dir.mkdir(exist_ok=True)
+    for old in ("restart-error.txt", "restart-calls.jsonl"):
+        (log_dir / old).unlink(missing_ok=True)
+    app_cmd = '"{0}" --freehand-update-restart --freehand-update-id={1}'.format(install_exe, req)
+    default_row = {
+        "process_id": 777101, "path": str(install_exe), "command_line": app_cmd,
+        "creation_mode": "ticks", "creation_ticks": _app_ticks(),
+    }
+    if launched is None:
+        if mode == "bridge":
+            arg_tail = (f"--freehand-update-restart --freehand-update-id={req}" if base_state.get("resume")
+                        else "--freehand-update-restart")
+            default_row["command_line"] = f'"{install_exe}" {arg_tail}'
+            scenario_launched = [default_row]
+        elif process_only:
+            tail = "--freehand-update-restart" + (f" --freehand-update-id={launch_id}" if launch_id else "")
+            default_row["command_line"] = f'"{install_exe}" {tail}'
+            scenario_launched = [default_row]
+        else:
+            default_row["command_line"] = f'"{install_exe}"'
+            scenario_launched = [default_row]
+    else:
+        scenario_launched = launched
+    scenario = {
+        "initial": initial if initial is not None else [],
+        "launched": scenario_launched,
+    }
+    scenario_path = tmp_path / "restart-scenario.json"
+    scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
+
+    env, _ = _isolated_env(tmp_path)
+    env["LOCALAPPDATA"] = str(local)
+    env["FREEHAND_HOME"] = str(home)
+    wrapper = tmp_path / "restart_wrapper.ps1"
+    wrapper.write_text(_RESTART_WRAPPER, encoding="utf-8")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(exist_ok=True)
+    cmd = [
+        str(PWSH), "-NoProfile", "-NonInteractive", "-File", str(wrapper),
+        "-Bridge", str(tools / "update_handoff.ps1"), "-Scenario", str(scenario_path), "-CallMode", mode,
+    ]
+    if launch_id:
+        cmd += ["-LaunchId", launch_id]
+    if process_only:
+        cmd += ["-ProcessOnly"]
+
+    lock_cm = filelock.hold(snapshot / "worker.lock") if hold_worker_lock else None
+    if lock_cm is not None:
+        lock_cm.__enter__()
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    finally:
+        if lock_cm is not None:
+            lock_cm.__exit__(None, None, None)
+    calls_file = log_dir / "restart-calls.jsonl"
+    calls = (
+        [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+        if calls_file.exists() else []
+    )
+    error_file = log_dir / "restart-error.txt"
+    return {
+        "proc": proc, "calls": calls, "fields": _fields_from_text(proc.stdout), "req": req,
+        "snapshot": snapshot, "error": error_file.read_text(encoding="utf-8") if error_file.exists() else "",
+        "log_dir": log_dir, "queue": queue,
+    }
+
+
+def _fields_from_text(text: str) -> dict[str, str]:
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+
+def _reopening_state(req: str) -> dict:
+    return {
+        "id": req, "status": "failed", "phase": "pre-ff", "was_running": True,
+        "base": "a" * 40, "head": "a" * 40, "resume": {"version": 1}, "resume_status": "reopening",
+        "resume_revision": {"state": "b" * 64},
+    }
+
+
+def test_staged_applying_restart_passes_launch_id_and_attests_ticks(tmp_path):
+    out = _run_restart_boundary(tmp_path, state={"resume": {"version": 1}})
+    assert out["proc"].returncode == 0, out["error"] + out["proc"].stderr
+    fields, calls = out["fields"], out["calls"]
+    assert int(fields["APP_PID"]) == 777101 and int(fields["STARTED_PID"]) == 777101
+    assert int(fields["APP_LAUNCH_STARTED"]) == _app_ticks()
+    assert sum(1 for c in calls if c["kind"] == "start") == 1
+    assert sum(1 for c in calls if c["kind"] == "unregister") == 1
+    action = next(c["data"] for c in calls if c["kind"] == "action")
+    assert action["argument"].split() == [
+        "--freehand-update-restart", f"--freehand-update-id={out['req']}",
+    ]
+    assert "reopen.once" not in {p.name for p in out["snapshot"].iterdir()}
+
+
+def test_staged_restart_without_resume_leaves_ordinary_process_only_launch(tmp_path):
+    out = _run_restart_boundary(tmp_path)
+    assert out["proc"].returncode == 0, out["error"]
+    action = next(c["data"] for c in out["calls"] if c["kind"] == "action")
+    assert action["argument"].split() == ["--freehand-update-restart"]
+    assert "APP_LAUNCH_STARTED" not in out["fields"]
+    assert int(out["fields"]["APP_PID"]) == 777101 and int(out["fields"]["STARTED_PID"]) == 777101
+    assert not (out["snapshot"] / "reopen.once").exists()
+
+
+@pytest.mark.parametrize("phase", ["pre-ff", "ff"])
+def test_staged_reopening_restart_launches_once_and_reopen_once_blocks_second(tmp_path, phase: str):
+    req = uuid.uuid4().hex
+    state = _reopening_state(req)
+    state["phase"] = phase
+    root = tmp_path / "once"
+    first = _run_restart_boundary(root, state=state)
+    assert first["proc"].returncode == 0, first["error"] + first["proc"].stderr
+    assert (first["snapshot"] / "reopen.once").is_file()
+    assert int(first["fields"]["APP_LAUNCH_STARTED"]) == _app_ticks()
+    assert int(first["fields"]["APP_PID"]) == 777101
+    assert sum(1 for c in first["calls"] if c["kind"] == "start") == 1
+    action = next(c["data"] for c in first["calls"] if c["kind"] == "action")
+    assert action["argument"].split() == [
+        "--freehand-update-restart", f"--freehand-update-id={req}",
+    ]
+
+    # * Remove the simulated exited process row so only reopen.once (not process idleness) can refuse run two.
+    (root / "sched-log" / "runtime.json").unlink(missing_ok=True)
+    second = _run_restart_boundary(root, state=state)
+    assert second["proc"].returncode != 0
+    assert not [c for c in second["calls"] if c["kind"] in ("register", "start")]
+    assert "APP_PID" not in second["fields"] and "APP_LAUNCH_STARTED" not in second["fields"]
+
+
+@pytest.mark.parametrize(
+    "mutation,kwargs",
+    [
+        ("failed_idle_phase", {"state_over": {"phase": "idle"}}),
+        ("not_reopening_state", {"state_over": {"resume_status": "ready"}}),
+        ("missing_revision", {"drop": "resume_revision"}),
+        ("was_running_false", {"state_over": {"was_running": False}}),
+        ("resume_version_2", {"state_over": {"resume": {"version": 2}}}),
+        ("head_advanced", {"state_over": {"head": "c" * 40}}),
+        ("phase_install", {"state_over": {"phase": "install"}}),
+    ],
+)
+def test_reopening_gate_refuses_wrong_receipt_states_without_launching(tmp_path, mutation, kwargs):
+    req = uuid.uuid4().hex
+    state = _reopening_state(req)
+    for key, value in kwargs.get("state_over", {}).items():
+        state[key] = value
+    if kwargs.get("drop"):
+        state.pop(kwargs["drop"], None)
+    out = _run_restart_boundary(tmp_path / mutation, state=state)
+    assert out["proc"].returncode != 0
+    assert not [c for c in out["calls"] if c["kind"] in ("register", "start")]
+    assert not (out["snapshot"] / "reopen.once").exists()
+
+
+@pytest.mark.parametrize(
+    "case,kwargs",
+    [
+        ("wrong_latest", {"latest_other": True}),
+        ("generation_pending", {"extra_files": {"generation.pending": "pending"}}),
+        ("web_json_present", {"extra_files": {"web.json": '{"pid": 1}'}}),
+        ("owner_gone", {"hold_worker_lock": False}),
+        ("process_still_running", {"running_app": True}),
+    ],
+)
+def test_reopening_idle_and_worker_lock_checks_precede_any_launch(tmp_path, case, kwargs):
+    req = uuid.uuid4().hex
+    initial = None
+    local_exe = tmp_path / case / "local" / "Programs" / "freehand-desktop" / "Freehand.exe"
+    if kwargs.get("running_app"):
+        initial = [{
+            "process_id": 777200, "path": str(local_exe),
+            "command_line": f'"{local_exe}"', "creation_mode": "ticks", "creation_ticks": _app_ticks(),
+        }]
+    other_id = uuid.uuid4().hex if kwargs.get("latest_other") else None
+    out = _run_restart_boundary(
+        tmp_path / case, state=_reopening_state(req), initial=initial, latest_id=other_id,
+        hold_worker_lock=kwargs.get("hold_worker_lock", True), extra_files=kwargs.get("extra_files"),
+    )
+    assert out["proc"].returncode != 0
+    assert not [c for c in out["calls"] if c["kind"] in ("register", "start")]
+    assert not (out["snapshot"] / "reopen.once").exists()
+
+
+# --- Start-HarnessApp launch ID and CIM attestation ---
+
+
+def test_start_harness_app_attests_only_matching_command_and_creation_date(tmp_path):
+    launch_id = uuid.uuid4().hex
+    good = _run_restart_boundary(
+        tmp_path / "good", mode="start-app", launch_id=launch_id, process_only=True,
+    )
+    assert good["proc"].returncode == 0, good["error"]
+    assert int(good["fields"]["APP_LAUNCH_STARTED"]) == _app_ticks()
+    assert int(good["fields"]["RETURN_PID"]) == 777101
+
+
+@pytest.mark.parametrize(
+    "kind", ["manual_args", "wrong_launch_id", "trailing_args", "case_mismatch", "string_creation", "no_creation"],
+)
+def test_start_harness_app_omits_ticks_for_unattested_process(tmp_path, kind: str):
+    launch_id = uuid.uuid4().hex
+    root = tmp_path / kind
+    exe = root / "local" / "Programs" / "freehand-desktop" / "Freehand.exe"
+    command = f'"{exe}" --freehand-update-restart --freehand-update-id={launch_id}'
+    row = {
+        "process_id": 777150, "path": str(exe), "command_line": command,
+        "creation_mode": "ticks", "creation_ticks": _app_ticks(),
+    }
+    if kind == "manual_args":
+        row["command_line"] = f'"{exe}"'
+    elif kind == "wrong_launch_id":
+        row["command_line"] = f'"{exe}" --freehand-update-restart --freehand-update-id={"0" * 32}'
+    elif kind == "trailing_args":
+        row["command_line"] = command + " --unexpected"
+    elif kind == "case_mismatch":
+        row["command_line"] = f'"{exe}" --freehand-update-restart --FREEHAND-UPDATE-ID={launch_id}'
+    elif kind == "string_creation":
+        row.update(creation_mode="string", creation_ticks="2026-06-01T12:34:56Z")
+    elif kind == "no_creation":
+        row["creation_mode"] = "missing"
+    out = _run_restart_boundary(
+        root, mode="start-app", launch_id=launch_id, process_only=True, launched=[row],
+    )
+    assert out["proc"].returncode == 0, out["error"]
+    assert "APP_LAUNCH_STARTED" not in out["fields"]
+    assert int(out["fields"]["STARTED_PID"]) == 777150 and int(out["fields"]["RETURN_PID"]) == 777150
+    assert sum(1 for c in out["calls"] if c["kind"] == "unregister") == 1
+
+
+def test_start_harness_app_ordinary_and_invalid_launch_id_boundaries(tmp_path):
+    ordinary = _run_restart_boundary(
+        tmp_path / "ordinary", mode="start-app", process_only=True,
+    )
+    assert ordinary["proc"].returncode == 0, ordinary["error"]
+    assert "APP_LAUNCH_STARTED" not in ordinary["fields"]
+    action = next(c["data"] for c in ordinary["calls"] if c["kind"] == "action")
+    assert action["argument"] == "--freehand-update-restart"
+
+    no_process_only = _run_restart_boundary(
+        tmp_path / "non-process-only", mode="start-app", launch_id=uuid.uuid4().hex, process_only=False,
+    )
+    assert no_process_only["proc"].returncode != 0
+    assert not [c for c in no_process_only["calls"] if c["kind"] in ("register", "start")]
+
+    bad_pattern = _run_restart_boundary(
+        tmp_path / "bad-pattern", mode="start-app", launch_id="not-hex", process_only=True,
+    )
+    assert bad_pattern["proc"].returncode != 0
+    assert not [c for c in bad_pattern["calls"] if c["kind"] in ("register", "start")]

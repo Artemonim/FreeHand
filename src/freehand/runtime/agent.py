@@ -525,6 +525,7 @@ class Agent:
         self._foreground_owner: int | None = None
         self._prepared_submit: int | None = None
         self._checkpoint_id: str | None = None
+        self.resume_context_change: tuple[str, str] | None = None
         self._prepared_retry: dict[str, Any] | None = None
         self._unreported_origins: str | None = None
         self._failed_request = False
@@ -715,6 +716,11 @@ class Agent:
     def _sleep(self, seconds: float) -> None:
         if self._cancel.wait(seconds):
             raise Cancelled()
+
+    def has_pending_input(self) -> bool:
+        """Include shared shell context and input awaiting return, not only messages that wake a wait."""
+        with self._inbox_lock:
+            return bool(self._inbox or self._returned_inbox)
 
     def has_pending_followup(self) -> bool:
         with self._inbox_lock:
@@ -2754,6 +2760,10 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        if windows:
+            env.pop("FREEHAND_UPDATE_TURN", None)
+            if cursor := self.update_cursor():
+                env["FREEHAND_UPDATE_TURN"] = cursor
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -2888,6 +2898,18 @@ class Agent:
         self.journal("tool_result", tool=tool_name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
                      chars=len(text), output=str(outfile), call_id=call_id or str(k), text=result)
         return result
+
+    def update_cursor(self) -> str | None:
+        """A stale child command cannot bind a later submission in the same session directory."""
+        if not self.steerable or not self._in_turn:
+            return None
+        turn = self._checkpoint_id
+        if self._prepared_retry and not self._prepared_retry.get("headless"):
+            turn = self._prepared_retry["id"]
+        entries = self.meta["user_origins"]["entries"]
+        if turn and entries and (user := entries[-1].get("msg_id")):
+            return f"{turn}:{user}"
+        return None
 
     def _retain_session(self) -> None:
         # * The last child can outlive its submitting thread. Keep the same OS lock across that handoff.
@@ -3128,10 +3150,13 @@ class Agent:
             write_json(self._last_good, {**rollback, "items": [*rollback["items"], *saved.items(self.provider)]})
             saved.commit(self.meta["rollback_user_origins"])
         self.keepalive.invalidate()
+        previous = self.transcript_sha
         self.items.extend(updates)
         changes.commit(self.meta["user_origins"])
         self.save_transcript()
         self.save_meta()
+        # * Only a successful refresh by this lease holder can explain a changed hash on cold Desktop startup.
+        self.resume_context_change = previous, self.transcript_sha
 
     def run(self, on_cancel: Callable[[], None] | None = None, *, task_display: str | None = None,
             preamble: dict[str, Any] | None = None) -> int:

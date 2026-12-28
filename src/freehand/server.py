@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,14 +33,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import (__version__, cache_service, connections, export, model_catalog, session, titles, update_admission,
-                      usercommands, workbench)
+                      update_resume, usercommands, workbench)
 from freehand.api import http, mux, sse
 from freehand.api.http import BODY_MAX, IMAGE_MAX, SETTINGS, ApiError, _api_parts, unexpected
 from freehand.api.sse import PING_S
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import attachments, auth, providers, shellenv, subagent
-from freehand.runtime.agent import plan_signs
+from freehand.runtime.agent import SessionBusy, plan_signs
 
 # Compatibility re-exports: callers keep importing these names from `freehand.server`.
 BODY_MAX = BODY_MAX
@@ -463,6 +464,28 @@ class Hub:
         except (OSError, ValueError, RuntimeError):
             raise ApiError(404, "No such session.") from None
         return controller
+
+    def update_turn(self, data: dict[str, Any], *, start: bool) -> str:
+        """Verify the worker exchange before opening a controller (opening can run session hooks)."""
+        try:
+            request = update_resume.authorize(data, auth.home_path(), self.build, start=start)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
+            raise ApiError(409, "The service cannot confirm this update request.") from None
+        sid = request["resume"]["session"]
+        try:
+            if start and request["phase"] not in ("idle", "stop"):
+                return self.command_session(sid).resume_update(request)
+            with self.lock:
+                controller = self.controllers.get(sid)
+            if not controller:
+                return "unavailable"
+            return controller.resume_update(request) if start else controller.bind_update(request)
+        except SessionBusy:
+            return "busy"
+        except update_resume.Unavailable as exc:
+            return str(exc) if str(exc) in ("draft", "busy", "stale") else "unavailable"
+        except (ApiError, ControlError, OSError, ValueError, sqlite3.Error, KeyError, TypeError, RecursionError):
+            return "unavailable"
 
     def listed_sessions(self, *, interactive_only: bool = False) -> list[dict[str, Any]]:
         found = session.all_sessions(interactive_only=interactive_only)

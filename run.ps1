@@ -32,6 +32,9 @@
 
 .PARAMETER Reviewed
     Confirm operator approval and completed checks for this exact integration/next commit. See docs/update-handoff.md.
+
+.PARAMETER AutoResume
+    Request one visible Desktop follow-up: continue on success or report failure from a verified installation.
 #>
 [CmdletBinding()]
 param(
@@ -44,10 +47,14 @@ param(
     [switch]$Force,
     [string]$Target,
     [switch]$Reviewed,
+    [switch]$AutoResume,
     [string]$Id
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('AutoResume') -and $Action -ne 'request-update') {
+    throw '-AutoResume requires request-update -Target <full reviewed SHA> -Reviewed.'
+}
 if ($Action -in 'request-update', 'update-status', 'cancel-update') {
     if (-not $IsWindows -or $Force -or $DryRun -or $SkipBuild -or $NoRestart) {
         throw 'Update handoff requires Windows and accepts no ordinary update switches.'
@@ -58,6 +65,7 @@ if ($Action -in 'request-update', 'update-status', 'cancel-update') {
             throw 'Use request-update -Target <full reviewed SHA> -Reviewed with explicit operator approval.'
         }
         $options = @('--target', $Target, '--reviewed')
+        if ($AutoResume) { $options += '--auto-resume' }
     } else {
         if ($Reviewed -or $Target -or ($Id -and $Id -cnotmatch '\A[a-f0-9]{32}\z') -or
             ($Action -eq 'cancel-update' -and -not $Id)) { throw 'Expected a handoff request ID.' }

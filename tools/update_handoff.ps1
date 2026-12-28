@@ -89,7 +89,13 @@ if ($Operation -in 'build', 'sync', 'install', 'restart') {
         throw 'A staged update worker is required.'
     }
     $state = Get-Content -LiteralPath (Join-Path $snapshot 'state.json') -Raw | ConvertFrom-Json
-    if ($state.id -cne $id -or $state.status -cne 'applying' -or $state.phase -cne $Operation) {
+    $reopening = $Operation -ceq 'restart' -and $state.status -ceq 'failed' -and
+        $state.phase -cin 'pre-ff', 'ff' -and $state.PSObject.Properties['resume'] -and
+        $state.resume.version -eq 1 -and $state.resume_status -ceq 'reopening' -and
+        $state.was_running -is [bool] -and $state.was_running -and $state.resume_revision -and
+        $state.base -cmatch '\A[a-f0-9]{40}\z' -and $state.head -ceq $state.base
+    if ($state.id -cne $id -or (-not $reopening -and
+        ($state.status -cne 'applying' -or $state.phase -cne $Operation))) {
         throw 'The request does not own this phase.'
     }
 }
@@ -124,7 +130,29 @@ switch ($Operation) {
         Register-HarnessAutostart | Out-Null
     }
     'restart' {
-        $started = Start-HarnessApp -ProcessOnly
+        if ($reopening) {
+            $queue = Split-Path $snapshot -Parent
+            $latest = Get-Content -LiteralPath (Join-Path $queue 'latest.json') -Raw | ConvertFrom-Json
+            if ($latest.id -cne $id -or (Test-Path -LiteralPath (Join-Path $queue 'generation.pending')) -or
+                (Test-Path -LiteralPath (Join-Path (Get-HarnessHome) 'web.json')) -or @(Get-InstalledProcesses).Count) {
+                throw 'The previous installation is no longer idle.'
+            }
+            $owner = [IO.File]::Open((Join-Path $snapshot 'worker.lock'), 'Open', 'ReadWrite', 'ReadWrite')
+            try {
+                try {
+                    $owner.Lock(0, 1)
+                    throw 'The recovery worker is no longer running.'
+                } catch [IO.IOException] {
+                    # * Only ERROR_LOCK_VIOLATION proves that the worker still owns this request.
+                    if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 33) { throw }
+                }
+            } finally { $owner.Dispose() }
+            # * A lost scheduler ACK must not make a second launch possible even in the same phase.
+            [IO.File]::Open((Join-Path $snapshot 'reopen.once'), 'CreateNew', 'Write', 'None').Dispose()
+        }
+        $launch = @{}
+        if ($state.PSObject.Properties['resume']) { $launch.LaunchId = $id }
+        $started = Start-HarnessApp -ProcessOnly @launch
         Write-Field 'APP_PID' $started
     }
 }

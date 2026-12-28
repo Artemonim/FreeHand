@@ -16,7 +16,8 @@ import uuid
 
 import pytest
 
-from freehand import update_admission
+from fakes import SERVER_POLL_INTERVAL
+from freehand import __version__, update_admission, update_resume
 from freehand.runtime import filelock
 from waiting import wait_until
 
@@ -145,6 +146,21 @@ def main():
                 rows.append({"role": "app", "pid": state["app_pid"], "started": state["app_started"]})
             if state.get("daemon_running"):
                 rows.append({"role": "daemon", "pid": state["daemon_pid"], "started": state["daemon_started"]})
+            if state.get("pre_ff_intruder") or state.get("heal_web_after_failure"):
+                queue_dir = Path(cfg["profile"]) / ".freehand-update"
+                staged = next(
+                    (json.loads(p.read_text(encoding="utf-8")) for p in queue_dir.glob("*/state.json")),
+                    {},
+                )
+                if state.get("pre_ff_intruder") and staged.get("phase") == "pre-ff":
+                    seen = state.get("intruder_seen", 0) + 1
+                    state["intruder_seen"] = seen
+                    save_json(state_path, state)
+                    if seen <= state.get("pre_ff_intruder_calls", 1):
+                        rows.append({"role": "other", "pid": 629001, "started": 5001})
+                if (state.get("heal_web_after_failure") and state.get("defer_web_on_restart")
+                        and staged.get("status") == "failed" and staged.get("phase") == "restart"):
+                    save_json(Path(cfg["home"]) / "web.json", cfg["web"])
             print(json.dumps(rows))
             return 0
         if op == "register":
@@ -171,10 +187,16 @@ def main():
             state["app_pid"] = state.get("app_pid", 610000) + 1
             state["app_started"] = state.get("app_started", 1000) + 1
             state["daemon_running"] = True
+            state["daemon_started"] = state.get("daemon_started", 2000) + 1
             web = cfg["web"]
-            save_json(Path(cfg["home"]) / "web.json", web)
+            if state.get("defer_web_on_restart"):
+                (Path(cfg["home"]) / "web.json").unlink(missing_ok=True)
+            else:
+                save_json(Path(cfg["home"]) / "web.json", web)
             save_json(state_path, state)
             print(f"APP_PID={state['app_pid']}")
+            if state.get("emit_launch_ticks") and not state.get("omit_launch_ticks"):
+                print(f"APP_LAUNCH_STARTED={state.get('launch_ticks_override') or state['app_started']}")
             return 0
 
         if state.get("fail_phase") == op:
@@ -381,7 +403,10 @@ class HandoffRig:
             "busy": False, "warming": False, "settling": False, "session_busy": False,
             "shutdown_status": 200, "token": "synthetic-token-" + uuid.uuid4().hex,
             "build": "synthetic-build-1", "shutdowns": [], "keep_service_on_shutdown": False,
+            "drop_shutdown_reply": False, "resume_bind_result": "bound", "resume_start_result": "started",
         }
+        self.drop_resume_ack = 0
+        self.resume_posts = []
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -409,6 +434,11 @@ class HandoffRig:
                     self.reply(404, {})
 
             def do_POST(self):
+                if self.path in ("/api/update-resume/bind", "/api/update-resume/start"):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    self.handle_resume(self.path, body)
+                    return
                 if self.path != "/api/shutdown":
                     self.reply(404, {})
                     return
@@ -423,17 +453,61 @@ class HandoffRig:
                 if status == 200 and not s["keep_service_on_shutdown"]:
                     rig.update_state(daemon_running=False)
                     (rig.home / "web.json").unlink(missing_ok=True)
+                if status == 200 and s.get("drop_shutdown_reply"):
+                    self.close_connection = True
+                    return
                 self.reply(status, {"ok": True} if status == 200 else {"code": "refused"})
+
+            def handle_resume(self, path: str, body: dict) -> None:
+                # * External Desktop service contract: fixed results, proof check and durable claim before start.
+                if self.headers.get("Authorization") != "Bearer " + rig.service["token"]:
+                    self.reply(401, {})
+                    return
+                status, payload = 200, {"result": "unavailable"}
+                if path.endswith("/bind"):
+                    payload = {"result": rig.service["resume_bind_result"]}
+                    rig.resume_posts.append({"path": path, "body": body, "status": status, "payload": payload})
+                    self.reply(status, payload)
+                    return
+                rid = body.get("id") if isinstance(body, dict) else None
+                if (isinstance(body, dict) and set(body) == {"id", "challenge"} and isinstance(rid, str)
+                        and update_resume.REQUEST_ID.fullmatch(rid)):
+                    state_path = update_admission.directory() / rid / "state.json"
+                    if state_path.is_file():
+                        current = json.loads(state_path.read_text("utf-8"))
+                        challenge = body["challenge"]
+                        if (isinstance(challenge, str) and current.get("resume_status") == "ready"
+                                and current.get("resume_proof") == update_resume.proof(current, challenge)):
+                            result = rig.service["resume_start_result"]
+                            if result == "started":
+                                try:
+                                    update_resume.claim(current, rig.home)
+                                except update_resume.Unavailable:
+                                    status, payload = 409, {"code": "stale"}
+                                else:
+                                    payload = {"result": "started"}
+                            else:
+                                payload = {"result": result}
+                        else:
+                            status, payload = 409, {"code": "unauthorized"}
+                rig.resume_posts.append({"path": path, "body": body, "status": status, "payload": payload})
+                if status == 200 and rig.drop_resume_ack > 0:
+                    rig.drop_resume_ack -= 1
+                    self.close_connection = True
+                    return
+                self.reply(status, payload)
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True,
+        )
         self.thread.start()
         port = self.httpd.server_address[1]
         token = self.service["token"]
         self.web = {
             "url": f"http://127.0.0.1:{port}/?token={token}", "token": token, "pid": os.getpid(),
-            "build": self.service["build"], "version": "synthetic", "started": time.time(),
+            "build": self.service["build"], "version": __version__, "started": time.time(),
         }
         cfg = json.loads((self.bdir / "config.json").read_text(encoding="utf-8"))
         cfg["web"] = self.web
@@ -446,6 +520,14 @@ class HandoffRig:
             web_path.write_text(json.dumps(self.web), encoding="utf-8")
         else:
             web_path.unlink(missing_ok=True)
+
+    def set_web(self, web: dict) -> None:
+        self.web = dict(web)
+        cfg = json.loads((self.bdir / "config.json").read_text(encoding="utf-8"))
+        cfg["web"] = self.web
+        (self.bdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "web.json").write_text(json.dumps(self.web), encoding="utf-8")
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -662,6 +744,7 @@ def test_real_snapshot_worker_success_order_pins_and_restart_policy(rig: Handoff
         assert req_proc.returncode == 0, (req_out, req_err)
         req_fields = _fields(req_out)
         assert req_fields["ID"] == latest and req_fields["STATUS"] == "waiting"
+        assert "RESUME_STATUS" not in req_fields and rig.resume_posts == []
         work_out, work_err = worker_proc.communicate(timeout=60)
         assert worker_proc.returncode == 0, (
             work_out, work_err, (snapshot / "state.json").read_text(encoding="utf-8"), rig.events(),
@@ -681,6 +764,7 @@ def test_real_snapshot_worker_success_order_pins_and_restart_policy(rig: Handoff
     # Independent git and receipt oracle.
     record = json.loads((mod.admission.directory() / latest / "state.json").read_text(encoding="utf-8"))
     assert record["status"] == "succeeded" and record["phase"] == "done"
+    assert "resume" not in record and "resume_status" not in record
     assert record["base"] == rig.base and record["target"] == rig.target and record["tree"] == rig.tree
     assert record["was_running"] is was_running and record["head"] == rig.target
     assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
@@ -1203,3 +1287,491 @@ def test_install_copy_hash_mismatch_blocks_restart_and_records_target_head(rig: 
     assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
     assert not rig.events("restart")
     assert not update_admission.closed()
+
+
+
+# --- AutoResume continuation by the real worker (external Desktop and process boundaries simulated) ---
+
+
+REVISION_FIXTURE = {"state": "c" * 64, "journal": 7, "transcript": "d" * 64}
+
+
+def _start_posts(rig: HandoffRig) -> list[dict]:
+    return [row for row in rig.resume_posts if row["path"].endswith("/start")]
+
+
+def _origin_for(rig: HandoffRig) -> dict:
+    state = rig.read_state()
+    return {
+        "app": [state["app_pid"], state["app_started"]],
+        "daemon": [state["daemon_pid"], state["daemon_started"]],
+        "build": update_resume.digest(rig.web["build"]),
+        "version": rig.web["version"],
+    }
+
+
+def _make_turn_source(rig: HandoffRig) -> tuple[str, str, Path]:
+    sid = uuid.uuid4().hex
+    session_dir = rig.home / "sessions" / sid
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.json").write_text(
+        json.dumps({"id": sid, "interactive": True, "cwd": str(rig.root)}), encoding="utf-8",
+    )
+    cursor = f"{uuid.uuid4().hex}:{uuid.uuid4().hex}"
+    return sid, cursor, session_dir
+
+
+def _stage_resume_request(mod, rig: HandoffRig, host, clock: FakeClock | None = None,
+                          status: str = "queued", with_revision: bool = True) -> dict:
+    sid, cursor, _session_dir = _make_turn_source(rig)
+    record = _stage_request(mod, rig, host, status=status, clock=clock)
+    record.update(
+        resume={
+            "version": 1, "session": sid, "cursor": cursor,
+            "origin": _origin_for(rig),
+        },
+        resume_status="pending", resume_reason="",
+    )
+    record["resume_binding"] = update_resume.binding(record, rig.home)
+    record["resume_proof"] = update_resume.proof(record, uuid.uuid4().hex)
+    if with_revision:
+        record["resume_revision"] = dict(REVISION_FIXTURE)
+    return mod.save(record)
+
+
+def _commit_candidate(rig: HandoffRig, label: str) -> None:
+    marker = rig.candidate / f"moved-{label}.txt"
+    marker.write_text("candidate moved after approval\n", encoding="utf-8")
+    rig.git(rig.candidate, "add", marker.name)
+    rig.git(rig.candidate, "commit", "-m", f"candidate moved {label}")
+
+
+def _run_worker_with_pulse(mod, rig: HandoffRig, record_id: str, clock: FakeClock,
+                           mode: dict | None = None) -> dict:
+    respond, _state = _desktop_pulse_responder(rig, mode)
+    clock.hooks.append(lambda _seconds: respond())
+    return _run_staged_worker(mod, rig, record_id)
+
+
+def test_auto_resume_real_cli_and_staged_worker_continue_once_on_new_service(rig: HandoffRig):
+    sid, cursor, _session_dir = _make_turn_source(rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(emit_launch_ticks=True)
+    origin = _origin_for(rig)
+    pythonw = Path(sys.executable).resolve().with_name("pythonw.exe")
+    env = {**rig.env, "FREEHAND_SESSION": str(_session_dir), "FREEHAND_UPDATE_TURN": cursor}
+
+    req_proc = subprocess.Popen(
+        [str(pythonw), "-ISB", str(rig.root / "tools/update_handoff.py"), "request-update",
+         "--target", rig.target, "--reviewed", "--auto-resume"],
+        cwd=str(rig.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    worker_proc = None
+    stop_pulse = threading.Event()
+    confirmed = threading.Event()
+    pulse_state: dict = {}
+
+    def pulse_loop():
+        seen_len = 0
+        while not stop_pulse.is_set():
+            for path in update_admission.directory().glob("prepare-*"):
+                try:
+                    with _open_pulse(path) as stream:
+                        stream.seek(0)
+                        data = stream.read(128)
+                        if len(data) < seen_len or not data[:seen_len]:
+                            seen_len = 0
+                        new = data[seen_len:]
+                        if not new:
+                            continue
+                        if seen_len == 0 and not confirmed.is_set():
+                            # * Only the real receipt confirmation API publishes the completed turn's revision.
+                            latest_path = update_admission.directory() / "latest.json"
+                            req_id = json.loads(latest_path.read_text("utf-8"))["id"]
+                            state_file = update_admission.directory() / req_id / "state.json"
+                            current = json.loads(state_file.read_text("utf-8"))
+                            update_resume.confirm(current, REVISION_FIXTURE)
+                            if "resume_revision" not in json.loads(state_file.read_text("utf-8")):
+                                continue
+                            confirmed.set()
+                        seen_len = len(data)
+                        if new == b" quit":
+                            pulse_state["quit_gate"] = update_admission.closed()
+                            rig.update_state(app_running=False)
+                        else:
+                            stream.write(b" ready")
+                            seen_len += 6
+                except (FileNotFoundError, PermissionError, OSError):
+                    continue
+            stop_pulse.wait(0.01)
+
+    pulse_thread = threading.Thread(target=pulse_loop, daemon=True)
+    pulse_thread.start()
+    try:
+        wait_until(
+            lambda: (update_admission.directory() / "latest.json").is_file() or req_proc.poll() is not None,
+            timeout=20, what="auto-resume request staging",
+        )
+        assert (update_admission.directory() / "latest.json").is_file(), req_proc.communicate(timeout=5)
+        latest = json.loads((update_admission.directory() / "latest.json").read_text("utf-8"))["id"]
+        wait_until(lambda: latest in rig.read_state().get("tasks", {}), timeout=15, what="worker task registration")
+        snapshot = update_admission.directory() / latest
+        worker_proc = subprocess.Popen(
+            [str(pythonw), "-ISB", str(snapshot / "tools/update_handoff.py"), "worker", "--id", latest],
+            cwd=str(rig.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        req_out, req_err = req_proc.communicate(timeout=40)
+        assert req_proc.returncode == 0, (req_out, req_err)
+        req_fields = _fields(req_out)
+        assert req_fields["ID"] == latest and req_fields["STATUS"] == "waiting"
+        assert req_fields["RESUME_STATUS"] == "pending"
+        work_out, work_err = worker_proc.communicate(timeout=60)
+        assert worker_proc.returncode == 0, (work_out, work_err, (snapshot / "state.json").read_text("utf-8"))
+    finally:
+        stop_pulse.set()
+        pulse_thread.join(timeout=5)
+        if worker_proc and worker_proc.poll() is None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=10)
+        if req_proc.poll() is None:
+            req_proc.kill()
+            req_proc.wait(timeout=10)
+        else:
+            req_proc.communicate()
+
+    assert confirmed.is_set() and pulse_state.get("quit_gate") is True
+    record = json.loads((update_admission.directory() / latest / "state.json").read_text(encoding="utf-8"))
+    assert record["status"] == "succeeded" and record["phase"] == "done" and record["was_running"] is True
+    assert record["resume_status"] == "started" and record["resume_reason"] == ""
+    assert record["resume"]["session"] == sid and record["resume"]["cursor"] == cursor
+    assert record["resume"]["origin"] == origin
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+
+    bind_posts = [row for row in rig.resume_posts if row["path"].endswith("/bind")]
+    starts = _start_posts(rig)
+    assert len(bind_posts) == 1 and bind_posts[0]["payload"] == {"result": "bound"}
+    assert len(starts) == 1 and starts[0]["status"] == 200 and starts[0]["payload"] == {"result": "started"}
+    assert starts[0]["body"]["id"] == latest and len(starts[0]["body"]["challenge"]) == 32
+
+    destination = record["resume_destination"]
+    final_state = rig.read_state()
+    assert destination["app"] == [final_state["app_pid"], final_state["app_started"]]
+    assert destination["daemon"] == [final_state["daemon_pid"], final_state["daemon_started"]]
+    assert destination["app"] != origin["app"] and destination["daemon"] != origin["daemon"]
+    assert destination["version"] == __version__ and len(rig.events("restart")) == 1
+
+
+@pytest.mark.parametrize("case", ["shutdown_409", "candidate_moved"])
+def test_resume_notifies_still_running_confirmed_a_after_refused_or_blocked_stop(rig: HandoffRig, case: str):
+    mod = _module_for(rig, f"resume_a_{case}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    if case == "shutdown_409":
+        rig.service["shutdown_status"] = 409
+        record = _stage_resume_request(mod, rig, host, clock=clock)
+    else:
+        record = _stage_resume_request(mod, rig, host, clock=clock, with_revision=False)
+        moved = []
+
+        def confirm_and_move(_seconds):
+            if moved or clock.mono < 1000.2:
+                return
+            current = mod.read(rig.root, record["id"], owner=True)
+            if current["status"] != "waiting":
+                return
+            update_resume.confirm(current, REVISION_FIXTURE)
+            _commit_candidate(rig, case)
+            moved.append(True)
+
+        clock.hooks.append(confirm_and_move)
+
+    origin = _origin_for(rig)
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+
+    assert result["status"] == "failed" and result["resume_status"] == "started"
+    expected_phase = "stop" if case == "shutdown_409" else "idle"
+    expected_reason = "service-refused" if case == "shutdown_409" else "candidate-changed"
+    assert result["phase"] == expected_phase and result["reason"] == expected_reason
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not rig.events("build") and not rig.events("restart")
+    starts = _start_posts(rig)
+    assert len(starts) == 1 and starts[0]["payload"] == {"result": "started"}
+    assert result["resume_destination"]["app"] == origin["app"]
+    assert result["resume_destination"]["daemon"] == origin["daemon"]
+    assert rig.read_state()["app_running"] is True
+    if case == "shutdown_409":
+        assert len(rig.service["shutdowns"]) == 1 and rig.read_state()["daemon_running"] is True
+    else:
+        assert moved and rig.service["shutdowns"] == [] and result["was_running"] is None
+
+
+def test_resume_lost_shutdown_ack_is_ambiguous_and_never_notifies(rig: HandoffRig):
+    mod = _module_for(rig, "resume_lost_shutdown")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.service["drop_shutdown_reply"] = True
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "failed" and result["phase"] == "stop"
+    assert result["resume_status"] == "skipped" and result["resume_reason"] == "shutdown-uncertain"
+    assert _start_posts(rig) == [] and len(rig.service["shutdowns"]) == 1
+    assert not rig.events("restart") and not rig.events("build")
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()
+
+
+@pytest.mark.parametrize(
+    "case,mode,expected_reason",
+    [
+        ("unsaved", {"initial_reply": b" unsaved"}, "desktop-unsaved"),
+        ("no_ack", {"initial_reply": None}, "desktop-timeout"),
+    ],
+)
+def test_resume_without_current_editor_ack_skips_notice(rig: HandoffRig, case: str, mode: dict, expected_reason: str):
+    mod = _module_for(rig, f"resume_editor_{case}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock, mode=mode)
+    assert result["status"] == "failed" and result["reason"] == expected_reason and result["phase"] == "idle"
+    assert result["resume_status"] == "skipped" and result["resume_reason"] == "editor-unconfirmed"
+    assert _start_posts(rig) == [] and rig.service["shutdowns"] == [] and not rig.events("restart")
+    assert rig.read_state()["app_running"] is True
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+
+
+@pytest.mark.parametrize("intruder_calls,expected_resume,expected_reason", [
+    (1, "started", None),
+    (99, "skipped", "desktop-changed"),
+])
+def test_resume_pre_ff_reopens_stopped_desktop_at_most_once_only_when_idle(
+    rig: HandoffRig, intruder_calls: int, expected_resume: str, expected_reason: str | None,
+):
+    mod = _module_for(rig, f"resume_reopen_{intruder_calls}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(pre_ff_intruder=True, pre_ff_intruder_calls=intruder_calls, emit_launch_ticks=True)
+    origin = _origin_for(rig)
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "failed" and result["phase"] == "pre-ff" and result["reason"] == "process-changed"
+    assert result["resume_status"] == expected_resume and result["head"] == rig.base
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    starts = _start_posts(rig)
+    restarts = rig.events("restart")
+    if expected_resume == "started":
+        assert expected_reason is None and result["resume_reason"] == ""
+        assert len(restarts) == 1 and len(starts) == 1
+        new_pid = rig.read_state()["app_pid"]
+        assert result["resume_destination"]["app"][0] == new_pid != origin["app"][0]
+    else:
+        assert expected_reason is not None and result["resume_reason"] == expected_reason
+        assert restarts == [] and starts == []
+    assert not update_admission.closed()
+
+
+@pytest.mark.parametrize("fail_phase", ["build", "sync", "install"])
+def test_resume_never_starts_turn_after_partial_ff_build_or_install(rig: HandoffRig, fail_phase: str):
+    mod = _module_for(rig, f"resume_partial_{fail_phase}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(fail_phase=fail_phase, emit_launch_ticks=True)
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "failed" and result["phase"] == fail_phase
+    assert result["resume_status"] == "skipped" and result["resume_reason"] == "partial-install"
+    assert _start_posts(rig) == [] and rig.events("restart") == []
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert rig.git(rig.root, "status", "--porcelain=v1") == ""
+    assert not update_admission.closed()
+
+
+def test_resume_restart_verification_failure_uses_confirmed_launched_pid_once(rig: HandoffRig):
+    mod = _module_for(rig, "resume_restart_verify")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(emit_launch_ticks=True, defer_web_on_restart=True, heal_web_after_failure=True)
+    origin = _origin_for(rig)
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "failed" and result["phase"] == "restart" and result["reason"] == "restart-timeout"
+    assert result["head"] == rig.target and result["resume_status"] == "started"
+    assert len(rig.events("restart")) == 1, "recovery must never dispatch a second Desktop launch"
+    starts = _start_posts(rig)
+    assert len(starts) == 1 and starts[0]["payload"] == {"result": "started"}
+    final_state = rig.read_state()
+    assert result["resume_destination"]["app"] == [final_state["app_pid"], final_state["app_started"]]
+    assert result["resume_destination"]["app"] != origin["app"]
+
+
+@pytest.mark.parametrize("kind", ["missing", "mismatch"])
+def test_resume_launch_ticks_missing_or_mismatched_skips_turn_without_second_launch(rig: HandoffRig, kind: str):
+    mod = _module_for(rig, f"resume_ticks_{kind}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(
+        emit_launch_ticks=True, omit_launch_ticks=(kind == "missing"),
+        launch_ticks_override=(999999 if kind == "mismatch" else None),
+    )
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "succeeded" and result["phase"] == "done"
+    assert result["resume_status"] == "skipped" and result["resume_reason"] == "launch-unconfirmed"
+    assert _start_posts(rig) == [] and len(rig.events("restart")) == 1
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+
+
+@pytest.mark.parametrize("case", ["rejected_queued", "cancelled", "expired", "interrupted_via_status"])
+def test_resume_dead_or_unaccepted_requests_never_start_turn(rig: HandoffRig, case: str, capsys):
+    mod = _module_for(rig, f"resume_dead_{case}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    if case == "expired":
+        record = _stage_resume_request(mod, rig, host, clock=clock, status="waiting")
+        record = mod.save(record, expires=clock.time() - 1)
+    else:
+        record = _stage_resume_request(mod, rig, host, clock=clock)
+    rid = record["id"]
+
+    if case == "rejected_queued":
+        _commit_candidate(rig, case)
+        result = _run_staged_worker(mod, rig, rid)
+        assert result["status"] == "failed" and result["resume_status"] == "skipped"
+        assert result["resume_reason"] == "update-failed"
+    elif case == "cancelled":
+        assert mod.inspect_request(host, rid, cancel=True)["status"] == "cancelled"
+        result = _run_staged_worker(mod, rig, rid)
+        assert result["status"] == "cancelled" and result["resume_reason"] == "update-cancelled"
+        assert result["resume_status"] == "skipped"
+    elif case == "expired":
+        result = _run_staged_worker(mod, rig, rid)
+        assert result["status"] == "expired" and result["resume_reason"] == "update-expired"
+        assert result["resume_status"] == "skipped"
+    else:
+        mod.save(record, status="waiting", phase="idle")
+        assert mod.main(["update-status", "--id", rid]) == 0
+        fields = _fields(capsys.readouterr().out)
+        assert fields["STATUS"] == "interrupted" and fields["RESUME_STATUS"] == "skipped"
+        result = _run_staged_worker(mod, rig, rid)
+        assert result["status"] == "interrupted" and result["resume_status"] == "skipped"
+
+    assert _start_posts(rig) == [] and rig.service["shutdowns"] == [] and not rig.events("restart")
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+
+
+def test_update_status_marks_abandoned_pending_resume_skipped_when_worker_dead(rig: HandoffRig, capsys):
+    mod = _module_for(rig, "resume_dead_status")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+    mod.save(record, status="failed", phase="pre-ff", head=rig.base)
+
+    assert mod.main(["update-status", "--id", record["id"]]) == 0
+    fields = _fields(capsys.readouterr().out)
+    assert fields["STATUS"] == "failed" and fields["RESUME_STATUS"] == "skipped"
+    assert fields["RESUME_REASON"] == "worker-exited"
+    assert mod.run_worker(host, record["id"])["resume_status"] == "skipped"
+    assert _start_posts(rig) == [] and rig.service["shutdowns"] == []
+
+
+@pytest.mark.parametrize("delivery,expected_state,expected_reason", [
+    ("lost_ack", "claimed", "unconfirmed"),
+    ("busy", "skipped", "busy"),
+])
+def test_resume_delivery_failure_or_lost_ack_never_repeats_post_and_update_outcome_stands(
+    rig: HandoffRig, delivery: str, expected_state: str, expected_reason: str, capsys,
+):
+    mod = _module_for(rig, f"resume_once_{delivery}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.update_state(emit_launch_ticks=True)
+    if delivery == "lost_ack":
+        rig.drop_resume_ack = 1
+    else:
+        rig.service["resume_start_result"] = "busy"
+    record = _stage_resume_request(mod, rig, host, clock=clock)
+    rid = record["id"]
+
+    result = _run_worker_with_pulse(mod, rig, record["id"], clock)
+    assert result["status"] == "succeeded" and result["head"] == rig.target
+    assert result["resume_status"] == expected_state and result["resume_reason"] == expected_reason
+    assert len(_start_posts(rig)) == 1 and len(rig.events("restart")) == 1
+
+    # * Status inspection, cancellation refusal and a repeated worker run must never replay a consumed request.
+    assert mod.main(["update-status", "--id", rid]) == 0
+    assert _fields(capsys.readouterr().out)["RESUME_STATUS"] == expected_state
+    assert mod.inspect_request(host, rid)["resume_status"] == expected_state
+    with pytest.raises(mod.Refused):
+        mod.inspect_request(host, rid, cancel=True)
+    repeated = _run_staged_worker(mod, rig, rid)
+    assert repeated["status"] == "succeeded" and repeated["resume_status"] == expected_state
+    assert len(_start_posts(rig)) == 1 and len(rig.events("restart")) == 1
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+
+
+def test_request_update_auto_resume_bind_refusal_never_schedules(rig: HandoffRig, monkeypatch, capsys):
+    mod = _module_for(rig, "auto_resume_bind_refuse")
+    mod.time = FakeClock()
+    rig.set_service(daemon=True, app=True)
+    rig.service["resume_bind_result"] = "draft"
+    _sid, cursor, session_dir = _make_turn_source(rig)
+    monkeypatch.setenv("FREEHAND_SESSION", str(session_dir))
+    monkeypatch.setenv("FREEHAND_UPDATE_TURN", cursor)
+
+    rc = mod.main(["request-update", "--target", rig.target, "--reviewed", "--auto-resume"])
+    fields = _fields(capsys.readouterr().out)
+    assert rc == 1 and fields["STATUS"] == "failed" and fields["REASON"] == "resume-draft"
+    assert fields["RESUME_STATUS"] == "skipped"
+    assert rig.events("register") == [] and rig.read_state()["tasks"] == {}
+    assert _start_posts(rig) == []
+    assert len([r for r in rig.resume_posts if r["path"].endswith("/bind")]) == 1
+
+
+@pytest.mark.parametrize("source_case", ["outside_sessions", "no_cursor"])
+def test_request_update_auto_resume_refuses_non_desktop_turn_source(rig: HandoffRig, monkeypatch, source_case, capsys):
+    mod = _module_for(rig, f"auto_resume_src_{source_case}")
+    mod.time = FakeClock()
+    rig.set_service(daemon=True, app=True)
+    sid, cursor, session_dir = _make_turn_source(rig)
+    if source_case == "outside_sessions":
+        outside = rig.home / "not-sessions" / sid
+        outside.mkdir(parents=True)
+        (outside / "session.json").write_text(json.dumps({"id": sid, "interactive": True}), encoding="utf-8")
+        monkeypatch.setenv("FREEHAND_SESSION", str(outside))
+    else:
+        monkeypatch.setenv("FREEHAND_SESSION", str(session_dir))
+    if source_case != "no_cursor":
+        monkeypatch.setenv("FREEHAND_UPDATE_TURN", cursor)
+    else:
+        monkeypatch.delenv("FREEHAND_UPDATE_TURN", raising=False)
+
+    assert mod.main(["request-update", "--target", rig.target, "--reviewed", "--auto-resume"]) == 1
+    fields = _fields(capsys.readouterr().out)
+    assert fields["STATUS"] == "failed" and fields["REASON"] == "desktop-turn-required"
+    assert rig.resume_posts == [] and rig.events("register") == [] and rig.read_state()["tasks"] == {}

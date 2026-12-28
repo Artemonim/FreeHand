@@ -34,6 +34,26 @@ def read() -> dict[str, str]:
         return dict(db.execute("SELECT key, value FROM ui"))
 
 
+@contextlib.contextmanager
+def draft_guard(sid: str) -> Iterator[tuple[bool, list[tuple[str, str, int]]]]:
+    """Serialize a one-shot continuation with draft saves, without returning any draft contents."""
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        revisions = []
+        path = f'$."{sid}"'
+        for key in ("freehand.drafts", "freehand.draftImages", "freehand.draftFiles"):
+            kind, empty = ("text", "") if key == "freehand.drafts" else ("array", "[]")
+            row = db.execute("SELECT json_type(value), json_type(value, ?), json_extract(value, ?) = ? "
+                             "FROM ui WHERE key = ?", (path, path, empty, key)).fetchone()
+            if row and (row[0] != "object" or row[1] is not None and (row[1] != kind or not row[2])):
+                yield True, []
+                return
+            # * Desktop flushes dictionaries for the entire window. Only this composer's per-key edits veto it.
+            revisions.extend(db.execute("SELECT key, client, seq FROM revisions WHERE key = ? ORDER BY client",
+                                        (key + "\x1f" + sid,)))
+        yield False, revisions
+
+
 def patch(changes: dict[str, Any], client: str = "", seq: int = 0) -> dict[str, bool]:
     if not isinstance(changes, dict) or len(changes) > 100:
         raise ValueError("Invalid UI state patch.")
