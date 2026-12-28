@@ -1,15 +1,24 @@
 # Requesting a Windows update from a Freehand session
 
-The operator can authorize one reviewed commit while a session is active. The foreground command hands the
-request to Task Scheduler and returns. Finish the current turn and let the independent worker wait for idle.
+An explicit request to update FreeHand (for example, “выполните обновление”), `/update-freehand` or the
+compatible alias `/merge-to-dev` authorizes one update without a second prompt for a SHA. Unless the operator
+specifies a narrower scope, gather all eligible accumulated development changes under the
+[update rules](../.agents/skills/update-freehand/SKILL.md). A request to merge without installation stops at the
+checked candidate. Finishing development alone is not approval.
+
+The foreground command hands the request to Task Scheduler and returns. Finish the current turn and let the
+independent worker wait for idle.
 Do not wait for completion inside the requesting turn, a standalone Web server or an integrated terminal.
 
-## First installation
+## First installation and external recovery
 
-The operator performs the first rollout **outside Freehand while idle**. Close all sessions, jobs, terminals,
-standalone servers, Desktop and the old daemon before advancing the primary checkout on `dev`. From that checkout,
-run a full `.\run.ps1 update` and verify the installation. Omitting the action also means immediate update.
-Use `.\run.ps1 status` for the ordinary read-only installation report.
+The operator performs the first rollout — and any emergency recovery when FreeHand cannot run — **outside Freehand
+while idle**. Close all sessions, jobs, terminals, standalone servers, Desktop and the old daemon before advancing
+the primary checkout on `dev`. Verify clean status on `dev`, merge only verified eligible branches (`--ff-only` or
+checked `--no-ff`), confirm `pwsh -NoProfile -File .\run.ps1 status`, then run a full `.\run.ps1 update` and
+verify the installation. If `run.ps1 update` exits with code `2` (`Busy`), do not kill FreeHand processes; wait
+for idle and retry. Omitting the action also means immediate update. Use `.\run.ps1 status` for the ordinary
+read-only installation report.
 
 A full build stamps the installed Desktop shell, app and bundled daemon with their hashes and admission protocol.
 A missing or mismatched stamp requires manual repair. An older running server cannot accept a handoff shutdown.
@@ -27,9 +36,10 @@ shell environment, credentials, session files or command text.
    including untracked files. Keep the integration worktree in place until the request finishes.
 2. In that worktree, record `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` (quote `'HEAD^{tree}'` in PowerShell).
    Run the required final checks on those exact inputs. Verify the checked commit, tree and clean status again.
-   Obtain explicit operator approval for that full 40-digit commit SHA. A moved branch or an old CI report
-   cannot establish approval. The `-Reviewed` switch is the operator's attestation of the checks and approval.
-3. From the primary `dev` checkout use PowerShell 7. Replace the placeholders with the approved SHA and returned ID.
+   The agent pins the full 40-digit SHA; the operator does not need to supply or confirm it. If the candidate
+   changes, verify its scope and rerun checks before requesting installation. Never rely on a stale CI report.
+   `-Reviewed` attests that the operator requested the update and this exact candidate passed the checks.
+3. From the primary `dev` checkout use PowerShell 7. Replace the placeholders with the checked SHA and returned ID.
 
 ```powershell
 .\run.ps1 request-update -Target <full-reviewed-commit-sha> -Reviewed
@@ -47,8 +57,8 @@ installation or an active session. Keep both worktrees and the installation unch
 ## Continue the requesting conversation (optional)
 
 An agent running a command in an open Desktop conversation can request one visible follow-up in **that same
-conversation**. Use this command **instead of** the ordinary request above. The exact commit still needs operator
-approval. Return the request ID and finish the turn normally; do not wait inside the session.
+conversation**. Use this command **instead of** the ordinary request above. The same authorization and commit
+checks apply. Return the request ID and finish the turn normally; do not wait inside the session.
 
 ```powershell
 .\run.ps1 request-update -Target <full-reviewed-commit-sha> -Reviewed -AutoResume

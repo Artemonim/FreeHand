@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -82,7 +83,7 @@ def home() -> Path:
         _PRIVATE_HOMES.add(key)
         with contextlib.suppress(OSError):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Windows has no owner uid and its mode bits do not express access; its ACLs already keep the profile private.
+            # * Windows uses profile ACLs rather than owner UID and mode bits for privacy.
             if hasattr(os, "getuid") and path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
                 path.chmod(0o700)
     return path
@@ -141,6 +142,29 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
         return json.loads(resp.read())
 
 
+# * Settings requests create fresh stores; keep each lock alive only while its stores exist.
+_STORE_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_lock(path: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(key)
+        if lock is None:
+            lock = _STORE_LOCKS[key] = threading.RLock()
+        return lock
+
+
+def _has_staging_file(path: Path) -> bool:
+    # * Only privatefile's UUID-hex staging names indicate a possible concurrent replacement.
+    pattern = f".{path.name}." + "[0-9a-f]" * 32 + ".tmp"
+    try:
+        return any(candidate.is_file() for candidate in path.parent.glob(pattern))
+    except OSError:
+        return False
+
+
 # ----------------------------------------------------------------------------------------------------------------- #
 class Store:
     """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
@@ -149,27 +173,34 @@ class Store:
         self.root = Path(root) if root else home()
         self.path = self.root / "auth.json"
         # * Overlapping Windows readers can keep the file open throughout a writer's entire retry window.
-        self._io_lock = threading.Lock() if os.name == "nt" else contextlib.nullcontext()
+        self._io_lock = _store_lock(self.path) if os.name == "nt" else contextlib.nullcontext()
 
     def load(self) -> dict[str, Any]:
         deadline = None
+        retried_missing = False
         while True:
             try:
                 with self._io_lock:
                     raw = self.path.read_text(encoding="utf-8")
                 data = json.loads(raw)
                 break
-            except FileNotFoundError:
-                data = {}
-                break
-            except PermissionError:
-                # * On Windows, a concurrent os.replace can briefly deny opens of the destination.
-                if os.name != "nt":
-                    raise
+            except (FileNotFoundError, PermissionError) as exc:
+                # * Windows replacement can temporarily hide the destination or deny access to it.
+                missing = isinstance(exc, FileNotFoundError)
+                if os.name != "nt" or (deadline is not None and time.monotonic() >= deadline):
+                    if not missing:
+                        raise
+                    data = {}
+                    break
+                if missing and not _has_staging_file(self.path):
+                    # * The rename may finish before the scan. Never sleep on an empty home.
+                    if retried_missing:
+                        data = {}
+                        break
+                    retried_missing = True
+                    continue
                 if deadline is None:
                     deadline = time.monotonic() + 1
-                elif time.monotonic() >= deadline:
-                    raise
                 time.sleep(0.025)
         data.setdefault("active", None)
         data.setdefault("accounts", {})
@@ -283,7 +314,8 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
     scopes = str(token.get("scope") or "").split() or acct.get("scopes") or []
     acct.update(access_token=token["access_token"], refresh_token=token["refresh_token"],
                 token_type=token.get("token_type") or "Bearer", expires_at=time.time() + float(token["expires_in"]),
-                scopes=scopes, plan_usage=PLAN_SCOPE in scopes, saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                scopes=scopes, plan_usage=PLAN_SCOPE in scopes,
+                saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     if token.get("id_token"):
         acct["id_token"] = token["id_token"]
 
@@ -439,7 +471,9 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
             "code_verifier": verifier, "redirect_uri": cb.redirect_uri, "resource": RESOURCE})
     except urllib.error.HTTPError as exc:
         code = error_code(exc.read().decode("utf-8", "replace"))
-        raise AuthError(f"code exchange failed (HTTP {exc.code}, {code or 'no error code'}); run `freehand login` again") from None
+        raise AuthError(
+            f"code exchange failed (HTTP {exc.code}, {code or 'no error code'}); run `freehand login` again"
+        ) from None
     if not token.get("id_token"):
         raise AuthError("token response did not contain an ID token")
     claims = check_id_token(token["id_token"], issued, nonce)

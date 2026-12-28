@@ -625,3 +625,259 @@ def test_settings_polling_survives_first_windows_auth_permission_denial(tmp_path
     assert len(rows) == 1 and rows[0]["present"] is True
     assert state["denied"] == [store.path]
     assert 1 < state["attempts"] < 20
+
+
+def _stage_file_for(store, hex_part: str = "0123456789abcdef" * 2) -> Path:
+    store.root.mkdir(parents=True, exist_ok=True)
+    staging = store.root / f".{store.path.name}.{hex_part}.tmp"
+    staging.write_text("staging", encoding="utf-8")
+    return staging
+
+
+def _patch_missing_read(monkeypatch, store, real_read_text, max_attempts=10):
+    calls = {"n": 0}
+
+    def missing_read(self, *args, **kwargs):
+        if self != store.path:
+            return real_read_text(self, *args, **kwargs)
+        calls["n"] += 1
+        assert calls["n"] <= max_attempts, "Store.load exceeded bounded missing-file retries"
+        raise FileNotFoundError(2, "No such file or directory", str(self))
+
+    monkeypatch.setattr(Path, "read_text", missing_read)
+    return calls
+
+
+def test_auth_store_load_retries_windows_missing_file_while_staging_file_exists(tmp_path, monkeypatch):
+    real_time, real_read_text = auth.time, Path.read_text
+    monkeypatch.setattr(auth, "os", _AuthOsView("nt"))
+    clock = _AuthClock(real_time)
+    monkeypatch.setattr(auth, "time", clock)
+    store = auth.Store(root=tmp_path / "home")
+    doc = _concurrent_auth_doc("tok-missing-staging")
+    store.save(doc)
+    _stage_file_for(store)
+
+    state = {"attempts": 0}
+
+    def read_text(self, *args, **kwargs):
+        if self != store.path:
+            return real_read_text(self, *args, **kwargs)
+        state["attempts"] += 1
+        assert state["attempts"] <= 10, "Store.load did not bound staging retries"
+        if state["attempts"] <= 2:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    start = clock.now
+    loaded = store.load()
+
+    assert loaded == doc
+    assert state["attempts"] == 3
+    assert clock.sleeps and clock.now - start <= 1.0
+
+    # ! Windows Path.glob is case-insensitive; privatefile emits lowercase uuid4().hex names.
+    # * Unambiguous non-matches (length, alphabet, prefix, suffix) must never trigger staging sleeps.
+    candidates = [
+        (".auth.json." + "a" * 31 + ".tmp"),
+        (".auth.json." + "a" * 33 + ".tmp"),
+        (".auth.json." + "g" * 32 + ".tmp"),
+        (".other.json." + "a" * 32 + ".tmp"),
+        (".auth.json." + "a" * 32 + ".tmp.bak"),
+    ]
+    for index, filename in enumerate(candidates):
+        case_clock = _AuthClock(real_time)
+        monkeypatch.setattr(auth, "time", case_clock)
+        store_m = auth.Store(root=tmp_path / f"mismatch-{index}")
+        store_m.root.mkdir(parents=True, exist_ok=True)
+        (store_m.root / filename).write_text("staging", encoding="utf-8")
+        calls = _patch_missing_read(monkeypatch, store_m, real_read_text)
+        start_m = case_clock.now
+        assert store_m.load() == {"active": None, "accounts": {}}
+        assert case_clock.sleeps == [] and case_clock.now == start_m and calls["n"] <= 2
+
+
+def test_auth_store_load_windows_missing_file_without_staging_retries_once_without_sleep(
+    tmp_path, monkeypatch
+):
+    real_time, real_read_text = auth.time, Path.read_text
+    monkeypatch.setattr(auth, "os", _AuthOsView("nt"))
+    clock = _AuthClock(real_time)
+    monkeypatch.setattr(auth, "time", clock)
+    store = auth.Store(root=tmp_path / "empty-home")
+
+    calls = _patch_missing_read(monkeypatch, store, real_read_text)
+    start = clock.now
+    assert store.load() == {"active": None, "accounts": {}}
+    assert clock.sleeps == [] and clock.now == start and calls["n"] == 2
+
+    # * A concurrent writer's rename can finish between the directory scan and the immediate second read.
+    store2 = auth.Store(root=tmp_path / "transient-home")
+    doc = _concurrent_auth_doc("tok-transient-missing")
+    store2.save(doc)
+    state2 = {"attempts": 0}
+
+    def once_missing(self, *args, **kwargs):
+        if self != store2.path:
+            return real_read_text(self, *args, **kwargs)
+        state2["attempts"] += 1
+        if state2["attempts"] == 1:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", once_missing)
+    start2 = clock.now
+    assert store2.load() == doc
+    assert state2["attempts"] == 2 and clock.sleeps == [] and clock.now == start2
+
+
+def test_auth_store_load_windows_missing_with_staging_is_bounded_and_keeps_permission_error_raising(
+    tmp_path, monkeypatch
+):
+    real_time, real_read_text = auth.time, Path.read_text
+    monkeypatch.setattr(auth, "os", _AuthOsView("nt"))
+    clock = _AuthClock(real_time, time_scale=100.0)
+    monkeypatch.setattr(auth, "time", clock)
+
+    store = auth.Store(root=tmp_path / "bounded-missing")
+    _stage_file_for(store)
+    calls = _patch_missing_read(monkeypatch, store, real_read_text, max_attempts=20)
+    assert store.load() == {"active": None, "accounts": {}}
+    assert 1 <= calls["n"] <= 20 and clock.sleeps
+
+    perm_clock = _AuthClock(real_time)
+    monkeypatch.setattr(auth, "time", perm_clock)
+    perm_store = auth.Store(root=tmp_path / "persistent-denied")
+    _stage_file_for(perm_store)
+
+    def always_denied(self, *args, **kwargs):
+        if self != perm_store.path:
+            return real_read_text(self, *args, **kwargs)
+        always_denied.count += 1
+        assert always_denied.count <= 120
+        raise PermissionError(13, "Permission denied", str(self))
+
+    always_denied.count = 0
+    monkeypatch.setattr(Path, "read_text", always_denied)
+    start = perm_clock.now
+    with pytest.raises(PermissionError):
+        perm_store.load()
+    assert perm_clock.now - start >= 1.0 and perm_clock.sleeps
+
+    # * Missing-file retries near the 1 s deadline must still surface a concurrent access denial.
+    clock3 = _AuthClock(real_time, time_scale=4.0)
+    monkeypatch.setattr(auth, "time", clock3)
+    start3 = clock3.now
+    mixed_store = auth.Store(root=tmp_path / "mixed-denied")
+    _stage_file_for(mixed_store)
+    mixed = {"missing": 0, "denied": 0}
+
+    def mixed_fault(self, *args, **kwargs):
+        if self != mixed_store.path:
+            return real_read_text(self, *args, **kwargs)
+        if clock3.now - start3 >= 0.8:
+            mixed["denied"] += 1
+            raise PermissionError(13, "Permission denied", str(self))
+        mixed["missing"] += 1
+        assert mixed["missing"] < 50
+        raise FileNotFoundError(2, "No such file or directory", str(self))
+
+    monkeypatch.setattr(Path, "read_text", mixed_fault)
+    with pytest.raises(PermissionError):
+        mixed_store.load()
+    assert mixed["missing"] > 0 and mixed["denied"] > 0 and clock3.now - start3 >= 1.0
+
+
+def test_auth_store_instances_share_windows_path_lock_and_serialize(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "os", _AuthOsView("nt"))
+    root_a = tmp_path / "shared-home"
+    variant_b = Path(str(root_a) + "/.")
+    if os.name == "nt":
+        variant_b = Path(str(root_a).upper() + "/.")
+    store_a = auth.Store(root=root_a)
+    store_b = auth.Store(root=variant_b)
+    store_other = auth.Store(root=tmp_path / "independent-home")
+
+    write_started, release_write = threading.Event(), threading.Event()
+    real_write_private = auth.privatefile.write_private
+
+    def gated_write(path, text):
+        if path == store_a.path:
+            write_started.set()
+            assert release_write.wait(10), "writer gate timed out"
+        return real_write_private(path, text)
+
+    monkeypatch.setattr(auth.privatefile, "write_private", gated_write)
+
+    b_reads: list = []
+    b_ident: list[int] = []
+    b_read_event = threading.Event()
+    real_read_text = Path.read_text
+
+    def tracking_read(self, *args, **kwargs):
+        if b_ident and threading.get_ident() == b_ident[0] and self == store_b.path:
+            b_reads.append(self)
+            b_read_event.set()
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracking_read)
+
+    doc_a = _concurrent_auth_doc("tok-shared-lock-a")
+    doc_other = _concurrent_auth_doc("tok-other-root-c")
+    a_errors: list = []
+    b_errors: list = []
+    b_results: list = []
+    c_results: list = []
+    c_done = threading.Event()
+
+    def run_a():
+        try:
+            store_a.save(doc_a)
+        except BaseException as exc:  # noqa: BLE001
+            a_errors.append(exc)
+
+    def run_b():
+        b_ident.append(threading.get_ident())
+        try:
+            b_results.append(store_b.load())
+        except BaseException as exc:  # noqa: BLE001
+            b_errors.append(exc)
+
+    def run_c():
+        try:
+            store_other.save(doc_other)
+            c_results.append(store_other.load())
+        finally:
+            c_done.set()
+
+    thread_a = threading.Thread(target=run_a, daemon=True)
+    thread_b = threading.Thread(target=run_b, daemon=True)
+    thread_c = threading.Thread(target=run_c, daemon=True)
+    thread_a.start()
+    try:
+        assert write_started.wait(10), "Store A did not enter write_private"
+        thread_b.start()
+        # * A blocked on the shared lock cannot reach read_text; an unshared reader reaches it immediately.
+        assert not b_read_event.wait(0.5), "Store B read auth.json while Store A held save lock"
+
+        thread_c.start()
+        assert c_done.wait(5), "Store for a different root was blocked by Store A's lock"
+        thread_c.join(5)
+        assert c_results == [doc_other]
+
+        release_write.set()
+        thread_a.join(5)
+        thread_b.join(5)
+        assert not thread_a.is_alive() and not thread_b.is_alive()
+        assert a_errors == [] and b_errors == []
+        assert b_results == [doc_a] and len(b_reads) >= 1
+    finally:
+        release_write.set()
+        thread_a.join(10)
+        if thread_b.ident is not None:
+            thread_b.join(10)
+        if thread_c.ident is not None:
+            thread_c.join(10)
+    assert not thread_a.is_alive()
+    assert thread_b.ident is None or not thread_b.is_alive()

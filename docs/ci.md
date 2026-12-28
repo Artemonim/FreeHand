@@ -99,6 +99,37 @@ local `includeIf` for `onbranch:dev` pointing to `autopush.config` beside the re
 Check `git hook list post-commit` on `dev` and on a development branch. Do not publish `integration/next` or
 feature branches this way. A fast-forward does not trigger `post-commit`; a failed push leaves the commit local.
 
+## Comparing Windows test runners
+
+Use the optional calibration driver from a clean Windows checkout with the local CI environment and CIQD set up
+as above. It runs the entire Windows core suite many times. **A comparison does not count as a passing CI run**
+and does not set a new worker default. For a routine check, use `ci.ps1` instead.
+
+```powershell
+& .\.ci_cache\venv313\Scripts\python.exe -B tools/ci/calibrate.py start
+# After reviewing a completed comparison, substitute the series ID printed by the driver.
+& .\.ci_cache\venv313\Scripts\python.exe -B tools/ci/calibrate.py next <series-id>
+```
+
+Each invocation measures one pair. `start` compares eight shards with eight xdist workers. The first successful
+xdist warmup provides the duration history and test population for the series. Each `next` compares adjacent
+worker counts, starting at 3 versus 6, then compares duration ordering off and on at the chosen count. Every
+attempt gets its own queue slot. Only the `test` stage time enters the comparison, not queueing or host checks.
+A worker increase needs a median speed ratio of at least 1.05. See the
+[measurement protocol](../CI_TODO.md#experimental-calibration-protocol--5-rule) for sampling and stop rules.
+
+Inspect `.ci_cache/mc2b/<series-id>/summary.json` and `results.jsonl`. Each row points to its evidence directory.
+The series uses its own bytecode cache. Its reports, logs and history are separate from normal CI. Keep the
+checkout, lockfile, tools, frozen history and evidence unchanged across comparisons.
+
+- `ready`: inspect the result before the next pair. `review`: xdist missed the initial threshold. Only after
+  reviewing that result, `next <series-id> --allow-slower-xdist` can continue the experiment. This does not turn
+  the missed threshold into a pass.
+- `complete`: the series is finished. `aborted`: inspect the recorded reason and failed or contaminated attempts.
+  Resolve the cause and use `start` for a fresh series. Incomplete attempts cannot be resumed with `next`.
+- The driver preserves CIQD client failures. A successful command means a comparison finished, not that the
+  faster configuration met the threshold. Never invoke the internal `-Calibration` stage directly for measurements.
+
 ## Reproduce locally
 
 ```sh

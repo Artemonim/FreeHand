@@ -94,16 +94,22 @@ uv run --no-project --python 3.12 python -I -S .github/scripts/check_runtime.py
   Windows CI and pytest fail on new visible windows attributable to the test run. Check identity and baseline;
   never read window titles, log private data or hide/close other windows. Exercise regressions with a simulated
   window boundary, not a visible test window. Detection complements prevention: a transient window can evade sampling.
-- **Operator-only live update:** merging finished worktree branches into `dev` and running `.\run.ps1 update` (note:
-  `.\run.ps1` with no arguments defaults to `update`—always pass `.\run.ps1 status` for read-only checks) or
-  rebuilding/restarting Desktop are operator actions performed when FreeHand is idle; agents never run
-  `.\run.ps1 update` against the active FreeHand instance serving their own session.
-  Prepare and verify the candidate in `integration/next` without moving live `dev`. The first installation of
-  [update handoff](docs/update-handoff.md) is manual and external. On a compatible Windows install, only with
-  explicit operator approval for the exact checked commit, an agent may request the independent worker from
-  live `dev` with `.\run.ps1 request-update -Target <full-SHA> -Reviewed`. Return the ID and finish the turn;
-  do not wait on your own lease. Only the worker can promote that SHA automatically, after closing admission,
-  confirming idle and stopping the bound processes. Never bypass a refusal, use force or clean up a pending release.
+- **Updating FreeHand:** an explicit operator request to update FreeHand (for example, “выполните обновление”),
+  `/update-freehand` or the compatible alias `/merge-to-dev` authorizes one update. Unless the operator narrows
+  the scope, include all eligible accumulated development changes under the
+  [update rules](.agents/skills/update-freehand/SKILL.md). Respect branch protections and any request to skip
+  installation. Do not ask the operator to supply or reconfirm a commit SHA. In a running FreeHand session,
+  prepare and verify the candidate in `integration/next` without moving live `dev`. A CI failure blocks
+  installation but not autonomous diagnosis and repair within `/techlead` without weakening checks. Pin the full
+  SHA and tree after clean checks; never substitute an unchecked revision. The first installation and external
+  emergency recovery of [update handoff](docs/update-handoff.md) are manual and external while idle. On a
+  compatible Windows install, request the independent worker from live `dev` with
+  `.\run.ps1 request-update -Target <full-SHA> -Reviewed` (adding `-AutoResume` only when already supported by the
+  installed `dev` checkout and running inside an open Desktop conversation). Return the ID and finish the turn;
+  do not wait on your own lease. Only the worker can promote that SHA, build and restart Desktop after closing
+  admission, confirming idle and stopping the bound processes. Never run `.\run.ps1 update` on the instance
+  serving your session, bypass a refusal, use force or clean up a pending release. A bare `.\run.ps1` means
+  `update`; always use `.\run.ps1 status` for read-only checks.
 - **No blind short kills on long suites:** monitor CI heartbeats and stage logs in `.ci_cache/logs/`.
   Keep actively progressing runs alive. Check `.ci_cache/report.json` for the final result and stage scope.
 - **Threat-model boundary (local single-user tool):** FreeHand runs as a local single-user CLI/Desktop/Web tool. A

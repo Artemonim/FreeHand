@@ -191,6 +191,48 @@ sys.exit(result.returncode)
 '''
 
 
+STAGE_HANDLE_HELPER = r"""import ctypes
+import os
+import sys
+import time
+from pathlib import Path
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateFileW.restype = ctypes.c_void_p
+k32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+]
+k32.CloseHandle.argtypes = [ctypes.c_void_p]
+INVALID = ctypes.c_void_p(-1).value
+out_path, mode, ready_str, stop_str = sys.argv[1:5]
+ready = Path(ready_str)
+stop = Path(stop_str)
+# * Share 6 (Write|Delete, no Read) denies every GENERIC_READ open while letting live writer handles finish.
+# * Share 7 (Read|Write|Delete) models a descendant still holding an inherited/shared write handle on .out.
+share = 7 if mode == "shared" else 6
+handle = None
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    candidate = k32.CreateFileW(out_path, 0x40000000, share, None, 3, 0x80, None)
+    if candidate not in (None, INVALID):
+        handle = candidate
+        break
+    time.sleep(0.01)
+try:
+    tmp_ready = ready.with_suffix(".tmp")
+    tmp_ready.write_text(f"{os.getpid()}:{1 if handle is not None else 0}", encoding="utf-8")
+    os.replace(tmp_ready, ready)
+    if handle is not None:
+        stop_deadline = time.monotonic() + 120
+        while time.monotonic() < stop_deadline and not stop.exists():
+            time.sleep(0.02)
+finally:
+    if handle is not None:
+        k32.CloseHandle(handle)
+"""
+
+
 UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
 import json
 import os
@@ -286,6 +328,62 @@ def run_coverage(args):
         Path(output).write_text(json.dumps(payload), encoding="utf-8")
         return 0
     raise SystemExit("fake uv: unsupported coverage command " + command)
+
+
+STAGE_HANDLE_HELPER = __STAGE_HANDLE_HELPER_SOURCE__
+
+
+def run_stage_handle_hook(build_args, kind):
+    import subprocess
+    import time
+
+    result_path = Path(build_args[build_args.index("--result") + 1])
+    out_path = result_path.resolve().with_suffix(".out")
+    label = os.environ["FAKE_UV_HANDLE_STAGE"]
+    control = Path(os.environ["FAKE_UV_HANDLE_DIR"])
+    control.mkdir(parents=True, exist_ok=True)
+    ready = control / ("ready-" + label + ".json")
+    stop = control / ("stop-" + label)
+    ready.unlink(missing_ok=True)
+    stop.unlink(missing_ok=True)
+
+    rc = 0
+    if kind in ("shared_ok", "deny_ok"):
+        rc = run_build(build_args)
+    elif kind == "deny_missing":
+        print("stage output before failing without result", flush=True)
+    else:
+        raise SystemExit("unknown FAKE_UV_HANDLE_KIND " + kind)
+
+    mode = "shared" if kind == "shared_ok" else "deny_read"
+    # * No pipe inheritance: helper holds only its own .out handle and never blocks uv.exe pipes.
+    subprocess.Popen(
+        [sys.executable, "-c", STAGE_HANDLE_HELPER, str(out_path), mode, str(ready), str(stop)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        close_fds=True,
+    )
+    deadline = time.monotonic() + 15
+    text = ""
+    while time.monotonic() < deadline:
+        if ready.is_file():
+            try:
+                text = ready.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            if ":" in text:
+                break
+        time.sleep(0.02)
+    parts = text.split(":")
+    if len(parts) != 2 or parts[1] != "1":
+        raise SystemExit("handle helper failed to open " + str(out_path) + ": " + repr(text))
+    if kind == "shared_ok":
+        print(os.environ["FAKE_UV_HANDLE_MARKER"], flush=True)
+    if kind == "deny_missing":
+        return 7
+    return rc
 
 
 def run_build(args):
@@ -404,10 +502,14 @@ def main():
         )
         pidfile = os.environ.get("FAKE_UV_PIDFILE")
         if pidfile:
-            Path(pidfile).write_text(
-                json.dumps({"shim": os.getpid(), "child": child.pid}),
-                encoding="utf-8",
-            )
+            pids = {"shim": os.getpid(), "child": child.pid}
+            if os.name == "nt":
+                sys.path.insert(0, str(Path.cwd() / "tools/ci"))
+                from windows_headless import Win32Desktop
+
+                desktop = Win32Desktop()
+                pids["created"] = {name: desktop.created(pid) for name, pid in pids.items()}
+            Path(pidfile).write_text(json.dumps(pids), encoding="utf-8")
         child.wait()
     snapshot = os.environ.get("FAKE_UV_REPORT_SNAPSHOT")
     if snapshot and "--stage" in argv:
@@ -463,6 +565,11 @@ def main():
     if argv[:3] == ["run", "--no-sync", "python"]:
         rest = argv[3:]
         if rest[:2] == ["-u", "tools/ci/build.py"]:
+            kind = os.environ.get("FAKE_UV_HANDLE_KIND")
+            handle_stage = os.environ.get("FAKE_UV_HANDLE_STAGE")
+            if kind and handle_stage and "--stage" in rest:
+                if rest[rest.index("--stage") + 1] == handle_stage:
+                    return run_stage_handle_hook(rest[1:], kind)
             return run_build(rest[1:])
         if rest[:2] in (["-m", "py_compile"], ["-m", "compileall"]):
             return run_tool([sys.executable, *rest])
@@ -509,7 +616,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-'''
+'''.replace("__STAGE_HANDLE_HELPER_SOURCE__", repr(STAGE_HANDLE_HELPER))
 
 NPM_SHIM = '''"""Boundary npm shim for local CI contract tests."""
 import os
@@ -990,6 +1097,10 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
         "FAKE_UV_BUILD_CLOCK",
         "FAKE_UV_SYNC_CHECK_STALE",
         "FAKE_UV_SYNC_WRITE_MARKER",
+        "FAKE_UV_HANDLE_KIND",
+        "FAKE_UV_HANDLE_STAGE",
+        "FAKE_UV_HANDLE_DIR",
+        "FAKE_UV_HANDLE_MARKER",
         "FAKE_NPM_LOG",
         "FAKE_NPM_ENV_LOG",
         "FAKE_NPM_MODE",
@@ -1143,7 +1254,7 @@ def _npm_ci_count(log_path: Path) -> int:
     return count
 
 
-def _process_alive(pid: int) -> bool:
+def _process_alive(pid: int, created: int | None) -> bool:
     if WINDOWS:
         import ctypes
 
@@ -1156,11 +1267,30 @@ def _process_alive(pid: int) -> bool:
         wait.restype = ctypes.c_uint32
         close = kernel32.CloseHandle
         close.argtypes = [ctypes.c_void_p]
-        handle = open_process(0x00100000, 0, int(pid))
+        # * Add PROCESS_QUERY_LIMITED_INFORMATION to SYNCHRONIZE only for recorded lifetimes.
+        access = 0x00100000 | (0x1000 if created is not None else 0)
+        handle = open_process(access, 0, int(pid))
         if not handle:
-            return False
+            error = ctypes.get_last_error()
+            # * ERROR_INVALID_PARAMETER means this PID no longer exists.
+            if error == 87:
+                return False
+            raise ctypes.WinError(error)
         try:
-            return wait(handle, 0) != 0
+            # * Windows can recycle the PID before CI finishes. Query and wait on the same handle.
+            if created is not None:
+                get_times = kernel32.GetProcessTimes
+                timestamp = ctypes.POINTER(ctypes.c_uint64)
+                get_times.argtypes = [ctypes.c_void_p] + [timestamp] * 4
+                times = [ctypes.c_uint64() for _ in range(4)]
+                if not get_times(handle, *(ctypes.byref(value) for value in times)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if times[0].value != created:
+                    return False
+            result = wait(handle, 0)
+            if result == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return result != 0
         finally:
             close(handle)
     stat = Path(f"/proc/{pid}/stat")
@@ -1179,13 +1309,26 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
-def _wait_process_gone(pid: int, timeout: float = 5.0) -> None:
+def _wait_process_gone(pid: int, created: int | None, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not _process_alive(pid):
+        if not _process_alive(pid, created):
             return
         time.sleep(0.05)
-    assert not _process_alive(pid), f"process {pid} survived stage timeout"
+    assert not _process_alive(pid, created), f"process {pid} survived stage timeout"
+
+
+def _wait_stage_processes(pids: dict, heartbeat_pids: set[int] | None = None) -> None:
+    created_by_pid = {}
+    for name in ("shim", "child"):
+        pid = pids[name]
+        if WINDOWS:
+            created = pids["created"][name]
+            assert isinstance(created, int) and created > 0, (name, pid, created)
+            created_by_pid[pid] = created
+        _wait_process_gone(pid, created_by_pid.get(pid))
+    for pid in heartbeat_pids or ():
+        _wait_process_gone(pid, created_by_pid.get(pid))
 
 
 def _applicable_pins(path: Path) -> set[tuple[str, Version]]:
@@ -2255,8 +2398,7 @@ def test_stage_timeout_kills_process_tree_and_writes_report(tmp_path, ci_shims):
     assert pidfile.is_file()
     pids = json.loads(pidfile.read_text(encoding="utf-8"))
     assert isinstance(pids["shim"], int) and isinstance(pids["child"], int)
-    _wait_process_gone(pids["shim"])
-    _wait_process_gone(pids["child"])
+    _wait_stage_processes(pids)
     report = _load_report(root)
     _validate_report(report)
     assert report["status"] == "fail"
@@ -2595,10 +2737,7 @@ def test_heartbeat_progress_and_stage_timeout_fails_without_survivors(
     assert pidfile.is_file()
     pids = json.loads(pidfile.read_text(encoding="utf-8"))
     assert isinstance(pids["shim"], int) and isinstance(pids["child"], int)
-    _wait_process_gone(pids["shim"])
-    _wait_process_gone(pids["child"])
-    for pid in heartbeat_pids:
-        _wait_process_gone(pid)
+    _wait_stage_processes(pids, heartbeat_pids)
     if not WINDOWS:
         assert pids["shim"] in heartbeat_pids
     report = _load_report(root)
@@ -2641,8 +2780,7 @@ def test_heartbeat_with_disabled_stage_timeout_lets_slow_stage_complete(
     assert result.returncode == 0, combined
     assert "[heartbeat] self-check alive t+" in combined
     pids = json.loads(pidfile.read_text(encoding="utf-8"))
-    _wait_process_gone(pids["shim"])
-    _wait_process_gone(pids["child"])
+    _wait_stage_processes(pids)
     report = _load_report(root)
     _validate_report(report)
     assert report["status"] == "ok"
@@ -5358,3 +5496,149 @@ def test_ci_passing_report_allows_hook_commit_then_drift_blocks(tmp_path, ci_shi
     assert (
         _hook_git(root, env, "rev-parse", "HEAD^{tree}").stdout.strip() == tree_before
     )
+
+
+def _stage_helper_pid(control: Path, stage: str) -> int | None:
+    ready = control / f"ready-{stage}.json"
+    if not ready.is_file():
+        return None
+    text = ready.read_text(encoding="utf-8").strip()
+    parts = text.split(":")
+    return int(parts[0]) if parts and parts[0].isdigit() else None
+
+
+def _stop_stage_helper(control: Path, stage: str) -> None:
+    """Release a stage-output handle helper via its stop file and reap the process without orphans."""
+    (control / f"stop-{stage}").write_text("stop", encoding="utf-8")
+    pid = _stage_helper_pid(control, stage)
+    if pid is None:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _process_alive(pid, None):
+        time.sleep(0.05)
+    if _process_alive(pid, None):
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _process_alive(pid, None):
+            time.sleep(0.05)
+    assert not _process_alive(pid, None), f"handle helper {pid} was not reaped"
+
+
+@requires_windows_ci
+def test_stage_log_reads_shared_output_while_descendant_holds_inherited_handle(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    control = tmp_path / "handle-control"
+    control.mkdir()
+    marker = "shared-handle-stage-marker-7c41e9"
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANDLE_KIND="shared_ok",
+        FAKE_UV_HANDLE_STAGE="fmt",
+        FAKE_UV_HANDLE_DIR=str(control),
+        FAKE_UV_HANDLE_MARKER=marker,
+    )
+    try:
+        result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+        # * The descendant still holds its write handle on .out when CI finishes; prove overlap before cleanup.
+        pid = _stage_helper_pid(control, "fmt")
+        assert pid is not None and _process_alive(pid, None), (
+            "handle helper exited before log read verification"
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        report = _load_report(root)
+        _validate_report(report)
+        assert report["status"] == "ok"
+        assert _stages(report)["fmt"]["status"] == "ok"
+        assert (root / ".ci_cache/fmt.trusted").is_file()
+        log_path = root / ".ci_cache/logs/fmt_last.log"
+        assert log_path.is_file()
+        assert marker in log_path.read_text(encoding="utf-8")
+        assert "[unable to read " not in log_path.read_text(encoding="utf-8")
+    finally:
+        _stop_stage_helper(control, "fmt")
+
+
+@requires_windows_ci
+def test_unreadable_happy_stage_output_fails_without_trusted_stamp(tmp_path, ci_shims):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    control = tmp_path / "handle-control"
+    control.mkdir()
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANDLE_KIND="deny_ok",
+        FAKE_UV_HANDLE_STAGE="fmt",
+        FAKE_UV_HANDLE_DIR=str(control),
+    )
+    try:
+        result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+        pid = _stage_helper_pid(control, "fmt")
+        assert pid is not None and _process_alive(pid, None), (
+            "exclusive handle helper did not stay alive"
+        )
+        assert result.returncode != 0
+
+        report = _load_report(root)
+        _validate_report(report)
+        assert report["status"] == "fail" and report["ci"]["passed"] is False
+        assert _stages(report)["fmt"]["status"] != "ok"
+        assert not (root / ".ci_cache/fmt.trusted").exists()
+        assert not (root / ".ci_cache/fmt.sha256").exists()
+        log_path = root / ".ci_cache/logs/fmt_last.log"
+        assert log_path.is_file()
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "[unable to read " in log_text and "fmt.out" in log_text
+        assert _stages(report)["fmt"]["note"] in log_text
+    finally:
+        _stop_stage_helper(control, "fmt")
+
+
+@requires_windows_ci
+def test_unreadable_failure_stage_output_writes_partial_log_and_report(
+    tmp_path, ci_shims
+):
+    root = _make_fixture(tmp_path)
+    bash = _make_fake_bash(tmp_path / "bash/bash.exe")
+    control = tmp_path / "handle-control"
+    control.mkdir()
+    env = _base_env(
+        ci_shims,
+        bash,
+        FAKE_UV_HANDLE_KIND="deny_missing",
+        FAKE_UV_HANDLE_STAGE="fmt",
+        FAKE_UV_HANDLE_DIR=str(control),
+    )
+    try:
+        result = _run_ci(root, env, "-Fast", "-SkipLaunch")
+        pid = _stage_helper_pid(control, "fmt")
+        assert pid is not None and _process_alive(pid, None), (
+            "failure handle helper did not stay alive"
+        )
+        assert result.returncode != 0
+
+        report = _load_report(root)
+        _validate_report(report)
+        assert report["status"] == "fail" and report["ci"]["passed"] is False
+        stages = _stages(report)
+        assert stages["fmt"]["status"] == "fail"
+        assert stages["lint"]["status"] == "skip"
+        assert not (root / ".ci_cache/fmt.trusted").exists()
+
+        log_path = root / ".ci_cache/logs/fmt_last.log"
+        assert log_path.is_file()
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "[unable to read " in log_text
+        assert stages["fmt"]["note"] and stages["fmt"]["note"] in log_text
+    finally:
+        _stop_stage_helper(control, "fmt")

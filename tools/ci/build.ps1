@@ -12,7 +12,8 @@ param(
     [switch]$Clean,
     [ValidateRange(0, 64)][int]$TestWorkers = 0,
     [ValidateRange(1, [int]::MaxValue)][int]$HeartbeatSec = 60,
-    [ValidateRange(0, [int]::MaxValue)][int]$StageTimeoutSec = 1800
+    [ValidateRange(0, [int]::MaxValue)][int]$StageTimeoutSec = 1800,
+    [Parameter(DontShow)][string]$Calibration
 )
 
 Set-StrictMode -Version Latest
@@ -27,6 +28,31 @@ $script:CalibratedParallelLinux = $false
 $WorkerReservePhysGiB = 4.0
 $WorkerReserveCommitGiB = 8.0
 $WorkerBudgetGiB = 1.5
+
+$calibrating = $PSBoundParameters.ContainsKey('Calibration')
+$artifactRoot = $cache
+if ($calibrating) {
+    # * The driver owns admission. Only a fixed, space-free token crosses the Start-Process boundary.
+    $wait = 0L
+    if (-not $IsWindows -or -not $Fast -or -not $SkipLaunch -or -not $NoCache -or
+        $TestWorkers -lt 2 -or $PSBoundParameters.Count -ne 5 -or -not $env:UV_PROJECT_ENVIRONMENT -or
+        $env:CI_QUEUE_WAIT_MS -cnotmatch '\A[0-9]+\z' -or -not [long]::TryParse($env:CI_QUEUE_WAIT_MS, [ref]$wait) -or
+        -not ($Calibration -cmatch '\Av1-[0-9a-f]{16}-([0-9a-f]{16})-(sharded|xdist-ord[01])\z')) {
+        [Console]::Error.WriteLine('Invalid calibration attempt, flags or admission environment.')
+        exit 2
+    }
+    $attempt = [ordered]@{
+        schema_version = 1
+        run_id = $Matches[1]
+        mode = $Matches[2]
+        timeout_stage = $null
+        failure_stage = $null
+        failure_code = $null
+        inventory_sha256 = $null
+        history_sha256 = $null
+    }
+    $artifactRoot = Join-Path $cache ('cal/{0}' -f $attempt.run_id)
+}
 
 function Read-CiLocalConfig([string]$Root) {
     $path = Join-Path $Root '.ci.local.json'
@@ -178,6 +204,11 @@ $report = [ordered]@{
     issues = [Collections.Generic.List[object]]::new()
     metrics = [ordered]@{}
 }
+if ($calibrating) {
+    $stages = @('test')
+    $report.profile = 'Calibration'
+    $report.calibration = $attempt
+}
 
 function Get-SkipReason([string]$Name, [string]$Failure) {
     if ($Failure) { return 'not run: pipeline stopped after {0} fail' -f $Failure }
@@ -189,6 +220,17 @@ function Get-SkipReason([string]$Name, [string]$Failure) {
 }
 
 function Initialize-CiStorage {
+    if ($calibrating) {
+        $null = [IO.Directory]::CreateDirectory($artifactRoot)
+        $history = Join-Path $artifactRoot 'test_durations.json'
+        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($artifactRoot)) {
+            if ($entry -cne $history -or -not [IO.File]::Exists($entry)) { throw 'Calibration directory is not fresh.' }
+        }
+        # * Exclusive creation also rejects a concurrent claimant between enumeration and reservation.
+        [IO.File]::Open((Join-Path $artifactRoot 'test.log'), 'CreateNew', 'Write').Dispose()
+        $null = [IO.Directory]::CreateDirectory($work)
+        return
+    }
     $null = [IO.Directory]::CreateDirectory($enforcer)
     $null = [IO.Directory]::CreateDirectory($cache)
     if ($Clean -or $ForceAll) {
@@ -430,6 +472,7 @@ function Invoke-CiProcess([string]$Name, [string[]]$Options, [string]$OutputName
         while (-not $process.WaitForExit(200)) {
             $elapsed = $Timer.Elapsed.TotalSeconds
             if ($StageTimeoutSec -gt 0 -and $elapsed -ge $StageTimeoutSec) {
+                if ($calibrating) { $attempt.timeout_stage = $OutputName }
                 Stop-CiProcess $process
                 throw 'timeout after {0}s' -f $StageTimeoutSec
             }
@@ -462,25 +505,70 @@ function Invoke-CiProcess([string]$Name, [string[]]$Options, [string]$OutputName
     return $result
 }
 
-function Write-StageLog([string]$Name, [string]$Log, [string]$Note) {
+function Read-CiSharedText([string]$Path) {
+    # * Terminated descendants can still hold inherited output handles during teardown.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $retry = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $file = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+                $reader = [IO.StreamReader]::new($file, [Text.Encoding]::UTF8)
+                try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally {
+                $file.Dispose()
+            }
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return $null
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($retry.ElapsedMilliseconds -ge 1000) { throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+}
+
+function Write-StageLog([string]$Name, [string]$Log, [string]$Note, [switch]$AllowPartial) {
+    $readErrors = [Collections.Generic.List[string]]::new()
     $text = [Text.StringBuilder]::new()
     $sources = if ($Name -eq 'self-check') { @('inventory', $Name) } else { @($Name) }
     foreach ($source in $sources) {
         foreach ($stream in 'out', 'err') {
             $path = Join-Path $work ('{0}.{1}' -f $source, $stream)
-            if ([IO.File]::Exists($path)) {
-                $null = $text.AppendLine([IO.File]::ReadAllText($path).TrimEnd())
+            try {
+                $content = Read-CiSharedText $path
+                if ($null -ne $content) { $null = $text.AppendLine($content.TrimEnd()) }
+            } catch {
+                $message = '{0}.{1}: {2}' -f $source, $stream, $_.Exception.Message
+                $readErrors.Add($message)
+                $null = $text.AppendLine(('[unable to read {0}]' -f $message))
             }
         }
     }
     $null = $text.AppendLine($Note)
-    [IO.File]::WriteAllText($Log, (Protect-CiText $text.ToString()))
+    $content = Protect-CiText $text.ToString()
+    $retry = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Log))
+            [IO.File]::WriteAllText($Log, $content)
+            break
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($retry.ElapsedMilliseconds -ge 1000) { throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+    if ($readErrors.Count -gt 0 -and -not $AllowPartial) {
+        throw ('Unable to read stage output: {0}' -f ($readErrors -join '; '))
+    }
 }
 
 function Get-Inventory($Timer) {
     $info = Invoke-CiProcess 'self-check' @('--inventory') 'inventory' $Timer
     $module = Get-Module -ListAvailable PSScriptAnalyzer | Sort-Object Version -Descending | Select-Object -First 1
-    if (-not $module) { throw 'Install PSScriptAnalyzer in PowerShell 7 before running CI.' }
+    if (-not $module) {
+        if ($calibrating) { $attempt.failure_code = 'missing_psscriptanalyzer' }
+        throw 'Install PSScriptAnalyzer in PowerShell 7 before running CI.'
+    }
     $info.tools.pwsh = $PSVersionTable.PSVersion.ToString()
     $info.tools.PSScriptAnalyzer = $module.Version.ToString()
     $report.metrics.tools = $info.tools
@@ -488,6 +576,11 @@ function Get-Inventory($Timer) {
     $report.ci.dirty = $info.dirty
     $report.ci['tested_content_fingerprint'] = $info.tested_content_fingerprint
     if ($info.synchronized -isnot [bool] -or -not $info.synchronized) {
+        if ($calibrating) {
+            $attempt.failure_code = if ($info.synchronized -is [bool]) { 'environment_out_of_sync' } else {
+                'invalid_inventory'
+            }
+        }
         throw @'
 CI environment is out of sync. Run from the repository root in PowerShell:
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
@@ -509,21 +602,29 @@ function Invoke-CiStage([string]$Name, [string]$Log, $Timer) {
             $script:inventory = Get-Inventory $Timer
         }
         $key = Get-StageKey $Name
-        $cached = Read-CachedStage $Name $key $prefix ($Name -in @('test', 'coverage'))
-        if ($cached) { return $cached }
-        [IO.File]::Delete($trust)
         $options = @('--stage', $Name, '--test-workers', [string]$selectedWorkers)
+        if ($calibrating) {
+            $options += @('--calibration', $Calibration)
+        } else {
+            $cached = Read-CachedStage $Name $key $prefix ($Name -in @('test', 'coverage'))
+            if ($cached) { return $cached }
+            [IO.File]::Delete($trust)
+        }
         $result = Invoke-CiProcess $Name $options $Name $Timer
         Write-StageLog $Name $Log $result.note
-        if ($result.status -ceq 'ok') { Write-StageCache $prefix $key $result }
+        if (-not $calibrating -and $result.status -ceq 'ok') { Write-StageCache $prefix $key $result }
         return $result
     } catch {
         $note = Protect-CiText $_.Exception.Message
         try {
-            [IO.File]::Delete($trust)
-            Write-StageLog $Name $Log $note
+            if (-not $calibrating) { [IO.File]::Delete($trust) }
         } catch {
-            [Console]::Error.WriteLine(('Unable to invalidate stamp or save log: {0}' -f $_.Exception.Message))
+            [Console]::Error.WriteLine(('Unable to invalidate stamp: {0}' -f $_.Exception.Message))
+        }
+        try {
+            Write-StageLog $Name $Log $note -AllowPartial
+        } catch {
+            [Console]::Error.WriteLine(('Unable to save log: {0}' -f $_.Exception.Message))
         }
         return @{
             status = 'fail'
@@ -537,6 +638,36 @@ function Invoke-CiStage([string]$Name, [string]$Log, $Timer) {
 
 function Invoke-CiPipeline {
     $failure = ''
+    if ($calibrating) {
+        Initialize-CiStorage
+        $inventoryLog = Join-Path $artifactRoot 'inventory.log'
+        try {
+            $env:FREEHAND_HOME = Join-Path $work 'home'
+            $null = [IO.Directory]::CreateDirectory($env:FREEHAND_HOME)
+            $script:inventory = Get-Inventory ([Diagnostics.Stopwatch]::StartNew())
+            # * Unlike the stage key, this identity is comparable across worker counts and reveals no paths.
+            $identity = @($inventory.files, $inventory.windows_test_inputs, $inventory.tools)
+            $attempt.inventory_sha256 = Get-TextDigest (ConvertTo-Json -InputObject $identity -Depth 8 -Compress)
+            $history = Join-Path $artifactRoot 'test_durations.json'
+            $attempt.history_sha256 = if ([IO.File]::Exists($history)) {
+                (Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash.ToLowerInvariant()
+            } else { $null }
+            Write-StageLog 'inventory' $inventoryLog 'Inventory synchronized'
+        } catch {
+            $failure = 'inventory'
+            $attempt.failure_stage = $failure
+            if (-not $attempt.failure_code) { $attempt.failure_code = 'inventory_failed' }
+            $report.status = 'fail'
+            $note = Protect-CiText $_.Exception.Message
+            $report.issues.Add(@{ language = 'ci'; tool = $failure; rule = 'stage_failed'; count = 1; message = $note })
+            try {
+                Write-StageLog $failure $inventoryLog $note -AllowPartial
+            } catch {
+                [Console]::Error.WriteLine(('Unable to save log: {0}' -f (Protect-CiText $_.Exception.Message)))
+            }
+            [Console]::Error.WriteLine($note)
+        }
+    }
     foreach ($name in $stages) {
         $skip = Get-SkipReason $name $failure
         $stage = [ordered]@{ name = $name; status = 'skip'; duration_ms = 0; note = $skip }
@@ -545,6 +676,7 @@ function Invoke-CiPipeline {
         } else {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $path = '.ci_cache/logs/{0}_last.log' -f $name
+            if ($calibrating) { $path = '.ci_cache/cal/{0}/test.log' -f $attempt.run_id }
             $log = Join-Path $root $path
             $result = Invoke-CiStage $name $log $timer
             $stage.duration_ms = $timer.ElapsedMilliseconds
@@ -561,6 +693,10 @@ function Invoke-CiPipeline {
             if ($stage.status -eq 'fail') {
                 $report.status = 'fail'
                 $failure = $name
+                if ($calibrating) {
+                    $attempt.failure_stage = $name
+                    $attempt.failure_code = 'stage_failed'
+                }
                 if ([IO.File]::Exists($log)) {
                     $lines = Select-String -LiteralPath $log -Pattern '^(FAILED |ERROR |npm audit: |E +)' |
                         Select-Object -First 6 -ExpandProperty Line
@@ -603,7 +739,7 @@ function Write-CiReport {
     }
     $report.finished_at_utc = [datetime]::UtcNow.ToString('o')
     $report.duration_ms = $clock.ElapsedMilliseconds
-    $report.ci.passed = $report.status -ne 'fail'
+    $report.ci.passed = -not $calibrating -and $report.status -ne 'fail'
     $report.ci['full_scope'] = (
         -not $Fast -and $report.ci.passed -and -not $SkipCoverage -and
         -not $SkipBrowser -and -not $SkipSecurity -and -not $SkipBuild
@@ -624,9 +760,13 @@ function Write-CiReport {
     }
     $json = ConvertTo-Json -InputObject $report -Depth 24
     if (-not (Test-Json -Json $json)) { throw 'Cannot serialize CI report' }
-    $tempReport = Join-Path $cache ('.report.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+    $tempReport = Join-Path $artifactRoot ('.report.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     [IO.File]::WriteAllText($tempReport, $json)
-    [IO.File]::Move($tempReport, (Join-Path $cache 'report.json'), $true)
+    [IO.File]::Move($tempReport, (Join-Path $artifactRoot 'report.json'), (-not $calibrating))
+    if ($calibrating) {
+        Write-Output ('Calibration {0} {1} in {2}ms' -f $attempt.run_id, $report.status, $report.duration_ms)
+        return
+    }
     [IO.File]::WriteAllText((Join-Path $enforcer 'Enforcer_last_check.log'), $json)
     $coverage = if ($report.metrics.Contains('coverage')) {
         '{0:F2}%' -f $report.metrics.coverage.lines_percent
@@ -650,7 +790,7 @@ try {
     Enable-RepoGitHooksPath
     Invoke-CiPipeline
     Write-CiReport
-    if ($report.ci.passed) { $exitCode = 0 }
+    if ($report.ci.passed -or ($calibrating -and $report.status -ceq 'ok')) { $exitCode = 0 }
 } catch {
     [Console]::Error.WriteLine(('CI failed: {0}' -f (Protect-CiText $_.Exception.Message)))
 } finally {
