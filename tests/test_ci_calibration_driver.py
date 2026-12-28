@@ -279,6 +279,7 @@ def _tool_boundaries(tmp_path: Path, monkeypatch) -> None:
     """Pin external tool version probes via PATH shims and fill missing distribution metadata."""
     bin_dir = tmp_path / "tool-bin"
     bin_dir.mkdir()
+    version_shims = set()
     for name in ("pwsh", "uv", "node", "npm"):
         # * Keep _source() tool fingerprints real and deterministic without spawning heavy npm/pwsh CLIs.
         if os.name == "nt":
@@ -288,10 +289,32 @@ def _tool_boundaries(tmp_path: Path, monkeypatch) -> None:
             shim = bin_dir / name
             shim.write_text(f"#!/bin/sh\necho {name} 0.0-fixture\n", encoding="ascii")
             shim.chmod(0o755)
+        if name in ("uv", "node", "npm"):
+            version_shims.add(shim)
     ciq = bin_dir / "ciq.exe"
     ciq.write_text("#!/bin/sh\nexit 99\n", encoding="ascii")
     ciq.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    # * Only these immutable shims have stable output across attempts. Keep PATH discovery and Git live.
+    check_output = subprocess.check_output
+    versions = {}
+
+    def probe_output(*args, **kwargs):
+        if (
+            len(args) == 1
+            and isinstance(args[0], list)
+            and args[0][1:] == ["--version"]
+            and isinstance(tool := args[0][0], str)
+            and Path(tool) in version_shims
+            and kwargs == {"text": True, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        ):
+            if tool not in versions:
+                versions[tool] = check_output(*args, **kwargs)
+            return versions[tool]
+        return check_output(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", probe_output)
 
     if os.name != "nt":
         real_bash = shutil.which("bash")
