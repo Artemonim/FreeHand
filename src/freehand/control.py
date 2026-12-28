@@ -39,6 +39,9 @@ IMAGES_MAX = IMAGES_MAX
 _subagent_history = _subagent_history
 _tool_history_state = _tool_history_state
 
+# * Brief journal reads can hold the lock even when the session is idle.
+_UPDATE_BUSY_LOCK_TIMEOUT_S = 0.05
+
 _ContextStamp = tuple[str, tuple[tuple[int, int, int], ...]]
 
 
@@ -377,7 +380,7 @@ class Controller:
     def update_busy(self) -> bool:
         """Include the handoff from a finished turn to deferred writes and idle Keep-Alive."""
         # * The turn clears busy inside this lock before applying pending settings and arming warming.
-        if not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(timeout=_UPDATE_BUSY_LOCK_TIMEOUT_S):
             return True
         try:
             return bool(self.busy or self.queued or self.waiting or self.deferred or self.shell_proc is not None

@@ -422,7 +422,9 @@ def wait_for_exit(host: Windows, service: Service, *, closing_app: bool = False)
 def stop(host: Windows, service: Service, desktop: Desktop | None, attempt: Attempt) -> None:
     if service.daemon:
         state = service.state
-        require(state and service == probe(host), "service-changed")
+        # * Exclusive admission covers the full activity and session checks immediately before applying.
+        # * Recheck PID, build and admission=1 here; /api/shutdown is the sole atomic activity gate after applying.
+        require(state and service == probe(host, restarting=True), "service-changed")
         check_leases()
         if service.app:
             require(desktop, "desktop-unavailable")
@@ -781,6 +783,8 @@ def try_update(host: Windows, request_id: str, attempt: Attempt) -> Record:
             # * Reconfirm the frozen renderer under admission without issuing another storage POST.
             desktop.send(b" check")
             desktop.wait_ready(host, request_id, DESKTOP_CONFIRM_SECONDS)
+            if probe(host) != service:
+                raise Busy("service-changed")
         # * A shared session probe can deny the next queued turn its nonblocking writer lease.
         check_leases()
         # * Cancellation and stop authorization share the same transaction. Neither wins on an old snapshot.

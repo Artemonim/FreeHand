@@ -16,6 +16,7 @@ import pytest
 
 from fakes import FakeResponses, say
 from freehand import __version__, session, update_admission, user_shell, server
+from freehand import control as control_mod
 from freehand.api.http import ApiError
 from freehand.runtime import agent as agent_mod, timers as timers_mod
 from waiting import wait_until
@@ -609,6 +610,161 @@ def test_queued_receipt_keeps_settling_and_blocks_update_shutdown(tmp_path, monk
         httpd.server_close()
         thread.join(timeout=10)
         srv.close()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows native admission handle")
+def test_controller_update_busy_waits_brief_lock_and_fails_closed_on_timeout(tmp_path, monkeypatch):
+    env = _clean_env(tmp_path)
+    monkeypatch.setenv("USERPROFILE", env["USERPROFILE"])
+    monkeypatch.setenv("HOME", env["HOME"])
+    monkeypatch.setenv("FREEHAND_HOME", env["FREEHAND_HOME"])
+    project = tmp_path / "project"
+    project.mkdir()
+    session.set_trust(project, True)
+
+    httpd, hub = server.make_server(project, 0)
+    hub.update_service = True
+    hub.build = "synthetic-build"
+    callbacks: list[int] = []
+    hub.on_shutdown = lambda: callbacks.append(os.getpid())
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    def request(method: str, path: str, body: dict | None = None):
+        headers = {"Authorization": f"Bearer {hub.token}"}
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            conn.request(method, path, payload, headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, json.loads(raw) if raw else {}
+        finally:
+            conn.close()
+
+    try:
+        status, made = request("POST", "/api/sessions", {})
+        assert status == 200, made
+        sid = made["id"]
+        c = hub.controller(sid)
+
+        # * Idle controller is free, and update_busy() stays reentrant on the owning thread.
+        assert c.update_busy() is False
+        status, ping = request("GET", "/api/ping")
+        assert status == 200 and ping["settling"] is False
+        with c.lock:
+            assert c.update_busy() is False
+
+        real_lock = c.lock
+        entered = threading.Event()
+
+        class _LockProbe:
+            """Delegate RLock operations while observing update_busy() acquire calls."""
+
+            def acquire(self, blocking=True, timeout=-1):
+                # * Only update_busy() calls lock.acquire(...) directly; with-blocks use __enter__.
+                entered.set()
+                return real_lock.acquire(True, timeout) if blocking else real_lock.acquire(False)
+
+            def release(self):
+                return real_lock.release()
+
+            def __enter__(self):
+                real_lock.acquire()
+                return self
+
+            def __exit__(self, *_exc):
+                real_lock.release()
+                return False
+
+        monkeypatch.setattr(c, "lock", _LockProbe())
+        monkeypatch.setattr(control_mod, "_UPDATE_BUSY_LOCK_TIMEOUT_S", 0.5)
+
+        def run_brief_contention(fn, name: str):
+            locked = threading.Event()
+            release_lock = threading.Event()
+
+            def hold_lock():
+                real_lock.acquire()
+                try:
+                    locked.set()
+                    assert release_lock.wait(timeout=15)
+                finally:
+                    real_lock.release()
+
+            holder = threading.Thread(target=hold_lock, daemon=True)
+            outcome: list = []
+            holder.start()
+            try:
+                assert locked.wait(timeout=10)
+                entered.clear()
+
+                def run_caller():
+                    outcome.append(fn())
+
+                caller = threading.Thread(target=run_caller, name=name, daemon=True)
+                caller.start()
+                # * The holder still owns real_lock when entered fires, so the caller really contended.
+                assert entered.wait(timeout=10)
+                release_lock.set()
+                caller.join(timeout=10)
+                assert not caller.is_alive()
+                holder.join(timeout=10)
+                return outcome
+            finally:
+                release_lock.set()
+                holder.join(timeout=10)
+
+        # * Reverting update_busy() to blocking=False reports False while idle and fails here.
+        assert run_brief_contention(c.update_busy, "brief-update-busy-caller") == [False]
+        ping_outcome = run_brief_contention(lambda: request("GET", "/api/ping"), "brief-ping-caller")
+        assert len(ping_outcome) == 1
+        assert ping_outcome[0][0] == 200 and ping_outcome[0][1]["settling"] is False
+
+        # * Holding the lock past the timeout must fail closed locally, in /api/ping and for shutdown.
+        monkeypatch.setattr(c, "lock", real_lock)
+        monkeypatch.setattr(control_mod, "_UPDATE_BUSY_LOCK_TIMEOUT_S", 0.05)
+        locked = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_until_released():
+            real_lock.acquire()
+            try:
+                locked.set()
+                assert release_lock.wait(timeout=15)
+            finally:
+                real_lock.release()
+
+        holder = threading.Thread(target=hold_until_released, daemon=True)
+        holder.start()
+        try:
+            assert locked.wait(timeout=10)
+            assert c.update_busy() is True
+            status, ping = request("GET", "/api/ping")
+            assert status == 200 and ping["settling"] is True
+
+            with update_admission.exclusive():
+                status, _body = request(
+                    "POST", "/api/shutdown", {"update_pid": os.getpid(), "build": hub.build}
+                )
+                assert status == 409 and callbacks == [] and hub.draining is False
+        finally:
+            release_lock.set()
+            holder.join(timeout=10)
+
+        assert not holder.is_alive()
+        assert c.update_busy() is False
+        status, ping = request("GET", "/api/ping")
+        assert status == 200 and ping["settling"] is False
+    finally:
+        hub.draining = False
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=10)
 
 
 def _item_texts(items: list[dict]) -> list[tuple[str | None, str]]:

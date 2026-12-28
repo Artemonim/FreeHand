@@ -424,6 +424,7 @@ class HandoffRig:
         }
         self.drop_resume_ack = 0
         self.resume_posts = []
+        self.shutdown_hook = None
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -462,6 +463,8 @@ class HandoffRig:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 s = rig.service
+                if rig.shutdown_hook is not None:
+                    rig.shutdown_hook(s)
                 s["shutdowns"].append({
                     "body": body, "head": rig.git(rig.root, "rev-parse", "HEAD"),
                     "gate_closed": update_admission.closed(), "token_header": self.headers.get("Authorization"),
@@ -887,6 +890,218 @@ def test_worker_never_interrupts_active_work_and_retries_after_release(
         assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
         assert rig.service["shutdowns"] == [] and not rig.events("build")
         assert not update_admission.closed()
+
+
+@pytest.mark.parametrize(
+    "block_kind,expected_reason,cancel_at_retry",
+    [
+        ("settling", "settling", False),
+        ("busy", "busy", False),
+        ("warming", "warming", False),
+        ("session_busy", "session", False),
+        ("service_changed", "service-changed", False),
+        ("settling", "settling", True),
+        ("service_changed", "service-changed", True),
+    ],
+)
+def test_post_confirm_reprobe_keeps_request_waiting_and_recovers_or_cancels(
+    rig: HandoffRig, block_kind: str, expected_reason: str, cancel_at_retry: bool,
+):
+    mod = _module_for(rig, "confirm_reprobe")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    original_web = dict(rig.web)
+    record = _stage_request(mod, rig, host)
+
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    tracker = {"injected": False, "boundary_seen": False}
+
+    def set_condition():
+        if block_kind == "service_changed":
+            new_build = rig.service["build"] + "-replaced"
+            rig.service["build"] = new_build
+            rig.set_web({**rig.web, "build": new_build})
+        else:
+            rig.service[block_kind] = True
+
+    def clear_condition():
+        if block_kind == "service_changed":
+            rig.service["build"] = original_web["build"]
+            rig.set_web(original_web)
+        else:
+            rig.service[block_kind] = False
+
+    def drive(seconds):
+        before_len = pulse_state["seen_len"]
+        respond()
+        delta = pulse_state["seen_len"] - before_len
+        # * The renderer just wrote " ready" for " check"; try_update re-probes immediately after wake.
+        if not tracker["injected"] and before_len > 0 and delta == len(b" check") + len(b" ready"):
+            tracker["injected"] = True
+            set_condition()
+            return
+        if tracker["injected"] and not tracker["boundary_seen"] and seconds >= 1.0:
+            tracker["boundary_seen"] = True
+            state_file = mod.folder(record["id"]) / "state.json"
+            current = json.loads(state_file.read_text(encoding="utf-8"))
+            assert current["status"] == "waiting" and current["reason"] == expected_reason
+            assert current["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+            assert rig.service["shutdowns"] == []
+            assert not update_admission.closed()
+            assert list(update_admission.directory().glob("prepare-*")) == []
+            if cancel_at_retry:
+                # * A waiting request refused after Desktop confirm must remain cancellable.
+                cancelled = mod.inspect_request(host, record["id"], cancel=True)
+                assert cancelled["status"] == "cancelled"
+            else:
+                clear_condition()
+
+    clock.hooks.append(drive)
+    result = _run_staged_worker(mod, rig, record["id"])
+
+    assert tracker["injected"] and tracker["boundary_seen"]
+    assert not update_admission.closed()
+    assert list(update_admission.directory().glob("prepare-*")) == []
+    if cancel_at_retry:
+        assert result["status"] == "cancelled"
+        assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+        assert rig.service["shutdowns"] == [] and not rig.events("build")
+        return
+
+    assert result["status"] == "succeeded" and result["phase"] == "done"
+    assert result["was_running"] is True
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert len(rig.service["shutdowns"]) == 1 and rig.service["shutdowns"][0]["gate_closed"] is True
+
+
+@pytest.mark.parametrize("activity", ["settling", "busy", "warming", "session_busy"])
+def test_stop_probe_ignores_activity_after_applying_until_atomic_shutdown(rig: HandoffRig, activity: str):
+    mod = _module_for(rig, "stop_activity_clears")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host)
+    host.bridge = mod.folder(record["id"]) / "tools/update_handoff.ps1"
+
+    real_processes = host.processes
+    flipped = []
+
+    def processes_boundary():
+        state_file = mod.folder(record["id"]) / "state.json"
+        if state_file.is_file() and not flipped:
+            current = json.loads(state_file.read_text(encoding="utf-8"))
+            if current["status"] == "applying":
+                flipped.append(True)
+                rig.service[activity] = True
+        return real_processes()
+
+    host.processes = processes_boundary
+
+    def clear_activity_at_shutdown(s):
+        # * Activity cleared before /api/shutdown: the real server's shutdown gate sees an idle service.
+        for key in ("settling", "busy", "warming", "session_busy"):
+            s[key] = False
+
+    rig.shutdown_hook = clear_activity_at_shutdown
+    respond, _pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    result = mod.run_worker(host, record["id"])
+
+    assert flipped
+    assert result["status"] == "succeeded" and result["was_running"] is True
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert len(rig.service["shutdowns"]) == 1 and rig.service["shutdowns"][0]["gate_closed"] is True
+    assert not update_admission.closed()
+
+
+@pytest.mark.parametrize("activity", ["settling", "session_busy"])
+def test_stop_persists_activity_into_shutdown_409_atomic_gate(rig: HandoffRig, activity: str):
+    mod = _module_for(rig, "stop_activity_409")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host)
+    host.bridge = mod.folder(record["id"]) / "tools/update_handoff.ps1"
+
+    real_processes = host.processes
+    flipped = []
+
+    def processes_boundary():
+        state_file = mod.folder(record["id"]) / "state.json"
+        if state_file.is_file() and not flipped:
+            current = json.loads(state_file.read_text(encoding="utf-8"))
+            if current["status"] == "applying":
+                flipped.append(True)
+                rig.service[activity] = True
+        return real_processes()
+
+    host.processes = processes_boundary
+
+    def refuse_shutdown_409(s):
+        # * Matches real drain_for_update(): activity still set at /api/shutdown returns HTTP 409.
+        s["shutdown_status"] = 409
+
+    rig.shutdown_hook = refuse_shutdown_409
+    respond, _pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    result = mod.run_worker(host, record["id"])
+
+    assert flipped
+    assert result["status"] == "failed" and result["phase"] == "stop"
+    assert result["reason"] == "service-refused" and result["reason"] != activity
+    assert result["was_running"] is True
+    assert len(rig.service["shutdowns"]) == 1
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not rig.events("build") and not update_admission.closed()
+
+
+@pytest.mark.parametrize("identity_change", ["build", "state_pid"])
+def test_stop_probe_still_enforces_identity_after_applying(rig: HandoffRig, identity_change: str):
+    mod = _module_for(rig, "stop_identity_guard")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host)
+    host.bridge = mod.folder(record["id"]) / "tools/update_handoff.ps1"
+
+    real_processes = host.processes
+    flipped = []
+
+    def processes_boundary():
+        state_file = mod.folder(record["id"]) / "state.json"
+        if state_file.is_file() and not flipped:
+            current = json.loads(state_file.read_text(encoding="utf-8"))
+            if current["status"] == "applying":
+                flipped.append(True)
+                rig.service["settling"] = True
+                rig.service["busy"] = True
+                if identity_change == "build":
+                    new_build = rig.service["build"] + "-replaced"
+                    rig.service["build"] = new_build
+                    rig.set_web({**rig.web, "build": new_build})
+                else:
+                    rig.set_web({**rig.web, "pid": os.getpid() + 1})
+        return real_processes()
+
+    host.processes = processes_boundary
+    respond, _pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    result = mod.run_worker(host, record["id"])
+
+    assert flipped
+    assert result["status"] == "failed" and result["phase"] == "stop"
+    assert result["reason"] in {"service-changed", "unbound-service"}
+    assert rig.service["shutdowns"] == [] and not rig.events("build")
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()
 
 
 @pytest.mark.parametrize("mutation", ["dirty_primary", "dirty_candidate", "moved_candidate", "wrong_branch"])
