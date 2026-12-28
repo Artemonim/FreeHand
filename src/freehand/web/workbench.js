@@ -263,36 +263,93 @@
         button(tr("Try again", "重试"), () => open(key)));
     }
   }
-  // Spending through the period as one rising line: what was spent by each day, each session counted whole on the
-  // day it was last used (by month for all time). A shape of the spending, not an invoice.
-  const money = (n) => n > 0 && n < 0.01 ? "<$0.01"
-    : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  function usageBuckets(found, period) {
-    const byMonth = period === "year";
-    const key = (t) => { const d = new Date(t * 1000);
-      return byMonth ? `${d.getFullYear()}-${d.getMonth()}` : d.toDateString(); };
-    const buckets = [], now = new Date();
-    const name = (d) => d.toLocaleDateString(undefined, byMonth ? { month: "short" }
-      : { month: "short", day: "numeric" });
-    if (byMonth) {                                  // the whole year, the months still to come drawn empty
-      for (let m = 0; m < 12; m++) { const d = new Date(now.getFullYear(), m, 1);
-        buckets.push({ key: key(d / 1000), label: name(d), cost: 0 }); }
-    } else {
-      const days = period === "week" ? 7 : now.getDate();
-      for (let i = days - 1; i >= 0; i--) { const d = new Date(now); d.setDate(now.getDate() - i);
-        buckets.push({ key: key(d / 1000), label: name(d), cost: 0 }); }
-    }
-    const at = new Map(buckets.map((b) => [b.key, b]));
-    for (const s of found) {
-      const b = at.get(key(s.updated));
-      if (b) b.cost += s.cost || 0;
-    }
-    let sum = 0;
-    for (const b of buckets) { sum += b.cost; b.total = sum; }
-    return buckets;
+  const money = (micros, partial = false) => {
+    if (!micros && partial) return "—";
+    return micros > 0 && micros < 10000 ? "<$0.01"
+      : `$${(micros / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  };
+  const chatPlan = "ChatGPT plan";
+  function usageService(row, call) {
+    // * Only a ChatGPT sign-in identifies a service by itself. A key does not identify its endpoint.
+    if (call.auth_kind === "chatgpt") return chatPlan;
+    if (call.auth_kind && row.service === chatPlan) return tr("Unknown service", "未知服务");
+    return row.service;
   }
-  // a bar for each day (each month, for the year), each painted as the bars of the README's benchmark chart; the
-  // hovered one says what was spent then and by then
+  function usageCalls(row) {
+    if (row.history !== undefined) return row.history.calls;
+    // * Only servers without a history field need the session-level approximation.
+    return [{ ts: row.updated, model: row.model, input: row.input, output: row.output,
+      cost_micros: row.cost == null || (row.cost_known === false && !row.cost) ? null : Math.round(row.cost * 1e6) }];
+  }
+  function usagePeriod(rows, period, service) {
+    const now = new Date(), limit = now.getTime() / 1000;
+    const y = now.getFullYear(), m = now.getMonth(), day = now.getDate();
+    const year = period === "year", week = period === "week";
+    // * Local calendar boundaries survive DST. The previous interval ends after the matching date, or month-end.
+    const size = year ? 12 : week ? 7 : day;
+    const key = (date) => year ? date.getMonth() : date.toDateString();
+    const buckets = Array.from({ length: size }, (_, i) => {
+      const date = year ? new Date(y, i, 1) : new Date(y, m, day + 1 - size + i);
+      const label = date.toLocaleDateString(undefined, year ? { month: "short" } : { month: "short", day: "numeric" });
+      return { start: date.getTime() / 1000, key: key(date), label, cost: 0, unpriced: false };
+    });
+    const at = new Map(buckets.map((b) => [b.key, b])), from = buckets[0].start;
+    const py = year ? y - 1 : y, pm = year ? m : m - 1;
+    const start = (week ? new Date(y, m, day - 13) : new Date(py, year ? 0 : pm, 1)) / 1000;
+    const stop = week ? from : Math.min(new Date(py, pm, day + 1), new Date(py, pm + 1, 1)) / 1000;
+    const found = [], models = new Map(), undated = { cost_micros: null, input: null, output: null };
+    const tokens = { input: 0, output: 0 }, missing = new Set();
+    let earlier = 0, earlierUnpriced = false, incomplete = false, hiddenUndated = false;
+    for (const row of rows) {
+      if (row.history) {
+        // * Missing calls can belong to any service, regardless of the session's current connection.
+        incomplete ||= row.history.incomplete;
+        const rest = row.history.undated;
+        if (rest && service) hiddenUndated = true;
+        else if (rest) for (const k of Object.keys(undated)) {
+          if (rest[k] != null) undated[k] = (undated[k] ?? 0) + rest[k];
+        }
+      }
+      const used = new Set();
+      for (const call of usageCalls(row)) {
+        if (call.ts > limit || call.ts < start || (service && usageService(row, call) !== service)) continue;
+        const amount = call.cost_micros ?? 0;
+        const unpriced = call.cost_micros == null || (row.history === undefined && row.cost_known === false);
+        if (call.ts < from) {
+          if (call.ts < stop) {
+            earlier += amount;
+            earlierUnpriced ||= unpriced;
+          }
+          continue;
+        }
+        const bucket = at.get(key(new Date(call.ts * 1000)));
+        if (!bucket) continue;
+        bucket.cost += amount;
+        bucket.unpriced ||= unpriced;
+        for (const k of ["input", "output"]) {
+          if (call[k] == null) missing.add(k); else tokens[k] += call[k];
+        }
+        const model = models.get(call.model) || { cost: 0, unpriced: false, count: 0 };
+        model.cost += amount;
+        model.unpriced ||= unpriced;
+        if (!used.has(call.model)) model.count += 1;
+        used.add(call.model);
+        models.set(call.model, model);
+      }
+      if (used.size) found.push(row);
+    }
+    let cost = 0, unpriced = false;
+    for (const b of buckets) {
+      cost += b.cost;
+      unpriced ||= b.unpriced;
+      b.total = cost;
+      b.partial = unpriced || incomplete;
+    }
+    const partial = unpriced || incomplete;
+    const change = earlier > 0 && (cost > 0 || !partial) ? cost / earlier - 1 : null;
+    return { found, buckets, cost, partial, change, models, tokens, missing, incomplete, undated, hiddenUndated,
+      unpriced: unpriced || (change !== null && earlierUnpriced) };
+  }
   // How much of each plan is left, for the services that report it (/api/workbench/limits). Every service is drawn
   // the same way from the same shape; one that needs a program this machine lacks says which.
   function planLimits(items, again) {
@@ -375,7 +432,7 @@
 
   function teamUsage(teams) {
     const list = el("div", "usage-teams");
-    list.append(el("h3", "", tr("Team costs by conversation", "各会话的团队费用")));
+    list.append(el("h3", "", tr("Team costs by conversation · Lifetime", "各会话的团队费用 · 全部时间")));
     for (const s of teams) {
       const priced = s.subagents_priced_count, unpriced = s.subagents_unpriced_count;
       const counts = priced == null || unpriced == null ? String(s.subagents_count)
@@ -385,14 +442,14 @@
       const total = value(`${tr("Team total", "团队总计")} ${s.team_cost_text}`);
       list.append(card(s.title || s.id, `${root} · ${agents}`, total));
     }
-    list.append(text(tr("A + marks a partial amount. A child conversation can also appear on its own.",
-      "加号表示部分数据。子会话也可能单独列出。"), "lede fine-print"));
+    list.append(text(tr("A + marks a partial amount. Lifetime totals can include inherited history. A child "
+      + "conversation can also appear on its own.", "加号表示部分数据。累计费用可能包括继承的历史。子会话也可能单独列出。"),
+      "lede fine-print"));
     return list;
   }
 
-  function usageChart(found, period) {
-    const buckets = usageBuckets(found, period), n = buckets.length;
-    const top = Math.max(...buckets.map((b) => b.cost), 0.01);
+  function usageChart(buckets, incomplete) {
+    const n = buckets.length, top = Math.max(...buckets.map((b) => b.cost), 10000);
     const chart = el("div", "usage-chart");
     chart.setAttribute("role", "img");
     chart.setAttribute("aria-label", tr("Estimated cost over time", "预估费用随时间变化"));
@@ -401,12 +458,13 @@
     const heights = buckets.map((b) => b.cost > 0 ? b.cost / top * 100 : 0);
     const show = (i) => {
       [...hits.children].forEach((slot, k) => slot.classList.toggle("on", k === i));
-      const at = centre(i), { label, total } = buckets[i];
+      const at = centre(i), { label, cost, unpriced, total, partial } = buckets[i];
       tip.style.left = `${at}%`;
       tip.style.bottom = `calc(${heights[i]}% + 12px)`;
       tip.style.transform = `translateX(${-at}%)`;                  // the first and last stay inside the card
-      tip.replaceChildren(el("span", "", label), el("b", "", money(buckets[i].cost)),
-        el("span", "", tr(`${money(total)} to date`, `累计 ${money(total)}`)));
+      const toDate = money(total, partial);
+      tip.replaceChildren(el("span", "", label), el("b", "", money(cost, unpriced || incomplete)),
+        el("span", "", tr(`${toDate} to date`, `累计 ${toDate}`)));
       chart.classList.add("reading");
     };
     buckets.forEach((b, i) => {
@@ -441,12 +499,12 @@
     const [from, to] = [rgb(SPECTRUM[i]), rgb(SPECTRUM[i + 1])];
     return `rgb(${from.map((v, k) => Math.round(v + (to[k] - v) * (x - i))).join(" ")})`;
   };
-  function modelRing(models, cost) {
+  function modelRing(models, cost, total) {
     const box = el("div", "usage-models"), figure = el("div", "usage-ring"), legend = el("div", "usage-legend");
     const paint = el("div", "paint"), ranked = [...models].sort((a, b) => b[1].cost - a[1].cost);
     const middle = el("div", "middle"), centre = (big, small) => middle.replaceChildren(el("b", "", big),
       el("span", "", small));
-    const whole = () => centre(money(cost), tr(`${ranked.length} model${ranked.length === 1 ? "" : "s"}`,
+    const whole = () => centre(total, tr(`${ranked.length} model${ranked.length === 1 ? "" : "s"}`,
       `${ranked.length} 个模型`));
     // where each priced model's stretch starts and ends, as fractions of the way round
     const spans = [];
@@ -481,7 +539,7 @@
       what.append(el("b", "", shown), el("span", "", [twin ? name : "",
         tr(`${m.count} conversation${m.count === 1 ? "" : "s"}`, `${m.count} 个会话`)].filter(Boolean).join(" · ")));
       line.append(dot, what, el("span", "share", share ? `${share}%` : ""),
-        el("span", "amount", m.cost > 0 || m.priced ? money(m.cost) : tr("No price", "无价格")));
+        el("span", "amount", m.cost > 0 || !m.unpriced ? money(m.cost) : tr("No price", "无价格")));
       line.title = name || "";
       line.addEventListener("mouseenter", () => pick(i));
       legend.append(line);
@@ -1127,10 +1185,15 @@
       // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
       const known = data.items.some((s) => s.service);
       const current = known ? (view.state || view.overview || {}).service || "" : "";
-      const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      const services = new Set([current, ...data.items.map((s) => s.service)].filter(Boolean));
+      for (const row of data.items) {
+        for (const call of row.history?.calls || []) {
+          const name = usageService(row, call);
+          if (name) services.add(name);
+        }
+      }
       let service = current, limitItems = [];
-      const mine = (s) => !service || s.service === service;
-      const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
+      const onPlan = () => service === chatPlan || (service && data.items.some((s) => s.service === service && s.plan));
       const PERIODS = [["week", tr("7 days", "7 天")], ["month", tr("This month", "本月")],
         ["year", tr("This year", "本年")]];
       const periods = seg(PERIODS, period, (v) => { period = v; draw(); });
@@ -1138,31 +1201,13 @@
       periods.setAttribute("aria-label", tr("Period", "时间范围"));
       const tokens = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M`
         : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n);
-      const since = (p, back = 0) => {
-        const d = new Date();
-        if (p === "year") d.setFullYear(d.getFullYear() - back, 0, 1);
-        else if (p === "month") d.setMonth(d.getMonth() - back, 1);
-        else d.setDate(d.getDate() - 7 * (back + 1));
-        d.setHours(0, 0, 0, 0);
-        return d.getTime() / 1000;
-      };
       const result = el("div", "usage-result"), draw = () => {
         periods.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", PERIODS[i][0] === period));
-        const from = since(period);
-        const found = data.items.filter((s) => s.updated >= from && mine(s));
+        const usage = usagePeriod(data.items, period, service);
+        const { found, buckets, cost, change, models, partial, incomplete, undated } = usage;
         const teams = found.filter((s) => s.subagents_count > 0);
-        const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
-        // the same stretch of the period before, so "up 30%" compares like with like
-        let change = null;
-        {
-          const start = since(period, 1), stop = period === "week" ? from : start + (Date.now() / 1000 - from);
-          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop && mine(s))
-            .reduce((n, s) => n + (s.cost || 0), 0);
-          if (earlier > 0) change = cost / earlier - 1;
-        }
-
         const overview = el("div", "usage-overview"), head = el("div", "usage-head"), total = el("div", "usage-total");
-        const whole = money(cost), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
+        const whole = money(cost, partial), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
         const figure = el("b", "", cents ? whole.slice(0, -3) : whole);
         if (cents) figure.append(el("small", "", cents));
         const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices",
@@ -1182,35 +1227,41 @@
         }
         head.append(total, periods);
         overview.append(head);
-        // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
-        overview.append(cost > 0 ? usageChart(found, period)
-          : teams.length ? el("div", "usage-empty", tr("No known root charges this period.", "没有已知的主代理费用。"))
-          : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
-            "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
+        overview.append(cost > 0 ? usageChart(buckets, incomplete)
+          : el("div", "usage-empty", partial || found.length
+            ? tr("No known root charges this period.", "这段时间没有已知的主代理费用。")
+            : onPlan() ? tr("Nothing used on this plan in this period.", "这段时间没有使用该订阅。")
+              : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
-        figures.append(stat(tr("Conversations", "会话"), found.length.toLocaleString()),
-          stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length) : "—"),
-          stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
-          stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
+        const noDates = !found.length && incomplete;
+        const tokenCount = (k) => noDates || (usage.missing.has(k) && !usage.tokens[k]) ? "—"
+          : tokens(usage.tokens[k]) + (usage.missing.has(k) ? "+" : "");
+        figures.append(stat(tr("Conversations", "会话"), noDates ? "—" : found.length.toLocaleString()),
+          stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length, partial) : "—"),
+          stat(tr("Input tokens", "输入 tokens"), tokenCount("input")),
+          stat(tr("Output tokens", "输出 tokens"), tokenCount("output")));
         overview.append(figures);
         result.replaceChildren(overview);
+        if (incomplete) {
+          const rest = [undated.cost_micros != null && money(undated.cost_micros),
+            undated.input != null && `${tr("Input tokens", "输入 tokens")}: ${tokens(undated.input)}`,
+            undated.output != null && `${tr("Output tokens", "输出 tokens")}: ${tokens(undated.output)}`,
+          ].filter(Boolean).join(" · ");
+          result.append(text(tr("History is incomplete. Periods include only dated calls.",
+            "历史记录不完整。各时段仅统计有日期的调用。"), "lede usage-incomplete"));
+          if (usage.hiddenUndated) result.append(text(tr(
+            "See All services for undated totals excluded from all periods.",
+            "无日期的总用量不计入任何时段，可在“全部服务”中查看。"), "lede usage-undated"));
+          if (rest) result.append(text(tr(`Known undated usage (all time, excluded): ${rest}`,
+            `已知的无日期用量（全部时间，不计入时段）：${rest}`), "lede usage-undated"));
+        }
+        if (usage.unpriced) result.append(text(tr("Calls without a price count toward tokens but not costs.",
+          "未定价的调用只计入 token 用量，不计入费用。"), "lede usage-unpriced"));
         // * A Freehand child can have its own session row. Adding team totals across rows can count it twice.
         if (teams.length) result.append(teamUsage(teams));
-
-        const models = new Map();
-        for (const s of found) {
-          const m = models.get(s.model) || { cost: 0, priced: false, count: 0 };
-          m.cost += s.cost || 0; m.count += 1; m.priced = m.priced || s.cost_known !== false;
-          models.set(s.model, m);
-        }
-        if (!models.size) return;
-        result.append(el("h3", "", tr("By model", "按模型")), modelRing(models, cost));
-        if (found.some((s) => s.cost_known === false)) {
-          result.append(text(tr("Some models have no known price, so the totals leave them out.",
-            "部分模型没有已知价格，总计未包含它们。")));
-        }
+        if (models.size) result.append(el("h3", "", tr("By model", "按模型")), modelRing(models, cost, whole));
       };
       // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
       const limitsBox = el("div", "usage-limits-slot");
@@ -1227,14 +1278,19 @@
       };
       loadLimits(false);
       const filter = el("label", "usage-filter");
-      filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
-        ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
-      filter.hidden = !services.length;
-      body.replaceChildren(filter, limitsBox, result,
-        text(data.note, "lede fine-print"),
-        text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
-          + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
-          + "都会报告额度，这里不会编造。"), "lede fine-print"));
+      const choices = [["", tr("All services", "全部服务")], ...Array.from(services, (name) => [name, name])];
+      filter.append(el("span", "", tr("Service", "服务")), select(choices, service, (value) => {
+        service = value; drawLimits(); draw();
+      }));
+      filter.hidden = !services.size;
+      body.replaceChildren(filter, limitsBox, result, text(data.note, "lede fine-print"),
+        text(tr("Calls use local dates. When the original service or plan is unknown, the conversation’s current "
+          + "settings are an estimate. Not all services report limits.",
+          "调用按本地日期统计。无法确认原服务或订阅时，按会话当前设置估算。并非所有服务都会报告额度。"), "lede fine-print"));
+      if (data.items.some((s) => s.history === undefined)) {
+        body.append(text(tr("For older server responses without call history, totals use the last update date.",
+          "旧版服务器未提供调用记录时，按最后更新时间估算。"), "lede fine-print"));
+      }
       draw();
     },
     async trash(body) {

@@ -183,3 +183,340 @@ def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_mone
     chrome_page.eval(choose % "")
     chrome_page.wait_for(f"{total} === '$47.00'")
     assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"
+
+
+def _local_ts(year, month, day, hour=12, minute=0, tz=None):
+    from datetime import datetime
+    return datetime(year, month, day, hour, minute, tzinfo=tz).timestamp()
+
+
+def _history_call(ts, cost, inp, out, model, auth_kind="api_key", **extra):
+    return {
+        "kind": "model_call", "model": model, "request_model": model, "auth_kind": auth_kind,
+        "input_tokens": inp, "output_tokens": out, "cost_usd": cost, **({"ts": ts} if ts is not None else {}),
+        **extra,
+    }
+
+
+def _write_history_meta(sid, *, cost, calls, inp, out, cost_known=True, mtime=None, auth=None):
+    import json
+    import os
+
+    from freehand import session
+    meta_path = session.sessions_dir() / sid / ".state" / "meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "turn": max(1, calls), "cost_usd": cost, "cost_known": cost_known, "model_calls": calls,
+        "input_tokens": inp, "output_tokens": out, **({"auth": auth} if auth else {}),
+    }
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    if mtime is not None:
+        os.utime(meta_path, (mtime, mtime))
+
+
+def _seed_history(sid, events, *, cost, calls, inp, out, cost_known=True, mtime=None, auth=None, api_base=None):
+    import json
+
+    from freehand import session
+    directory = session.sessions_dir() / sid
+    log = directory / "log" / "journal.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    _write_history_meta(sid, cost=cost, calls=calls, inp=inp, out=out, cost_known=cost_known, mtime=mtime, auth=auth)
+    if api_base is not None:
+        config_path = directory / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["api_base"] = api_base
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+
+def _freeze_clock(page, year, month, day, hour=15):
+    page.eval("""(() => {
+      const RealDate = window.Date;
+      const fixed = new RealDate(__Y__, __M__, __D__, __H__, 0, 0, 0).getTime();
+      class FrozenDate extends RealDate {
+        constructor(...args) { super(...(args.length ? args : [fixed])); }
+        static now() { return fixed; }
+      }
+      window.Date = FrozenDate;
+    })()""".replace("__Y__", str(year)).replace("__M__", str(month - 1))
+              .replace("__D__", str(day)).replace("__H__", str(hour)))
+
+
+def _open_real_usage(page):
+    # * Keep plan-limit requests offline without touching the real usage response from the server.
+    page.eval("""(() => {
+      if (!window.__usageOfflineLimits) {
+        window.__usageOfflineLimits = true;
+        const real = window.fetch.bind(window);
+        window.fetch = (path, options) => String(path).startsWith('/api/workbench/limits')
+          ? Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }))
+          : real(path, options);
+      }
+    })()""")
+    page.eval("void openSettings('usage')")
+    page.wait_for("Boolean(document.querySelector('dialog.settings .usage-total b'))")
+
+
+def _pick_usage(page, *, service="", period=0):
+    import json
+    page.eval("""(() => {
+      const select = document.querySelector('dialog.settings .usage-filter select');
+      select.value = __SERVICE__;
+      select.dispatchEvent(new Event('change'));
+      [...document.querySelectorAll('dialog.settings .usage-head .seg button')][__PERIOD__].click();
+    })()""".replace("__SERVICE__", json.dumps(service)).replace("__PERIOD__", str(period)))
+
+
+def _cents(text):
+    match = re.search(r"\$([\d,]+(?:\.\d+)?)", text or "")
+    return round(float(match.group(1).replace(",", "")) * 100) if match else None
+
+
+def _usage_bars(page):
+    raw = page.eval("""(() => {
+      const slots = [...document.querySelectorAll('dialog.settings .usage-chart .hits > div')];
+      return slots.map((slot) => {
+        slot.dispatchEvent(new MouseEvent('mouseenter'));
+        const tip = document.querySelector('dialog.settings .usage-tip');
+        return [tip.firstElementChild.textContent, tip.querySelector('b').textContent,
+          tip.lastElementChild.textContent];
+      });
+    })()""")
+    return [(label, _cents(bar), _cents(to_date)) for label, bar, to_date in raw]
+
+
+def _usage_overview(page):
+    return page.eval("""(() => ({
+      total: document.querySelector('dialog.settings .usage-total b').textContent,
+      stats: [...document.querySelectorAll('dialog.settings .usage-stat b')].map((b) => b.textContent),
+      incomplete: Boolean(document.querySelector('dialog.settings .usage-incomplete')),
+      unpriced: Boolean(document.querySelector('dialog.settings .usage-unpriced')),
+      undated: [...document.querySelectorAll('dialog.settings .usage-undated')].map((n) => n.textContent),
+      models: [...document.querySelectorAll('dialog.settings .usage-model')].map((r) => ({
+        model: r.title, detail: r.querySelector('.what span').textContent,
+        amount: r.querySelector('.amount').textContent })),
+    }))()""")
+
+
+def test_usage_page_continuation_keeps_old_day_bar_and_to_date(client, chrome_page):
+    sid = wb.create(client)
+    t20 = _local_ts(2026, 12, 20, 12)
+    t23a = _local_ts(2026, 12, 23, 10)
+    t23b = _local_ts(2026, 12, 23, 14)
+    t28 = _local_ts(2026, 12, 28, 12)
+    mtime23 = _local_ts(2026, 12, 23, 15)
+    mtime28 = _local_ts(2026, 12, 28, 14)
+    events = [
+        _history_call(t20, 266.79, 30, 3, "alpha-model"),
+        _history_call(t23a, 40.00, 20, 2, "alpha-model"),
+        _history_call(t23b, 25.61, 10, 1, "beta-model"),
+    ]
+    _seed_history(sid, events, cost=332.40, calls=3, inp=60, out=6, mtime=mtime23)
+
+    start(chrome_page, client, sid)
+    _freeze_clock(chrome_page, 2026, 12, 28)
+    _open_real_usage(chrome_page)
+    _pick_usage(chrome_page, service="", period=1)
+
+    before_updated = wb.get(client, "usage")[1]
+    before_updated = next(r["updated"] for r in before_updated["items"] if r["id"] == sid)
+    bars = _usage_bars(chrome_page)
+    assert len(bars) == 28
+    assert bars[19][1:] == (26679, 26679)
+    assert bars[22][1:] == (6561, 33240)
+    expected_label = chrome_page.eval(
+        "new Date(2026, 11, 23).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })")
+    assert bars[22][0] == expected_label
+    overview = _usage_overview(chrome_page)
+    assert overview["total"] == "$332.40"
+    assert overview["stats"][0] == "1" and overview["stats"][2] == "60" and overview["stats"][3] == "6"
+
+    # * Continue the very same chat on Dec 28: append to journal and change meta counters and mtime.
+    import json
+
+    from freehand import session
+    extra = _history_call(t28, 25.32, 50, 5, "gamma-model")
+    with (session.sessions_dir() / sid / "log" / "journal.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(extra) + "\n")
+    _write_history_meta(sid, cost=357.72, calls=4, inp=110, out=11, mtime=mtime28)
+    rows = wb.get(client, "usage")[1]["items"]
+    row = next(r for r in rows if r["id"] == sid)
+    assert row["updated"] > before_updated and len(row["history"]["calls"]) == 4
+
+    _open_real_usage(chrome_page)
+    _pick_usage(chrome_page, service="", period=1)
+    bars_after = _usage_bars(chrome_page)
+    assert bars_after[22][1:] == (6561, 33240)
+    assert bars_after[19][1:] == (26679, 26679)
+    assert bars_after[27][1:] == (2532, 35772)
+    overview = _usage_overview(chrome_page)
+    assert overview["total"] == "$357.72"
+    assert overview["stats"][0] == "1" and overview["stats"][2] == "110" and overview["stats"][3] == "11"
+    models = {m["model"]: m for m in overview["models"]}
+    assert set(models) == {"alpha-model", "beta-model", "gamma-model"}
+    assert _cents(models["alpha-model"]["amount"]) == 30679
+    assert _cents(models["beta-model"]["amount"]) == 2561
+    assert _cents(models["gamma-model"]["amount"]) == 2532
+    for item in models.values():
+        assert int(re.search(r"\d+", item["detail"]).group(0)) == 1
+    assert chrome_page.eval("document.querySelector('dialog.settings .usage-ring .middle b').textContent") == "$357.72"
+
+    _pick_usage(chrome_page, service="", period=0)
+    week = _usage_bars(chrome_page)
+    assert len(week) == 7
+    assert week[1][1:] == (6561, 6561)
+    assert week[6][1:] == (2532, 9093)
+    assert not chrome_page.exceptions
+
+
+def test_usage_page_local_week_boundaries_and_previous_week_amounts(client, chrome_page):
+    s1, s2, s_old = wb.create(client), wb.create(client), wb.create(client)
+    start(chrome_page, client, s1)
+    chrome_page.call("Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"})
+    _freeze_clock(chrome_page, 2026, 11, 9)
+    # * Compute local wall-clock instants in Chrome's IANA zone so Python needs no tzdata on Windows.
+    at = chrome_page.eval("""(() => ({
+      cur0: new Date(2026, 10, 3, 0, 5).getTime() / 1000,
+      cur1: new Date(2026, 10, 8, 12, 0).getTime() / 1000,
+      cur2: new Date(2026, 10, 9, 9, 0).getTime() / 1000,
+      prev0: new Date(2026, 9, 27, 0, 1).getTime() / 1000,
+      prev7: new Date(2026, 10, 2, 23, 59).getTime() / 1000,
+      prev14: new Date(2026, 9, 26, 23, 59).getTime() / 1000,
+    }))()""")
+    # * Current local week for Nov 9 15:00 is Nov 3..Nov 9; previous week Oct 27..Nov 2, day-14 = Oct 26.
+    _seed_history(s1, [
+        _history_call(at["cur0"], 3.0, 30, 3, "alpha-model"),
+        _history_call(at["cur2"], 7.0, 70, 7, "alpha-model"),
+    ], cost=10.0, calls=2, inp=100, out=10)
+    _seed_history(s2, [_history_call(at["cur1"], 2.0, 20, 2, "beta-model")], cost=2.0, calls=1, inp=20, out=2)
+    _seed_history(s_old, [
+        _history_call(at["prev0"], 10.0, 100, 10, "old-model"),
+        _history_call(at["prev7"], 30.0, 300, 30, "old-model"),
+        _history_call(at["prev14"], 99.0, 990, 99, "old-model"),
+    ], cost=139.0, calls=3, inp=1390, out=139)
+    _open_real_usage(chrome_page)
+    _pick_usage(chrome_page, service="", period=0)
+
+    bars = _usage_bars(chrome_page)
+    assert len(bars) == 7
+    first_label, last_label = chrome_page.eval(
+        "[new Date(2026, 10, 3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),"
+        " new Date(2026, 10, 9).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })]")
+    assert bars[0][0] == first_label and bars[6][0] == last_label
+    assert bars[0][1:] == (300, 300)
+    assert bars[1][1:] == (0, 300)
+    assert bars[4][1:] == (0, 300)
+    assert bars[5][1:] == (200, 500)
+    assert bars[6][1:] == (700, 1200)
+
+    overview = _usage_overview(chrome_page)
+    assert overview["total"] == "$12.00"
+    assert overview["stats"][0] == "2" and overview["stats"][2] == "120" and overview["stats"][3] == "12"
+    assert overview["incomplete"] is False
+    # * Earlier window is exactly Oct 27..Nov 2 ($10 + $30 = $40; Oct 26 $99 excluded): 12/40 - 1 = -70%.
+    change = chrome_page.eval("document.querySelector('dialog.settings .usage-total .change').textContent")
+    assert re.search(r"\d+%", change).group(0) == "70%"
+    assert not chrome_page.exceptions
+
+
+def test_usage_page_unpriced_call_is_not_zero_cost_and_counts_tokens(client, chrome_page):
+    from datetime import datetime
+    now = datetime.now()
+    sid = wb.create(client)
+    ts = _local_ts(now.year, now.month, now.day, 12)
+    _seed_history(sid, [_history_call(ts, None, 140, 25, "local-model-x")],
+                  cost=0.0, calls=1, inp=140, out=25, cost_known=False)
+    history = next(r for r in wb.get(client, "usage")[1]["items"] if r["id"] == sid)["history"]
+    assert history["calls"][0]["cost_micros"] is None
+    assert history["incomplete"] is False and history["undated"] is None
+
+    start(chrome_page, client, sid)
+    _freeze_clock(chrome_page, now.year, now.month, now.day)
+    _open_real_usage(chrome_page)
+    _pick_usage(chrome_page, service="", period=0)
+
+    overview = _usage_overview(chrome_page)
+    assert overview["total"] == "—"
+    assert overview["unpriced"] is True and overview["incomplete"] is False
+    assert overview["stats"][0] == "1" and overview["stats"][2] == "140" and overview["stats"][3] == "25"
+    assert len(overview["models"]) == 1 and overview["models"][0]["model"] == "local-model-x"
+    assert "$" not in overview["models"][0]["amount"]
+    assert not chrome_page.exceptions
+
+
+def test_usage_page_undated_amounts_and_service_filter_exclusion(client, chrome_page):
+    from datetime import datetime
+    now = datetime.now()
+    ts_dated = _local_ts(now.year, now.month, now.day, 12)
+    sid_a, sid_b = wb.create(client), wb.create(client)
+    undated = _history_call(None, 30.0, 300, 30, "model-a-x")
+    _seed_history(sid_a, [_history_call(ts_dated, 4.0, 40, 4, "model-a-x"), undated],
+                  cost=34.0, calls=2, inp=340, out=34, auth="api_key", api_base="https://gateway-a.example/v1")
+    _seed_history(sid_b, [_history_call(ts_dated + 60, 2.0, 20, 2, "model-b-x", auth_kind="chatgpt")],
+                  cost=2.0, calls=1, inp=20, out=2, auth="chatgpt")
+
+    rows = {r["id"]: r for r in wb.get(client, "usage")[1]["items"]}
+    service_a = rows[sid_a]["service"]
+    assert service_a and service_a != "ChatGPT plan"
+    assert rows[sid_b]["service"] == "ChatGPT plan" and rows[sid_b]["plan"] is True
+
+    start(chrome_page, client, sid_a)
+    _freeze_clock(chrome_page, now.year, now.month, now.day)
+    _open_real_usage(chrome_page)
+    options = chrome_page.eval(
+        "[...document.querySelector('dialog.settings .usage-filter select').options].map((o) => o.value)")
+    assert "" in options and service_a in options and "ChatGPT plan" in options
+
+    _pick_usage(chrome_page, service="", period=0)
+    bars = _usage_bars(chrome_page)
+    overview = _usage_overview(chrome_page)
+    assert len(bars) == 7 and overview["total"] == "$6.00"
+    assert sum(bar or 0 for _, bar, _ in bars) == 600 and bars[6][1:] == (600, 600)
+    assert overview["stats"][0] == "2" and overview["stats"][2] == "60" and overview["stats"][3] == "6"
+    assert overview["incomplete"] is True
+    assert any("$30.00" in text and re.search(r"\b300\b", text) for text in overview["undated"])
+
+    # * Under a service filter undated money stays out of the selected service's totals and shows the hint.
+    _pick_usage(chrome_page, service=service_a, period=0)
+    bars_a = _usage_bars(chrome_page)
+    overview_a = _usage_overview(chrome_page)
+    assert overview_a["total"] == "$4.00" and bars_a[6][1:] == (400, 400)
+    assert overview_a["stats"][0] == "1" and overview_a["stats"][2] == "40" and overview_a["stats"][3] == "4"
+    assert overview_a["incomplete"] is True and any(text.strip() for text in overview_a["undated"])
+    assert "$30.00" not in overview_a["total"]
+    assert all("$" not in text and not re.search(r"\d", text) for text in overview_a["undated"])
+
+    _pick_usage(chrome_page, service="ChatGPT plan", period=0)
+    overview_plan = _usage_overview(chrome_page)
+    assert overview_plan["total"] == "$2.00"
+    assert overview_plan["stats"][0] == "1" and overview_plan["stats"][2] == "20" and overview_plan["stats"][3] == "2"
+    assert overview_plan["incomplete"] is True and any(text.strip() for text in overview_plan["undated"])
+    assert all("$" not in text and not re.search(r"\d", text) for text in overview_plan["undated"])
+    assert not chrome_page.exceptions
+
+
+def test_usage_page_empty_history_calls_do_not_date_lifetime_cost_by_updated(client, chrome_page):
+    from datetime import datetime
+
+    import pytest
+    now = datetime.now()
+    ts_now = _local_ts(now.year, now.month, now.day, 12)
+    sid = wb.create(client)
+    _seed_history(sid, [{"ts": ts_now, "turn": 1, "kind": "turn_end"}],
+                  cost=12.50, calls=4, inp=999, out=99, mtime=ts_now)
+    row = next(r for r in wb.get(client, "usage")[1]["items"] if r["id"] == sid)
+    assert row["updated"] == pytest.approx(ts_now)
+    assert row["history"]["calls"] == [] and row["history"]["incomplete"] is True
+
+    start(chrome_page, client, sid)
+    _freeze_clock(chrome_page, now.year, now.month, now.day)
+    _open_real_usage(chrome_page)
+    _pick_usage(chrome_page, service="", period=0)
+
+    overview = _usage_overview(chrome_page)
+    assert overview["total"] == "—"
+    assert overview["stats"][0] == "—" and overview["stats"][2] == "—"
+    assert overview["incomplete"] is True
+    assert any("$12.50" in text and "999" in text for text in overview["undated"])
+    assert not chrome_page.exceptions

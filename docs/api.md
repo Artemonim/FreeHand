@@ -276,7 +276,17 @@ Every document is a standalone JSON Schema draft 2020-12 schema (`$schema` set t
   `status` alongside the envelope fields.
 - `usage`: response of `GET /api/workbench/usage`: `{items: [UsageRow], note}` where each row carries the session
   row fields, cost/input/output/seen/status fields, the team cost fields, and the busy-only optional `since`,
-  `doing`, `steps` and `commands`.
+  `doing`, `steps` and `commands`. The row's totals are for the lifetime of the conversation. An optional
+  `history` object provides the dated root usage for the [Usage panel](workbench.md#usage-by-date):
+  - `calls` contains the conversation's own recorded model calls after the last fork. Each has `ts` (Unix
+    seconds), `model` (requested, falling back to the response model), `auth_kind` (`chatgpt`, `api_key` or
+    `none`), `cost_micros` (millionths of USD), `input` and `output` (tokens). All but `ts` may be `null` for
+    unknown values. A credential type does not identify the full service route.
+  - `undated` is `null` or a separate subtotal with the same three amount fields. It does not belong to any
+    period. A branch's inherited lifetime totals are not evidence of additional usage by that branch.
+  - `incomplete` flags gaps such as undated usage or a damaged journal. A dated call with an unknown price
+    has `cost_micros: null` even if the journal is otherwise complete. An empty `calls` array is not a reason
+    to date the session's lifetime cost by `updated`.
 - `sse_envelope`: the JSON object in each `data:` line of the multiplexed `GET /api/events` stream only; legacy
   `GET /api/sessions/{sid}/events` frames are unchanged and not covered. `oneOf`: `hello`, an `events`-channel
   record, two `jobs`-channel variants split by `type` (`subagent_job` and `bash_job`, each `allOf` the matching

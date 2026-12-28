@@ -522,3 +522,233 @@ def test_save_as_and_promote_reject_relative_destinations_without_writes(client,
     assert status == 200, (status, body)
     assert (promote_target / "a.txt").read_bytes() == b"hello workspace"
     assert (cwd / "a.txt").read_bytes() == b"hello workspace"
+
+
+def _history_ts(year, month, day, hour=12, minute=0):
+    from datetime import datetime
+    return datetime(year, month, day, hour, minute).timestamp()
+
+
+def _model_call(ts, cost, inp=10, out=1, model="alpha-model", auth_kind="api_key", **extra):
+    return {
+        "ts": ts, "turn": 1, "kind": "model_call", "request_model": model, "model": model,
+        "auth_kind": auth_kind, "input_tokens": inp, "output_tokens": out, "cost_usd": cost, **extra,
+    }
+
+
+def _put_usage_files(sid, *, events=None, raw=None, meta=None, mtime=None, continued_from=None, append=False):
+    directory = session.sessions_dir() / sid
+    log = directory / "log" / "journal.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if raw is not None:
+        text = raw
+    else:
+        text = "".join(json.dumps(event) + "\n" for event in events or [])
+    if append:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(text)
+    else:
+        log.write_text(text, encoding="utf-8")
+    meta_path = directory / ".state" / "meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    current = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    current.update({"turn": 1, "cost_usd": 0.0, "cost_known": True, "model_calls": 0,
+                    "input_tokens": 0, "output_tokens": 0})
+    current.update(meta or {})
+    meta_path.write_text(json.dumps(current), encoding="utf-8")
+    if mtime is not None:
+        os.utime(meta_path, (mtime, mtime))
+    if continued_from is not None:
+        header_path = directory / "session.json"
+        header = json.loads(header_path.read_text(encoding="utf-8"))
+        header["continued_from"] = continued_from
+        header_path.write_text(json.dumps(header), encoding="utf-8")
+    return directory
+
+
+def _usage_row_for(client, sid):
+    status, data = get(client, "usage")
+    assert status == 200, data
+    return next(row for row in data["items"] if row["id"] == sid)
+
+
+def test_usage_history_keeps_call_dates_when_session_continues(client):
+    sid = create(client)
+    t1 = _history_ts(2026, 12, 23, 10)
+    t2 = _history_ts(2026, 12, 23, 14)
+    t3 = _history_ts(2026, 12, 28, 12)
+    old_mtime = _history_ts(2026, 12, 23, 15)
+    new_mtime = _history_ts(2026, 12, 28, 14)
+    _put_usage_files(
+        sid, events=[_model_call(t1, 0.40, 30, 3), _model_call(t2, 0.25, 20, 2)],
+        meta={"cost_usd": 0.65, "model_calls": 2, "input_tokens": 50, "output_tokens": 5}, mtime=old_mtime)
+    first = _usage_row_for(client, sid)
+    assert first["updated"] == pytest.approx(old_mtime)
+    assert [call["ts"] for call in first["history"]["calls"]] == [t1, t2]
+    assert first["history"]["undated"] is None and first["history"]["incomplete"] is False
+    # * Only Usage reads call history; other workbench listings keep their shape and read cost.
+    tasks_status, tasks_data = get(client, "tasks")
+    assert tasks_status == 200
+    assert all("history" not in row for row in tasks_data["items"])
+
+    # * Continue the same chat on a later day and move meta mtime, as runtime does on the new turn.
+    _put_usage_files(
+        sid, events=[_model_call(t3, 0.30, 50, 5)], append=True,
+        meta={"cost_usd": 0.95, "model_calls": 3, "input_tokens": 100, "output_tokens": 10}, mtime=new_mtime)
+    second = _usage_row_for(client, sid)
+    assert second["updated"] > first["updated"]
+    assert second["cost"] == pytest.approx(0.95)
+    calls = second["history"]["calls"]
+    assert [call["ts"] for call in calls] == [t1, t2, t3]
+    assert [call["cost_micros"] for call in calls] == [400000, 250000, 300000]
+    assert second["history"]["undated"] is None and second["history"]["incomplete"] is False
+    # * Re-reading unchanged state must neither duplicate nor drop indexed calls.
+    again = _usage_row_for(client, sid)["history"]
+    assert again == second["history"]
+
+
+def test_usage_history_unpriced_rounding_and_missing_price_field(client):
+    sid = create(client)
+    agent = client.hub.controller(sid).agent
+    agent.cfg["model"] = "offline-model-x"
+    agent.meta["auth"] = "api_key"
+    agent.meta["turn"] = 1
+    for usage in (
+        {"input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.015625},
+        {"input_tokens": 2000, "output_tokens": 200, "cost_usd": 0.0078125},
+        {"input_tokens": 400, "output_tokens": 40},
+    ):
+        agent.account({"model": "offline-model-x", "usage": usage})
+    agent.save_meta()
+
+    journal = session.sessions_dir() / sid / "log" / "journal.jsonl"
+    saved = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if '"model_call"' in line]
+    # * runtime.account rounds saved journal costs to 6 decimals while meta sums then rounds to 0.023438.
+    assert [row["cost_usd"] for row in saved] == [0.015625, 0.007812, None]
+    meta = json.loads((session.sessions_dir() / sid / ".state" / "meta.json").read_text(encoding="utf-8"))
+    assert meta["cost_usd"] == 0.023438 and meta["cost_known"] is False and meta["model_calls"] == 3
+
+    history = _usage_row_for(client, sid)["history"]
+    assert [call["cost_micros"] for call in history["calls"]] == [15625, 7812, None]
+    assert [call["input"] for call in history["calls"]] == [1000, 2000, 400]
+    assert [call["output"] for call in history["calls"]] == [100, 200, 40]
+    assert all(call["auth_kind"] == "api_key" and call["model"] == "offline-model-x" for call in history["calls"])
+    # * Known saved micros sum to 23437; the 1-micro rounding gap is not undated usage or damage.
+    assert sum(call["cost_micros"] for call in history["calls"] if call["cost_micros"] is not None) == 23437
+    assert history["undated"] is None and history["incomplete"] is False
+
+    ts1, ts2 = _history_ts(2026, 12, 26, 10), _history_ts(2026, 12, 26, 11)
+    for corruption in ("missing", "string", "bool"):
+        damaged_sid = create(client)
+        first_call = _model_call(ts1, 0.01, 100, 10)
+        second_call = _model_call(ts2, 0.02, 200, 20)
+        if corruption == "missing":
+            del second_call["cost_usd"]
+        elif corruption == "string":
+            second_call["cost_usd"] = "not-a-price"
+        else:
+            second_call["cost_usd"] = True
+        _put_usage_files(
+            damaged_sid, events=[first_call, second_call],
+            meta={"cost_usd": 0.025, "cost_known": True, "model_calls": 2, "input_tokens": 300, "output_tokens": 30})
+        broken = _usage_row_for(client, damaged_sid)["history"]
+        assert [call["cost_micros"] for call in broken["calls"]] == [10000, None]
+        assert broken["undated"] is not None
+        assert broken["undated"]["cost_micros"] == 15000
+        assert 10000 + broken["undated"]["cost_micros"] == 25000
+        assert broken["incomplete"] is True
+
+
+def test_usage_history_branch_counts_after_fork_not_inherited_or_rewound(client):
+    sid = create(client)
+    p1, p2 = _history_ts(2026, 12, 20, 10), _history_ts(2026, 12, 21, 10)
+    b1, b2 = _history_ts(2026, 12, 24, 10), _history_ts(2026, 12, 25, 10)
+    events = [
+        _model_call(p1, 1.0, 100, 10, model="parent-model"),
+        _model_call(p2, 2.0, 100, 10, model="parent-model"),
+        {"ts": p2 + 60, "kind": "rewind", "users": 1},
+        {"kind": "fork"},
+        _model_call(b1, 0.50, 30, 3, model="branch-model"),
+        _model_call(b2, 0.25, 50, 5, model="branch-model", purpose="compaction"),
+        {"ts": b2 + 60, "kind": "rewind", "users": 1},
+    ]
+    # * A real branch inherits the parent's lifetime counters in meta.json and the journal before the fork marker.
+    _put_usage_files(
+        sid, events=events,
+        meta={"cost_usd": 3.75, "model_calls": 4, "input_tokens": 280, "output_tokens": 28, "cost_known": True})
+    row = _usage_row_for(client, sid)
+    assert row["cost"] == pytest.approx(3.75)
+    history = row["history"]
+    assert [call["ts"] for call in history["calls"]] == [b1, b2]
+    assert sum(call["cost_micros"] for call in history["calls"]) == 750000
+    assert sum(call["input"] for call in history["calls"]) == 80
+    assert history["undated"] is None and history["incomplete"] is False
+
+
+def test_usage_history_continued_session_lost_call_residual_is_undated(client):
+    parent = create(client)
+    sid = create(client)
+    old_ts = _history_ts(2026, 12, 19, 9)
+    own_ts = _history_ts(2026, 12, 24, 11)
+    events = [
+        _model_call(old_ts, 5.0, 500, 50, model="legacy-model"),
+        {"kind": "fork"},
+        _model_call(own_ts, 0.01, 100, 10, model="new-model"),
+    ]
+    _put_usage_files(
+        sid, events=events, continued_from=parent,
+        meta={"cost_usd": 0.03, "cost_known": True, "model_calls": 2, "input_tokens": 250, "output_tokens": 25})
+    history = _usage_row_for(client, sid)["history"]
+    assert len(history["calls"]) == 1
+    assert history["calls"][0]["ts"] == own_ts and history["calls"][0]["cost_micros"] == 10000
+    assert history["incomplete"] is True
+    undated = history["undated"]
+    assert undated is not None
+    assert undated["cost_micros"] == 20000 and undated["input"] == 150 and undated["output"] == 15
+
+
+def test_usage_history_incremental_reads_handle_partial_tail_replace_and_truncate(client):
+    sid = create(client)
+    t1, t2, t3 = _history_ts(2026, 12, 24, 9), _history_ts(2026, 12, 25, 9), _history_ts(2026, 12, 26, 9)
+    first_line = json.dumps(_model_call(t1, 0.01, 10, 1)) + "\n"
+    second_full = json.dumps(_model_call(t2, 0.01, 10, 1))
+    cut = len(second_full) - 20
+    partial_tail = second_full[:cut]
+    rest_of_tail = second_full[cut:] + "\n"
+    _put_usage_files(
+        sid, raw=first_line + partial_tail,
+        meta={"cost_usd": 0.02, "model_calls": 2, "input_tokens": 20, "output_tokens": 2})
+
+    initial = _usage_row_for(client, sid)["history"]
+    assert [call["ts"] for call in initial["calls"]] == [t1] and initial["incomplete"] is True
+
+    # * Finishing the interrupted last line appends bytes without rewriting the indexed prefix.
+    _put_usage_files(
+        sid, raw=rest_of_tail, append=True,
+        meta={"cost_usd": 0.02, "model_calls": 2, "input_tokens": 20, "output_tokens": 2})
+    completed = _usage_row_for(client, sid)["history"]
+    assert [call["ts"] for call in completed["calls"]] == [t1, t2]
+    assert [call["cost_micros"] for call in completed["calls"]] == [10000, 10000]
+    assert completed["incomplete"] is False and completed["undated"] is None
+
+    # * Truncating the journal drops removed calls instead of serving them from the index.
+    _put_usage_files(
+        sid, raw=first_line,
+        meta={"cost_usd": 0.01, "model_calls": 1, "input_tokens": 10, "output_tokens": 1})
+    truncated = _usage_row_for(client, sid)["history"]
+    assert [call["ts"] for call in truncated["calls"]] == [t1]
+
+    # * In-place replacement serves only the replacement's calls, once per line on repeated reads.
+    replacement = [
+        _model_call(t2, 0.03, 30, 3, model="new-model"),
+        _model_call(t3, 0.04, 40, 4, model="new-model"),
+        _model_call(t3 + 60, 0.05, 50, 5, model="new-model"),
+    ]
+    _put_usage_files(
+        sid, events=replacement,
+        meta={"cost_usd": 0.12, "model_calls": 3, "input_tokens": 120, "output_tokens": 12})
+    replaced = _usage_row_for(client, sid)["history"]
+    assert [call["ts"] for call in replaced["calls"]] == [t2, t3, t3 + 60]
+    assert [call["cost_micros"] for call in replaced["calls"]] == [30000, 40000, 50000]
+    assert replaced["incomplete"] is False and replaced["undated"] is None
+    assert _usage_row_for(client, sid)["history"] == replaced

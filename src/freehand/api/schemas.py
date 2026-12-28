@@ -656,6 +656,42 @@ def _pool() -> dict[str, dict[str, Any]]:
         },
     }
 
+    amounts = {
+        "cost_micros": {**_nullable("integer"), "minimum": 0,
+                        "description": "Recorded root cost in millionths of USD; null when unpriced."},
+        "input": {**_nullable("integer"), "minimum": 0, "description": "Recorded input tokens, if known."},
+        "output": {**_nullable("integer"), "minimum": 0, "description": "Recorded output tokens, if known."},
+    }
+    defs["usage_call"] = {
+        "type": "object",
+        "description": "One dated root model call after the last fork, including compaction and rewound turns.",
+        "additionalProperties": False,
+        "required": ["ts", "model", "auth_kind", *amounts],
+        "properties": {
+            "ts": _num(exclusiveMinimum=0, description="Unix seconds. Group by the browser's local calendar."),
+            "model": {**_nullable("string"), "description": "Requested model, then response model, if recorded."},
+            "auth_kind": {"enum": ["api_key", "chatgpt", "none", None],
+                          "description": "Credential type only; not a record of the full service route."},
+            **amounts,
+        },
+    }
+    defs["usage_history"] = {
+        "type": "object",
+        "description": "Root estimates only. Session and team fields on the enclosing row remain lifetime totals.",
+        "additionalProperties": False,
+        "required": ["calls", "undated", "incomplete"],
+        "properties": {
+            "calls": _array(_ref("usage_call")),
+            "undated": {
+                "type": ["object", "null"],
+                "description": "Known usage without a date, including uncovered non-fork totals. Exclude from periods.",
+                "additionalProperties": False,
+                "required": list(amounts),
+                "properties": amounts,
+            },
+            "incomplete": {**_bool(), "description": "Some history is unavailable, damaged or undated."},
+        },
+    }
     defs["usage_row"] = {
         "type": "object",
         "required": [
@@ -692,6 +728,7 @@ def _pool() -> dict[str, dict[str, Any]]:
             "status": _str(),
             "seen": _num(),
             "summary": _str(),
+            "history": _ref("usage_history"),
             "root_cost_usd": _nullable("number"),
             "root_cost_known": _bool(),
             "root_cost_text": _str(),

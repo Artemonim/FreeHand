@@ -16,8 +16,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, ui_state
-from freehand.runtime import auth, filelock, shellenv, subagent_usage
+from freehand.runtime import auth, filelock, shellenv
 from freehand.terminals import Terminal
+from freehand.usage_history import UsageHistory
 
 
 class WorkbenchError(ValueError):
@@ -38,29 +39,6 @@ def read_json(path: Path) -> dict:
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
-
-
-def _team_usage(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
-    totals = meta
-    count = meta.get("subagents_count", 0)
-    if count and "subagents_priced_count" not in meta:
-        # * Older sessions may never reopen to refresh their persisted counts. A partial journal cannot replace them.
-        try:
-            saved = subagent_usage.Ledger(path / "log" / "journal.jsonl").snapshot()
-        except OSError:
-            saved = {}
-        if saved.get("subagents_count") == count:
-            totals = saved
-    return {
-        **subagent_usage.breakdown(meta, totals),
-        "subagents_count": count,
-        "subagents_priced_count": totals.get("subagents_priced_count") if count else 0,
-        "subagents_unpriced_count": totals.get("subagents_unpriced_count") if count else 0,
-        "subagents_cost_usd": totals.get("subagents_cost_usd"),
-        "subagents_cost_known": totals.get("subagents_cost_known", not count),
-        "subagents_tokens": totals.get("subagents_tokens"),
-        "subagents_tokens_known": totals.get("subagents_tokens_known", not count),
-    }
 
 
 def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
@@ -304,6 +282,7 @@ class Workbench:
                 self.migration_error = str(exc)
         self.started = time.time()
         self.terminals: dict[str, Terminal] = {}
+        self.usage_history = UsageHistory()
         self.lock = threading.RLock()
 
     def context(self, data: dict) -> tuple[Any, Path]:
@@ -392,7 +371,9 @@ class Workbench:
             from freehand import model_catalog
             rows = []
             seen = json.loads(ui_state.read().get("freehand.seen", "{}"))
-            for s in self.hub.listed_sessions():
+            listed = self.hub.listed_sessions()
+            usage = self.usage_history.snapshot(listed) if action == "usage" else {}
+            for s in listed:
                 row = self.hub.row(s)
                 meta = s.get("meta") or {}
                 # * Local jobs keep the lease after the turn ends. Only an unexplained lock suggests another client.
@@ -413,7 +394,7 @@ class Workbench:
                             "status": state, "seen": seen.get(s["id"], 0),
                             "summary": str(ended.get("summary") or "") if outcome == state else ""})
                 if action == "usage":
-                    row.update(_team_usage(s["path"], meta))
+                    row.update(usage[s["path"]])
                 c = self.hub.controllers.get(s["id"])
                 if row["busy"]:                         # for Activity: since when, and what it is at now
                     live = (c.agent.meta if c else None) or meta

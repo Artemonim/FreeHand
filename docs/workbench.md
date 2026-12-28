@@ -52,6 +52,26 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 | Trash and recovery | Lists deleted sessions, restores them, or permanently deletes them after typing the session ID. Deleting a conversation does not delete workspace files. |
 | Personalization | English and Simplified Chinese interface labels, font size, font family, density and remappable shortcuts synced with the desktop menu. Model output, diagnostics and Git output are not translated. |
 
+## Usage by date
+
+**Settings → Usage** groups root model calls by their recorded time in the browser's local calendar. Continuing a
+conversation adds new calls without moving earlier charges. **7 days** includes today and the previous six dates.
+The chart, running total, model breakdown and token counts use the same calls. Each conversation counts once per
+period, even if it used several models. The model breakdown counts it once for each model it used.
+
+- Compaction calls count, and rewinding a conversation does not refund calls. A branch counts only its own calls,
+  not the history copied from its parent. Continuing a legacy conversation starts new counters. Usage covers
+  the listed conversations, not a permanent billing ledger.
+- Calls without a recorded price still contribute their known tokens. Amounts without a reliable date appear
+  separately under **All services**, outside all periods. The combined subtotal cannot reliably be split by
+  service. Older servers without call history can only estimate by last update date.
+- When the original service cannot be identified, the current connection may be used as an estimate. Prices on
+  a plan are API equivalents, not confirmed charges. Team cards show lifetime amounts by conversation; their
+  totals are not added to the chart because a child can also appear as its own conversation.
+
+Only Usage reads this [call history](api.md#json-schemas). The server indexes it in memory on demand and reads
+new records on subsequent visits. It does not rewrite session files or store another copy of the conversation.
+
 ## Files and context boundaries
 
 - **No-project workspaces are persistent:** each **No project** session has its own directory under
