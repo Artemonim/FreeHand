@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -370,7 +371,9 @@ def _prepend_pythonpath(env: dict, folder: Path) -> None:
     )
 
 
-def _duration_options(env: dict, scratch: Path) -> list[str]:
+def _duration_options(
+    env: dict, scratch: Path, calibration: str | None = None
+) -> list[str]:
     """Probe the optional plugin in the same interpreter and import environment."""
     plugin = ["-p", "duration_plugin"]
     try:
@@ -385,6 +388,9 @@ def _duration_options(env: dict, scratch: Path) -> list[str]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Cannot probe duration plugin ({type(exc).__name__})")
         return []
+    if calibration:
+        # * The plugin receives the mode only on this invocation, never through nested pytest environments.
+        return [*plugin, f"--ci-calibration={calibration}"]
     default = "1" if DURATION_ORDERING_ENABLED else "0"
     ordering = os.environ.get("FREEHAND_CI_DURATION_ORDERING", default) == "1"
     env.update(
@@ -438,15 +444,36 @@ def _coverage_percent(env: dict) -> float:
     return percent
 
 
-def suite(stage: str, workers: int, scratch: Path) -> dict:
+def suite(
+    stage: str, workers: int, scratch: Path, calibration: str | None = None
+) -> dict:
     """Use one pytest controller for ordinary and measured tests."""
     browser = stage == "browser"
     measured = stage == "coverage"
     scope, targets, details = test_scope(browser)
+    sharded = calibration == "sharded"
     env = os.environ.copy()
     for key in ("PYTEST_ADDOPTS", "PYTHONDONTWRITEBYTECODE", "COVERAGE_PROCESS_START"):
         env.pop(key, None)
-    env["PYTHONPYCACHEPREFIX"] = str(CACHE / "pycache")
+    env["PYTHONPYCACHEPREFIX"] = (
+        sys.pycache_prefix if calibration else str(CACHE / "pycache")
+    )
+    if calibration:
+        details["mode"] = calibration
+        # * Failed assertions can land in retained JUnit as well as the redacted stage log.
+        signals = (
+            "FREEHAND_CI_DURATION_",
+            "FREEHAND_CI_COV_",
+            "FREEHAND_CI_CALIBRATION",
+        )
+        secrets = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY")
+        for key in tuple(env):
+            if (
+                key.startswith(signals)
+                or key.endswith(secrets)
+                or key in {"PYTEST_PLUGINS", "PYTHONPATH", "CI_QUEUE_WAIT_MS"}
+            ):
+                env.pop(key)
     if WINDOWS:
         # * Agent launchers can pass an inherited Ctrl+C ignore bit to every new console.
         from freehand.runtime.winprocess import enable_cli_interrupt
@@ -481,15 +508,25 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
         runner="pytest-xdist" if workers > 1 else "pytest",
     )
     options = []
-    if not browser:
+    if sharded:
+        details["runner"] = "ci.py parallel"
+    elif not browser:
         _prepend_pythonpath(env, ROOT / "tools/ci")
-        options = _duration_options(env, scratch)
-    if workers > 1:
+        options = _duration_options(env, scratch, calibration)
+        if calibration and not options:
+            raise RuntimeError("Calibration requires the duration plugin")
+    if calibration:
+        # * Keep each controller's --lf state in temporary stage storage, outside retained evidence.
+        cache_name = "pytest-{shard}" if sharded else "pytest"
+        cache_dir = Path(env["FREEHAND_HOME"]).parent / cache_name
+        options.extend(["-o", f"cache_dir={cache_dir}"])
+    if workers > 1 and not sharded:
         options.extend(["-n", str(workers), "--dist", "worksteal"])
     if measured:
         policy = config()["coverage"]
         _coverage_environment(env, scratch, policy["source"])
     # * Keep pytest tmp_path outside this Git checkout. Nested projects inherit the checkout's trust key.
+    junit = "shard-{shard}.xml" if sharded else "junit.xml"
     command = [
         *UV,
         "pytest",
@@ -499,9 +536,20 @@ def suite(stage: str, workers: int, scratch: Path) -> dict:
         "--durations=20",
         "-o",
         "faulthandler_timeout=120",
-        f"--junitxml={scratch}/junit.xml",
+        f"--junitxml={scratch}/{junit}",
     ]
-    if WINDOWS and workers > 1:
+    if sharded:
+        command = [
+            *UV,
+            "python",
+            ".github/scripts/ci.py",
+            "parallel",
+            "--shards",
+            str(workers),
+            "--",
+            *command,
+        ]
+    if WINDOWS and workers > 1 and not sharded:
         # * xdist adds a worker directory to every tmp_path. A deep numbered
         # * pytest root can exceed Windows path limits in nested Git fixtures.
         with tempfile.TemporaryDirectory(prefix="fh-") as base:
@@ -810,10 +858,12 @@ CHECKS = {
 }
 
 
-def execute(stage: str, workers: int, scratch: Path) -> dict:
+def execute(
+    stage: str, workers: int, scratch: Path, calibration: str | None = None
+) -> dict:
     """Dispatch one stage. Only the PowerShell orchestrator selects the pipeline."""
     if stage in {"test", "browser", "coverage"}:
-        return suite(stage, workers, scratch)
+        return suite(stage, workers, scratch, calibration)
     if stage == "security":
         return security(scratch)
     return CHECKS[stage]()
@@ -839,8 +889,32 @@ def main() -> int:
     parser.add_argument(
         "--result", type=Path, help="JSON output path for a stage or inventory"
     )
-    parser.add_argument("--test-workers", type=int, default=3, choices=range(1, 65))
+    parser.add_argument("--test-workers", type=int, choices=range(1, 65))
+    parser.add_argument("--calibration", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    calibration = artifacts = None
+    if args.calibration is not None:
+        token = re.fullmatch(
+            r"v1-([0-9a-f]{16})-([0-9a-f]{16})-(sharded|xdist-ord[01])",
+            args.calibration,
+        )
+        if (
+            not token
+            or not WINDOWS
+            or args.stage != "test"
+            or (args.test_workers or 0) < 2
+            or not args.result
+            or not re.fullmatch(
+                r"\.ci_cache/temp/[0-9a-f]{32}/test\.json", args.result.as_posix()
+            )
+        ):
+            parser.error("Invalid calibration request")
+        series, run_id, calibration = token.groups()
+        expected = CACHE / "mc2b" / series / "pycache"
+        if sys.dont_write_bytecode or sys.pycache_prefix != str(expected):
+            parser.error("Inactive or mismatched calibration bytecode cache")
+        artifacts = CACHE / "cal" / run_id
+        args.result = ROOT / args.result
     if args.write_line_limits_baseline:
         write_baseline()
         return 0
@@ -878,11 +952,17 @@ def main() -> int:
                 home.mkdir()
                 os.environ["FREEHAND_HOME"] = str(home)
                 with monitor():
-                    result = execute(args.stage, args.test_workers, scratch)
-                if args.stage in {"test", "coverage"} and result["status"] in {
-                    "ok",
-                    "warn",
-                }:
+                    result = execute(
+                        args.stage,
+                        args.test_workers or 3,
+                        artifacts or scratch,
+                        calibration,
+                    )
+                if (
+                    not calibration
+                    and args.stage in {"test", "coverage"}
+                    and result["status"] in {"ok", "warn"}
+                ):
                     _record_durations(scratch)
         except Exception as exc:
             # * The protocol needs a structured failure as well as the diagnostic traceback.

@@ -7,7 +7,9 @@ The version 1 caches map node IDs to either the last five adjusted observations
 
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict
+import hashlib
 import json
 import math
 import os
@@ -22,6 +24,26 @@ import pytest
 WINDOW = 5
 DURATIONS = "freehand-test-durations"
 SAMPLES = "freehand-test-duration-samples"
+
+
+def pytest_addoption(parser):
+    """Keep calibration local to the managed pytest command."""
+    parser.addoption(
+        "--ci-calibration", choices=("xdist-ord0", "xdist-ord1"), help=argparse.SUPPRESS
+    )
+
+
+def _digest(value) -> str:
+    """Match the exact JSON serialization of a frozen history made by update_history."""
+    return hashlib.sha256(
+        json.dumps(value, allow_nan=False, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _history_digest(history: dict) -> str | None:
+    if not history:
+        return None
+    return _digest({"format": DURATIONS, "version": 1, "durations": history})
 
 
 def _write(path: Path, data: dict) -> None:
@@ -189,20 +211,84 @@ class _Controller:
         except Exception as exc:
             _diagnostic(exc)
 
+    def _publish(self, path: Path):
+        _write(path, {"durations": self.timings, "worker_start_setup": self.starts})
+
     def pytest_sessionfinish(self):
         path = os.environ.get("FREEHAND_CI_DURATION_REPORT")
         if path:
             try:
-                _write(
-                    Path(path),
-                    {"durations": self.timings, "worker_start_setup": self.starts},
-                )
+                self._publish(Path(path))
             except Exception as exc:
                 _diagnostic(exc)
 
 
+class _CalibrationController(_Controller):
+    """Record scheduler inputs and every worker lifetime, including replaced workers."""
+
+    def __init__(self, config, mode):
+        super().__init__(config)
+        self.directory = Path(config.getoption("xmlpath")).parent
+        self.history = _read(self.directory / "test_durations.json", DURATIONS)
+        self.evidence = {
+            "schema_version": 1,
+            "run_id": self.directory.name,
+            "mode": mode,
+            "dist": self.dist,
+            "worker_count": config.getoption("numprocesses", default=0),
+            "history_sha256": _history_digest(self.history),
+            "configured": [],
+            "collections": [],
+            "workers": [],
+        }
+
+    @pytest.hookimpl(optionalhook=True, wrapper=True)
+    def pytest_xdist_make_scheduler(self):
+        scheduler = yield
+        self.evidence["scheduler"] = type(scheduler).__name__
+        return scheduler
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node):
+        super().pytest_configure_node(node)
+        node.workerinput["ci_calibration"] = self.evidence["mode"]
+        self.evidence["configured"].append(node.workerinput["workerid"])
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node, ids):
+        # * A later collection hook can change the worker's proposed order before xdist sees it.
+        self.evidence["collections"].append(
+            {"worker_id": node.gateway.id, "count": len(ids), "sha256": _digest(ids)}
+        )
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error):
+        output = getattr(node, "workeroutput", {})
+        self.evidence["workers"].append(
+            {
+                "worker_id": node.gateway.id,
+                "crashed": error is not None,
+                "exitstatus": output.get("exitstatus"),
+                "collection": output.get("ci_calibration"),
+            }
+        )
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self):
+        # * A failed evidence write must not prevent pytest from publishing its JUnit diagnostics.
+        _write(self.directory / "evidence.json", self.evidence)
+        self._publish(self.directory / "durations_report.json")
+
+
 def pytest_configure(config):
     if not hasattr(config, "workerinput"):
+        mode = config.getoption("ci_calibration", default=None)
+        if mode:
+            for key in tuple(os.environ):
+                if key.startswith("FREEHAND_CI_DURATION_"):
+                    os.environ.pop(key)
+            config.pluginmanager.register(_CalibrationController(config, mode))
+            return
         try:
             config.pluginmanager.register(_Controller(config))
         except Exception as exc:
@@ -215,8 +301,29 @@ def pytest_collection_modifyitems(config, items):
         info = getattr(config, "workerinput", {})
         history = info.get("ci_durations")
         workers = info.get("workercount", 0)
-        if history and info.get("ci_dist") == "worksteal" and workers >= 2:
+        mode = info.get("ci_calibration")
+        if mode:
+            before = _digest([item.nodeid for item in items])
+        if (
+            mode != "xdist-ord0"
+            and history
+            and info.get("ci_dist") == "worksteal"
+            and workers >= 2
+        ):
             items[:] = _order(items, history, workers)
+        if mode:
+            after = _digest([item.nodeid for item in items])
+            config.workeroutput["ci_calibration"] = {
+                "worker_id": info["workerid"],
+                "worker_count": workers,
+                "dist": info["ci_dist"],
+                "mode": mode,
+                "count": len(items),
+                "history_sha256": _history_digest(history),
+                "before_sha256": before,
+                "after_sha256": after,
+                "reordered": before != after,
+            }
     except Exception as exc:
         # * A bad estimate must leave the original collection intact on every worker.
         _diagnostic(exc)

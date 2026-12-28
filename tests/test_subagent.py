@@ -2744,8 +2744,15 @@ def test_cursor_parallel_wave_recovers_only_startup_collisions(tmp_path, relay, 
         pool.shutdown(wait=True)
         srv.close()
 
-    dispatches = {trace["pid"]: trace for trace in traces(relay)}
-    assert set(dispatches) == first_pids | retry_pids
+    # * Windows can reuse a failed launch's PID for another task's retry.
+    wave = traces(relay)
+    assert len(first_pids) == 5 and len(retry_pids) == 4
+    assert len(wave) == len(first_pids) + len(retry_pids)
+    assert {trace["pid"] for trace in wave} == first_pids | retry_pids
+    dispatches = {Path(trace["output_file"]): trace for trace in wave}
+    assert len(dispatches) == len(wave)
+    assert {trace["pid"] for path, trace in dispatches.items() if path.name == "report.json"} == first_pids
+    assert {trace["pid"] for path, trace in dispatches.items() if path.name == "report-retry.json"} == retry_pids
     outputs = [item for item in transcript(agent.h) if item.get("type") == "function_call_output"]
     assert [item["call_id"] for item in outputs] == [item["call_id"] for item in calls]
     catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
@@ -2759,7 +2766,11 @@ def test_cursor_parallel_wave_recovers_only_startup_collisions(tmp_path, relay, 
         assert [attempt["exit_code"] for attempt in attempts] == ([1, 0] if index else [0])
         assert metadata["retried_without_freehand_flags"] is False
         first, final = attempts[0], attempts[-1]
-        initial_call, final_call = dispatches[first["pid"]], dispatches[final["pid"]]
+        matched = [dispatches.pop(Path(attempt["report"])) for attempt in attempts]
+        assert [trace["pid"] for trace in matched] == [attempt["pid"] for attempt in attempts]
+        assert first["pid"] in first_pids
+        assert Path(first["report"]).name == "report.json"
+        initial_call, final_call = matched[0], matched[-1]
         assert f"\n{task}\n" in final_call["prompt"]
         if index:
             assert final["pid"] in retry_pids
@@ -2777,6 +2788,7 @@ def test_cursor_parallel_wave_recovers_only_startup_collisions(tmp_path, relay, 
         assert Path(result["artifact"]).read_text(encoding="utf-8").splitlines()[-1] == "STATUS: complete"
         bindings.add(result["resume_id"])
         assert catalog[result["resume_id"]]["relay_session_id"] == final_report["session_id"]
+    assert not dispatches
     assert len(bindings) == len(tasks) and set(catalog) == bindings
 
 

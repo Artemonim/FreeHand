@@ -7,6 +7,7 @@ kept (and used) while it is working, so an update never cuts a running turn.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -26,6 +28,8 @@ from freehand.runtime import auth, filelock, privatefile, shellenv
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
 START_TIMEOUT_S = 45.0
+_STATE_RETRY_TIMEOUT_S = 1.0
+_STATE_RETRY_INTERVAL_S = 0.025
 
 
 def state_path() -> Path:
@@ -49,9 +53,31 @@ def build_id() -> str:
     return h.hexdigest()[:16]
 
 
+def _retry_state_access[T](operation: Callable[[], T]) -> T:
+    """Allow brief Windows sharing conflicts without mistaking inaccessible state for a missing server."""
+    deadline = time.monotonic() + _STATE_RETRY_TIMEOUT_S
+    while True:
+        try:
+            return operation()
+        except PermissionError as exc:
+            if os.name != "nt":
+                raise
+            # * Windows file reads can report only the C runtime's EACCES without a native error code.
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in (5, 32, 33) and not (winerror is None and exc.errno == errno.EACCES):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_STATE_RETRY_INTERVAL_S, remaining))
+            if time.monotonic() >= deadline:
+                raise
+
+
 def read_state() -> dict[str, Any] | None:
     try:
-        state = json.loads(state_path().read_text(encoding="utf-8"))
+        path = state_path()
+        state = json.loads(_retry_state_access(lambda: path.read_text(encoding="utf-8")))
         return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
     except (FileNotFoundError, ValueError):
         return None
@@ -208,5 +234,5 @@ def serve(cwd: Path, *, startup: BinaryIO | None = None) -> int:
         with filelock.hold(state_lock):
             current = read_state()
             if current and current.get("pid") == os.getpid():
-                path.unlink(missing_ok=True)
+                _retry_state_access(lambda: path.unlink(missing_ok=True))
     return 0

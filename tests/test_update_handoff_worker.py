@@ -1,6 +1,7 @@
 """End-to-end and integration contracts for the one-shot update worker on disposable repositories."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -291,10 +292,12 @@ class HandoffRig:
             "install": str(self.install), "receipt": str(self.receipt), "web": {},
         }
         (self.bdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        self.save_state({
-            "tasks": {}, "app_running": False, "app_pid": 610001, "app_started": 1001,
-            "daemon_running": False, "daemon_pid": os.getpid(), "daemon_started": 2001, "fail_phase": None,
-        })
+        self.state_lock = self.bdir / "state.lock"
+        with filelock.hold(self.state_lock):
+            self._save_state_unlocked({
+                "tasks": {}, "app_running": False, "app_pid": 610001, "app_started": 1001,
+                "daemon_running": False, "daemon_pid": os.getpid(), "daemon_started": 2001, "fail_phase": None,
+            })
 
         for key in list(os.environ):
             if key.startswith(("FREEHAND_HARNESS_", "GIT_")) or key in ("FREEHAND_BIN", "FREEHAND_WEB_BUILD"):
@@ -356,17 +359,31 @@ class HandoffRig:
         self.target = self.git(self.candidate, "rev-parse", "HEAD")
         self.tree = self.git(self.candidate, "rev-parse", "HEAD^{tree}")
 
-    def save_state(self, state: dict) -> None:
+    def _save_state_unlocked(self, state: dict) -> None:
         (self.bdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
-    def read_state(self) -> dict:
+    def _read_state_unlocked(self) -> dict:
         return json.loads((self.bdir / "state.json").read_text(encoding="utf-8"))
 
+    def read_state(self) -> dict:
+        with filelock.hold(self.state_lock):
+            return self._read_state_unlocked()
+
+    def task_registered(self, request_id: str) -> bool:
+        # * Keep the poll deadline in wait_until and expose any errors from reading the snapshot.
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(filelock.hold(self.state_lock, blocking=False))
+            except BlockingIOError:
+                return False
+            return request_id in self._read_state_unlocked().get("tasks", {})
+
     def update_state(self, **changes) -> dict:
-        state = self.read_state()
-        state.update(changes)
-        self.save_state(state)
-        return state
+        with filelock.hold(self.state_lock):
+            state = self._read_state_unlocked()
+            state.update(changes)
+            self._save_state_unlocked(state)
+            return state
 
     def events(self, op: str | None = None) -> list[dict]:
         path = self.bdir / "events.jsonl"
@@ -648,7 +665,7 @@ def test_real_snapshot_worker_success_order_pins_and_restart_policy(rig: Handoff
         )
         latest = json.loads((mod.admission.directory() / "latest.json").read_text(encoding="utf-8"))["id"]
         wait_until(
-            lambda: latest in rig.read_state().get("tasks", {}), timeout=15, what="scheduler registration",
+            lambda: rig.task_registered(latest), timeout=15, what="scheduler registration",
         )
         snapshot = mod.admission.directory() / latest
         assert (snapshot / "tools/update_handoff.py").is_file()

@@ -384,8 +384,22 @@ settings become defaults.
     the calibration process tree and run paths). During each run it samples external CI/pytest process presence
     every ~20s; any run with `> 0` such external-CI observations is marked `contaminated: true` in `results.jsonl`,
     archived under `contaminated/` (with its JUnit preserved) and re-measured in quiet **regardless of whether it
-    passed or failed** (contamination flag never reads test status or wall time). Runs with zero external-CI
-    observations are never retried for failing and follow strict pass/fail rules above.
+    passed or failed** (contamination flag never reads test status or wall time). With zero external-CI observations,
+    a failed attempt stays rejected and only the replacement budget above applies.
+  - **MC2b stop rules (2026-12-28):** three consecutive contaminated attempts on one side, including warmup,
+    stop the comparison for load diagnosis. An uncontaminated attempt resets that streak. Contamination does
+    not spend the rejection budget. Keep each attempt's outcome and evidence even when stopping.
+    - A timeout exception in a test or a diagnostic traceback dump invalidates the attempt; it does not prove
+      the runner stopped the stage. Apply the ordinary rejection or contamination rule. A reported stage timeout,
+      runner exit 124, failed admission, lost receipt, source/inventory/history drift or failed evidence publication
+      stops the series even under load. Malformed JUnit or worker evidence cannot enter a median.
+    - Stop on recurrence of the Windows settings polling, handoff handshake or daemon-state failures below,
+      even under load. Do not retry those failures as ordinary noise. Record test identities, counts and safe
+      diagnostics, not raw exception bodies or command lines. Use a new series after resolving the cause.
+    - Each attempt goes through CIQD. Keep the bytecode cache, history, reports and stamps separate from normal
+      CI: clearing the normal cache between admissions must not change the series' warm state. Preserve the
+      failed stage and a machine-readable precondition code even when inventory or JUnit is missing. Revisit
+      those boundaries on evidence of shared state or loss of a failure reason.
 - Sequential knob tuning (each next step compares against last accepted point; stop increasing a knob at first
   confirmed `< +5%` step and keep last accepted value):
   1. Record reference of full Windows `core` on pre-xdist sharding (do not mix with the old 10-file 384 s baseline;
@@ -978,6 +992,19 @@ listed in the final report with exact test names:
    reason. Preserve expiry, unchanged HEAD, no shutdowns, returned ID and cancellation checks. Separate single-flight
    tests exercise concurrency. Revisit on recurrence or a stall with real clocks; do not change shared clocks or
    product deadlines on this evidence.
+9. `test_real_snapshot_worker_success_order_pins_and_restart_policy` (Fix Now): a registration poll could
+   read the simulated scheduler's `state.json` during its write. Read and update the fixture under the bridge's
+   existing `state.lock`. A busy lock defers the poll; an error reading a locked snapshot still fails the test.
+   Keep the same request ID in `tasks`, the 15 s deadline and every result assertion. Increasing the timeout
+   would not make a partial JSON document valid. Revisit on a missed registration or an unexpected read failure.
+10. `test_cursor_parallel_wave_recovers_only_startup_collisions` (Fix Now): Windows Full on 2026-12-28
+    reported different prompts for the initial launch and retry (4,057 passed, 55 skipped, 1 failed). The
+    temporary traces were gone, so PID reuse in that run is unconfirmed. A PID-only lookup does overwrite
+    an earlier trace if Windows reuses the PID of an exited child. Match by the full per-attempt report path,
+    check each PID against the attempt and the live group, and consume all five initial and four retry traces
+    exactly once. Keep the independent prompt and argument comparisons, output order, healthy launch, logs,
+    bindings, parallel gates and deadlines. Revisit on a mismatch with the new keys; investigate the actual
+    call and report bindings rather than relaxing the comparisons or increasing timeouts.
 
 ## Verification Commands
 
@@ -1054,7 +1081,17 @@ To be filled by root Techlead from raw measured runs (no estimates presented as 
   only counts and flags for failed polls, not response contents. File metadata is sampled **after** the response.
   Stop calibration on recurrence, preserve the failure and check home identity and writer progress before changing
   production locking or retries; speculative retries could slow every poll of an empty home.
-- MC2b: **not calibrated**. Keep `8` / `ordering=False` / `1.5 GiB` provisionally. Measure only after CIQD.
+- **Fix Now — Windows daemon state:** the 2026-12-27 Fast run on the working tree based on `5037b04` had
+  3,985 passes, 55 skips and one `PermissionError` (`errno=13`) reading `web.json` during shutdown in
+  `test_background_server_records_mode_and_reuses_only_matching_requests`. The holder and native error are unknown.
+  The same read is used to decide whether to reuse a server. Retry only transient Windows access denials on
+  read and PID-checked removal, for at most one second per operation. Surface persistent errors: treating one
+  as a missing file could launch a duplicate. A second lock could deadlock cleanup. Stop and investigate any
+  recurrence on the fixed path; do not relax the test or launch deadline.
+- MC2b: **not calibrated**. Keep `8` / `ordering=False` / `1.5 GiB` provisionally. Shared CIQD admission is
+  available. Use the [comparison driver](docs/ci.md#comparing-windows-test-runners) on one clean, verified
+  integration commit, not a different test population on the development branch. Keep calibration results separate
+  from ordinary CI checks and fixture timings.
 - MC5 Linux worker and overlap calibration series: `<record here>`.
 
 ## Checklist

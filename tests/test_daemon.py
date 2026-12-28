@@ -1,12 +1,16 @@
 """The desktop app's background server: reused while it runs, replaced when idle and out of date, ended when idle."""
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
+from pathlib import Path
 import signal
+import threading
 import time
 import urllib.error
+import urllib.request
 
 import pytest
 
@@ -226,3 +230,343 @@ def test_the_windows_background_server_gets_a_hidden_console(tmp_path, monkeypat
     flags = calls[0]["creationflags"]
     assert flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.CREATE_NEW_PROCESS_GROUP
     assert not flags & subprocess.DETACHED_PROCESS
+
+class _DaemonFakeClock:
+    """Advance virtual retry time without wall-clock sleeps."""
+
+    def __init__(self):
+        self.now = 500.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds > 0
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def time(self):
+        return time.time()
+
+
+class _DaemonOsProxy:
+    """Override only os.name for retry branch checks without mutating the global os module."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __getattr__(self, key):
+        return getattr(os, key)
+
+
+class _JsonHttpResponse:
+    """Context-managed HTTP response body served by the urllib boundary."""
+
+    def __init__(self, payload):
+        self.payload = json.dumps(payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+def _denial(winerror=32, err=errno.EACCES):
+    exc = PermissionError(err, "simulated file access conflict")
+    exc.winerror = winerror
+    return exc
+
+
+def _run_serve(tmp_path, monkeypatch, on_http):
+    """Run real daemon.serve() with the real loopback HTTP server and a scripted serve_forever boundary."""
+    import socketserver
+
+    class _IdleWatcherThread:
+        # * The idle watcher has its own 30s sleep loop; keep it from spinning on the virtual retry clock.
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    real_thread = threading.Thread
+
+    def thread_factory(*args, **kwargs):
+        if kwargs.get("name") == "freehand-idle":
+            return _IdleWatcherThread()
+        return real_thread(*args, **kwargs)
+
+    def serve_forever(httpd, *args, **kwargs):
+        on_http(httpd, httpd.RequestHandlerClass.hub)
+
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(socketserver.BaseServer, "serve_forever", serve_forever)
+    monkeypatch.setattr(threading, "Thread", thread_factory)
+    try:
+        return daemon.serve(tmp_path)
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+@pytest.mark.parametrize("winerror,err", [
+    (5, errno.EACCES),
+    (32, errno.EACCES),
+    (33, errno.EACCES),
+    (None, errno.EACCES),
+])
+def test_read_state_recovers_after_transient_windows_read_denials(
+    isolated_home, monkeypatch, winerror, err
+):
+    """Transient WinError 5/32/33 or bare EACCES must not be mistaken for a missing server."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    expected = {"url": "http://127.0.0.1:9/?token=t", "token": "t", "pid": 777}
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(expected), encoding="utf-8")
+    real_read = Path.read_text
+    failures = 0
+
+    def flaky_read(self, *args, **kwargs):
+        nonlocal failures
+        if self == path and failures < 3:
+            failures += 1
+            raise _denial(winerror, err)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    assert daemon.read_state() == expected
+    assert 0 < clock.now - 500.0 <= 1.05
+
+
+def test_read_state_persistent_denial_raises_within_bounded_budget(isolated_home, monkeypatch):
+    """A state file that stays locked past the brief budget must raise, never return None."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"url": "http://127.0.0.1:9/?token=t", "token": "t", "pid": 888}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    real_read = Path.read_text
+
+    def denied_read(self, *args, **kwargs):
+        if self == path:
+            raise _denial(32, errno.EACCES)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied_read)
+    with pytest.raises(PermissionError):
+        daemon.read_state()
+    assert 0.9 <= clock.now - 500.0 <= 1.05
+    assert json.loads(real_read(path, encoding="utf-8")) == record
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: _denial(87, errno.EACCES),          # WinError 87 is not a sharing retry code, even with EACCES
+    lambda: _denial(None, errno.EPERM),         # EPERM without a retry WinError is not a sharing conflict
+    lambda: OSError(errno.EBADF, "bad fd"),     # non-permission filesystem failure
+])
+def test_read_state_propagates_unrelated_errors_without_retry(isolated_home, monkeypatch, exc_factory):
+    """Non-retryable failures must surface immediately without advancing the retry budget."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"url": "u", "token": "t"}', encoding="utf-8")
+    real_read = Path.read_text
+
+    def failing_read(self, *args, **kwargs):
+        if self == path:
+            raise exc_factory()
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read)
+    with pytest.raises(OSError):
+        daemon.read_state()
+    assert clock.now == 500.0 and clock.sleeps == []
+
+
+def test_read_state_does_not_retry_permission_denials_off_windows(isolated_home, monkeypatch):
+    """Public read_state must propagate a PermissionError immediately when os.name is not nt."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("posix"))
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"url": "http://127.0.0.1:9/?token=t", "token": "t"}', encoding="utf-8")
+    real_read = Path.read_text
+
+    def denied_read(self, *args, **kwargs):
+        if self == path:
+            raise _denial(32, errno.EACCES)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied_read)
+    with pytest.raises(PermissionError):
+        daemon.read_state()
+    assert clock.now == 500.0 and clock.sleeps == []
+
+
+def test_read_state_missing_or_corrupt_file_is_none_without_retry(isolated_home, monkeypatch):
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    path = daemon.state_path()
+    assert daemon.read_state() is None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+    assert daemon.read_state() is None
+    assert clock.sleeps == []
+
+
+def test_ensure_reuses_other_pid_server_after_transient_read_denial_without_spawning(
+    tmp_path, isolated_home, monkeypatch
+):
+    """Transient web.json read denial followed by a valid record must reuse, never duplicate the server."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    build = "transient-retry-build"
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", build)
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "url": "http://127.0.0.1:9/?token=t", "token": "t", "pid": 424242, "build": build,
+        "version": __version__, "vanilla": False, "no_tools": False, "no_subagent": False,
+    }
+    raw = json.dumps(record).encode()
+    path.write_bytes(raw)
+    real_read = Path.read_text
+    failures = 0
+
+    def flaky_read(self, *args, **kwargs):
+        nonlocal failures
+        if self == path and failures < 2:
+            failures += 1
+            raise _denial(33, errno.EACCES)
+        return real_read(self, *args, **kwargs)
+
+    http_requests = []
+
+    def fake_urlopen(request, timeout=None):
+        http_requests.append((request.get_method(), request.full_url, request.headers.get("Authorization")))
+        return _JsonHttpResponse({"build": build, "busy": False, "version": __version__})
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        daemon.subprocess, "Popen", lambda *a, **k: pytest.fail("must not spawn a duplicate server")
+    )
+    assert daemon.ensure(tmp_path) == {
+        "url": record["url"], "version": __version__, "reused": True, "stale": False,
+    }
+    assert http_requests and all(method == "GET" for method, _, _ in http_requests)
+    assert all(token == "Bearer t" for _, _, token in http_requests)
+    assert path.read_bytes() == raw and 0 < clock.now - 500.0 <= 1.05
+
+
+def test_ensure_persistent_state_denial_never_starts_duplicate_and_keeps_record(
+    tmp_path, isolated_home, monkeypatch
+):
+    """Persistent web.json access denial in ensure() must raise instead of starting a second server."""
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    path = daemon.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"url": "http://127.0.0.1:9/?token=t", "token": "t", "pid": 31337, "build": "other"}
+    raw = json.dumps(record).encode()
+    path.write_bytes(raw)
+    real_read = Path.read_text
+
+    def denied_read(self, *args, **kwargs):
+        if self == path:
+            raise _denial(5, errno.EACCES)
+        return real_read(self, *args, **kwargs)
+
+    def forbidden_http(*args, **kwargs):
+        pytest.fail("must not ping an unreadable record")
+
+    monkeypatch.setattr(Path, "read_text", denied_read)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden_http)
+    monkeypatch.setattr(
+        daemon.subprocess, "Popen", lambda *a, **k: pytest.fail("must not start a duplicate server")
+    )
+    with pytest.raises(PermissionError):
+        daemon.ensure(tmp_path)
+    assert 0.9 <= clock.now - 500.0 <= 1.05
+    assert path.read_bytes() == raw
+
+
+def test_serve_shutdown_removes_web_json_after_transient_unlink_denial(tmp_path, isolated_home, monkeypatch):
+    """A locked web.json at server exit must still be cleaned up after brief sharing conflicts."""
+    from freehand.runtime import filelock
+
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "serve-unlink-test")
+    path = daemon.state_path()
+    real_unlink = Path.unlink
+    failures = 0
+
+    def flaky_unlink(self, *args, **kwargs):
+        nonlocal failures
+        if self == path and failures < 3:
+            failures += 1
+            raise _denial(32, errno.EACCES)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    assert _run_serve(tmp_path, monkeypatch, lambda httpd, hub: None) == 0
+    assert not path.exists() and 0 < clock.now - 500.0 <= 1.05
+    with filelock.hold(path.with_suffix(".lock"), blocking=False):
+        pass
+
+
+def test_serve_shutdown_preserves_newer_record_of_another_pid(tmp_path, isolated_home, monkeypatch):
+    """serve() cleanup must never unlink web.json once another PID owns the published record."""
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "serve-other-pid-test")
+    path = daemon.state_path()
+    other = {"url": "http://127.0.0.1:9/?token=other", "token": "other", "pid": os.getpid() + 5000}
+    raw = json.dumps(other).encode()
+
+    def replace_owner(httpd, hub):
+        path.write_bytes(raw)
+
+    assert _run_serve(tmp_path, monkeypatch, replace_owner) == 0
+    assert path.read_bytes() == raw
+
+
+def test_serve_shutdown_persistent_unlink_denial_raises_and_releases_lock(
+    tmp_path, isolated_home, monkeypatch
+):
+    """Persistent unlink denial must surface after the bounded budget without leaking the state lock."""
+    from freehand.runtime import filelock
+
+    clock = _DaemonFakeClock()
+    monkeypatch.setattr(daemon, "time", clock)
+    monkeypatch.setattr(daemon, "os", _DaemonOsProxy("nt"))
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "serve-unlink-fail-test")
+    path = daemon.state_path()
+    real_unlink = Path.unlink
+
+    def denied_unlink(self, *args, **kwargs):
+        if self == path:
+            raise _denial(5, errno.EACCES)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", denied_unlink)
+    with pytest.raises(PermissionError):
+        _run_serve(tmp_path, monkeypatch, lambda httpd, hub: None)
+    assert 0.9 <= clock.now - 500.0 <= 1.05
+    assert path.exists()
+    with filelock.hold(path.with_suffix(".lock"), blocking=False):
+        pass
