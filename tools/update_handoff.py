@@ -439,9 +439,13 @@ def stop(host: Windows, service: Service, desktop: Desktop | None, attempt: Atte
             raise
         require(reply.get("ok") is True, "shutdown-not-confirmed")
         wait_for_exit(host, service)
-    if service.app and service.app in host.processes():
+    remaining = host.processes()
+    require(all(p in (service.app, service.daemon) or p.role == "child" for p in remaining), "process-changed")
+    if service.app and service.app in remaining:
         require(desktop, "desktop-unavailable")
         desktop.send(b" quit")
+    # * Electron children can outlive the app even when it exits before the quit request.
+    if remaining:
         wait_for_exit(host, service, closing_app=True)
     require(not host.processes() and not (home_path() / "web.json").exists(), "shutdown-incomplete")
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -891,3 +892,368 @@ def test_start_harness_app_ordinary_and_invalid_launch_id_boundaries(tmp_path):
     )
     assert bad_pattern["proc"].returncode != 0
     assert not [c for c in bad_pattern["calls"] if c["kind"] in ("register", "start")]
+
+
+# --- Get-InstalledProcesses retry, atomic snapshot and binding boundaries ---
+
+
+_PROCESSES_WRAPPER = r'''
+param(
+    [Parameter(Mandatory)][string]$Bridge,
+    [Parameter(Mandatory)][string]$Scenario
+)
+$ErrorActionPreference = 'Stop'
+$global:ProcScenario = Get-Content -LiteralPath $Scenario -Raw | ConvertFrom-Json
+$global:ProcSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$global:ProcSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$global:AppExe = Join-Path $env:LOCALAPPDATA 'Programs/freehand-desktop/Freehand.exe'
+$global:DaemonExe = Join-Path $env:LOCALAPPDATA 'Programs/freehand-desktop/resources/freehand/freehand.exe'
+$global:OutsideExe = Join-Path $env:LOCALAPPDATA 'Elsewhere/Freehand.exe'
+$global:ProcCimCalls = 0
+
+function Write-Call([string]$Kind, $Data) {
+    $line = ([ordered]@{ kind = $Kind; data = $Data } | ConvertTo-Json -Depth 8 -Compress) + "`n"
+    $logPath = Join-Path $env:TEST_PROC_LOG_DIR 'process-calls.jsonl'
+    [IO.File]::AppendAllText($logPath, $line, [Text.UTF8Encoding]::new($false))
+}
+
+function Resolve-RowPath($row) {
+    if ($row.PSObject.Properties['path_override']) { return $row.path_override }
+    switch ($row.path_kind) {
+        'daemon' { return $global:DaemonExe }
+        'outside' { return $global:OutsideExe }
+        default { return $global:AppExe }
+    }
+}
+
+function New-RowObject($row) {
+    $props = [ordered]@{}
+    if (-not ($row.PSObject.Properties['omit_pid'] -and $row.omit_pid)) {
+        $props['ProcessId'] = [int]$row.process_id
+    }
+    if (-not ($row.PSObject.Properties['omit_executable_path'] -and $row.omit_executable_path)) {
+        $props['ExecutablePath'] = Resolve-RowPath $row
+    }
+    if (-not ($row.PSObject.Properties['omit_command_line'] -and $row.omit_command_line)) {
+        $props['CommandLine'] = $row.command_line
+    }
+    $sessionMode = $row.session_mode
+    if ($sessionMode -ne 'missing') {
+        $props['SessionId'] = if ($sessionMode -eq 'foreign') { $global:ProcSession + 1 } else { $global:ProcSession }
+    }
+    switch ($row.creation_mode) {
+        'ticks' { $props['CreationDate'] = [datetime]::new([long]$row.creation_ticks, [DateTimeKind]::Utc) }
+        'string' { $props['CreationDate'] = [string]$row.creation_value }
+        default { }
+    }
+    $props['_owner'] = ($row.owner | ConvertTo-Json -Compress -Depth 6)
+    return [pscustomobject]$props
+}
+
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter)
+    $attemptIdx = $global:ProcCimCalls
+    $global:ProcCimCalls++
+    Write-Call 'cim' ([ordered]@{
+        class_name = $ClassName; filter = $Filter; attempt = ($attemptIdx + 1)
+    })
+    $attempts = $global:ProcScenario.attempts
+    $idx = [Math]::Min($attemptIdx, $attempts.Count - 1)
+    foreach ($row in @($attempts[$idx].rows)) {
+        if ($null -eq $row) { continue }
+        Write-Output (New-RowObject $row)
+    }
+}
+
+function Invoke-CimMethod {
+    param($InputObject, [string]$MethodName)
+    $procId = if ($InputObject.PSObject.Properties['ProcessId']) { $InputObject.ProcessId } else { $null }
+    $owner = $InputObject._owner | ConvertFrom-Json
+    Write-Call 'owner' ([ordered]@{ pid = $procId; method = $MethodName; mode = $owner.mode })
+    switch ($owner.mode) {
+        'throw' { throw 'Simulated GetOwnerSid transport failure.' }
+        'return' {
+            return [pscustomobject]@{ ReturnValue = [int]$owner.return_value; Sid = $global:ProcSid }
+        }
+        'foreign_sid' {
+            return [pscustomobject]@{ ReturnValue = 0; Sid = ($global:ProcSid + '-other') }
+        }
+        'omit_sid' {
+            return [pscustomobject]@{ ReturnValue = 0 }
+        }
+        default {
+            return [pscustomobject]@{ ReturnValue = 0; Sid = $global:ProcSid }
+        }
+    }
+}
+
+function Start-Sleep {
+    param($Milliseconds, $Seconds)
+    Write-Call 'sleep' ([ordered]@{ milliseconds = $Milliseconds; seconds = $Seconds })
+}
+
+try {
+    & $Bridge -Operation processes
+    exit 0
+} catch {
+    [IO.File]::WriteAllText(
+        (Join-Path $env:TEST_PROC_LOG_DIR 'process-error.txt'),
+        ($_.Exception.Message + "`n" + $_.ScriptStackTrace),
+        [Text.UTF8Encoding]::new($false)
+    )
+    exit 1
+}
+'''
+
+
+def _proc_row(pid: int, path_kind: str = "app", **kwargs) -> dict:
+    row = {
+        "process_id": pid,
+        "path_kind": path_kind,
+        "command_line": f'"Freehand-{pid}.exe"',
+        "creation_mode": "ticks",
+        "creation_ticks": _app_ticks() + pid * 10_000_000,
+        "session_mode": "current",
+        "owner": {"mode": "ok"},
+    }
+    row.update(kwargs)
+    return row
+
+
+def _expected_proc(pid: int, role: str, creation_ticks: int | None = None) -> dict:
+    return {
+        "role": role, "pid": pid,
+        "started": creation_ticks if creation_ticks is not None else _app_ticks() + pid * 10_000_000,
+    }
+
+
+def _run_processes_boundary(tmp_path: Path, attempts: list[list[dict]]) -> dict:
+    local = tmp_path / "local"
+    home = tmp_path / "fh-home"
+    profile = tmp_path / "profile"
+    for path in (local, home, profile):
+        path.mkdir(parents=True, exist_ok=True)
+    log_dir = tmp_path / "proc-log"
+    log_dir.mkdir(exist_ok=True)
+    for name in ("process-calls.jsonl", "process-error.txt"):
+        (log_dir / name).unlink(missing_ok=True)
+    scenario_path = tmp_path / "process-scenario.json"
+    scenario_path.write_text(json.dumps({"attempts": [{"rows": rows} for rows in attempts]}), encoding="utf-8")
+    wrapper = tmp_path / "processes_wrapper.ps1"
+    wrapper.write_text(_PROCESSES_WRAPPER, encoding="utf-8")
+    env, _ = _isolated_env(tmp_path)
+    env["LOCALAPPDATA"] = str(local)
+    env["FREEHAND_HOME"] = str(home)
+    env["USERPROFILE"] = str(profile)
+    env["TEST_PROC_LOG_DIR"] = str(log_dir)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(exist_ok=True)
+    start = time.perf_counter()
+    proc = subprocess.run(
+        [str(PWSH), "-NoProfile", "-NonInteractive", "-File", str(wrapper),
+         "-Bridge", str(ROOT / "tools/update_handoff.ps1"), "-Scenario", str(scenario_path)],
+        cwd=str(cwd), env=env, check=False, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    elapsed = time.perf_counter() - start
+    calls_path = log_dir / "process-calls.jsonl"
+    calls = (
+        [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if calls_path.exists() else []
+    )
+    error_path = log_dir / "process-error.txt"
+    return {
+        "proc": proc,
+        "elapsed": elapsed,
+        "calls": calls,
+        "cim": [c["data"] for c in calls if c["kind"] == "cim"],
+        "owners": [c["data"] for c in calls if c["kind"] == "owner"],
+        "sleeps": [c["data"] for c in calls if c["kind"] == "sleep"],
+        "error": error_path.read_text(encoding="utf-8") if error_path.exists() else "",
+    }
+
+
+def _app_row(pid: int) -> dict:
+    return _proc_row(pid, "app", command_line='"C:\\Install\\Freehand.exe"')
+
+
+def _child_row(pid: int) -> dict:
+    return _proc_row(pid, "app", command_line='"C:\\Install\\Freehand.exe" --type=renderer')
+
+
+@pytest.mark.parametrize(
+    "failure,final_rows",
+    [
+        ("missing_executable_path", [_app_row(920101)]),
+        ("invalid_executable_path", [_app_row(920102)]),
+        ("missing_creation_date", [_app_row(920103)]),
+        ("string_creation_date", [_app_row(920104)]),
+        ("null_command_line", [_app_row(920105)]),
+        ("missing_command_line", [_app_row(920106)]),
+        ("missing_process_id", [_app_row(920109)]),
+        ("owner_throw_row_gone", []),
+        ("owner_return_value", [_app_row(920107), _child_row(920108)]),
+    ],
+)
+def test_processes_retries_transient_row_failures_and_returns_only_complete_snapshot(
+    tmp_path, failure, final_rows,
+):
+    bad = _app_row(920000)
+    if failure == "missing_executable_path":
+        bad["omit_executable_path"] = True
+    elif failure == "invalid_executable_path":
+        bad["path_override"] = "C:\\broken\x00Freehand.exe"
+    elif failure == "missing_creation_date":
+        bad["creation_mode"] = "missing"
+    elif failure == "string_creation_date":
+        bad.update(creation_mode="string", creation_value="2026-06-01T12:34:56Z")
+    elif failure == "null_command_line":
+        bad["command_line"] = None
+    elif failure == "missing_command_line":
+        bad["omit_command_line"] = True
+    elif failure == "missing_process_id":
+        bad["omit_pid"] = True
+    elif failure == "owner_throw_row_gone":
+        bad["owner"] = {"mode": "throw"}
+    elif failure == "owner_return_value":
+        bad["owner"] = {"mode": "return", "return_value": 2}
+
+    stale_row = _app_row(920099)
+    attempt1 = [stale_row, bad]
+    out = _run_processes_boundary(tmp_path, [attempt1, final_rows])
+    proc = out["proc"]
+    assert proc.returncode == 0, out["error"] + proc.stderr
+
+    expected = []
+    for row in final_rows:
+        role = "child" if "--type=" in row["command_line"] else "app"
+        expected.append(_expected_proc(row["process_id"], role))
+    assert json.loads(proc.stdout) == expected
+    assert 920099 not in [row["pid"] for row in json.loads(proc.stdout)]
+    assert len(out["sleeps"]) == 1 and out["sleeps"][0]["milliseconds"] == 150
+    assert len(out["cim"]) == 2
+
+
+def _mismatch_row(pid: int, kind: str) -> dict:
+    row = _app_row(pid)
+    if kind == "foreign_sid":
+        row["owner"] = {"mode": "foreign_sid"}
+    elif kind == "foreign_session":
+        row["session_mode"] = "foreign"
+    return row
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "foreign_sid",
+        "foreign_session",
+        "mismatch_then_transient",
+        "transient_then_mismatch",
+        "mismatch_on_second_attempt",
+        "missing_sid_obs01",
+        "missing_session_obs01",
+    ],
+)
+def test_processes_fails_closed_without_retry_on_confirmed_owner_or_session_mismatch(tmp_path, case):
+    transient = _app_row(930001)
+    transient["command_line"] = None
+    mismatch = _mismatch_row(930002, "foreign_sid")
+    if case == "foreign_sid":
+        attempts = [[mismatch]]
+        expected_cim, expected_sleeps = 1, 0
+    elif case == "foreign_session":
+        attempts = [[_mismatch_row(930002, "foreign_session")]]
+        expected_cim, expected_sleeps = 1, 0
+    elif case == "mismatch_then_transient":
+        attempts = [[mismatch, transient]]
+        expected_cim, expected_sleeps = 1, 0
+    elif case == "transient_then_mismatch":
+        attempts = [[transient, mismatch]]
+        expected_cim, expected_sleeps = 1, 0
+    elif case == "mismatch_on_second_attempt":
+        attempts = [[transient], [mismatch, _app_row(930003)]]
+        expected_cim, expected_sleeps = 2, 1
+    elif case == "missing_sid_obs01":
+        # * OBS-01 (Risk Accepted): missing Sid with ReturnValue=0 is an immediate closed failure.
+        mismatch["owner"] = {"mode": "omit_sid"}
+        attempts = [[mismatch]]
+        expected_cim, expected_sleeps = 1, 0
+    else:
+        # * OBS-01 (Risk Accepted): missing SessionId property with ReturnValue=0 fails closed immediately.
+        mismatch = _app_row(930002)
+        mismatch["session_mode"] = "missing"
+        attempts = [[mismatch]]
+        expected_cim, expected_sleeps = 1, 0
+
+    out = _run_processes_boundary(tmp_path, attempts)
+    error_text = out["error"] + out["proc"].stderr
+    assert out["proc"].returncode != 0
+    assert out["proc"].stdout.strip() == ""
+    assert "Cannot bind" in error_text and "PropertyNotFoundException" not in error_text
+    assert len(out["cim"]) == expected_cim and len(out["sleeps"]) == expected_sleeps
+
+
+def test_processes_stops_after_six_attempts_without_partial_output(tmp_path):
+    persistent = _app_row(940001)
+    persistent["creation_mode"] = "missing"
+    out = _run_processes_boundary(tmp_path, [[_app_row(940099), persistent]])
+    assert out["proc"].returncode != 0
+    assert out["proc"].stdout.strip() == ""
+    assert "{" not in out["proc"].stdout and "[" not in out["proc"].stdout
+    assert len(out["cim"]) == 6 and len(out["sleeps"]) == 5
+    assert [s["milliseconds"] for s in out["sleeps"]] == [150] * 5
+    assert out["elapsed"] < 20, f"process snapshot took too long with mocked sleep: {out['elapsed']}s"
+
+
+@pytest.mark.parametrize("case", ["empty", "outside_only", "single_app", "roles_and_outside_row"])
+def test_processes_preserves_row_shape_roles_and_empty_single_multiple_snapshots(tmp_path, case):
+    if case == "empty":
+        attempts = [[]]
+    elif case == "outside_only":
+        attempts = [[
+            _proc_row(950006, "outside", command_line='"C:\\Elsewhere\\Freehand.exe"', owner={"mode": "throw"}),
+            _proc_row(950007, "outside", command_line='"C:\\Elsewhere\\Freehand.exe" --type=renderer'),
+        ]]
+    elif case == "single_app":
+        attempts = [[_app_row(950001)]]
+    else:
+        child = _child_row(950002)
+        daemon = _proc_row(
+            950003, "daemon", command_line='"C:\\Install\\resources\\freehand\\freehand.exe" web --daemon',
+        )
+        other = _proc_row(
+            950004, "daemon", command_line='"C:\\Install\\resources\\freehand\\freehand.exe" status',
+        )
+        outside = _proc_row(
+            950005, "outside", command_line='"C:\\Elsewhere\\Freehand.exe"', owner={"mode": "throw"},
+        )
+        attempts = [[outside, child, daemon, other, _app_row(950001)]]
+
+    out = _run_processes_boundary(tmp_path, attempts)
+    assert out["proc"].returncode == 0, out["error"] + out["proc"].stderr
+    raw = json.loads(out["proc"].stdout)
+    assert isinstance(raw, list)
+    assert len(out["cim"]) == 1 and out["cim"][0]["filter"] == "Name = 'Freehand.exe'"
+
+    if case == "empty":
+        assert raw == []
+        assert out["owners"] == []
+    elif case == "outside_only":
+        assert raw == []
+        assert out["owners"] == [] and out["sleeps"] == []
+    elif case == "single_app":
+        assert raw == [_expected_proc(950001, "app")]
+        assert len(out["owners"]) == 1
+    else:
+        expected = [
+            _expected_proc(950002, "child"),
+            _expected_proc(950003, "daemon"),
+            _expected_proc(950004, "other"),
+            _expected_proc(950001, "app"),
+        ]
+        assert raw == expected
+        owner_pids = [o["pid"] for o in out["owners"]]
+        assert 950005 not in owner_pids
+        assert sorted(owner_pids) == [950001, 950002, 950003, 950004]
+        assert all(o["method"] == "GetOwnerSid" for o in out["owners"])

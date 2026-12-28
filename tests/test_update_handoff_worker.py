@@ -132,8 +132,9 @@ def main():
             if staged["id"] != req_id or staged["status"] != "applying" or staged["phase"] != op:
                 return 42
             event["phase_ok"] = True
-        with (bdir / "events.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps(event) + "\n")
+        if op != "processes":
+            with (bdir / "events.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(event) + "\n")
 
         if op == "identity":
             print(json.dumps({
@@ -162,6 +163,18 @@ def main():
                 if (state.get("heal_web_after_failure") and state.get("defer_web_on_restart")
                         and staged.get("status") == "failed" and staged.get("phase") == "restart"):
                     save_json(Path(cfg["home"]) / "web.json", cfg["web"])
+            post_script = state.get("post_shutdown_rows")
+            if post_script and state.get("service_shutdown"):
+                n = state.get("post_shutdown_calls", 0)
+                state["post_shutdown_calls"] = n + 1
+                spec = post_script.get(str(n), post_script.get("*"))
+                if spec is not None:
+                    rows = [dict(r) for r in spec["rows"]]
+                    state.update(spec.get("state", {}))
+                save_json(state_path, state)
+                event["process_rows"] = rows
+            with (bdir / "events.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(event) + "\n")
             print(json.dumps(rows))
             return 0
         if op == "register":
@@ -471,8 +484,9 @@ class HandoffRig:
                 })
                 status = s["shutdown_status"]
                 if status == 200 and not s["keep_service_on_shutdown"]:
-                    rig.update_state(daemon_running=False)
-                    (rig.home / "web.json").unlink(missing_ok=True)
+                    rig.update_state(daemon_running=False, service_shutdown=True)
+                    if not s.get("keep_web_on_shutdown"):
+                        (rig.home / "web.json").unlink(missing_ok=True)
                 if status == 200 and s.get("drop_shutdown_reply"):
                     self.close_connection = True
                     return
@@ -2007,3 +2021,208 @@ def test_request_update_auto_resume_refuses_non_desktop_turn_source(rig: Handoff
     fields = _fields(capsys.readouterr().out)
     assert fields["STATUS"] == "failed" and fields["REASON"] == "desktop-turn-required"
     assert rig.resume_posts == [] and rig.events("register") == [] and rig.read_state()["tasks"] == {}
+
+
+# --- Stop boundary: Electron children outliving the app, process-changed and timeout (Group stop) ---
+
+
+def _worker_app_row(rig: HandoffRig) -> dict:
+    state = rig.read_state()
+    return {"role": "app", "pid": state["app_pid"], "started": state["app_started"]}
+
+
+def _worker_child_rows() -> list[dict]:
+    return [
+        {"role": "child", "pid": 770001, "started": 7001},
+        {"role": "child", "pid": 770002, "started": 7002},
+    ]
+
+
+def _pre_build_process_snapshots(rig: HandoffRig) -> list[list[dict]]:
+    events = rig.events()
+    build_indexes = [i for i, e in enumerate(events) if e["op"] == "build"]
+    boundary = build_indexes[0] if build_indexes else len(events)
+    return [
+        e["process_rows"] for e in events[:boundary]
+        if e["op"] == "processes" and "process_rows" in e
+    ]
+
+
+@pytest.mark.parametrize("app_in_remaining", [False, True], ids=["app_gone", "app_present"])
+def test_stop_waits_for_exiting_children_when_app_exits_before_snapshot(rig: HandoffRig, app_in_remaining):
+    mod = _module_for(rig, "stop_children_wait")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host, clock=clock)
+
+    app_row = _worker_app_row(rig)
+    child1, child2 = _worker_child_rows()
+    if app_in_remaining:
+        script = {
+            "1": {"rows": [app_row, child1, child2]},
+            "2": {"rows": [app_row, child1, child2]},
+            "3": {"rows": [child1, child2]},
+            "4": {"rows": [child1]},
+        }
+    else:
+        script = {
+            "1": {"rows": [child1, child2], "state": {"app_running": False}},
+            "2": {"rows": [child1, child2]},
+            "3": {"rows": [child1]},
+        }
+    rig.update_state(post_shutdown_rows=script)
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    result = _run_staged_worker(mod, rig, record["id"])
+
+    assert result["status"] == "succeeded" and result["phase"] == "done"
+    assert result["head"] == rig.target and rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+    assert len(rig.events("restart")) == 1 and len(rig.events("build")) == 1
+    assert pulse_state["quits"] == int(app_in_remaining)
+    assert pulse_state["quit_gate_closed"] == app_in_remaining
+
+    snapshots = _pre_build_process_snapshots(rig)
+    child_snapshots = [rows for rows in snapshots if any(r["role"] == "child" for r in rows)]
+    child_only_snapshots = [rows for rows in snapshots if rows and all(r["role"] == "child" for r in rows)]
+    assert len(child_snapshots) >= 3, f"children must be observed in remaining + >=2 closing polls: {snapshots}"
+    assert len(child_only_snapshots) >= 2, f"app must be gone while children still closing: {snapshots}"
+    assert snapshots[-1] == [], "build must not start while child processes remain"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["other_in_remaining_with_app", "unexpected_app_pid_in_remaining", "intruder_during_child_wait"],
+)
+def test_stop_rejects_unexpected_process_after_shutdown(rig: HandoffRig, case):
+    mod = _module_for(rig, "stop_process_changed")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host, clock=clock)
+
+    app_row = _worker_app_row(rig)
+    child1, _ = _worker_child_rows()
+    other_row = {"role": "other", "pid": 880001, "started": 8001}
+    if case == "other_in_remaining_with_app":
+        script = {
+            "0": {"rows": [app_row]},
+            "*": {"rows": [app_row, other_row]},
+        }
+    elif case == "unexpected_app_pid_in_remaining":
+        rogue_app = {"role": "app", "pid": app_row["pid"] + 99, "started": 8002}
+        script = {"1": {"rows": [rogue_app], "state": {"app_running": False}}}
+    else:
+        script = {
+            "1": {"rows": [child1], "state": {"app_running": False}},
+            "2": {"rows": [child1]},
+            "3": {"rows": [child1, other_row]},
+        }
+    rig.update_state(post_shutdown_rows=script)
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    retained_streams = []
+
+    def tracked_respond():
+        respond()
+        if not retained_streams:
+            paths = list(update_admission.directory().glob("prepare-*"))
+            if paths:
+                try:
+                    retained_streams.append(_open_pulse(paths[0]))
+                except (FileNotFoundError, PermissionError):
+                    pass
+
+    clock.hooks.append(lambda _seconds: tracked_respond())
+    final_pulse_bytes = b""
+    try:
+        result = _run_staged_worker(mod, rig, record["id"])
+        assert retained_streams, "worker must create a pulse file observed by the renderer"
+        retained_streams[0].seek(0)
+        final_pulse_bytes = retained_streams[0].read()
+    finally:
+        for stream in retained_streams:
+            stream.close()
+        assert list(update_admission.directory().glob("prepare-*")) == []
+
+    assert final_pulse_bytes, "retained pulse handle must expose the IPC exchange"
+    assert result["status"] == "failed"
+    assert result["phase"] == "stop" and result["reason"] == "process-changed"
+    assert pulse_state["quits"] == 0, "process-changed must be rejected before sending quit"
+    assert b" quit" not in final_pulse_bytes, "process-changed must not write quit to the pulse file"
+    assert not rig.events("build") and not rig.events("restart")
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()
+
+
+def test_stop_times_out_when_children_never_exit(rig: HandoffRig):
+    mod = _module_for(rig, "stop_children_timeout")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_request(mod, rig, host, clock=clock)
+
+    app_row = _worker_app_row(rig)
+    child1, _ = _worker_child_rows()
+    rig.update_state(post_shutdown_rows={
+        "0": {"rows": [app_row]},
+        "1": {"rows": [child1], "state": {"app_running": False}},
+        "*": {"rows": [child1]},
+    })
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+
+    stop_mono = []
+
+    def on_shutdown(_service):
+        stop_mono.append(clock.mono)
+
+    rig.shutdown_hook = on_shutdown
+    sleep_calls = []
+    real_sleep = clock.sleep
+
+    def recording_sleep(seconds):
+        if rig.service["shutdowns"]:
+            sleep_calls.append(seconds)
+        real_sleep(seconds)
+
+    clock.sleep = recording_sleep
+    result = _run_staged_worker(mod, rig, record["id"])
+
+    assert result["status"] == "failed"
+    assert result["phase"] == "stop" and result["reason"] == "stop-timeout"
+    assert pulse_state["quits"] == 0
+    snapshots = _pre_build_process_snapshots(rig)
+    assert snapshots and snapshots[0] == [app_row]
+    assert len(snapshots) >= 2 and all(rows == [child1] for rows in snapshots[1:])
+    assert stop_mono and clock.mono - stop_mono[0] >= mod.STOP_SECONDS
+    assert sleep_calls and all(s == 0.5 for s in sleep_calls)
+    assert len(sleep_calls) <= int(mod.STOP_SECONDS / 0.5) + 1
+    assert not rig.events("build") and not rig.events("restart")
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()
+
+
+def test_stop_rejects_stale_web_json_after_processes_exit(rig: HandoffRig):
+    mod = _module_for(rig, "stop_web_json_incomplete")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    rig.service["keep_web_on_shutdown"] = True
+    record = _stage_request(mod, rig, host, clock=clock)
+
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    clock.hooks.append(lambda _seconds: respond())
+    result = _run_staged_worker(mod, rig, record["id"])
+
+    assert result["status"] == "failed"
+    assert result["phase"] == "stop" and result["reason"] == "shutdown-incomplete"
+    assert pulse_state["quits"] == 1
+    assert (rig.home / "web.json").exists()
+    assert not rig.events("build") and not rig.events("restart")
+    assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()

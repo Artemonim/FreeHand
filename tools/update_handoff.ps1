@@ -29,17 +29,55 @@ $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
 function Get-InstalledProcesses {
     $app = Get-AppExe
     $daemon = Get-DaemonExe
-    foreach ($proc in Get-CimInstance Win32_Process -Filter "Name = 'Freehand.exe'") {
-        if (-not $proc.ExecutablePath) { throw 'Cannot identify a Freehand process.' }
-        $path = [IO.Path]::GetFullPath($proc.ExecutablePath)
-        if ($path -notin $app, $daemon) { continue }
-        $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
-        if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid -or $proc.SessionId -ne $sessionId -or
-            -not $proc.CommandLine) { throw 'Cannot bind the running installation to this user and session.' }
-        $role = if ($path -eq $app) {
-            if ($proc.CommandLine -match '\s--type=') { 'child' } else { 'app' }
-        } elseif ($proc.CommandLine -match '\sweb\s+--daemon\s*$') { 'daemon' } else { 'other' }
-        [ordered]@{ role = $role; pid = $proc.ProcessId; started = $proc.CreationDate.ToUniversalTime().Ticks }
+    $identifyError = 'Cannot identify a Freehand process.'
+    $bindingError = 'Cannot bind the running installation to this user and session.'
+    $maxAttempts = 6
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        # * A process can exit between enumeration and owner lookup. Never publish a partial snapshot.
+        $failure = $null
+        $rows = foreach ($proc in Get-CimInstance Win32_Process -Filter "Name = 'Freehand.exe'") {
+            $properties = $proc.PSObject.Properties
+            if (-not $properties['ExecutablePath'] -or -not $proc.ExecutablePath) {
+                $failure = $identifyError
+                continue
+            }
+            try {
+                $path = [IO.Path]::GetFullPath($proc.ExecutablePath)
+            } catch {
+                $failure = $identifyError
+                continue
+            }
+            if ($path -notin $app, $daemon) { continue }
+            try {
+                $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
+            } catch {
+                $failure = $bindingError
+                continue
+            }
+            if ($null -eq $owner -or -not $owner.PSObject.Properties['ReturnValue'] -or $owner.ReturnValue -ne 0) {
+                $failure = $bindingError
+                continue
+            }
+            # ! A confirmed mismatch must not disappear behind a retry for another row.
+            if (-not $owner.PSObject.Properties['Sid'] -or $owner.Sid -ne $sid -or
+                -not $properties['SessionId'] -or $proc.SessionId -ne $sessionId) { throw $bindingError }
+            if (-not $properties['CommandLine'] -or -not $proc.CommandLine) {
+                $failure = $bindingError
+                continue
+            }
+            if (-not $properties['ProcessId'] -or -not $proc.ProcessId -or
+                -not $properties['CreationDate'] -or $proc.CreationDate -isnot [DateTime]) {
+                $failure = $identifyError
+                continue
+            }
+            $role = if ($path -eq $app) {
+                if ($proc.CommandLine -match '\s--type=') { 'child' } else { 'app' }
+            } elseif ($proc.CommandLine -match '\sweb\s+--daemon\s*$') { 'daemon' } else { 'other' }
+            [ordered]@{ role = $role; pid = $proc.ProcessId; started = $proc.CreationDate.ToUniversalTime().Ticks }
+        }
+        if (-not $failure) { return $rows }
+        if ($attempt -eq $maxAttempts) { throw $failure }
+        Start-Sleep -Milliseconds 150
     }
 }
 
