@@ -125,7 +125,6 @@ def _missing_ci_prereqs() -> list[str]:
         "ruff",
         "coverage",
         "pip-audit",
-        "pyflakes",
         "pytest",
         "pytest-xdist",
         "packaging",
@@ -611,8 +610,6 @@ def main():
         ):
             return run_tool([sys.executable, *rest])
         raise SystemExit("fake uv: unsupported python run " + json.dumps(rest))
-    if argv[:3] == ["run", "--no-sync", "pyflakes"]:
-        return run_tool([tool("pyflakes"), *argv[3:]])
     if argv[:3] == ["run", "--no-sync", "ruff"]:
         return run_tool([tool("ruff"), *argv[3:]])
     if argv[:3] == ["run", "--no-sync", "pytest"]:
@@ -1055,6 +1052,7 @@ def _make_fixture(
     root.mkdir()
     for relative in (
         "ci.ps1",
+        "pyproject.toml",
         "PSScriptAnalyzerSettings.psd1",
         "tools/ci/build.ps1",
         "tools/ci/build.py",
@@ -1070,7 +1068,7 @@ def _make_fixture(
     ):
         _copy(ROOT / relative, root / relative)
     if lock:
-        for relative in ("pyproject.toml", "uv.lock", "src/freehand/__init__.py"):
+        for relative in ("uv.lock", "src/freehand/__init__.py"):
             _copy(ROOT / relative, root / relative)
     _write_json(root / ".ci/config.json", config or _default_config())
     _write_json(

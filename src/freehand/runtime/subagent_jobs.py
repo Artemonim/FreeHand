@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import diagnostics, message_ids, subagent_progress, subagent_usage, timers
+    from . import diagnostics, job_tree, message_ids, subagent_progress, subagent_usage, timers
     from . import subagent as relay
 else:
     import diagnostics
+    import job_tree
     import message_ids
     import subagent as relay
     import subagent_progress
@@ -123,6 +124,7 @@ class _Job:
         self.clock = self.manager.clock
         self.h = agent.h
         self.id = state.job_id
+        self.route_id = job_tree.route_id(state.provider, state.route) if state.provider and state.route else None
         self.session_id = agent.meta["session_id"]
         self.background = state.background
         self.call_id = self.id if state.batch_id else parent
@@ -173,6 +175,17 @@ class _Job:
         full = relay._diff(audit.before, snapshot, self.call.cleanup_error, audit.error)
         return full["status"] == "clean" and not full["incomplete"]
 
+    def sync_tree(self) -> None:
+        """Update the shared registry under changed. Its writer never reads manager state."""
+        upstream = self.manager.upstream
+        if upstream is not None:
+            if self.ready:
+                upstream.jobs.remove(self.id)
+            else:
+                nested = self.progress.tree if self.progress else None
+                upstream.jobs.record(self.id, self.call.provider, self.event["state"], self.created, self.last_progress,
+                                     foreground=not self.background, nested=nested, route_id=self.route_id)
+
     def _poll_progress(self, attempt: dict[str, Any]) -> bool:
         assert self.progress is not None
         advanced = self.progress.poll(attempt)
@@ -187,6 +200,9 @@ class _Job:
                 self.last_progress = self.next_warning = now
             silent = self.silent(now)
             changed = self.background and silent != (self.event["state"] == "no_progress")
+            # * Descendants can start or stop waiting without making progress.
+            if not changed:
+                self.sync_tree()
         if advanced and self.manager.upstream is not None:
             self.manager.upstream.publish(now)
         if changed:
@@ -209,6 +225,7 @@ class _Job:
                     self.progress = relay.AcpProgress(self.call.relay_session)
                 else:
                     self.progress = relay.RawProgress(freehand=freehand)
+                self.sync_tree()
         try:
             while not exited():
                 self._check_cancel()
@@ -244,6 +261,7 @@ class _Job:
                 self.progress.close()
             with self.manager.changed:
                 self.progress = None
+                self.sync_tree()
 
     def _wait_report(self, attempt: dict[str, Any], exited: Callable[[], bool], deadline: float,
                      idle_deadline: float, report: Path) -> None:
@@ -522,6 +540,7 @@ class Manager:
                 event = dict(event, journal_error=str(exc)[:500])
             with self.changed:
                 job.event = event
+                job.sync_tree()
                 self.changed.notify_all()
             previous = getattr(self.local, "publishing", False)
             self.local.publishing = True
@@ -563,6 +582,8 @@ class Manager:
             self._publish(job, "terminal", status=result["status"], result=result,
                           usage=job.call.usage, duration_s=round(job.call.duration_s, 3))
         finally:
+            if not job.ready and self.upstream is not None:
+                self.upstream.jobs.remove(job.id)
             self.workspace.release(job)
             try:
                 if job.background:
@@ -741,6 +762,16 @@ class Manager:
             jobs = list(self.jobs.values())
         self._signal(jobs)
 
+    def _wait_settled(self, jobs: list[_Job]) -> None:
+        remaining = [job for job in jobs if not job.settled]
+        if not remaining:
+            return
+        with contextlib.ExitStack() as waiting:
+            if self.upstream is not None:
+                waiting.enter_context(self.upstream.jobs.waiting(job.id for job in remaining))
+            while any(not job.settled for job in remaining):
+                self.changed.wait(_POLL_S)
+
     def drain(self, *, cancel: bool = False) -> None:
         with self.changed:
             jobs = [job for job in self.jobs.values() if job.background and not job.settled]
@@ -748,8 +779,7 @@ class Manager:
             self._signal(jobs)
         if not getattr(self.local, "publishing", False):
             with self.changed:
-                while any(not job.settled for job in jobs):
-                    self.changed.wait(_POLL_S)
+                self._wait_settled(jobs)
 
     def background(self, parent: str, args: dict[str, Any], states: list[relay._Call]) -> str:
         jobs = self._new(parent, args, states)
@@ -868,10 +898,19 @@ class Manager:
 
     def _snapshot(self, jobs: list[_Job], action: str, *, status: str = "ok", reason: str = "") -> dict[str, Any]:
         completed, cancelled, running = [], [], []
+        routes = None
         now = self.clock.monotonic()
         for job in jobs:
             if not job.ready:
-                running.append(job.view(now))
+                row = job.view(now)
+                if action == "status" or reason == "no_progress":
+                    tree = job.progress.tree if job.progress else None
+                    if routes is None and tree and tree["children"]:
+                        # * The tool validates the session catalog before entering the wait loop.
+                        cfg = self.agent.cfg.get("subagent") or {}
+                        routes = job_tree.route_index(cfg.get("models") or {})
+                    row.update(job_tree.view(tree, now, routes))
+                running.append(row)
                 continue
             result = job.event["result"]
             if action != "wait" and result["status"] == "cancelled":
@@ -902,11 +941,11 @@ class Manager:
             jobs = self._select(job_ids, "cancel")
         self._signal(jobs)
         with self.changed:
-            while any(not job.settled for job in jobs):
-                self.changed.wait(_POLL_S)
+            self._wait_settled(jobs)
             return self._collect(jobs, "cancel")
 
-    def _wait(self, jobs: list[_Job], wait_for: str, timeout: int | None) -> dict[str, Any]:
+    def _wait(self, jobs: list[_Job], wait_for: str, timeout: int | None,
+              waiting: contextlib.ExitStack | None) -> dict[str, Any]:
         deadline = self.clock.monotonic() + timeout if timeout is not None else None
         # * Explicit IDs include delivered children even after the last sibling finishes.
         if wait_for == "any":
@@ -937,6 +976,9 @@ class Manager:
                 return self._collect(jobs, "wait", status="timed_out", reason="no_progress")
             if deadline is not None and now >= deadline:
                 return self._collect(jobs, "wait", status="timed_out", reason="timeout")
+            if waiting is not None and self.upstream is not None:
+                waiting.enter_context(self.upstream.jobs.waiting(job.id for job in remaining))
+                waiting = None
             self.changed.wait(_POLL_S if deadline is None else min(_POLL_S, deadline - now))
 
     def tool(self, args: dict[str, Any]) -> str:
@@ -950,7 +992,8 @@ class Manager:
             jobs = self._select(ids, action)
             if action == "wait":
                 start = self.clock.monotonic()
-                result = self._wait(jobs, args.get("wait_for", "all"), args.get("timeout_s"))
+                with contextlib.ExitStack() as waiting:
+                    result = self._wait(jobs, args.get("wait_for", "all"), args.get("timeout_s"), waiting)
                 result.update(waited_s=round(max(0, self.clock.monotonic() - start), 1),
                               now=timers.local(self.agent.timers.wall()))
             else:

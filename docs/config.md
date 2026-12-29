@@ -231,8 +231,24 @@ absent.
 Every route accepts `timeout_s` and `idle_timeout_s` in seconds (1–86400). The total limit defaults to
 `subagent.default_timeout_s` (600). The idle limit is off by default. Dsh and Kimi count ACP text,
 thoughts and advancing tool stages. Other providers count growth of their own stdout or stderr.
-A Freehand child can also report measured progress from nested subagents while it waits for them.
-This measures activity and can miss silent work, including Claude calls that emit only a final JSON result.
+A Freehand child also reports progress from nested subagents and growth of active `bash_jobs` logs,
+including foreground commands before automatic handoff. The command header does not count. Both managers
+share one rate-limited integer counter, `AGENTRELAY_TEMP/freehand-progress`. Launches, live processes,
+polling and snapshots never advance it. Silent work can still trigger a warning, including Claude calls
+that emit only a final JSON result.
+
+In `subagent_jobs` status and `reason: "no_progress"` responses, each running entry includes `children`
+and `waiting_on`. The latter lists IDs of direct foreground jobs and targets of blocking waits, not every
+background job. Each child shows its kind, ID, state, `age_s`, `idle_s` and subagent `route` or shell
+`description`, with the same nesting for deeper jobs. For subagents, the snapshot can include a 16-hex-digit
+identifier derived from the provider and route alias. The parent shows an alias from its own `subagent.models`
+only when exactly one route with the same provider matches that identifier. Otherwise, including when the
+identifier is absent, `route` shows the provider. `children_truncated` flags omitted jobs. Only the
+current verified Freehand attempt can supply this tree, via `AGENTRELAY_TEMP/freehand-jobs.json` (8 KiB,
+16 jobs, four levels, at most four writes per second). It contains no command text, output, prompts, paths,
+route aliases or user descriptions. Changes can lag until the next write and poll, but ages and idle times
+advance between snapshots. Missing or invalid snapshots yield empty lists without changing progress detection,
+timeouts or result delivery.
 
 With `subagent.auto_background: true` (the default), a foreground job reaching its inherited limit
 continues in the background if it made progress within the idle window, or the last 300 seconds

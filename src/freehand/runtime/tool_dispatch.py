@@ -179,11 +179,9 @@ def tool_end(agent: Any, call: _ToolCall, result: str, *, cancelled: bool = Fals
             metadata["usage"] = call.prepared[0].usage
             structured = dict(structured, usage=metadata["usage"])
         if call.name == "bash_jobs":
-            # * A failed command inside a successful status query is not a failure of the query itself.
+            # * Neither a wait deadline nor an inner command failure means the query itself failed.
             status = structured["status"]
-            if status == "timed_out":
-                call.error_kind = "timeout"
-            elif status == "cancelled":
+            if status == "cancelled":
                 call.error_kind = "interrupted"
             elif status == "error" and not call.error_kind:
                 call.error_kind = "runtime_error"

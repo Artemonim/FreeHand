@@ -83,7 +83,7 @@ def main():
             cmd = [sys.executable, "-m", "pytest", *rest[1:]]
         elif rest[0] == "coverage":
             cmd = [sys.executable, "-m", "coverage", *rest[1:]]
-        elif rest[0] in ("pyflakes", "ruff"):
+        elif rest[0] == "ruff":
             return 0
         else:
             print("unsupported uv shim command: " + repr(rest[:2]), file=sys.stderr)

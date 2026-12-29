@@ -14,7 +14,7 @@ from freehand.runtime.agent import Agent
 from waiting import wait_until
 from test_provider_http import route_https_to_loopback
 
-client = api.client
+client = api.project
 SHELL_TOOLS = {"bash", "powershell", "pwsh", "cmd"}
 # * Captured before the autouse home fixture silences titles: the default-path test restores the real switch.
 REAL_AUTO_TITLES = session.auto_titles
@@ -34,7 +34,7 @@ def chat_session(tmp_path, srv, **config):
 
 @pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
 def test_automatic_title_call_has_no_tools_and_leaves_the_ordinary_agent_unchanged(
-        client, tmp_path, monkeypatch, provider):
+        client, monkeypatch, provider):
     monkeypatch.setattr(session, "auto_titles", REAL_AUTO_TITLES)
     if provider == providers.RESPONSES:
         srv = FakeResponses([[say("The ordinary answer.")], [say("A useful title")], [say("The follow-up.")]])
@@ -46,7 +46,7 @@ def test_automatic_title_call_has_no_tools_and_leaves_the_ordinary_agent_unchang
         session.save_setting("model", "fixture-model")
         session.save_setting("api_base", srv.url)
         session.save_setting("progress_updates", True)
-        session.set_trust(tmp_path, True)
+        session.set_trust(client.hub.cwd, True)
         status, made = client.request("/api/sessions", {})
         assert status == 200, made
         sid = made["id"]

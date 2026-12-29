@@ -201,7 +201,7 @@ def tools() -> dict:
         ).strip()
         if not result[name]:
             raise ValueError(f"No version returned by {name}")
-    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest", "pytest-xdist"):
+    for name in ("ruff", "coverage", "pip-audit", "pytest", "pytest-xdist"):
         try:
             result[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError as exc:

@@ -829,31 +829,33 @@ def test_bash_jobs_error_events_once_and_read_side_projection(tmp_path):
         agent.cancel()
         srv.close()
 
-    error_rows = {r["call_id"]: r for r in _rows(agent.h, "tool_error")}
-    expected_kinds = {"bj_timeout": "timeout", "bj_unknown": "runtime_error"}
+    rows = {}
     for call_id in ("bj_timeout", "bj_unknown"):
         matches = [r for r in _rows(agent.h)
                    if r.get("call_id") == call_id and r["kind"] in ("tool_result", "tool_error")]
-        assert len(matches) == 1 and matches[0]["kind"] == "tool_error"
+        assert len(matches) == 1
         row = matches[0]
+        rows[call_id] = row
         assert row["tool"] == "bash_jobs" and isinstance(row["result"], dict)
-        assert "error" not in row and row["error_kind"] == expected_kinds[call_id]
+        assert "error" not in row
         model_item = next(it for it in json.loads((agent.h / "transcript.json").read_text())["items"]
                           if it.get("type") == "function_call_output" and it.get("call_id") == call_id)
         assert json.loads(model_item["output"]) == row["result"]
 
-    timeout_row = error_rows["bj_timeout"]
+    timeout_row, unknown_row = rows["bj_timeout"], rows["bj_unknown"]
+    assert timeout_row["kind"] == "tool_result" and "error_kind" not in timeout_row
     assert timeout_row["result"]["status"] == "timed_out"
-    assert error_rows["bj_unknown"]["result"]["status"] == "error"
+    assert unknown_row["kind"] == "tool_error" and unknown_row["error_kind"] == "runtime_error"
+    assert unknown_row["result"]["status"] == "error"
 
     # * Readers project structured bash_jobs failures as paired tool results, not tool errors.
-    for row in (timeout_row, error_rows["bj_unknown"]):
+    for row in rows.values():
         found, _ = session_history.run(agent.h, {"msg_id": row["msg_id"]})
         assert found["messages"] and all(m["kind"] == "tool_result" for m in found["messages"])
 
     pairs = list(export.paired_journal(agent.h))
     timeline = list(export.timeline(agent.h))
-    for call_id, row in (("bj_timeout", timeout_row), ("bj_unknown", error_rows["bj_unknown"])):
+    for call_id, row in rows.items():
         pair = next((p for p in pairs if p[0].get("call_id") == call_id and p[0].get("kind") == "tool_call"), None)
         assert pair is not None and pair[1] is not None
         assert pair[1]["kind"] == "tool_result" and pair[1]["result"] == row["result"]
@@ -862,8 +864,8 @@ def test_bash_jobs_error_events_once_and_read_side_projection(tmp_path):
         paired_payload = (entry["result"].get("result") if isinstance(entry["result"].get("result"), dict)
                           else entry["result"])
         assert paired_payload == row["result"]
-    # * Raw journal retains tool_error for accounting; only readers project tool_result.
-    assert _rows(agent.h, "tool_error") and timeout_row["kind"] == "tool_error"
+    # * Read-side projection must not alter journal accounting.
+    assert _rows(agent.h, "tool_error") == [unknown_row] and timeout_row in _rows(agent.h, "tool_result")
 
 
 def _last_tool_json(srv, tool_name: str) -> dict:
@@ -1060,7 +1062,7 @@ class _MultiModeWS:
                                 break
                             for ev in evs[:-1]:
                                 send(ev)
-                            srv.held.put(index)
+                            srv.held.put((index, evs[0]["response"]["id"]))
                             steer = inbox.get(timeout=10)
                             if not isinstance(steer, dict) or steer.get("type") != "response.steer":
                                 ok = False
@@ -1107,10 +1109,21 @@ def test_ws_three_segment_steer_chain_and_next_full_request_isolated(tmp_path):
         agent = _ws_agent(tmp_path, srv)
         assert agent.submit("warmup") == ("replied", "warm reply")
 
+        created: queue.Queue[str] = queue.Queue()
+
+        def observe_segment(kind, data):
+            if kind == "response.created":
+                created.put(data["response"]["id"])
+
+        agent.stream_listener = observe_segment
+
         def two_steers():
             for expected, text in enumerate(("steer one", "steer two")):
-                index = srv.held.get(timeout=10)
+                index, response_id = srv.held.get(timeout=10)
                 assert index == expected
+                # * A server flush alone does not mean the client has confirmed the previous steer.
+                observed_id = created.get(timeout=10)
+                assert observed_id == response_id
                 agent.queue_message(text)
 
         with ThreadPoolExecutor(max_workers=1) as pool:

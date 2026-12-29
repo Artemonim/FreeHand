@@ -877,7 +877,16 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         with _StallWatch(tracker, stall_timeout(agent)) as watch:
                             return read_stream(watch.lines(resp))
-                    return json.loads(resp.read().decode("utf-8"))
+                    raw = resp.read()
+                    # * Socket shutdown can look like clean EOF when the response has no declared length.
+                    cancel = getattr(agent, "_cancel", None)
+                    cancelled = cancel is not None and cancel.is_set()
+                    try:
+                        return json.loads(raw.decode("utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        if cancelled:
+                            raise OSError("cancelled") from exc
+                        raise
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:

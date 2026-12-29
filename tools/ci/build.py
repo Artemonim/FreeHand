@@ -80,7 +80,7 @@ def run(command, *, cwd=ROOT, env=None, capture=False, silent=False) -> str:
             f"{subprocess.list2cmdline(args[:5])} exited {result.returncode}"
         )
     if silent and (result.stdout or result.stderr):
-        raise RuntimeError("pyflakes must produce no output")
+        raise RuntimeError("ruff check must produce no output")
     if capture and not (result.stdout or b"").strip():
         raise RuntimeError(f"{args[0]} returned empty stdout")
     return result.stdout.decode("utf-8") if capture else ""
@@ -200,7 +200,7 @@ def self_check() -> dict:
     read_baseline(config()["line_limit"])
     owned = ci_python()
     check_python(owned, "py_compile")
-    run([*UV, "pyflakes", *owned], silent=True)
+    run([*UV, "ruff", "check", "--quiet", *owned], silent=True)
     note = "PowerShell, Python, toolchain and CI settings verified"
     if psa == "hit":
         note += " (PSScriptAnalyzer: cache hit)"
@@ -216,8 +216,20 @@ def fmt() -> dict:
 
 def lint() -> dict:
     """Match the upstream lint contract, including silence on success."""
-    run([*UV, "pyflakes", "src", "tests", ".github/scripts", "tools/ci"], silent=True)
-    return outcome("pyflakes clean")
+    run(
+        [
+            *UV,
+            "ruff",
+            "check",
+            "--quiet",
+            "src",
+            "tests",
+            ".github/scripts",
+            "tools/ci",
+        ],
+        silent=True,
+    )
+    return outcome("ruff check clean")
 
 
 def line_limits() -> dict:

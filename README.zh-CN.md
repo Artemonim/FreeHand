@@ -218,7 +218,7 @@ Freehand 是一个以你的权限运行的本地工具。它没有沙箱，也�
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
 uv sync --extra dev
-uv run pyflakes src tests
+uv run ruff check --quiet src tests
 uv run pytest -q
 ```
 

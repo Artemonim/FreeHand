@@ -36,7 +36,9 @@ been resumed or removed. It does not reconstruct missing measurements from old s
   JSON also includes the throttle wait count. Drops and compactions are sums. The limit column counts
   `subscription_sharing_usage_limit_exceeded`. The error breakdown counts one final code per unsuccessful job.
   A code absent from `error_codes` has no recorded occurrences.
-- Each of `edit_file`, `write_file` and `bash` shows calls, overall error percentage and percentages by kind.
+- `edit_file`, `write_file`, `bash`, `powershell` and `cmd` show calls, overall error percentage and percentages
+  by kind. The table shows only shell tools with recorded calls. JSON includes all five tools. Both `pwsh` and
+  Windows PowerShell use the `powershell` tool.
   Each percentage uses calls for which the error tally is available (`measured_calls`) as its denominator.
   For example, two `no_match` errors in ten measured edits give 20% even if there were other errors.
   JSON includes counts and percentages for each observed kind.
@@ -76,6 +78,8 @@ Partial data can understate event counts and peaks.
 - `tool_calls_by_name` counts `tool_call` records. `tool_errors_by_name` counts `tool_error` records with
   `total` and `by_kind` per tool. Unknown names and categories map to `unknown`. A killed shell command or
   a structured subagent failure recorded as `tool_result` stays a result. A failed `bash_jobs` query counts once.
+  A `bash_jobs` wait that reaches its total or idle timeout (including a zero-second poll) returns `timed_out`
+  as a `tool_result`, not a `tool_error`.
 
 On resume, the parent captures cumulative counters, the journal byte offset and a suffix fingerprint
 before launch. Only nondecreasing counter deltas and new journal records qualify. Earlier calls establish
@@ -96,6 +100,8 @@ text, then signed Google tool calls. `ws_continuation=true` identifies an additi
 
 `model_error` records one failed attempt with `terminal`, `error_type`, `code`, `status` (0 if unavailable),
 `transport`, `auth_kind`, last input size (`input_tokens_last`) and prior retry time (`retried_s`).
+Stopping a request does not count the resulting socket or stream interruption as a model error. Earlier failed
+attempts, such as an overflow that triggered a summary, still count.
 `model_retry_wait` records `layer`, one-based `attempt`, `status`, `code` and planned seconds (`wait_s`).
 `transport_fallback` marks a switch from WebSocket to HTTP. The corresponding `message`, `reason` and
 `detail` fields use structural error categories or fixed descriptions. Session counters

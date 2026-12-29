@@ -374,7 +374,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         work.mkdir()
         (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
         shutil.copyfile(session.PROMPT, sdir / "prompt.md")
-        context = session.context_block(work, project=False, model=model)
+        context = session.context_block(work, project=False, model=model,
+                                        command_shell=runtime.effective_command_shell(run_cfg))
         (sdir / "task.md").write_text(context + CHECK_TASK + "\n", encoding="utf-8")
         (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
         agent = runtime.Agent(sdir)
@@ -546,7 +547,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         original = task.strip()
         preamble = {}
         task = usercommands.expand_headless(cwd, original, trusted, preamble=preamble)
-        context = session.context_block(cwd, project=trusted, model=agent.cfg.get("model"), preamble=preamble)
+        context = session.context_block(cwd, project=trusted, model=agent.cfg.get("model"),
+                                        command_shell=agent.command_shell, preamble=preamble)
         (d / "task.md").write_text(context + task + "\n", encoding="utf-8")
         rc, summary = headless.run_headless(d, stderr=sys.stderr, json_out=json_out, task_display=original,
                                             preamble=preamble)
@@ -1179,8 +1181,18 @@ def _run_cli(args: argparse.Namespace, windows: bool) -> int:
             return _headless_error("Run a headless Windows session without --fork.", as_json=args.json)
     # * Web owns startup migration so its recovery panel can open even with a broken config.
     if args.command == "web":
-        if windows and (problem := _command_shell_problem("bash")):
-            return _headless_error(problem, as_json=args.json)
+        if windows:
+            recovery = False
+            try:
+                saved = session.read_settings().get("command_shell")
+            except session.SettingsError:
+                # * Shell discovery must not block recovery, even with an explicit override.
+                saved, recovery = None, True
+            kind = args.command_shell or saved or "bash"
+            if problem := _command_shell_problem(kind):
+                if not recovery:
+                    return _headless_error(problem, as_json=args.json)
+                print(problem, file=sys.stderr)
         return int(args.func(args))
     settings = session.migrate_settings()
     if any(session.legacy.unsupported(p["config"]) for p in settings["connections"].values()):

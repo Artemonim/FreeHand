@@ -1331,7 +1331,7 @@ class Controller:
             display = asked
             preamble = dict(preamble or {})
             text = session.context_block(self.cwd, project=trusted, model=self.agent.cfg.get("model"),
-                                         preamble=preamble) + text
+                                         command_shell=self.agent.command_shell, preamble=preamble) + text
         if text is not None:
             ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record, agent=self.agent)
             self._last_snap = self.agent.tools_gate = ready

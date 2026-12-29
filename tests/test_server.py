@@ -1178,14 +1178,16 @@ def test_a_name_is_cleaned_of_what_models_wrap_it_in():
     assert session.clean_title("# Plans") == "Plans" and session.clean_title("") == ""
 
 
-def test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_of_the_last_one(tmp_path, client):
-    other = tmp_path / "other"
+def test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_of_the_last_one(project):
+    client = project
+    cwd = project.hub.cwd
+    other = cwd / "other"
     other.mkdir()
-    here, there = str(tmp_path.resolve()), str(other.resolve())
+    here, there = str(cwd.resolve()), str(other.resolve())
     srv = FakeResponses([[call("bash", 1, command="sleep 1.5")], [say("one")], [say("two")], [say("three")]])
     try:
         session.save_setting("api_base", srv.url)
-        for folder in (tmp_path, other):
+        for folder in (cwd, other):
             session.set_trust(folder, True)
 
         def listed():

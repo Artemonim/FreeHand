@@ -287,9 +287,9 @@ def test_legacy_anthropic_and_copilot_open_read_only_through_web_and_cli_export(
     journal = [
         {"ts": 1000.0, "turn": 1, "kind": "user", "text": "Anthropic question", "images": 1},
         {"ts": 1001.0, "turn": 1, "kind": "assistant", "text": "Anthropic answer"},
-        {"ts": 1002.0, "turn": 1, "kind": "tool_call", "tool": "bash", "call_id": "c1", "turn": 1,
+        {"ts": 1002.0, "turn": 1, "kind": "tool_call", "tool": "bash", "call_id": "c1",
          "args": json.dumps({"command": "echo ok"})},
-        {"ts": 1003.0, "turn": 1, "kind": "tool_result", "tool": "bash", "call_id": "c1", "turn": 1,
+        {"ts": 1003.0, "turn": 1, "kind": "tool_result", "tool": "bash", "call_id": "c1",
          "exit_code": 0, "duration_s": 0.1, "output": str(output)},
         {"ts": 1004.0, "turn": 1, "kind": "assistant", "text": "Anthropic final"},
         {"ts": 1005.0, "turn": 1, "kind": "turn_end", "status": "done"},

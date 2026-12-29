@@ -334,7 +334,7 @@
     учёт с этого момента захватывает все её команды, в отличие от фильтра по форме `rev-parse`.
     Пересмотреть при изменении границы ответа или появлении сторонних команд Git внутри этого интервала.
 
-- [ ] **R.5c. Багфиксы харнесса, точность экономики, `pwsh`, `ruff` CI и ранняя наблюдаемость субагентов (до `R.6`)** [mixed: split by routing tag]
+- [x] **R.5c. FreeHand: харнесс, экономика, `pwsh`, Ruff и мониторинг субагентов до R.6** [mixed: split by routing tag]
   *(Выполнять в 2–3 чистых зелёных коммитах по зонам: Standard — учёт/экономика, runtime/shell/диагностика и CI/lint `ruff`; `[route: no-openai]` — `subagent_audit` и `read_only` tools.)*
   - **Учёт стоимости и экономика команды (`runtime/subagent_usage.py`, `runtime/subagent.py`, `runtime/subagent_jobs.py`, `runtime/keepalive.py`, `runtime/model_pricing.py`, `textutil.py`, `export.py`, `stats.py`):**
     - **Потеря нижней границы дельты на `resume_id` (`prev_known → cur_lower`, пересмотр кейса `higher-lower` из `FA1` по инциденту `ba0586`):** в `_advance_direct_cost` (`subagent_usage.py:611–615`) при **строгом** `cur_value > prev_value` не сбрасывать подтверждённый прирост в `None`, а фиксировать нижнюю границу прироста `round(cur_value - prev_value, 9)` с `cost_lower_bound=True` / `cost_known=False`; при равенстве `cur_value == prev_value` сохранить re-anchor без дельты (`None, False, False`, соблюдая `FA2-1` «новой суммы без прироста нет»), сохранив защиту от регрессии `cur < prev` и двойного счёта. Это осознанный пересмотр кейса `higher-lower` из закрытого решения `R.5 / FA1`: обновить Protected Expectation в `tests/test_reborn_r5_usage.py:388–435` (`test_fa1_known_to_lower_resume_reanchors_without_gap_charge`). В nested-функции `_advance_descendants` переход `full → lower` (`subagent_usage.py:435–450`) уже считает нижнюю дельту — не ослаблять fail-closed ветки `436–442` и `459–463` (`C3`/`FA2-1`), дополнительно проверить/покрыть регрессионным тестом переходы `full/mixed/lower → mixed` (`:459–463`).
@@ -361,10 +361,36 @@
       - заменить **оба** вызова `pyflakes` в `tools/ci/build.py` (`self_check()` на `:203` и `lint()` на `:219`) на `[*UV, "ruff", "check", "--quiet", ...]` (без `--quiet` `ruff check` печатает `All checks passed!` и падает на контракте `silent=True` в `build.py:82–83`), обновить сообщение ошибки на `:83`, текст результата на `:220` и **удалить `"pyflakes"`** из кортежа в `tools/ci/inputs.py:204` (где `"ruff"` уже присутствует, без дублирования);
       - в `.github/workflows/ci.yml` заменить шаг линта на `:44` на `uv run --no-sync ruff check --quiet src tests .github/scripts tools/ci`, **сохранив** на `:54` собственный флаг `actionlint -pyflakes=`;
       - синхронно обновить тесты (`tests/test_release_workflows.py:47, 168`, `tests/test_local_ci.py:128, 583–584`, `tests/test_ci_calibration_driver.py:331` — удалить `"pyflakes"` без дублирования `"ruff"`, `tests/test_ci_calibration_build.py:108`) и документацию (`docs/ci.md:137`, `CONTRIBUTING.md:33`, `README.md:250` + локализованные `README.*.md`, `.github/PULL_REQUEST_TEMPLATE.md:22`, `CI_TODO.md:688`); стадия `lint` ускоряется с ~7.7 с до ~0.2 с. *(Селективный `-Fast` `test_impact`, очередь и `linux-posix` ведутся в `CI_TODO.md` MC3–MC5; точечные ускорения медленных тестов выбирать по `--durations=50` и данным `duration_plugin.py`.)*
-    - *(Связанная внешняя задача в отдельном репозитории `G:\GitHub\AgentRelay`, тестируется и коммитится по правилам `AgentRelay`: `Invoke-Agent.ps1:4119` `RequireStatus` — допускать/нормализовать markdown-обрамление вроде `` `STATUS: complete` `` без ложного exit 1.)*
+    - [ ] **Отдельная внешняя задача** в `G:\GitHub\AgentRelay` (тесты и коммит по правилам `AgentRelay`):
+      `Invoke-Agent.ps1:4119` `RequireStatus` — допускать/нормализовать markdown-обрамление вроде
+      `` `STATUS: complete` `` без ложного exit 1. В поставку FreeHand не входит.
   - **Изоляция и аудит `read_only` субагентов** [route: no-openai] (`runtime/agent.py:591–598, 1308–1309, 2765`, `runtime/tool_dispatch.py:299–317`, `runtime/subagent.py:1029–1042, 1572–1586`, `runtime/tools_registry.py:210–229`):
     - **Сохранение `clean` при пустом diff и параллельной read-only активности родителя:** в `subagent.py:1572–1586` при `before == after` (`0` изменений дерева, `incomplete == false`) и только `concurrent_parent_activity` (из `agent.py:2765` / `tool_dispatch.py:317`) не понижать `integrity.status` из `"clean"` в `"observed"` (сохраняя информационный флаг `concurrent_parent_activity_in_same_cwd: true` и ясное поле `reason`); для **`mixed`** (параллельный `read_write` sibling) поведение `"observed"` **сохранить** (защищённый тест `tests/test_subagent.py:5499`), при `changed` по-прежнему переводить в `"observed"` вместо ложного `violation`, сохраняя fail-closed защиту для `incomplete`, и обновить `docs/subagents.md:405, 433–435`.
     - **Физическое отключение пишущих файловых инструментов в `mode="read_only"`:** в `subagent.py:1029–1042` (`_launch_env`) вынести существующую проверку `if state.mode == "read_only": env[_shellenv.ENV_SUBAGENT_READ_ONLY] = "1"` из ветки `else` наружу — для **всех** дочерних процессов с `mode="read_only"` независимо от `_delegation_blocked` (сохраняя провайдер-независимый контракт `tests/test_subagent.py:3786` и оставляя `mode="no_tools"` без `ENV_SUBAGENT_READ_ONLY`); внутри дочернего процесса FreeHand завести **отдельный флаг** (например `subagent_read_only` по `ENV_SUBAGENT_READ_ONLY=1`, **не переиспользуя `Agent.read_only`** из `agent.py:567, 3057`, который отвечает за legacy-сессии!) и пробросить его в `Agent.tools` (`agent.py:591–598`) → `tools_registry.compose_session_tools` (`:210–229`), в `tool_dispatch.py:299–308` (`run_file_tool`, отклонение вызовов) и в `agent.py:1308–1309` (`_apply_prompt_notes`, чтобы не впрыскивать `_filetools.PROMPT_NOTE` с «Prefer write_file / Use edit_file» в read-only субагента); обновить защищённые ожидания в `tests/test_subagent.py:3790, 3911` (сейчас проверяют `trace["read_only"] is None` при `_delegation_blocked=True`; ожидание на `:3883` для `mode="no_tools"` **не менять** — там `read_only` остаётся `None`) и `tests/test_tool_descriptions.py`.
+
+  **Решения R.5c (2026-12-29) и условия пересмотра:**
+  - `6c07f91`: расходы диалога, команды и пинги разделены. У проверенного `k3.2-flash` на Kimi Coding
+    цена определялась; неизвестные адреса не приравнивать к этому сервису. См. `docs/config.md`.
+    **Defer F2:** при продолжении извне следующий успешный `resume` может учесть прирост с последнего
+    подтверждения всей цепочки, включая внешнюю работу. Смена базы на начало попытки может потерять
+    расходы после сбоя. Пересмотреть при доказанном дубле, пропуске или требовании учёта по попыткам.
+  - **Risk Accepted:** неполные подтверждения могут дать недоучёт или отсутствие `≈`; не приписывать
+    чужие расходы. Не создавать заново перемещённый в корзину каталог ради позднего пинга. Защита от
+    холодных пингов не переживает перезапуск. Пересмотреть при подтверждённой потере или серии промахов.
+  - `9639dc6`: в дереве ожидания указывать маршрут из каталога родителя только при однозначном совпадении,
+    иначе провайдера; для команд — имя оболочки. Снимок не означает прогресс. **Risk Accepted:** сбой
+    последней записи может оставить устаревшее дерево; не блокировать команды ради диагностики.
+    При `Stop` повреждённый JSON в момент обрыва может быть неотличим от отмены. Вернуться к этим случаям
+    при наблюдаемом ложном статусе или потере диагностики. Проверки CI и их ограничения — в `CI_TODO.md`.
+  - **Undo:** три отложенных случая в начале трека остаются открытыми. Для старых снимков проверять удаления
+    вручную. Сохранять файлы внутри исключённого корня, даже если они новые. При ошибке учёта имён, включая
+    не-UTF-8 на POSIX, безопаснее отказаться от снимка. **Risk Accepted:** если исключена вся папка (`./`),
+    Undo может быть пустым; при пустом плане в предварительном сравнении возможна ложная отметка удаления.
+    Пересмотреть при расхождении с восстановлением. **Defer:** при измеренном замедлении проверить большие
+    деревья под правилами предков и `.git/info/exclude`. Не размещать `FREEHAND_HOME` внутри проекта теста.
+  - [route: no-openai] `306fe04`: запрет файловой записи в `read_only` не делает shell песочницей.
+    Одновременный вызов родителя сам по себе не нарушает чистоту полного пустого diff; сохранить `observed`
+    при смешанной работе и отказ при неполном аудите. Контракт — `docs/subagents.md`.
 
 - [ ] **R.5d. Ускорение работы агентов, защита контекста и фильтр зон/инструментов (до `R.6`)** [mixed: split by routing tag]
   *(Выполнять в 3 независимых зелёных коммитах: (1) AX-инструменты `file_tools` / `cwd` / компактный `subagent_jobs` / `include_checkpoints`; (2) защита контекста и анти-loop `3.18 → 3.17 + 3.6 + 3.19`; (3) `[route: no-openai]` фильтр зон `allowed_models` + ролевые профили `allowed_tools` из `4.2`.)*
@@ -402,7 +428,12 @@
   - **Извлечение полного инвентаря не-IDE backend-контрактов до удаления `workbench.py` / `gitflow.py`:**
     - перенести в чистые core-модули и `/api/*` **все** сохраняемые не-IDE операции: ошибки/валидацию (`WorkbenchError`, `require`, `endpoint`, `validate_advanced`, `locked`), Git worktree и ветки (`worktree.py`: `new_worktree`, `in_related_worktree`, `summary`, `default_branch`, `web_url`, `main_worktree`, `pull_request`, `forget_pull_request`, `quick_action`, `commit_all`, `push`, `create_pr`, `merge_back`, `switch`, `branch`, `git`/`run`/`git_root`), `idle_folder`, `config_problem` / `repair-config`, а также все не-IDE действия (`connections*`, `limits`, `limits-install`, `skills` / `skill`, `tasks` / `activity`, `usage`, `health`, `workspaces`, `trash`, `restore`, `cleanup`, `purge`, `advanced`, `endpoint-key`, `model-metadata`, `save-as`, `promote`, `ui-state`).
   - **Сквозная интеграция сборки и упаковки (до переключения UI):**
-    - проект `web-ui/` (TypeScript strict, React, Vite, `vitest` — строго MIT/Apache-2.0 зависимости, `web-ui/package-lock.json`, лицензионный/`npm audit` и обновление `THIRD_PARTY_NOTICES.md`);
+    - проект `web-ui/` (TypeScript strict, React, Vite, `vitest`, `web-ui/package-lock.json`), обязательная
+      проверка лицензий прямых и транзитивных зависимостей, `npm audit` и обновление `THIRD_PARTY_NOTICES.md`;
+      для поставляемого кода — MIT/Apache-2.0. В сборочной цепочке Vite 7 допустимы также `picocolors@1.1.1`
+      (ISC) и `source-map-js@1.3.0` (BSD-3-Clause) с сохранением уведомлений. По решению Архитектора от
+      2026-12-29 исключить AGPL/GPL и иные лицензии, явно ограничивающие свободу действий с продуктом;
+      новые или неясные условия проверять отдельно;
     - сборка в `src/freehand/web_dist/`, рекурсивная раздача вложенных hashed assets и SPA-fallback с CSP в `server.py`, включение `web_dist/**/*` в `pyproject.toml` package-data (wheel/sdist) и сохранение WAV-пути для `notify_sound.py`; явно определить способ доставки `web_dist` для установки/обновления CLI (`install.sh` / `freehand update` — например, установка из релизного wheel с вложенным `web_dist` или build-hook сборки фронтенда) и проверить чистую установку smoke-тестом;
     - сквозная сборка фронтенда в `desktop/package.json` (перед `bundle:cli`/Electron packaging), `desktop/development.js` (рекурсивная dev-раздача и MIME), `build.ps1`, `.github/workflows/ci.yml`, `.github/workflows/release.yml` (сборка `web-ui/` перед `uv build` + проверка наличия `web_dist` в wheel/ sdist), `.github/workflows/desktop-release.yml`, а также полный контур локального CI (`tools/ci/build.ps1` — регистрация стадий `web-ui` в `$inputs.Keys`, распределение по Fast/Full, зависимости `desktop`/`security`/`build` и инвалидация кэша при правках `web-ui/` и `web-ui/package-lock.json`; `tools/ci/inputs.py` — выбор TS/TSX и согласование с контрактами `CI_TODO.md` MC3–MC5; `tools/ci/build.py` — новые стадии `tsc`, `vitest`, `npm audit` для `web-ui` и замена устаревшего `node --check src/freehand/web/*.js`; и `tests/test_local_ci.py`).
   - **Явная state-машина и `DesktopBridge`:**
