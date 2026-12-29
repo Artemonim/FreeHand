@@ -489,9 +489,29 @@ def run_pip_audit(args):
     return 0
 
 
+def record_processes(pidfile, pids):
+    path = Path(pidfile)
+    if os.name == "nt":
+        sys.path.insert(0, str(Path.cwd() / "tools/ci"))
+        from windows_headless import Win32Desktop
+
+        desktop = Win32Desktop()
+        pids["created"] = {name: desktop.created(pid) for name, pid in pids.items()}
+        if "launcher" in pids:
+            inventory = json.loads(path.read_text(encoding="utf-8"))
+            pids["inventory"] = inventory["inventory"]
+            pids["created"]["inventory"] = inventory["created"]["inventory"]
+    path.write_text(json.dumps(pids), encoding="utf-8")
+
+
 def main():
+    launcher = os.environ.pop("FAKE_UV_LAUNCHER_PID", None)
+    pidfile = os.environ.get("FAKE_UV_PIDFILE")
     argv = sys.argv[1:]
     log(argv)
+    # * Inventory and the stage use separate uv processes but share the self-check heartbeat label.
+    if os.name == "nt" and pidfile and "--inventory" in argv:
+        record_processes(pidfile, {"inventory": int(launcher)})
     stage = None
     if "--stage" in argv:
         position = argv.index("--stage")
@@ -516,16 +536,11 @@ def main():
             [sys.executable, "-c", "import time; time.sleep(" + seconds + ")"],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        pidfile = os.environ.get("FAKE_UV_PIDFILE")
         if pidfile:
             pids = {"shim": os.getpid(), "child": child.pid}
             if os.name == "nt":
-                sys.path.insert(0, str(Path.cwd() / "tools/ci"))
-                from windows_headless import Win32Desktop
-
-                desktop = Win32Desktop()
-                pids["created"] = {name: desktop.created(pid) for name, pid in pids.items()}
-            Path(pidfile).write_text(json.dumps(pids), encoding="utf-8")
+                pids["launcher"] = int(launcher)
+            record_processes(pidfile, pids)
         child.wait()
     snapshot = os.environ.get("FAKE_UV_REPORT_SNAPSHOT")
     if snapshot and "--stage" in argv:
@@ -856,6 +871,12 @@ public static class FakeToolLauncher
         info.CreateNoWindow = true;
         info.RedirectStandardOutput = true;
         info.RedirectStandardError = true;
+        if (Environment.GetEnvironmentVariable("FAKE_UV_PIDFILE") != null)
+        {
+            // * A venv redirector can sit between the heartbeat process and the Python shim.
+            using (Process launcher = Process.GetCurrentProcess())
+                info.EnvironmentVariables["FAKE_UV_LAUNCHER_PID"] = launcher.Id.ToString();
+        }
         string control = Environment.GetEnvironmentVariable("FAKE_UV_HANDLE_DIR")
             ?? Environment.GetEnvironmentVariable("CAL_FAKE_HANDLE_DIR");
         string request = null;
@@ -1156,6 +1177,7 @@ def _base_env(shims: dict, bash: Path, **extra: str) -> dict[str, str]:
         "FAKE_UV_HANG_STAGE",
         "FAKE_UV_HANG_SEC",
         "FAKE_UV_PIDFILE",
+        "FAKE_UV_LAUNCHER_PID",
         "FAKE_UV_LEAK_STAGE",
         "FAKE_UV_BUILD_MODE",
         "FAKE_UV_LAUNCH_MODE",
@@ -1391,16 +1413,22 @@ def _wait_process_gone(pid: int, created: int | None, timeout: float = 5.0) -> N
 
 
 def _wait_stage_processes(pids: dict, heartbeat_pids: set[int] | None = None) -> None:
-    created_by_pid = {}
-    for name in ("shim", "child"):
-        pid = pids[name]
-        if WINDOWS:
+    if WINDOWS:
+        # * Keep lifetimes separate even if Windows recycles the inventory PID for the stage.
+        for name in ("shim", "child", "launcher", "inventory"):
+            pid = pids[name]
             created = pids["created"][name]
-            assert isinstance(created, int) and created > 0, (name, pid, created)
-            created_by_pid[pid] = created
-        _wait_process_gone(pid, created_by_pid.get(pid))
+            assert type(pid) is int and pid > 0, (name, pid)
+            assert type(created) is int and created > 0, (name, pid, created)
+            _wait_process_gone(pid, created)
+        if heartbeat_pids is not None:
+            assert pids["launcher"] in heartbeat_pids
+            assert heartbeat_pids <= {pids["inventory"], pids["launcher"]}
+        return
+    for name in ("shim", "child"):
+        _wait_process_gone(pids[name], None)
     for pid in heartbeat_pids or ():
-        _wait_process_gone(pid, created_by_pid.get(pid))
+        _wait_process_gone(pid, None)
 
 
 def _applicable_pins(path: Path) -> set[tuple[str, Version]]:
@@ -2852,7 +2880,8 @@ def test_heartbeat_with_disabled_stage_timeout_lets_slow_stage_complete(
     assert result.returncode == 0, combined
     assert "[heartbeat] self-check alive t+" in combined
     pids = json.loads(pidfile.read_text(encoding="utf-8"))
-    _wait_stage_processes(pids)
+    heartbeat_pids = {int(pid) for pid in HEARTBEAT_PATTERN.findall(combined)}
+    _wait_stage_processes(pids, heartbeat_pids)
     report = _load_report(root)
     _validate_report(report)
     assert report["status"] == "ok"

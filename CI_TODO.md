@@ -1023,6 +1023,14 @@ listed in the final report with exact test names:
     shim and child and compare on the handle used for the wait. Still require both processes and all heartbeat
     PIDs to exit, with the original deadlines. Surface query errors. Revisit on a surviving matching lifetime
     or a failure to identify the fixture processes; do not extend timeouts or terminate an unrelated process.
+12. `test_heartbeat_progress_and_stage_timeout_fails_without_survivors` (Fix Now, 2026-12-29): Windows Full
+    on the R.5c accounting branch reported a live heartbeat PID with `created=None` (4,290 passed, 55 skipped,
+    1 failed). The PID was gone at inspection; the isolated test and unchanged Full rerun passed. PID reuse in
+    that run is unconfirmed. The Windows `uv` launchers for inventory and the stage share the `self-check`
+    heartbeat label, but neither was in the shim/child lifetime map. Capture both launchers while live and
+    check all four original lifetimes, even if a PID is reused. Require the stage launcher in heartbeat output
+    and reject unbound PIDs. Keep the original deadlines and surface query failures. Revisit on a surviving
+    matching lifetime or a change to the stage launch protocol, not by extending the wait.
 
 ### Test directory lifetime (2026-12-28)
 
