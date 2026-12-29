@@ -6683,3 +6683,668 @@ def test_nested_progress_shared_by_parallel_children_and_hard_deadline(tmp_path,
         assert waited["status"] == "ok" and waited["running"] == []
         result, = waited["completed"]
         assert result["job_id"] == outer_job.id and result["status"] == "ok"
+
+
+def _t8_child_meta(sid: str, *, cost: float = 0.42, inp: int = 1200, out: int = 300) -> dict:
+    return {
+        "session_id": sid, "model": "fh/model", "model_calls": 2,
+        "input_tokens": inp, "cached_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": out, "reasoning_tokens": 0,
+        "cost_usd": cost, "cost_known": True, "usage_known": True,
+    }
+
+
+def _t8_terminal_rows(agent: Agent, job_id: str) -> list[dict]:
+    return [row for row in job_journal(agent)
+            if row.get("kind") == "subagent_job" and row.get("job_id") == job_id
+            and row.get("state") == "terminal"]
+
+
+def _t8_start_background(agent: Agent, args: dict, call_id: str) -> str:
+    receipt = invoke(agent, {**args, "background": True}, call_id)
+    assert receipt["status"] == "started" and receipt["background"] is True, receipt
+    return receipt["job_id"]
+
+
+@pytest.mark.parametrize("cancel_via_tool", [False, True], ids=["manager-cancel", "tool-entry-cancel"])
+def test_t8_cancel_after_work_attributes_cost_and_tokens_once(tmp_path, relay, relay_gate, monkeypatch,
+                                                             isolated_home, cancel_via_tool):
+    """Cancelling a working Freehand relay job preserves its last verified child cost once and monotonically."""
+    from freehand.runtime import subagent_usage
+
+    monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
+    sid = uuid.uuid4().hex
+    child_cost = 0.42
+    agent = make_agent(tmp_path, relay_config(
+        relay.script, {"route": {"provider": "Freehand", "model": "fh/model"}},
+        default_model="route", auto_background=False, audit="off"), auth="none")
+    work = Path(agent.cfg["workdir"]).resolve()
+    usage_meta = _t8_child_meta(sid, cost=child_cost)
+    directory = write_child_session_tree(isolated_home, sid, work, meta=usage_meta)
+    header_text = json.dumps(freehand_session_header(sid, directory)) + "\n"
+    set_freehand_stream(monkeypatch, freehand_session_header(sid, directory))
+    _stub_env(monkeypatch, SCENARIO="hold", RUN_DIR="1", SESSION_ID=sid, FREEHAND_STDOUT=header_text.rstrip("\n"))
+    try:
+        job_id = _t8_start_background(agent, {
+            "description": "Cancel after usage", "prompt": "work then stop", "model": "route", "mode": "read_only",
+        }, "t8-bg-cancel")
+        ready = relay_gate.next()
+        assert Path(ready["run_dir"]).is_dir()
+        meta_path = agent.h / "subagents" / "t8-bg-cancel" / "meta.json"
+
+        def pinned() -> bool:
+            try:
+                doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            return isinstance(doc.get("run_observed_ns"), int) and isinstance(doc.get("relay_run_dir"), str)
+
+        wait_until(pinned, 15.0, "the live worker pinned the owned relay run directory")
+        if cancel_via_tool:
+            outcome = json.loads(agent.subagent_jobs.tool({"action": "cancel", "job_ids": [job_id]}))
+        else:
+            outcome = agent.subagent_jobs.cancel([job_id])
+        cancelled = outcome.get("cancelled") or []
+        assert len(cancelled) == 1 and cancelled[0]["status"] == "cancelled", outcome
+
+        terminals = _t8_terminal_rows(agent, job_id)
+        assert len(terminals) == 1
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] == pytest.approx(child_cost) and usage["cost_known"] is True
+        assert usage["input_tokens"] == 1200 and usage["output_tokens"] == 300
+        totals_after = agent.subagent_totals()
+        assert totals_after["subagents_cost_usd"] == pytest.approx(child_cost)
+        assert totals_after["subagents_cost_known"] is True
+        team = subagent_usage.breakdown(agent.meta, totals_after)
+        assert team["team_cost_usd"] == pytest.approx(child_cost)
+
+        # * Repeat cancel and repeated reconcile/restart never clear to $0 and never double the delta.
+        agent.subagent_jobs.cancel([job_id])
+        agent.subagent_jobs.reconcile()
+        assert len(_t8_terminal_rows(agent, job_id)) == 1
+        assert agent.subagent_totals()["subagents_cost_usd"] == pytest.approx(child_cost)
+        meta_saved = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta_saved["usage"]["cost_usd"] == pytest.approx(child_cost)
+        ledger_replay = subagent_usage.Ledger(agent.log_dir / "journal.jsonl").snapshot()
+        assert ledger_replay["subagents_cost_usd"] == pytest.approx(child_cost)
+    finally:
+        agent.cancel()
+        agent.keepalive.close()
+
+
+def test_t8_cancel_queued_unreleased_child_has_zero_usage_and_no_launch(tmp_path, relay, relay_gate, monkeypatch):
+    """A queued Freehand job cancelled before its slot/barrier release charges zero and launches no process."""
+    models = {
+        "holder": {"provider": "Pi", "model": "pi/model"},
+        "fh": {"provider": "Freehand", "model": "fh/model"},
+    }
+    agent = make_agent(tmp_path, relay_config(
+        relay.script, models, default_model="fh", auto_background=False, audit="off", max_parallel=1), auth="none")
+    try:
+        holder_id = _t8_start_background(agent, {
+            "description": "Hold the only slot", "prompt": "hold", "model": "holder", "mode": "read_only",
+        }, "t8-holder")
+        relay_gate.next()
+        queued_id = _t8_start_background(agent, {
+            "description": "Queued Freehand", "prompt": "never started", "model": "fh", "mode": "read_only",
+        }, "t8-queued-fh")
+        assert queued_id != holder_id
+        assert len(traces(relay)) == 1  # * only the holder relay process was ever launched
+
+        cancelled = agent.subagent_jobs.cancel([queued_id])["cancelled"]
+        assert len(cancelled) == 1 and cancelled[0]["status"] == "cancelled"
+        terminals = _t8_terminal_rows(agent, queued_id)
+        assert len(terminals) == 1
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] == 0 and usage["input_tokens"] == 0 and usage["output_tokens"] == 0
+        assert usage["cost_known"] is True
+        # * K1-01: compose without execute still publishes the full queued start_meta binding.
+        doc = json.loads((agent.h / "subagents" / "t8-queued-fh" / "meta.json").read_text(encoding="utf-8"))
+        assert doc["job_id"] == queued_id and doc["session_id"] == agent.meta["session_id"]
+        assert doc["provider"] == "Freehand" and doc["model"] == "fh/model" and doc["route"] == "fh"
+        assert doc["status"] == "cancelled" and doc["usage"]["cost_usd"] == 0
+        assert "pid" not in doc  # * no relay process was ever spawned for this job
+        # * Cancelling the unstarted sibling again leaves it at zero and emits no second terminal row.
+        agent.subagent_jobs.cancel([queued_id])
+        assert len(_t8_terminal_rows(agent, queued_id)) == 1
+        assert agent.subagent_jobs.cancel([holder_id])["cancelled"][0]["status"] == "cancelled"
+    finally:
+        agent.cancel()
+        agent.keepalive.close()
+
+
+@pytest.mark.parametrize("negative", [
+    "owner-pid-other-process",
+    "meta-session-mismatch",
+    "header-path-mismatch",
+    "session-cwd-mismatch",
+    "config-model-mismatch",
+    "owner-mtime-after-pin",
+])
+def test_t8_cancel_never_charges_unverified_or_foreign_child_metadata(
+        tmp_path, relay, relay_gate, monkeypatch, isolated_home, negative):
+    """Without valid ownership and identity binding, a costly saved meta.json is never attributed to the job."""
+    sid = uuid.uuid4().hex
+    agent = make_agent(tmp_path, relay_config(
+        relay.script, {"route": {"provider": "Freehand", "model": "fh/model"}},
+        default_model="route", auto_background=False, audit="off"), auth="none")
+    work = Path(agent.cfg["workdir"]).resolve()
+    meta = _t8_child_meta(sid)
+    session_info = None
+    config = None
+    header_sid = sid
+    header_dir = None
+
+    if negative == "meta-session-mismatch":
+        meta["session_id"] = uuid.uuid4().hex
+    elif negative == "header-path-mismatch":
+        header_dir = tmp_path / "different-directory" / sid
+    elif negative == "session-cwd-mismatch":
+        session_info = {"id": sid, "cwd": str(tmp_path / "another-cwd")}
+    elif negative == "config-model-mismatch":
+        config = {"model": "fh/other", "workdir": str(work)}
+
+    directory = write_child_session_tree(isolated_home, sid, work, session_info=session_info, config=config, meta=meta)
+    if header_dir is not None:
+        header = freehand_session_header(header_sid, header_dir)
+    else:
+        header = freehand_session_header(header_sid, directory)
+    set_freehand_stream(monkeypatch, header)
+    stub_env = {"SCENARIO": "hold", "RUN_DIR": "1", "FREEHAND_STDOUT": json.dumps(header)}
+    if negative == "owner-pid-other-process":
+        # * The run directory's owner.pid names another process, so neither pin nor fallback can own it.
+        stub_env["OWNER_PID"] = "0"
+    _stub_env(monkeypatch, **stub_env)
+    try:
+        job_id = _t8_start_background(agent, {
+            "description": "Foreign usage negative", "prompt": "work", "model": "route", "mode": "read_only",
+        }, "t8-negative")
+        ready = relay_gate.next()
+        assert Path(ready["run_dir"]).is_dir()
+        if negative == "owner-mtime-after-pin":
+            # * Invalidate the observed owner.pid timestamp after the worker pinned it.
+            meta_path = agent.h / "subagents" / "t8-negative" / "meta.json"
+
+            def pinned() -> bool:
+                try:
+                    return isinstance(json.loads(meta_path.read_text(encoding="utf-8")).get("run_owner_ns"), int)
+                except (OSError, ValueError):
+                    return False
+
+            wait_until(pinned, 15.0, "the live worker pinned the run before timestamp mutation")
+            owner_file = Path(ready["run_dir"]) / "owner.pid"
+            shifted = owner_file.stat().st_mtime_ns + 20_000_000
+            os.utime(owner_file, ns=(shifted, shifted))
+        agent.subagent_jobs.cancel([job_id])
+
+        terminals = _t8_terminal_rows(agent, job_id)
+        assert len(terminals) == 1 and terminals[0]["status"] == "cancelled"
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] is None and usage["cost_known"] is False
+        # * The foreign 0.42 USD must never appear in the parent Team delegated total.
+        totals = agent.subagent_totals()
+        assert totals.get("subagents_cost_usd") in (None, 0)
+        assert totals.get("subagents_cost_known") is False
+        if negative == "owner-pid-other-process":
+            meta_doc = json.loads((agent.h / "subagents" / "t8-negative" / "meta.json").read_text(encoding="utf-8"))
+            assert "run_observed_ns" not in meta_doc
+        if negative == "owner-mtime-after-pin":
+            doc = json.loads((agent.h / "subagents" / "t8-negative" / "meta.json").read_text(encoding="utf-8"))
+            # * The settled document never adopted unowned counters from the mutated run directory.
+            assert doc["usage"]["cost_usd"] is None
+    finally:
+        agent.cancel()
+        agent.keepalive.close()
+
+
+@contextmanager
+def _t9_writer(tmp_path: Path, relay, label: str):
+    h = make_session(tmp_path / label, "http://127.0.0.1:1", subagent=_t9_config(relay), auth="none")
+    agent = Agent(h)
+    agent.log_to_stderr = False
+    agent.start()
+    agent.save_meta()
+    try:
+        yield h, agent
+    finally:
+        agent.cancel()
+        agent.keepalive.close()
+
+
+@contextmanager
+def _t9_runtime(h: Path, prompt: str):
+    """Open a fresh runtime on real persisted files and run one turn that drives subagent_jobs recovery."""
+    srv = _t9_srv()
+    cfg_path = h / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["api_base"] = srv.url
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    agent = Agent(h)
+    agent.log_to_stderr = False
+    try:
+        agent.start()
+        outcome = agent.submit(prompt)
+        assert outcome[0] == "replied", outcome
+        yield agent
+    finally:
+        agent.cancel()
+        agent.keepalive.close()
+        srv.close()
+
+
+def _t9_srv() -> FakeResponses:
+    return FakeResponses([[say(f"parent reply {i}")] for i in range(20)])
+
+
+def _t9_config(relay) -> dict:
+    return relay_config(relay.script, {"route": {"provider": "Freehand", "model": "fh/model"}},
+                        default_model="route", auto_background=False, audit="off")
+
+
+def _t9_child_journal(directory: Path, rows: list[dict]) -> None:
+    log_dir = directory / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "journal.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _t9_meta_with_usage(sid: str, cost: float, inp: int, out: int, calls: int = 1) -> dict:
+    return {
+        "session_id": sid, "model": "fh/model", "model_calls": calls,
+        "input_tokens": inp, "cached_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": out, "reasoning_tokens": 0,
+        "cost_usd": cost, "cost_known": True, "usage_known": True,
+    }
+
+
+def _t9_seed_running_marker(agent: Agent, sid: str, child_dir: Path, *, call_id: str,
+                            resume_id: str | None = None, prompt_text: str = "resume child task",
+                            pin_case: str = "pinned", baseline: dict | None = None) -> dict:
+    """Write real running job documents, parent journal records and an owned relay run directory."""
+    work = str(Path(agent.cfg["workdir"]).resolve())
+    job_id = "job_" + uuid.uuid4().hex
+    call_dir = agent.h / "subagents" / call_id
+    call_dir.mkdir(parents=True, exist_ok=True)
+    run_root = Path(tempfile.gettempdir()) / "agent-runs"
+    run_root.mkdir(parents=True, exist_ok=True)
+    run_dir = run_root / f"20261229-120000-{uuid.uuid4().hex[:8]}"
+    run_dir.mkdir()
+    owner = run_dir / "owner.pid"
+    pid = int(os.getpid())
+    owner.write_text(str(pid), encoding="utf-8")
+    owner_ns = owner.stat().st_mtime_ns
+    started_ns = owner_ns - 5_000_000
+    observed_ns = max(owner_ns, time.time_ns())
+
+    header = freehand_session_header(sid, child_dir, resumed=resume_id is not None)
+    (run_dir / "stdout.txt").write_text(json.dumps(header) + "\n", encoding="utf-8")
+
+    info = {
+        "job_id": job_id, "parent_call_id": call_id, "parent_turn": int(agent.meta.get("turn", 1) or 1),
+        "call_id": call_id, "background": True, "description": "Interrupted Freehand child", "index": 0,
+        "route": "route", "mode": "read_only", "cwd": work,
+    }
+    session_id = agent.meta["session_id"]
+    journal_fields = {**info, "session_id": session_id, "provider": "Freehand", "model": "fh/model",
+                      "artifact_dir": call_dir.name}
+    agent.journal("subagent_job", **journal_fields, state="queued", status="queued", revision=1)
+    agent.journal("subagent_job", **journal_fields, state="running", status="running", revision=2)
+
+    start_meta = {
+        "status": "running", **info, "session_id": session_id, "provider": "Freehand", "model": "fh/model",
+        "pid": pid, "started_ns": started_ns, "relay_session_id": sid,
+        "requested_resume_id": resume_id,
+    }
+    if pin_case == "pinned":
+        start_meta.update(relay_run_dir=str(run_dir), run_observed_ns=observed_ns, run_owner_ns=owner_ns)
+    elif pin_case == "owner-mtime-mismatch":
+        start_meta.update(relay_run_dir=str(run_dir), run_observed_ns=observed_ns,
+                          run_owner_ns=owner_ns - 1)
+    elif pin_case != "missing-pin-fields":
+        raise ValueError(pin_case)
+    if baseline is not None:
+        start_meta["diagnostics_baseline"] = baseline
+    meta_path = call_dir / "meta.json"
+    meta_path.write_text(json.dumps(start_meta, indent=1), encoding="utf-8")
+    (call_dir / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
+    return {"job_id": job_id, "call_dir": call_dir, "meta_path": meta_path, "run_dir": run_dir, "info": info}
+
+
+def _t9_terminals(agent: Agent, job_id: str) -> list[dict]:
+    return [row for row in job_journal(agent) if row.get("kind") == "subagent_job"
+            and row.get("job_id") == job_id and row.get("state") == "terminal"]
+
+
+def test_t9_interrupted_running_marker_recovers_pinned_child_once_with_nonmixed_rows(
+        tmp_path, relay, isolated_home):
+    """queued/context_only/model_retry_wait rows do not trigger K1-04 mixing rejection; replay is once."""
+    from freehand.runtime import subagent_usage
+
+    sid = uuid.uuid4().hex
+    with _t9_writer(tmp_path, relay, "t9-nonmixed") as (h, writer):
+        work = Path(writer.cfg["workdir"]).resolve()
+        directory = write_child_session_tree(
+            isolated_home, sid, work, meta=_t9_meta_with_usage(sid, 0.37, 500, 120, calls=2))
+        _t9_child_journal(directory, [
+            {"kind": "user", "text": "original child task", "headless": True},
+            {"kind": "user", "text": "queued follow-up", "queued": True},
+            {"kind": "user", "text": "context only row", "context_only": True},
+            {"kind": "model_retry_wait", "attempt": 1},
+        ])
+        seeded = _t9_seed_running_marker(writer, sid, directory, call_id="t9-job-a")
+
+    with _t9_runtime(h, "first recovery") as agent:
+        job_id = seeded["job_id"]
+        terminals = _t9_terminals(agent, job_id)
+        assert len(terminals) == 1 and terminals[0]["status"] == "interrupted"
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] == pytest.approx(0.37) and usage["cost_known"] is True
+        assert usage["input_tokens"] == 500 and usage["output_tokens"] == 120
+        totals = subagent_usage.Ledger(agent.log_dir / "journal.jsonl").snapshot()
+        assert totals["subagents_cost_usd"] == pytest.approx(0.37)
+        agent.save_meta()
+
+    with _t9_runtime(h, "second recovery") as agent2:
+        assert len(_t9_terminals(agent2, seeded["job_id"])) == 1
+        assert agent2.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.37)
+
+
+@pytest.mark.parametrize("mixed_kind", ["second-submission", "model-retry"])
+def test_t9_interrupted_recovery_rejects_mixed_child_snapshot(
+        tmp_path, relay, isolated_home, mixed_kind):
+    """Extra real submissions or model_retry reject cumulative child meta without replacing unknown by $0."""
+    sid = uuid.uuid4().hex
+    with _t9_writer(tmp_path, relay, f"t9-mixed-{mixed_kind}") as (h, writer):
+        work = Path(writer.cfg["workdir"]).resolve()
+        directory = write_child_session_tree(
+            isolated_home, sid, work, meta=_t9_meta_with_usage(sid, 0.55, 800, 160, calls=2))
+        journal_rows = [{"kind": "user", "text": "original task", "headless": True}]
+        if mixed_kind == "second-submission":
+            journal_rows.append({"kind": "user", "text": "another real turn", "headless": True})
+        else:
+            journal_rows.append({"kind": "model_retry", "attempt": 2})
+        _t9_child_journal(directory, journal_rows)
+        seeded = _t9_seed_running_marker(writer, sid, directory, call_id="t9-mixed-job")
+
+    with _t9_runtime(h, "recover mixed child") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1 and terminals[0]["status"] == "interrupted"
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] is None and usage["cost_known"] is False
+        assert usage["input_tokens"] is None
+        saved_parent = json.loads((h / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert saved_parent.get("subagents_cost_usd") in (None, 0)
+        assert saved_parent.get("subagents_cost_known") is False
+        meta_doc = json.loads(seeded["meta_path"].read_text(encoding="utf-8"))
+        assert meta_doc["status"] == "interrupted" and meta_doc["usage"]["cost_usd"] is None
+
+
+@pytest.mark.parametrize("pin_case", ["missing-pin-fields", "owner-mtime-mismatch"])
+def test_t9_recovery_without_live_pin_proof_never_reads_or_charges_child(
+        tmp_path, relay, isolated_home, pin_case):
+    """K1-02: missing pin or mismatched owner.pid mtime leaves unknown usage rather than charging 0.88 USD."""
+    sid = uuid.uuid4().hex
+    with _t9_writer(tmp_path, relay, f"t9-pin-{pin_case}") as (h, writer):
+        work = Path(writer.cfg["workdir"]).resolve()
+        directory = write_child_session_tree(isolated_home, sid, work, meta=_t9_meta_with_usage(sid, 0.88, 900, 90))
+        seeded = _t9_seed_running_marker(writer, sid, directory,
+                                         call_id="t9-pin-job", pin_case=pin_case)
+
+    with _t9_runtime(h, "recover unpinned") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1
+        assert terminals[0]["usage"]["cost_usd"] is None
+        assert agent.subagent_totals().get("subagents_cost_usd") in (None, 0)
+        assert agent.subagent_totals().get("subagents_cost_known") is False
+
+
+def _t9_real_initial_and_resume(agent: Agent, monkeypatch, isolated_home, *, do_resume: bool = False):
+    """Create a real resumable Freehand child via the relay stub and return its identifiers and tree."""
+    sid = uuid.uuid4().hex
+    work = Path(agent.cfg["workdir"]).resolve()
+    initial_meta = _t9_meta_with_usage(sid, 0.10, 100, 20, calls=1)
+    directory = write_child_session_tree(isolated_home, sid, work, meta=initial_meta)
+    _t9_child_journal(directory, [{"kind": "user", "text": "first prompt", "headless": True}])
+    _stub_env(monkeypatch, SCENARIO="none", SESSION_ID=sid, RUN_DIR="1")
+    args = {"description": "Initial child", "prompt": "first prompt", "model": "route", "mode": "read_only"}
+    first = invoke(agent, args, "t9-initial")
+    assert first["status"] == "ok" and first["resume_id"], first
+    resume_id = first["resume_id"]
+    catalog_path = agent.h / "subagents" / "sessions.json"
+    binding = json.loads(catalog_path.read_text(encoding="utf-8"))[resume_id]
+    assert binding["usage_baseline"]["cost_usd"] == pytest.approx(0.10)
+
+    if do_resume:
+        grown = _t9_meta_with_usage(sid, 0.14, 120, 24, calls=2)
+        (directory / ".state" / "meta.json").write_text(json.dumps(grown), encoding="utf-8")
+        with (directory / "log" / "journal.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"kind": "user", "text": "continue 1", "headless": True}) + "\n")
+        resumed = invoke(agent, {**args, "prompt": "continue 1", "resume_id": resume_id}, "t9-real-resume")
+        assert resumed["status"] == "ok", resumed
+        binding = json.loads(catalog_path.read_text(encoding="utf-8"))[resume_id]
+        assert binding["usage_baseline"]["cost_usd"] == pytest.approx(0.14)
+        receipt = binding["usage_receipt"]
+        assert isinstance(receipt.get("job_id"), str) and receipt["job_id"]
+        assert receipt["usage"]["cost_usd"] == pytest.approx(0.04)
+    return sid, directory, resume_id, catalog_path
+
+
+def test_t9_failed_resume_without_delivery_preserves_catalog_receipt_and_child_files(
+        tmp_path, relay, monkeypatch, isolated_home):
+    """K1-03 + probing 1: failed resume with pre-call growth and another job's receipt never moves baseline."""
+    from freehand.runtime import diagnostics, subagent_usage
+
+    with _t9_writer(tmp_path, relay, "t9-failed-resume") as (h, writer):
+        sid, directory, resume_id, catalog_path = _t9_real_initial_and_resume(
+            writer, monkeypatch, isolated_home, do_resume=True)
+        catalog_before = catalog_path.read_bytes()
+        prior_receipt_job = json.loads(catalog_before)[resume_id]["usage_receipt"]["job_id"]
+
+        prompt_text = "crashed continuation prompt"
+        before = diagnostics.baseline(directory)
+        before["usage"] = subagent_usage.read("Freehand", None, sid, directory / ".state" / "meta.json")
+        # * Pre-launch child growth without delivery of this job's prompt.
+        grown = _t9_meta_with_usage(sid, 0.20, 150, 30, calls=3)
+        (directory / ".state" / "meta.json").write_text(json.dumps(grown), encoding="utf-8")
+        journal_path = directory / "log" / "journal.jsonl"
+        with journal_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"kind": "user", "text": "queued elsewhere", "queued": True}) + "\n")
+        child_meta_before = (directory / ".state" / "meta.json").read_bytes()
+        child_journal_before = journal_path.read_bytes()
+
+        _stub_env(monkeypatch)
+        seeded = _t9_seed_running_marker(
+            writer, sid, directory, call_id="t9-failed-resume-call", resume_id=resume_id,
+            prompt_text=prompt_text, baseline=before)
+
+    with _t9_runtime(h, "recover failed resume") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] is None, usage
+        assert catalog_path.read_bytes() == catalog_before
+        assert json.loads(catalog_before)[resume_id]["usage_receipt"]["job_id"] == prior_receipt_job
+        assert (directory / ".state" / "meta.json").read_bytes() == child_meta_before
+        assert journal_path.read_bytes() == child_journal_before
+
+
+def test_t9_resume_after_one_proven_prompt_counts_delta_once(tmp_path, relay, monkeypatch, isolated_home):
+    """One proven delivered prompt on an interrupted resume bills only its advance over the saved baseline."""
+    from freehand.runtime import diagnostics, subagent_usage
+
+    prompt_text = "delivered continuation prompt"
+    with _t9_writer(tmp_path, relay, "t9-proven-resume") as (h, writer):
+        sid, directory, resume_id, catalog_path = _t9_real_initial_and_resume(
+            writer, monkeypatch, isolated_home, do_resume=False)
+        before = diagnostics.baseline(directory)
+        before["usage"] = subagent_usage.read("Freehand", None, sid, directory / ".state" / "meta.json")
+
+        # * Child meta and journal after one delivered continuation prompt (cost 0.10 -> 0.25).
+        grown = _t9_meta_with_usage(sid, 0.25, 160, 35, calls=2)
+        (directory / ".state" / "meta.json").write_text(json.dumps(grown), encoding="utf-8")
+        journal_path = directory / "log" / "journal.jsonl"
+        with journal_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "kind": "user", "text": prompt_text, "source": prompt_text, "headless": True}) + "\n")
+            stream.write(json.dumps({"kind": "model_call", "turn": 2, "input_tokens": 60, "cached_tokens": 0}) + "\n")
+
+        seeded = _t9_seed_running_marker(
+            writer, sid, directory, call_id="t9-proven-resume-call", resume_id=resume_id,
+            prompt_text=prompt_text, baseline=before)
+
+    with _t9_runtime(h, "recover proven resume") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1 and terminals[0]["status"] == "interrupted"
+        usage = terminals[0]["usage"]
+        assert usage["cost_usd"] == pytest.approx(0.15) and usage["cost_known"] is True
+        assert usage["input_tokens"] == 60 and usage["output_tokens"] == 15
+        catalog_after = catalog_path.read_bytes()
+        binding = json.loads(catalog_after)[resume_id]
+        assert binding["usage_baseline"]["cost_usd"] == pytest.approx(0.25)
+        assert binding["usage_receipt"]["job_id"] == seeded["job_id"]
+        assert binding["usage_receipt"]["usage"]["cost_usd"] == pytest.approx(0.15)
+        # * Team delegated total holds initial 0.10 + this resume delta 0.15 = 0.25 (never baseline twice).
+        totals = subagent_usage.Ledger(agent.log_dir / "journal.jsonl").snapshot()
+        assert totals["subagents_cost_usd"] == pytest.approx(0.25)
+        agent.save_meta()
+
+    with _t9_runtime(h, "replay proven resume after restart") as agent2:
+        assert len(_t9_terminals(agent2, seeded["job_id"])) == 1
+        assert agent2.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.25)
+        assert catalog_path.read_bytes() == catalog_after
+
+
+def test_t9_composed_terminal_meta_without_append_is_restored_once_across_restart(
+        tmp_path, relay, isolated_home):
+    """Crash between composed terminal meta.json and journal append appends that result once, then dedups."""
+    from freehand.runtime import subagent_usage
+
+    with _t9_writer(tmp_path, relay, "t9-composed") as (h, writer):
+        call_id = "t9-composed-call"
+        job_id = "job_" + uuid.uuid4().hex
+        call_dir = writer.h / "subagents" / call_id
+        call_dir.mkdir(parents=True, exist_ok=True)
+        work = str(Path(writer.cfg["workdir"]).resolve())
+        info = {
+            "job_id": job_id, "parent_call_id": call_id, "parent_turn": 1, "call_id": call_id,
+            "background": True, "description": "Composed before journal", "index": 0,
+            "route": "route", "mode": "read_only", "cwd": work,
+        }
+        session_id = writer.meta["session_id"]
+        journal_fields = {**info, "session_id": session_id, "provider": "Freehand", "model": "fh/model",
+                          "artifact_dir": call_dir.name}
+        writer.journal("subagent_job", **journal_fields, state="queued", status="queued", revision=1)
+        writer.journal("subagent_job", **journal_fields, state="running", status="running", revision=2)
+
+        usage = subagent_usage.normalize(_t9_meta_with_usage("child-sid", 0.31, 200, 60), "freehand.meta")
+        result = {"status": "ok", "job_id": job_id, "route": "route", "summary": "finished child"}
+        composed = {
+            "status": "ok", **info, "session_id": session_id, "provider": "Freehand", "model": "fh/model",
+            "usage": usage, "result": result, "duration_s": 1.25, "requested_resume_id": None,
+            "relay_session_id": None, "output_sha256": "a" * 64,
+        }
+        meta_path = call_dir / "meta.json"
+        meta_path.write_text(json.dumps(composed, indent=1), encoding="utf-8")
+        composed_bytes = meta_path.read_bytes()
+
+    with _t9_runtime(h, "restore missing terminal append") as agent:
+        terminals = _t9_terminals(agent, job_id)
+        assert len(terminals) == 1 and terminals[0]["status"] == "ok"
+        assert terminals[0]["usage"]["cost_usd"] == pytest.approx(0.31)
+        assert terminals[0]["result"]["summary"] == "finished child"
+        assert terminals[0]["revision"] > 2
+        assert terminals[0]["output_sha256"] == "a" * 64
+        assert meta_path.read_bytes() == composed_bytes
+        agent.save_meta()
+
+    with _t9_runtime(h, "restart after restored append") as agent2:
+        assert len(_t9_terminals(agent2, job_id)) == 1
+        assert agent2.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.31)
+        assert meta_path.read_bytes() == composed_bytes
+
+
+def test_t9_existing_terminal_row_with_stale_running_marker_never_double_appends(
+        tmp_path, relay, isolated_home):
+    """Crash after terminal journal append but before marker cleanup re-indexes without a second charge."""
+    from freehand.runtime import subagent_usage
+
+    sid = uuid.uuid4().hex
+    with _t9_writer(tmp_path, relay, "t9-stale-running") as (h, writer):
+        work = Path(writer.cfg["workdir"]).resolve()
+        directory = write_child_session_tree(isolated_home, sid, work, meta=_t9_meta_with_usage(sid, 0.37, 500, 120))
+        seeded = _t9_seed_running_marker(writer, sid, directory, call_id="t9-stale-job")
+        job_id = seeded["job_id"]
+        fields = {**seeded["info"], "session_id": writer.meta["session_id"], "provider": "Freehand",
+                  "model": "fh/model", "artifact_dir": seeded["call_dir"].name}
+        result = subagent._error_object("Subagent interrupted before completion", **seeded["info"])
+        result.update(status="interrupted", job_id=job_id, index=0, resume_id=None)
+        usage = subagent_usage.normalize(_t9_meta_with_usage(sid, 0.37, 500, 120), "freehand.meta")
+        writer.journal("subagent_job", **fields, state="terminal", status="interrupted", result=result,
+                       usage=usage, duration_s=1.0, revision=3)
+
+    with _t9_runtime(h, "recover after terminal append") as agent:
+        assert len(_t9_terminals(agent, job_id)) == 1
+        assert agent.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.37)
+        agent.save_meta()
+
+    with _t9_runtime(h, "reopen after stale marker retired") as agent2:
+        assert len(_t9_terminals(agent2, job_id)) == 1
+        assert agent2.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.37)
+        doc = json.loads(seeded["meta_path"].read_text(encoding="utf-8"))
+        assert doc["status"] == "interrupted"
+
+
+def test_t9_resume_with_foreign_session_header_never_charges_the_other_session(
+        tmp_path, relay, monkeypatch, isolated_home):
+    """A bound resume whose relay stdout names a different valid child session cannot pay that session's meta."""
+    from freehand.runtime import diagnostics, subagent_usage
+
+    with _t9_writer(tmp_path, relay, "t9-foreign-resume") as (h, writer):
+        sid, directory, resume_id, _catalog_path = _t9_real_initial_and_resume(
+            writer, monkeypatch, isolated_home, do_resume=False)
+        other_sid = uuid.uuid4().hex
+        work = Path(writer.cfg["workdir"]).resolve()
+        other_dir = write_child_session_tree(
+            isolated_home, other_sid, work, meta=_t9_meta_with_usage(other_sid, 0.99, 900, 90))
+        _t9_child_journal(other_dir, [{"kind": "user", "text": "other session", "headless": True}])
+
+        before = diagnostics.baseline(directory)
+        before["usage"] = subagent_usage.read("Freehand", None, sid, directory / ".state" / "meta.json")
+        prompt_text = "bound resume prompt"
+        seeded = _t9_seed_running_marker(
+            writer, sid, directory, call_id="t9-foreign-resume-job", resume_id=resume_id,
+            prompt_text=prompt_text, baseline=before)
+        # * The run's actual first stdout header belongs to other_sid, not the catalog-bound sid.
+        foreign_header = freehand_session_header(other_sid, other_dir, resumed=True)
+        (seeded["run_dir"] / "stdout.txt").write_text(json.dumps(foreign_header) + "\n", encoding="utf-8")
+        _stub_env(monkeypatch)
+
+    with _t9_runtime(h, "recover foreign header") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1
+        assert terminals[0]["usage"]["cost_usd"] is None
+        # * Only the real initial job's 0.10 USD is in Team totals; other_sid's 0.99 USD never appears.
+        assert agent.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("journal_mode", ["missing", "partial-tail"])
+def test_t9_new_recovery_tolerates_missing_or_incomplete_child_journal(
+        tmp_path, relay, isolated_home, journal_mode):
+    """Without positive proof of extra submissions, a missing or torn child journal cannot erase owned cost."""
+    sid = uuid.uuid4().hex
+    with _t9_writer(tmp_path, relay, f"t9-journal-{journal_mode}") as (h, writer):
+        work = Path(writer.cfg["workdir"]).resolve()
+        directory = write_child_session_tree(
+            isolated_home, sid, work, meta=_t9_meta_with_usage(sid, 0.29, 240, 60))
+        if journal_mode == "partial-tail":
+            log_dir = directory / "log"
+            log_dir.mkdir(exist_ok=True)
+            (log_dir / "journal.jsonl").write_bytes(
+                b'{"kind": "user", "text": "first", "headless": true}\n{"kind": "user", "text": "trunc')
+        seeded = _t9_seed_running_marker(writer, sid, directory, call_id=f"t9-journal-{journal_mode}")
+
+    with _t9_runtime(h, "recover torn journal") as agent:
+        terminals = _t9_terminals(agent, seeded["job_id"])
+        assert len(terminals) == 1
+        assert terminals[0]["usage"]["cost_usd"] == pytest.approx(0.29)
+        assert agent.subagent_totals()["subagents_cost_usd"] == pytest.approx(0.29)

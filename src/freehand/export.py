@@ -16,8 +16,9 @@ from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import __version__, session, usercommands
 from freehand.runtime import attachments, filetools, imagetool, legacy, session_history, subagent_usage
-from freehand.runtime.agent import COMMAND_TOOLS, image_mime
-from freehand.textutil import compaction_note, edit_note, viewed_note
+from freehand.runtime.agent import COMMAND_TOOLS, cost_at_api_prices, image_mime
+from freehand.stats import keepalive_usage
+from freehand.textutil import compaction_note, edit_note, root_cost_text, usd_text, viewed_note
 
 MAX_OUTPUT_LINES = 400
 _JOB_GROUPS = ("running", "completed", "cancelled")
@@ -1185,15 +1186,22 @@ def export_html(d: Path) -> str:
         elif k == "refusal":
             out.append('<div class="note">The model declined to continue</div>')
     stats = []
+    ping = keepalive_usage(d, meta)
     if meta:
         inp = int(meta.get("input_tokens") or 0)
         cached = f"{100 * int(meta.get('cached_tokens') or 0) / inp:.0f}%" if inp else "–"
-        cost = (("≈" if meta.get("auth") == "chatgpt" else "") + f"${float(meta.get('cost_usd') or 0):.2f}"
-                if meta.get("cost_known", True) else "unknown")
+        label = "Root cost" if ping.get("pings") else "Cost"
+        if cost_at_api_prices(meta):
+            label += " at API prices"
         stats = [("Model calls", str(meta.get("model_calls", 0))), ("Tool calls", str(meta.get("tool_calls", 0))),
-                 ("Input tokens", f"{inp:,}"), ("Cached", cached), ("Output tokens", f"{int(meta.get('output_tokens') or 0):,}"),
-                 ("Cost at API prices" if meta.get("auth") == "chatgpt" else "Cost", cost),
+                 ("Input tokens", f"{inp:,}"), ("Cached", cached),
+                 ("Output tokens", f"{int(meta.get('output_tokens') or 0):,}"), (label, root_cost_text(meta)),
                  ("Context edits", str(meta.get("transcript_edits", 0)))]
+    if ping.get("pings"):
+        api_prices = ping.get("cost_at_api_prices") is True
+        label = "Keepalive cost at API prices" if api_prices else "Keepalive cost"
+        price = usd_text(ping["cost_usd"], known=ping.get("cost_known") is True, at_api_prices=api_prices, precise=True)
+        stats.append((f"{label} · {ping['pings']} ping{'s' if ping['pings'] != 1 else ''}", price))
     started = str(s.get("created") or "").replace("T", " ")[:16]
     head = (f'<header><h1>{html.escape(title)}</h1><div class="meta">{html.escape(str(cfg.get("model") or ""))} · '
             f'{html.escape(str(cfg.get("reasoning_effort") or ""))} · {html.escape(str(s.get("cwd") or ""))} · '

@@ -6,6 +6,11 @@ import math
 from pathlib import Path
 from typing import Any, Iterator
 
+if __package__:
+    from . import providers
+else:
+    import providers
+
 TOKENS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens")
 COUNTERS = (*TOKENS, "cost_usd")
 _NESTED_COUNTS = ("count", "priced_count", "unpriced_count")
@@ -603,29 +608,15 @@ def _advance_direct_cost(cur: dict[str, Any], prev: dict[str, Any], prev_raw: An
                 return None, False, False, prev_fields, True
             return None, False, False, cur_fields, False
         return None, False, False, prev_fields, True
-    if prev_known:
-        if cur_known:
-            if cur_value >= prev_value:
-                return round(cur_value - prev_value, 9), True, False, cur_fields, False
-            return None, False, False, prev_fields, True
-        if cur_lower:
-            # * Complete to incomplete emits one unknown interval, then anchors the lower snapshot.
-            if cur_value < prev_value:
-                return None, False, False, prev_fields, True
-            return None, False, False, cur_fields, False
+    if not (cur_known or cur_lower) or cur_value < prev_value:
         return None, False, False, prev_fields, True
-    if cur_known:
-        if cur_value < prev_value:
-            return None, False, False, prev_fields, True
-        # * Incomplete to complete re-anchors without billing the delta as new.
-        return None, False, False, cur_fields, False
-    if cur_lower:
-        if cur_value < prev_value:
-            return None, False, False, prev_fields, True
-        if cur_value > prev_value:
-            return round(cur_value - prev_value, 9), False, True, cur_fields, False
-        return None, False, False, cur_fields, False
-    return None, False, False, prev_fields, True
+    if cur_lower and cur_value > prev_value:
+        # * A trusted anchor proves at least this much new spend, even across a loss of pricing coverage.
+        return round(cur_value - prev_value, 9), False, True, cur_fields, False
+    if prev_known and cur_known:
+        return round(cur_value - prev_value, 9), True, False, cur_fields, False
+    # * Equal lower bounds and incomplete-to-complete transitions only re-anchor.
+    return None, False, False, cur_fields, False
 
 
 def _advance_direct(cur: dict[str, Any], previous: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -749,6 +740,7 @@ def normalize(data: Any = None, source: str | None = None) -> dict[str, Any]:
                   usage_known=known and raw.get("usage_known", True) is True, source=source)
     if lower_bound:
         result[_COST_LOWER_BOUND] = True
+        result["cost_lower_bound"] = True
     nested = raw.get("subagents")
     if isinstance(nested, dict) and nested:
         effective_source = source if source is not None else raw.get("source")
@@ -896,11 +888,18 @@ def _child_descendants(meta: dict[str, Any]) -> dict[str, Any] | None:
     return _descendants(raw)
 
 
-def _child_usage(path: Path) -> dict[str, Any]:
-    try:
-        meta = _object(json.loads(path.read_bytes()))
-    except (OSError, ValueError, RecursionError):
-        return {}
+def _child_usage(child: Path | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(child, dict):
+        meta = child
+    else:
+        try:
+            meta = _object(json.loads(child.read_bytes()))
+        except (OSError, ValueError, RecursionError):
+            return {}
+    # * A confirmed zero-call snapshot can precede initialization of the individual counters.
+    if (isinstance(child, dict) and _tokens(meta.get("model_calls")) == 0
+            and not any(key in meta for key in COUNTERS)):
+        meta = {**meta, **dict.fromkeys(COUNTERS, 0)}
     # * Invalid or absent metadata fields leave the JSONL counters intact. An explicit unknown price is binding.
     usage = normalize(meta)
     fields = {key: usage[key] for key in COUNTERS if usage[key] is not None}
@@ -947,11 +946,12 @@ def _with_report(provider: str, data: dict[str, Any], source: str | None,
     return normalize({**data, **missing}, source or "agentrelay.report")
 
 
-def read(provider: str, path: Path | None, session_id: str, child: Path | None, *,
+def read(provider: str, path: Path | None, session_id: str, child: Path | dict[str, Any] | None, *,
          report: dict[str, Any] | None = None, prompt_id: int | str | None = None) -> dict[str, Any]:
-    """Read the final attempt only. The caller binds both paths to the relay report."""
+    """Read the final attempt only. A decoded child snapshot is already bound to its owned session header."""
     result = {}
     messages = []
+    session_path = None
     records = _records(path, allow_array=provider == "Claude") if path else iter(())
     if provider in ("Dsh", "Kimi"):
         result = _acp(records, session_id, prompt_id)
@@ -959,8 +959,13 @@ def read(provider: str, path: Path | None, session_id: str, child: Path | None, 
     for event in records:
         kind = event.get("type")
         if provider == "Freehand" and kind == "session":
-            if event.get("id") != session_id:
+            if event.get("id") != session_id or (isinstance(child, dict) and session_path is not None):
+                if isinstance(child, dict):
+                    # * A conflicting stream cannot take away an independently verified snapshot.
+                    result = {}
+                    break
                 return normalize()
+            session_path = event.get("path")
         if provider == "Codex" and kind == "turn.completed":
             raw = _object(event.get("usage"))
             messages.append(normalize(dict(input_tokens=raw.get("input_tokens"),
@@ -984,6 +989,8 @@ def read(provider: str, path: Path | None, session_id: str, child: Path | None, 
                 result = _sum([_split(_object(model), keys) for model in _object(event.get("modelUsage")).values()])
                 result["cost_usd"] = event.get("total_cost_usd")
             elif provider == "Freehand":
+                if isinstance(child, dict) and session_path and event.get("session", session_path) != session_path:
+                    continue
                 # * Provider results cannot forge producer provenance or metadata-only fields.
                 keys = (*COUNTERS, "cost_known", "usage_known", "subagents")
                 result = {key: raw[key] for key in keys if key in raw}
@@ -1003,6 +1010,13 @@ def read(provider: str, path: Path | None, session_id: str, child: Path | None, 
             result = dict(result, cost_usd=None)
         meta = _child_usage(child) if child is not None else {}
         if meta:
+            if isinstance(child, dict) and session_path:
+                # * The owned result and snapshot are cumulative for the same child. Relay fields and
+                # * resume deltas are not: compare neither with the cumulative high-water marks.
+                prior = normalize(result, source)
+                for key in COUNTERS:
+                    if prior[key] is not None and key in meta:
+                        meta[key] = max(meta[key], prior[key])
             result = {**result, **meta}
             source = "freehand.meta"
     return _with_report(provider, result, source if result else None, report)
@@ -1032,6 +1046,20 @@ def delegation_cost(meta: dict[str, Any], *, include_tokens: bool = False) -> st
                   meta.get("subagents_tokens_known") is True, include_tokens=include_tokens)
 
 
+def cost_at_api_prices(meta: dict[str, Any], *, run: bool = False) -> bool:
+    """Whether the recorded session or run amount includes subscription usage."""
+    key = "run_cost_at_api_prices" if run else "cost_at_api_prices"
+    if key in meta:
+        return meta[key] is True
+    # * Legacy auth can identify the failed request rather than an earlier priced call.
+    if meta.get("status") == "error" and meta.get("model_retry") is not None and meta.get("run_cost_usd") in (0, None):
+        return False
+    # * Only a single call can tie legacy Coding provenance to the last run.
+    if run and meta.get("model_calls") == 1 and "cost_at_api_prices" in meta:
+        return meta["cost_at_api_prices"] is True
+    return meta.get("auth") == "chatgpt" or (meta.get("model_calls") == 1 and providers.kimi_coding(meta))
+
+
 def breakdown(root: dict[str, Any], totals: dict[str, Any]) -> dict[str, Any]:
     """Use the same session totals for live usage, replay and the workbench's stored sessions."""
     cost = _number(root.get("cost_usd")) if root.get("cost_known", True) is True else None
@@ -1050,7 +1078,7 @@ def breakdown(root: dict[str, Any], totals: dict[str, Any]) -> dict[str, Any]:
     prices = [amount for amount in (cost, delegated) if amount is not None]
     team = round(sum(prices), 9) if prices else None
     team_known = cost is not None and complete
-    prefix = "≈" if cost is not None and root.get("auth") == "chatgpt" else ""
+    prefix = "≈" if cost is not None and cost_at_api_prices(root) else ""
     return {
         "root_cost_usd": cost, "root_cost_known": cost is not None,
         "root_cost_text": prefix + _price(cost, True, root_tokens, root_complete),
@@ -1067,6 +1095,8 @@ class Ledger:
         self.path = path
         self.offset = 0
         self.seen: set[str] = set()
+        # * Only unmatched launches can need a large composed document on reopen.
+        self.unpublished: dict[str, str] = {}
         self.totals: dict[str, Any] = dict.fromkeys((*COUNTERS, "tokens"))
         self.duration = 0.0
         self.tokens_known = True
@@ -1080,9 +1110,14 @@ class Ledger:
 
     def _record(self, event: dict[str, Any]) -> None:
         key = event.get("job_id")
-        if (event.get("kind") != "subagent_job" or event.get("state") != "terminal"
-                or not isinstance(key, str) or not key or key in self.seen):
+        if event.get("kind") != "subagent_job" or not isinstance(key, str) or not key or key in self.seen:
             return
+        if event.get("state") != "terminal":
+            if (event.get("state") == "queued" and event.get("provider") == "Freehand"
+                    and isinstance(event.get("artifact_dir"), str)):
+                self.unpublished[key] = event["artifact_dir"]
+            return
+        self.unpublished.pop(key, None)
         self.seen.add(key)
         result = _object(event.get("result"))
         usage = normalize(event.get("usage", result.get("usage")))

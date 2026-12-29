@@ -391,8 +391,8 @@ def test_fa1_mixed_account_resume_catalog_preserves_lower_bound(tmp_path, relay,
      [(0.5, False), (0.5, False), (0.6, False), (0.6, False)]),
     ([0.5, 0.7], [(None, False), (0.2, False)],
      [(0.5, False), (0.7, False)]),
-    ([0.6, 0.7], [(None, False), (0.1, False)],
-     [(0.5, False), (0.6, False)]),
+    ([0.6, 0.7], [(0.1, False), (0.1, False)],
+     [(0.6, False), (0.7, False)]),
 ], ids=["regressed-lower", "equal-lower", "higher-lower"])
 def test_fa1_known_to_lower_resume_reanchors_without_gap_charge(
         tmp_path, relay, monkeypatch, amounts, deltas, parents):
@@ -694,3 +694,142 @@ def test_fa2_acp_revocation_cannot_be_overridden_by_lower_bound_flag(tmp_path):
     assert usage["input_tokens"] == 100 and usage["output_tokens"] == 50
     assert usage["cost_usd"] is None and usage["cost_known"] is False
     assert usage.get("cost_lower_bound") is not True
+
+
+def _t1_producer_usage(priced: int, unpriced: int, cost: float, *, known: bool,
+                       lower: bool = False) -> dict:
+    """Flat child metadata from the producer's nested totals, decoded by the public reader."""
+    count = priced + unpriced
+    meta = {
+        "session_id": "t1-nested-child",
+        "model": "fh/model",
+        "input_tokens": 40,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 10,
+        "reasoning_tokens": 0,
+        "cost_usd": 0.02,
+        "cost_known": True,
+        "subagents_count": count,
+        "subagents_priced_count": priced,
+        "subagents_unpriced_count": unpriced,
+        "subagents_input_tokens": 100,
+        "subagents_output_tokens": 50,
+        "subagents_tokens": 150,
+        "subagents_tokens_known": True,
+        "subagents_cost_usd": cost,
+        "subagents_cost_known": known,
+        "subagents_duration_s": 2.0,
+    }
+    if lower:
+        meta["subagents_cost_lower_bound"] = True
+    usage = subagent_usage.read("Freehand", None, "t1-nested-child", meta)
+    assert usage.get("subagents") is not None
+    return usage
+
+
+def _t1_nested_price(delta: dict) -> tuple:
+    nested = delta.get("subagents") or {}
+    cost, known = nested.get("cost_usd"), nested.get("cost_known") is True
+    lower = nested.get("cost_lower_bound") is True
+    return cost, known, lower
+
+
+@pytest.mark.parametrize("steps, expected", [
+    pytest.param(
+        [(1, 0, 0.10, True, False), (1, 1, 0.10, False, False), (2, 1, 0.15, False, False)],
+        [(None, False, False), (0.05, True, False)],
+        id="full-to-mixed-unpriced-growth-flat-price",
+    ),
+    pytest.param(
+        [(1, 0, 0.10, True, False), (2, 1, 0.22, False, False), (3, 1, 0.27, False, False)],
+        [(None, False, False), (0.05, True, False)],
+        id="full-to-mixed-priced-and-unpriced-growth",
+    ),
+    pytest.param(
+        [(1, 1, 0.20, False, False), (1, 2, 0.20, False, False), (2, 2, 0.26, False, False)],
+        [(None, False, False), (0.06, True, False)],
+        id="mixed-to-mixed-unpriced-growth-flat-price",
+    ),
+    pytest.param(
+        [(1, 1, 0.20, False, False), (2, 2, 0.30, False, False), (3, 2, 0.33, False, False)],
+        [(None, False, False), (0.03, True, False)],
+        id="mixed-to-mixed-priced-and-unpriced-growth",
+    ),
+    pytest.param(
+        [(1, 1, 0.20, False, True), (1, 2, 0.20, False, False), (2, 2, 0.26, False, False)],
+        [(None, False, False), (0.06, True, False)],
+        id="lower-to-mixed-unpriced-growth-flat-price",
+    ),
+    pytest.param(
+        [(1, 1, 0.20, False, True), (2, 2, 0.30, False, False), (3, 2, 0.33, False, False)],
+        [(None, False, False), (0.03, True, False)],
+        id="lower-to-mixed-priced-and-unpriced-growth",
+    ),
+    pytest.param(
+        [(1, 2, 0.20, False, False), (2, 2, 0.27, False, False), (2, 2, 0.27, False, False)],
+        [(0.07, True, False), (None, False, False)],
+        id="mixed-to-mixed-priced-only-growth-then-equality",
+    ),
+    pytest.param(
+        [(1, 2, 0.20, False, True), (2, 2, 0.27, False, False), (2, 2, 0.27, False, False)],
+        [(0.07, True, False), (None, False, False)],
+        id="lower-to-mixed-priced-only-growth-then-equality",
+    ),
+])
+def test_nested_transition_mixed_reanchor_proves_next_clean_interval(steps, expected):
+    """Unpriced intervals never bill; re-anchoring (not quarantine or stale HWM) governs the next delta."""
+    current = _t1_producer_usage(*steps[0][:3], known=steps[0][3], lower=steps[0][4])
+    _initial_delta, baseline = subagent_usage.advance(current, None)
+    observed = []
+    for priced, unpriced, cost, known, lower in steps[1:]:
+        current = _t1_producer_usage(priced, unpriced, cost, known=known, lower=lower)
+        delta, baseline = subagent_usage.advance(current, baseline)
+        observed.append(_t1_nested_price(delta))
+        # * An unbilled step never emits a positive amount or a lower-bound marker.
+        if observed[-1][0] is None:
+            assert observed[-1][1:] == (False, False)
+    assert observed == expected
+
+
+@pytest.mark.parametrize("steps, expected", [
+    pytest.param(
+        # * Priced count flat, unpriced count grows and price rises: unconfirmed rise -> HWM quarantine,
+        # * then recovery above HWM re-anchors without billing, then only the last increment is exact.
+        [(1, 1, 0.20, False, False), (1, 2, 0.29, False, False),
+         (2, 2, 0.31, False, False), (3, 2, 0.36, False, False)],
+        [(None, False, False), (None, False, False), (0.05, True, False)],
+        id="priced-flat-cost-rise-quarantines-hwm",
+    ),
+    pytest.param(
+        # * Every count stays unchanged while cumulative price rises: quarantine keeps the old HWM.
+        [(1, 2, 0.20, False, False), (1, 2, 0.25, False, False),
+         (2, 2, 0.28, False, False), (3, 2, 0.33, False, False)],
+        [(None, False, False), (None, False, False), (0.05, True, False)],
+        id="no-count-growth-cost-rise-quarantines-hwm",
+    ),
+    pytest.param(
+        # * Equality of price with an unpriced-count increase is a clean re-anchor, not a cost quarantine.
+        [(1, 1, 0.20, False, False), (1, 2, 0.20, False, False), (2, 2, 0.25, False, False)],
+        [(None, False, False), (0.05, True, False)],
+        id="equal-cost-with-unpriced-growth-reanchors-cleanly",
+    ),
+    pytest.param(
+        # * Regressed price stays fail-closed below the old HWM, then one clean interval re-anchors before billing.
+        [(1, 1, 0.20, False, True), (1, 2, 0.14, False, True), (2, 2, 0.19, False, False),
+         (3, 2, 0.24, False, False), (4, 2, 0.29, False, False)],
+        [(None, False, False), (None, False, False), (None, False, False), (0.05, True, False)],
+        id="price-regression-retains-hwm-until-clean-reanchor",
+    ),
+])
+def test_nested_transition_unconfirmed_cost_quarantine_and_recovery(steps, expected):
+    """Price growth without priced-descendant proof or with regression never becomes a confirmed charge."""
+    first = steps[0]
+    current = _t1_producer_usage(first[0], first[1], first[2], known=first[3], lower=first[4])
+    _initial_delta, baseline = subagent_usage.advance(current, None)
+    observed = []
+    for priced, unpriced, cost, known, lower in steps[1:]:
+        current = _t1_producer_usage(priced, unpriced, cost, known=known, lower=lower)
+        delta, baseline = subagent_usage.advance(current, baseline)
+        observed.append(_t1_nested_price(delta))
+    assert observed == expected

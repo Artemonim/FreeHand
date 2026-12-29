@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from freehand.runtime import providers, subagent_usage, user_origins
-from freehand.runtime.agent import IMAGE_TYPES, Agent, user_digest
+from freehand.runtime.agent import IMAGE_TYPES, Agent, cost_at_api_prices, user_digest
 
 ESCAPES = re.compile(r"\x1b\[[0-9;:?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]"
                      r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -100,13 +100,31 @@ def viewed_note(viewed: list[dict[str, Any]]) -> str:
     return f"{len(viewed)} image{'s' if len(viewed) != 1 else ''} · {shown}"
 
 
+def usd_text(amount: float | None, *, known: bool, at_api_prices: bool, precise: bool = False,
+             lower_suffix: str = "+") -> str:
+    """Keep sub-cent charges visible and avoid rounding a lower bound up to the next cent."""
+    if amount is None:
+        return "unknown"
+    value = f"{amount:,.2f}"
+    if (precise or not known or amount < 0.01) and round(amount, 2) != round(amount, 9):
+        value = f"{amount:,.9f}".rstrip("0").rstrip(".")
+    return ("≈" if at_api_prices else "") + "$" + value + ("" if known else lower_suffix)
+
+
+def root_cost_text(meta: dict[str, Any], *, long: bool = False) -> str:
+    usage = subagent_usage.normalize(meta, "freehand.meta")
+    if usage["cost_usd"] is None:
+        return "cost unknown" if long else "unknown"
+    api_prices = cost_at_api_prices(meta)
+    price = usd_text(usage["cost_usd"], known=usage["cost_known"], at_api_prices=api_prices)
+    return price + (" at API prices" if long and api_prices else "")
+
+
 def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
-    if not m.get("cost_known", True) or not m["input_tokens"]:
+    if not m.get("input_tokens") and not m.get("model_calls"):
         return ""
-    if m.get("auth") == "chatgpt":
-        return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
-    return f"${m['cost_usd']:.2f}"
+    return root_cost_text(m, long=long)
 
 
 def delegation_text(meta: dict[str, Any]) -> str:
@@ -121,7 +139,7 @@ def delegation_text(meta: dict[str, Any]) -> str:
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
-    cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
+    cost = f" · {price}" if (price := cost_text(agent)) else ""
     if m.get("subagents_count"):
         cost += " · " + delegation_text(m)
     window = cfg.get("context_window")

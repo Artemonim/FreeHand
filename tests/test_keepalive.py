@@ -174,6 +174,20 @@ def cleanup_turn(agent: Agent, pool: ThreadPoolExecutor, running, barrier: Socke
     agent.keepalive.clock.advance(0)
 
 
+def assert_single_ping_meta(path: Path, before: bytes, *, cost_usd: float = 0.00195) -> None:
+    """Only one ping changes metadata; TEST_PRICING bills 100 fresh, 900 cached and one output token."""
+    expected = json.loads(before)
+    assert (json.dumps(expected, indent=1, ensure_ascii=False) + "\n").encode("utf-8") == before
+    expected.update(
+        keepalive_pings=1, keepalive_unknown_pings=0,
+        keepalive_cost_usd=cost_usd, keepalive_cost_known=True,
+        keepalive_cost_lower_bound=False, keepalive_cost_at_api_prices=False,
+        keepalive_input_tokens=1000, keepalive_cached_tokens=900, keepalive_cache_write_tokens=0,
+        keepalive_output_tokens=1, keepalive_reasoning_tokens=0,
+    )
+    assert path.read_bytes() == (json.dumps(expected, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def assert_clean_transcript(agent: Agent, before: bytes):
     assert (agent.h / "transcript.json").read_bytes() == before
     assert "[in progress]" not in json.dumps(agent.items)
@@ -217,7 +231,7 @@ def test_pending_bash_preserves_exact_prefix_and_primary_effort(
         if openrouter:
             assert original["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
         assert_clean_transcript(agent, before)
-        assert (agent.h / ".state" / "meta.json").read_bytes() == meta_before
+        assert_single_ping_meta(agent.h / ".state" / "meta.json", meta_before)
 
         barrier.release()
         assert running.result(timeout=10) == ("replied", "real turn finished")
@@ -573,3 +587,316 @@ def test_controller_keepalive_state_never_exposes_route_identity_or_request_sett
     assert "flex" not in serialized
     assert ENV not in serialized
     assert state["profile_warning"] == "inherited_route_ttl"
+
+
+def _chat_ping_usage(cached: int, prompt: int = 1000) -> dict:
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": 1,
+        "prompt_tokens_details": {"cached_tokens": cached},
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    }
+
+
+def _keepalive_journal_rows(agent: Agent) -> list[dict]:
+    rows = []
+    for line in (agent.log_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        if row.get("kind") == "keepalive":
+            rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("miss_cached", [0, 200], ids=["zero-cached", "partial-cached-200-of-1000"])
+def test_chat_cache_miss_cooldown_blocks_tools_idle_until_route_specific_expiry(
+        tmp_path, monkeypatch, miss_cached):
+    """A <25% cache hit stops the cycle and blocks re-arming on that wire route for 300 s only."""
+    from contextlib import suppress
+
+    model_a, model_b = "gpt-6", "gpt-6-mini"
+    barriers = [SocketBarrier() for _ in range(3)]
+    b1, b2, b3 = barriers
+    script = [
+        {"tool_calls": [("bash", {"command": b1.command})]},
+        {"content": "ping-a-miss"},
+        {"tool_calls": [("bash", {"command": b2.command})]},
+        {"content": "turn-a-1-done"},
+        {"tool_calls": [("bash", {"command": b3.command})]},
+        {"content": "ping-b-ok"},
+        {"content": "turn-b-done"},
+        {"content": "brief-a-at-299"},
+        {"content": "warm-a-after-expiry"},
+        {"content": "idle-ping-after-expiry"},
+    ]
+    usages = [CHAT_USAGE, _chat_ping_usage(miss_cached), CHAT_USAGE, CHAT_USAGE,
+              CHAT_USAGE, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE]
+
+    def pop_usage(_body):
+        return copy.deepcopy(usages.pop(0))
+
+    srv = FakeChat(script, usage=pop_usage)
+    clock = VirtualClock(paused=True)
+    pool = ThreadPoolExecutor(max_workers=1)
+    agent = make_agent(tmp_path / f"miss-{miss_cached}", monkeypatch, srv, providers.CHAT, "low", clock,
+                       model=model_a)
+    config_path = agent.h / "config.json"
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    profile = next(iter(cfg["prompt_cache"]["profiles"].values()))
+    cfg["prompt_cache"]["profiles"][model_b] = profile
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    agent.load_config()
+    agent.keepalive_idle = True
+    events = KeepAliveEvents(agent)
+    futures = []
+    try:
+        # * Phase 1: tools warming on model A misses cache and stops its own cycle.
+        first = pool.submit(agent.submit, "start a tools turn")
+        futures.append(first)
+        b1.accept()
+        assert agent.keepalive.state()["active"] is True
+        clock.advance(80)
+        state = events.wait(pings=1, active=False, reason="cache_miss")
+        assert state["cost_usd"] is not None
+        t_miss = clock.monotonic()
+        assert len(srv.requests) == 2 and srv.requests[1]["model"] == model_a
+        rows = [row for row in _keepalive_journal_rows(agent) if row.get("dispatched")]
+        assert len(rows) == 1 and rows[0]["reason"] == "cache_miss"
+        saved_meta = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+        assert saved_meta["keepalive_pings"] == 1 and saved_meta["keepalive_cost_usd"] is not None
+
+        # * Same turn, same tools prefix: neither clock advance nor start_tools re-arms cold pings.
+        clock.advance(40)
+        assert agent.keepalive.start_tools() is None
+        assert len(srv.requests) == 2
+
+        # * A later tools prefix in the same turn re-runs retain(), which must still gate model A.
+        b1.release()
+        b2.accept()
+        assert len(srv.requests) == 3 and agent.keepalive.state()["mode"] == "tools"
+        clock.advance(20)
+        assert agent.keepalive.start_tools() is None
+        assert len(srv.requests) == 3
+        b2.release()
+        assert first.result(timeout=15) == ("replied", "turn-a-1-done")
+        assert len(srv.requests) == 4
+
+        # * Idle arming after the turn is also gated by the same route cooldown.
+        token_idle = "idle-after-miss"
+        agent.keepalive.complete(token_idle)
+        idle_state = agent.keepalive.state()
+        assert idle_state["eligible"] is False and idle_state["reason"] == "cache_miss"
+        with pytest.raises(ValueError):
+            agent.keepalive.idle(token_idle)
+        assert len(srv.requests) == 4
+
+        # * Phase 2: a different model on the same endpoint is not poisoned by model A's cooldown.
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg["model"] = model_b
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        agent.load_config()
+        agent.keepalive_idle = True
+        agent.keepalive.invalidate()
+        events_b = KeepAliveEvents(agent)
+        running_b = pool.submit(agent.submit, "run on model b")
+        futures.append(running_b)
+        b3.accept()
+        clock.advance(80)
+        events_b.wait(pings=1, in_flight=False)
+        assert len(srv.requests) == 6
+        assert srv.requests[4]["model"] == model_b and srv.requests[5]["model"] == model_b
+        assert agent.keepalive.state()["totals"]["pings"] == 2
+        b3.release()
+        assert running_b.result(timeout=15) == ("replied", "turn-b-done")
+        assert len(srv.requests) == 7
+
+        # * Phase 3: up to t_miss + 299 s model A is still blocked; after 300 s a fresh retain may probe.
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg["model"] = model_a
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        agent.load_config()
+        agent.keepalive_idle = True
+        agent.keepalive.invalidate()
+        target_299 = t_miss + 299.0
+        if clock.monotonic() < target_299:
+            clock.advance(target_299 - clock.monotonic())
+        at_299 = pool.submit(agent.submit, "check route still cooling down")
+        futures.append(at_299)
+        assert at_299.result(timeout=15) == ("replied", "brief-a-at-299")
+        token_299 = "idle-at-299"
+        agent.keepalive.complete(token_299)
+        assert agent.keepalive.state()["reason"] == "cache_miss"
+        with pytest.raises(ValueError):
+            agent.keepalive.idle(token_299)
+        assert len(srv.requests) == 8
+
+        clock.advance(2.0)  # * strictly past t_miss + 300
+        assert clock.monotonic() >= t_miss + 300
+        agent.keepalive.invalidate()
+        warm = pool.submit(agent.submit, "warm route after cooldown")
+        futures.append(warm)
+        assert warm.result(timeout=15) == ("replied", "warm-a-after-expiry")
+        token_after = "idle-after-cooldown"
+        agent.keepalive.complete(token_after)
+        assert agent.keepalive.state()["eligible"] is True, agent.keepalive.state()
+        events_after = KeepAliveEvents(agent)
+        agent.keepalive.idle(token_after)
+        next_in = agent.keepalive.state()["next_in_s"]
+        clock.advance((next_in if next_in is not None else 60) + 1.0)
+        events_after.wait(pings=1, in_flight=False)
+        assert len(srv.requests) == 10 and srv.requests[9]["model"] == model_a
+        assert not usages
+        assert agent.keepalive.state()["totals"]["pings"] == 3
+        dispatched = [row for row in _keepalive_journal_rows(agent) if row.get("dispatched")]
+        assert len(dispatched) == 3
+        assert [row["reason"] for row in dispatched] == ["cache_miss", None, None]
+    finally:
+        for barrier in barriers:
+            barrier.release()
+            barrier.close()
+        for future in futures:
+            if not future.done():
+                agent.cancel()
+                with suppress(Exception):
+                    future.result(timeout=10)
+        agent.cancel()
+        pool.shutdown(wait=True)
+        clock.advance(1000)
+        agent.keepalive.close()
+        clock.advance(0)
+        srv.close()
+
+
+def test_chat_exact_quarter_cache_hit_is_not_cache_miss(tmp_path, monkeypatch):
+    """cached == input / 4 (250 of 1000) is the inclusive non-miss boundary and warming continues."""
+    barrier = SocketBarrier()
+    cached_250 = _chat_ping_usage(250)
+    script = [
+        {"tool_calls": [("bash", {"command": barrier.command})]},
+        {"content": "ping-1"},
+        {"content": "ping-2"},
+        {"content": "finished"},
+    ]
+    usages = [CHAT_USAGE, cached_250, cached_250, CHAT_USAGE]
+    srv = FakeChat(script, usage=lambda _body: copy.deepcopy(usages.pop(0)))
+    clock = VirtualClock(paused=True)
+    pool = ThreadPoolExecutor(max_workers=1)
+    agent = make_agent(tmp_path / "quarter", monkeypatch, srv, providers.CHAT, "low", clock, model="gpt-6")
+    events = KeepAliveEvents(agent)
+    running = None
+    try:
+        running = pool.submit(agent.submit, "warm boundary")
+        barrier.accept()
+        clock.advance(80)
+        first = events.wait(pings=1, in_flight=False)
+        assert first["active"] is True and first["reason"] is None
+        next_in = agent.keepalive.state()["next_in_s"]
+        clock.advance((next_in if next_in is not None else 60) + 1.0)
+        second = events.wait(pings=2, in_flight=False)
+        assert second["active"] is True and second["reason"] is None
+        assert len(srv.requests) == 3
+        rows = [row for row in _keepalive_journal_rows(agent) if row.get("dispatched")]
+        assert len(rows) == 2 and all(row["reason"] is None and row["cached_tokens"] == 250 for row in rows)
+        barrier.release()
+        assert running.result(timeout=15) == ("replied", "finished")
+    finally:
+        barrier.release()
+        barrier.close()
+        if running is not None and not running.done():
+            agent.cancel()
+        pool.shutdown(wait=True)
+        clock.advance(1000)
+        agent.keepalive.close()
+        clock.advance(0)
+        srv.close()
+
+
+def test_chat_cooldown_keys_wire_model_and_missing_cached_details_count_as_miss(tmp_path, monkeypatch):
+    """Cooldown uses the effective wire model, not cfg alias; missing cached_tokens details is a cold miss."""
+    from contextlib import suppress
+
+    model = "gpt-6"
+    wire_a, wire_b = "wire-alpha", "wire-beta"
+    barriers = [SocketBarrier() for _ in range(2)]
+    b1, b2 = barriers
+    script = [
+        {"tool_calls": [("bash", {"command": b1.command})]},
+        {"content": "ping-alpha-miss"},
+        {"content": "alpha turn done"},
+        {"tool_calls": [("bash", {"command": b2.command})]},
+        {"content": "ping-beta-good"},
+        {"content": "beta turn done"},
+        {"content": "alpha blocked again"},
+    ]
+    missing_details = {"prompt_tokens": 1000, "completion_tokens": 1, "prompt_tokens_details": {}}
+    usages = [CHAT_USAGE, missing_details, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE, CHAT_USAGE]
+    srv = FakeChat(script, usage=lambda _body: copy.deepcopy(usages.pop(0)))
+    clock = VirtualClock(paused=True)
+    pool = ThreadPoolExecutor(max_workers=1)
+    agent = make_agent(tmp_path / "wire-cooldown", monkeypatch, srv, providers.CHAT, "low", clock,
+                       model=model, request_extra={"model": wire_a})
+    config_path = agent.h / "config.json"
+    agent.keepalive_idle = True
+    events = KeepAliveEvents(agent)
+    futures = []
+    try:
+        first = pool.submit(agent.submit, "wire alpha tools")
+        futures.append(first)
+        b1.accept()
+        clock.advance(80)
+        events.wait(pings=1, active=False, reason="cache_miss")
+        assert len(srv.requests) == 2
+        assert srv.requests[0]["model"] == wire_a and srv.requests[1]["model"] == wire_a
+        miss_row = next(row for row in _keepalive_journal_rows(agent) if row.get("dispatched"))
+        assert miss_row["reason"] == "cache_miss" and miss_row["cached_tokens"] == 0
+        assert miss_row["model"] == wire_a
+        b1.release()
+        assert first.result(timeout=15) == ("replied", "alpha turn done")
+
+        # * Switch only the wire override model on the same endpoint and cfg alias: not in cooldown.
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg["request_extra"] = {"model": wire_b}
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        agent.load_config()
+        agent.keepalive_idle = True
+        agent.keepalive.invalidate()
+        events_b = KeepAliveEvents(agent)
+        running_b = pool.submit(agent.submit, "wire beta tools")
+        futures.append(running_b)
+        b2.accept()
+        clock.advance(80)
+        events_b.wait(pings=1, in_flight=False)
+        assert len(srv.requests) == 5
+        assert srv.requests[4]["model"] == wire_b
+        b2.release()
+        assert running_b.result(timeout=15) == ("replied", "beta turn done")
+
+        # * Switching back to wire-alpha still observes the original cooldown for that exact wire model.
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg["request_extra"] = {"model": wire_a}
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        agent.load_config()
+        agent.keepalive_idle = True
+        agent.keepalive.invalidate()
+        again = pool.submit(agent.submit, "wire alpha after beta")
+        futures.append(again)
+        assert again.result(timeout=15) == ("replied", "alpha blocked again")
+        token_blocked = "alpha-blocked-idle"
+        agent.keepalive.complete(token_blocked)
+        assert agent.keepalive.state()["reason"] == "cache_miss"
+        with pytest.raises(ValueError):
+            agent.keepalive.idle(token_blocked)
+        assert len(srv.requests) == 7 and not usages
+    finally:
+        for barrier in barriers:
+            barrier.release()
+            barrier.close()
+        for future in futures:
+            if not future.done():
+                agent.cancel()
+                with suppress(Exception):
+                    future.result(timeout=10)
+        agent.cancel()
+        pool.shutdown(wait=True)
+        agent.keepalive.close()
+        clock.advance(0)
+        srv.close()

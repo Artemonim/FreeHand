@@ -266,7 +266,7 @@ class Controller:
 
     def usage(self) -> dict[str, Any]:
         cost = self.agent.meta.get("run_cost_usd")
-        prefix = "≈$" if self.agent.meta.get("auth") == "chatgpt" else "$"
+        prefix = "≈$" if subagent_usage.cost_at_api_prices(self.agent.meta, run=True) else "$"
         totals = self.agent.subagent_totals()
         return {**totals, **subagent_usage.breakdown(self.agent.meta, totals),
                 "subagents_text": textutil.delegation_text(totals),
@@ -857,7 +857,7 @@ class Controller:
             except (SessionBusy, OSError, ValueError) as exc:
                 raise ControlError(str(exc)) from None
             self._begin_work()
-            self.agent.meta["run_cost_usd"] = 0.0
+            self.agent.meta.update(run_cost_usd=0.0, run_cost_at_api_prices=False)
             user_ui = _UserDelivery({"text": _display_text(text, origin), "images": len(images or [])}, initial=True)
             if self.closed:
                 self.busy = False

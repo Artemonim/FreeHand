@@ -14,10 +14,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import auth, diagnostics, message_ids, subagent_progress, subagent_usage, timers
+    from . import diagnostics, message_ids, subagent_progress, subagent_usage, timers
     from . import subagent as relay
 else:
-    import auth
     import diagnostics
     import message_ids
     import subagent as relay
@@ -132,6 +131,8 @@ class _Job:
                          index=state.index, route=state.route, mode=state.mode, cwd=state.cwd)
         if state.batch_id:
             self.info["batch_id"] = state.batch_id
+        # * Cancellation can reach compose before execute writes the running document.
+        state.start_meta = dict(self.info, session_id=self.session_id, provider=state.provider, model=state.model)
         self.created = now
         self.event = dict(self.info, state="queued", status="queued")
         self.delivered = False
@@ -139,6 +140,7 @@ class _Job:
         self.settled = False
         self.claimed = False
         self.resume_overlap = False
+        self.resume_ambiguous = False
         self.worker: Future = Future()
         self.tools_gate = agent.tools_gate
         self._cancel = threading.Event()
@@ -199,18 +201,23 @@ class _Job:
         observed = False
         local_observer = self.background or idle or handoff
         # * A foreground child with only a hard deadline can still advance an enclosing Freehand job.
-        if local_observer or self.manager.upstream is not None:
+        freehand = self.call.provider == "Freehand"
+        if local_observer or self.manager.upstream is not None or freehand:
             with self.manager.changed:
                 self.last_progress = self.next_warning = self.clock.monotonic()
                 if acp:
                     self.progress = relay.AcpProgress(self.call.relay_session)
                 else:
-                    self.progress = relay.RawProgress(freehand=self.call.provider == "Freehand")
+                    self.progress = relay.RawProgress(freehand=freehand)
         try:
             while not exited():
                 self._check_cancel()
                 if self.progress is not None:
                     observed |= self._poll_progress(attempt)
+                    if freehand and self.progress.run is not None and "run_observed_ns" not in self.call.start_meta:
+                        if exited():
+                            return
+                        relay.bind_live_run(self.call, attempt, self.progress.run)
                 now = self.clock.monotonic()
                 idle_deadline = self.last_progress + idle if idle else math.inf
                 if now >= min(idle_deadline, deadline) and exited():
@@ -591,6 +598,9 @@ class Manager:
             for other in self.resuming:
                 if other.call.relay_session == call.relay_session:
                     other.resume_overlap = job.resume_overlap = True
+                    if diagnostics._prompt(relay._contract(other.call)) == diagnostics._prompt(relay._contract(call)):
+                        # * One delivered prompt cannot distinguish two identical overlapping submissions.
+                        other.resume_ambiguous = job.resume_ambiguous = True
             self.resuming.add(job)
         try:
             return relay.execute(job, call, self.cancelled)
@@ -978,6 +988,10 @@ class Manager:
             directories = list(root.iterdir())
         except FileNotFoundError:
             return records
+        with self.agent._meta_lock:
+            ledger = self.agent._delegations
+            ledger.snapshot()
+            publishing = {name: key for key, name in ledger.unpublished.items() if key not in known}
         for directory in directories:
             path = directory / "meta.json"
             try:
@@ -987,12 +1001,15 @@ class Manager:
                     # * Final documents start with status and may contain very large audit reports.
                     prefix = stream.read(256)
                     match = re.match(rb'\s*\{\s*"status"\s*:\s*"([a-z_]+)"', prefix)
-                    if match and match[1] != b"running":
+                    if match and match[1] != b"running" and directory.name not in publishing:
                         continue
                     meta = json.loads(prefix + stream.read(_MAX_RECORD_BYTES))
-                if not isinstance(meta, dict) or meta.get("status") != "running":
+                if not isinstance(meta, dict):
                     continue
                 key = meta.get("job_id")
+                if meta.get("status") != "running" and not (
+                        meta.get("status") in _TERMINAL and publishing.get(directory.name) == key):
+                    continue
                 if (isinstance(key, str) and re.fullmatch(r"job_[0-9a-f]{32}", key) and key not in known
                         and meta.get("session_id", self.agent.meta["session_id"]) == self.agent.meta["session_id"]
                         and isinstance(meta.get("background"), bool) and isinstance(meta.get("route"), str)):
@@ -1033,9 +1050,13 @@ class Manager:
         # * Only the submitting thread holds the foreground lease. History readers never recover jobs.
         if self.agent._foreground_owner != threading.get_ident():
             return
+        # * An in-memory result with a failed append has already been observed by this owner.
+        with self.changed:
+            local = {key for key, job in self.jobs.items() if job.settled and job.event.get("journal_error")}
+        scan_known = known - local
         missing: dict[str, Path] = {}
         unreadable: dict[str, Exception] = {}
-        records = self._running_records(known, missing, unreadable)
+        records = self._running_records(scan_known, missing, unreadable)
         if emit:
             for name, exc in unreadable.items():
                 self.agent.observe("log", message=f"Cannot read subagent metadata {name}: {exc}")
@@ -1044,12 +1065,13 @@ class Manager:
         session_id = self.agent.meta["session_id"]
         latest = {}
         terminal = {}
+        composed = set()
         unresolved = {}
         fields = ("job_id", "background", "parent_call_id", "parent_turn", "call_id", "index",
                   "description", "batch_id", "route", "mode", "cwd")
         for offset, event in self._journal_jobs():
             key = event.get("job_id")
-            if (not isinstance(key, str) or not re.fullmatch(r"job_[0-9a-f]{32}", key) or key in known
+            if (not isinstance(key, str) or not re.fullmatch(r"job_[0-9a-f]{32}", key) or key in scan_known
                     or event.get("session_id", session_id) != session_id):
                 continue
             directory = event.get("artifact_dir")
@@ -1057,6 +1079,13 @@ class Manager:
                     and isinstance(directory, str) and isinstance(event.get("background"), bool)):
                 if strict and directory in unreadable:
                     unresolved[key] = unreadable[directory]
+                if key in records:
+                    path, meta = records[key]
+                    binding = ("session_id", "provider", "model", "route", "mode", "cwd", "parent_call_id",
+                               "call_id", "parent_turn", "index", "batch_id")
+                    if (path.parent.name == directory and meta.get("status") in _TERMINAL
+                            and all(meta.get(k) == event.get(k) for k in binding)):
+                        composed.add(key)
                 if directory in missing:
                     meta = {k: event[k] for k in (*fields, "session_id", "provider", "model") if k in event}
                     records[key] = missing.pop(directory), meta
@@ -1071,12 +1100,31 @@ class Manager:
                     terminal[key] = offset, event
         if unresolved:
             raise next(iter(unresolved.values()))
+        for key in local - composed:
+            records.pop(key, None)
         sessions: Counter[str] = Counter()
+        resumes: dict[str, list[Path]] = {}
         for path, meta in records.values():
-            if meta.get("provider") != "Freehand":
+            sid = meta.get("relay_session_id")
+            if (meta.get("provider") == "Freehand" and meta.get("requested_resume_id")
+                    and diagnostics.valid_session(sid)):
+                resumes.setdefault(sid, []).append(path.with_name("prompt.md"))
+        recovered: dict[str, dict[str, Any]] = {}
+        verified: set[str] = set()
+        for key, (path, meta) in records.items():
+            if meta.get("provider") != "Freehand" or meta.get("status") in _TERMINAL:
                 continue
+            if "pid" in meta:
+                # * A terminal row outranks a stale running marker, including its catalog receipt.
+                if key not in terminal:
+                    sid = meta.get("relay_session_id")
+                    peers = resumes.get(sid, []) if diagnostics.valid_session(sid) else []
+                    recovered[key], sid = relay.recover_usage(self.agent, path, meta, peers)
+                    if sid is not None:
+                        meta["relay_session_id"] = sid
+                        verified.add(key)
             # * Only an explicit new launch rules out a lost resume boundary on a legacy running marker.
-            if meta.get("requested_resume_id", "") is None and not meta.get("relay_session_id"):
+            elif meta.get("requested_resume_id", "") is None and not meta.get("relay_session_id"):
                 report = diagnostics.read_meta(path.with_name("report.json"))
                 if diagnostics.valid_session(report.get("session_id")) and relay._diagnostic_identity(
                         report, meta.get("model"), meta.get("cwd")):
@@ -1089,6 +1137,30 @@ class Manager:
             if previous.get("background") is True:
                 meta["background"] = True
             try:
+                if meta.get("status") in _TERMINAL:
+                    # * Compose already resolved the resume delta. Restore the missing append, not the process.
+                    if key in terminal or key not in composed:
+                        continue
+                    result = meta.get("result")
+                    revision = previous.get("revision", 0)
+                    if (not isinstance(result, dict) or result.get("status") != meta["status"]
+                            or result.get("job_id", None if meta["background"] else key) != key
+                            or result.get("route") != meta["route"] or type(revision) is not int
+                            or not isinstance(meta.get("usage"), dict)):
+                        raise ValueError("invalid composed subagent record")
+                    info = {k: meta[k] for k in fields if k in meta}
+                    event = dict(info, state="terminal", status=meta["status"], result=result, usage=meta["usage"],
+                                 duration_s=meta.get("duration_s", 0), session_id=session_id,
+                                 revision=revision + 1)
+                    if "output_sha256" in meta:
+                        event["output_sha256"] = meta["output_sha256"]
+                    offset = self.agent.journal("subagent_job", **event)
+                    if key not in local:
+                        if meta["background"]:
+                            self.pending.update(add=(offset, result))
+                        if emit:
+                            self.agent.observe("subagent_job", **event)
+                    continue
                 if key in terminal:
                     offset, event = terminal[key]
                     result = event.get("result")
@@ -1107,7 +1179,7 @@ class Manager:
                     if type(revision) is not int:
                         raise ValueError("invalid subagent revision")
                     event = dict(info, state="terminal", status="interrupted", result=result,
-                                 usage=subagent_usage.normalize(),
+                                 usage=recovered.get(key, subagent_usage.normalize()),
                                  revision=revision + 1, session_id=session_id)
                     offset = self.agent.journal("subagent_job", **event)
                     if emit:
@@ -1119,9 +1191,10 @@ class Manager:
                 sid = meta.get("relay_session_id")
                 before = meta.pop("diagnostics_baseline", None)
                 measurements = {}
-                if meta.get("provider") == "Freehand" and diagnostics.valid_session(sid) and sessions[sid] == 1:
-                    child = auth.home_path() / "sessions" / sid
-                    if child != self.agent.h:
+                if (meta.get("provider") == "Freehand" and diagnostics.valid_session(sid) and sessions[sid] == 1
+                        and ("pid" not in meta or key in verified)):
+                    child = relay._freehand_tree(self.agent.h, sid, meta.get("cwd"), meta.get("model"))
+                    if child is not None:
                         if meta.get("requested_resume_id", "") is None and before is None:
                             measurements = diagnostics.collect(child, None)
                         elif isinstance(before, dict):
