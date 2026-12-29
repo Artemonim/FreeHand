@@ -135,7 +135,29 @@ def test_repeated_terminal_open_does_not_create_multiple_shells(daily):
     assert daily.eval("held.filter(r => !r.body).length") == 1
 
 
-def test_integrated_terminal_renders_real_shell_output(daily, client):
+@pytest.fixture()
+def terminal_http(client):
+    # * Let server_close join handlers that can still be reporting Chrome's connection resets to stderr.
+    client.httpd.daemon_threads = False
+    yield
+    # * Wake idle SSE writers after Chrome exits. A closed peer can still accept the first ping.
+    with client.hub.lock:
+        controllers = list(client.hub.controllers.values())
+    for controller in controllers:
+        with controller.lock:
+            for notify in controller.listeners:
+                notify({})
+                notify({})
+
+
+@pytest.fixture()
+def terminal_daily(terminal_http, chrome_binary, request):
+    # * Keep chrome_binary visible to browser suite selection. Resolve daily after terminal_http so Chrome closes first.
+    return request.getfixturevalue("daily")
+
+
+def test_integrated_terminal_renders_real_shell_output(terminal_daily, client):
+    daily = terminal_daily
     daily.eval("void freehandPanels.terminal.show()")
     daily.wait_for("Boolean(document.querySelector('.term-tab.on'))")
     daily.call("Input.insertText", {"text": "printf 'browser-%s\\n' terminal"})
