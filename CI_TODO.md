@@ -1031,6 +1031,13 @@ listed in the final report with exact test names:
     check all four original lifetimes, even if a PID is reused. Require the stage launcher in heartbeat output
     and reject unbound PIDs. Keep the original deadlines and surface query failures. Revisit on a surviving
     matching lifetime or a change to the stage launch protocol, not by extending the wait.
+13. `test_integrated_terminal_renders_real_shell_output` (Fix Now, 2026-12-29): after one successful Windows
+    browser test, Python failed to acquire the stderr lock at shutdown (exit 3221226505). A delayed traceback
+    from a real HTTP handler outlived pytest session finish. This demonstrates the race but does not identify
+    the thread in the original crash. In this fixture only, close Chrome first, wake idle SSE writers with ping
+    notifications and let the server join its handlers. Do not suppress tracebacks, change deadlines or replace
+    the real browser and shell. Four isolated runs and a Full browser run passed. Two pings do not guarantee a
+    fixed teardown time. Revisit on another shutdown crash, a stalled close or a change in server lifetime.
 
 ### Test directory lifetime (2026-12-28)
 
