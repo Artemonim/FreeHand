@@ -685,7 +685,7 @@ during tests. Binding rules from Architect item 5:
   `.ci_cache/psa_cache.json` keyed by `{sha256 of ci.ps1, tools/ci/*.ps1, PSScriptAnalyzerSettings.psd1}` +
   `PSScriptAnalyzer` version + `pwsh` version. On hit, skip only `self_check.ps1` invocation (keep note suffix
   `PSScriptAnalyzer: cache hit`) while still running `uv lock --check --offline`, `.vscode/settings.json` check,
-  line baseline check, `py_compile` and `pyflakes` on CI Python files on every `self-check` execution. Store
+  line baseline check, `py_compile` and `ruff check --quiet` on CI Python files on every `self-check` execution. Store
   cache in `.ci_cache/` so `-Clean` removes it (include `psa_cache.json` or pycache in `-Clean` — `-Clean` removes
   named cache files; add `psa_cache.json` cleanup on `-Clean`/`-ForceAll`). `test_local_ci.py` uses a fake
   PSScriptAnalyzer module via `PSModulePath` — include resolved module version/path marker in PSA cache key so
@@ -1035,6 +1035,22 @@ listed in the final report with exact test names:
   or teardown failure is reported. A test must finish using its files during its fixture lifetime. No per-test
   directory survives the normal final cleanup. Revisit on a path collision, a lost diagnostic or a repeatable
   regression in runtime or cleanup. Do not weaken checks to accommodate a failure.
+
+### Windows fixture isolation and WebSocket steering (2026-12-29)
+
+- `test_auto_title` (both API variants) and `test_interactive` (fork) included the temporary Freehand home in
+  the project. The private Git index contained 407, 407 and 419 home paths respectively, mostly snapshot data.
+  With separate project folders it contained none. A sequential diagnostic run of these three cases took 34.30 s
+  before isolation and 7.59 s after. This is neither a suite benchmark nor proof of the original timeout cause.
+  Use real snapshots and trust the actual project, as in the server session-order test. Keep checks and deadlines.
+  Revisit if a turn still times out in an isolated project; do not change user snapshot scope on this evidence.
+- A Windows Full run timed out waiting for a steer in the three-segment WebSocket test. A retry consumed the
+  next scripted answer. The server's write can precede the client's confirmation of the previous steer. Wait
+  for the matching `response.created` at the client as well as the server signal. Keep both steers, all five
+  model calls and the next full request. The exact race was not reproduced in isolation. Revisit on another
+  missing steer after confirmation rather than relaxing the timeouts or changing retry policy.
+- The runtime branch also encountered the older log-lock failures during calibration inventory and a failing
+  stage. Use the same Windows launcher handshake as the CI branch for both, retaining the Ruff fixture settings.
 
 ## Verification Commands
 

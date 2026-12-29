@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import session
-from freehand.runtime import shellenv
+from freehand.runtime import shellenv, subagent_progress
 
 EVENTS = ("on_session_start", "pre_bash", "post_bash", "post_turn")
 DEFAULT_TIMEOUT_S = 15.0
@@ -82,13 +82,15 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 stdin.write(body)
                 stdin.seek(0)
                 workdir = cwd if cwd and cwd.is_dir() else Path.cwd()
+                env = dict(os.environ)
+                subagent_progress.mark_shell_inheritance(env)
                 if os.name == "nt":
                     from freehand.runtime import winprocess
 
-                    shell = shellenv.resolve_windows_bash(os.environ)
+                    shell = shellenv.resolve_windows_bash(env)
                     argv = shellenv.windows_bash_command(shell, spec["command"])
                     proc = winprocess.start_bash(argv, cwd=str(workdir.resolve()),
-                                                 env=shellenv.windows_bash_environment(shell, os.environ),
+                                                 env=shellenv.windows_bash_environment(shell, env),
                                                  output=stdout, stdin=stdin, stderr=stderr)
                     try:
                         code = proc.wait(spec["timeout_s"])
@@ -99,7 +101,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                         proc.close()
                 else:
                     code = subprocess.run(spec["command"], shell=True, stdin=stdin, stdout=stdout, stderr=stderr,
-                                          timeout=spec["timeout_s"], cwd=workdir).returncode
+                                          timeout=spec["timeout_s"], cwd=workdir, env=env).returncode
                 reason = _hook_reason(stderr, stdout) if blocking and code != 0 else ""
         except subprocess.TimeoutExpired:
             if blocking:

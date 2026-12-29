@@ -33,10 +33,13 @@ Issues = "https://github.com/microsoft/FreeHand/issues"
 freehand = "freehand.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pyflakes>=3", "jsonschema>=4.23,<5"]
+dev = ["pytest>=8", "ruff>=0.14,<1", "jsonschema>=4.23,<5"]
 
 [dependency-groups]
-ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "pytest-xdist>=3.8,<4", "ruff>=0.14,<1"]
+ci = ["coverage>=7.10,<8", "pip-audit>=2.9,<3", "pytest-xdist>=3.8,<4"]
+
+[tool.ruff.lint]
+select = ["F"]
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }

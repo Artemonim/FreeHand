@@ -328,7 +328,7 @@ def _tool_boundaries(tmp_path: Path, monkeypatch) -> None:
 
     dist_dir = tmp_path / "dist-meta"
     dist_dir.mkdir()
-    for name in ("ruff", "coverage", "pip-audit", "pyflakes", "pytest", "pytest-xdist"):
+    for name in ("ruff", "coverage", "pip-audit", "pytest", "pytest-xdist"):
         try:
             importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:

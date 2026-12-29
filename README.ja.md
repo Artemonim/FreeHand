@@ -215,7 +215,7 @@ Freehand は、ユーザーの権限で動作するローカルツールです�
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
 uv sync --extra dev
-uv run pyflakes src tests
+uv run ruff check --quiet src tests
 uv run pytest -q
 ```
 

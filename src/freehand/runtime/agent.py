@@ -25,6 +25,7 @@ import contextlib
 import copy
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -77,6 +78,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import calltrace as _trace
     from . import subagent as _subagent
     from . import subagent_jobs as _subagent_jobs
+    from . import subagent_progress as _subagent_progress
     from . import subagent_usage as _subagent_usage
     from . import timers as _timers
     from . import todotool as _todotool
@@ -116,6 +118,7 @@ except ImportError:                    # run as a script (container mode): its o
     import calltrace as _trace  # noqa: E402
     import subagent as _subagent  # noqa: E402
     import subagent_jobs as _subagent_jobs
+    import subagent_progress as _subagent_progress
     import subagent_usage as _subagent_usage
     import timers as _timers
     import todotool as _todotool
@@ -155,6 +158,7 @@ OVERLOAD_DELAYS_S = (30, 90, 180)
 OVERLOAD_BUDGET_S = 900
 OVERLOAD_SIGNALS = _errors.OVERLOAD_SIGNALS
 NETWORK_ERRORS = _errors.NETWORK_ERRORS
+_ABORT_ERRORS = (OSError, StreamInterrupted, http.client.IncompleteRead)
 NON_RETRYABLE_CODES = _errors.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = _errors.USAGE_LIMIT_CODE
 # * Pricing tables and model-name lookup live in model_pricing; names stay on this facade.
@@ -430,6 +434,11 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store(_auth.home_path()).has_login()
 
 
+def effective_command_shell(config: dict[str, Any]) -> str:
+    """Resolve the actual command host even for snapshots shared between operating systems."""
+    return config.get("command_shell", "bash") if os.name == "nt" else "bash"
+
+
 def validate_session_config(data: dict[str, Any]) -> None:
     """Validate shared settings before migration and when loading a session snapshot."""
     _compaction.validate(data.get("compaction"))
@@ -576,7 +585,7 @@ class Agent:
 
     @property
     def command_shell(self) -> str:
-        return self.cfg.get("command_shell", "bash") if os.name == "nt" else "bash"
+        return effective_command_shell(self.cfg)
 
     @property
     def command_tool(self) -> str:
@@ -811,7 +820,7 @@ class Agent:
     def _deliver_prompt(self, text: str, images: list[dict[str, Any]] | None = None, *,
                         steering: list[dict[str, Any]] | None = None, preamble: dict[str, Any] | None = None,
                         preview: _context_updates.Delivery | None = None,
-                        _receipt: _timers.MessageReceipt | None = None, handed_off: bool = False,
+                        _receipt: _timers.MessageReceipt | None = None, handoff_mode: str | None = None,
                         **fields: Any) -> None:
         """Publish a prompt and its updates together, including in a pending edit's rollback."""
         changes = _context_updates.Delivery()
@@ -831,8 +840,10 @@ class Agent:
         arrival = ""
         prior_input = self.meta["user_origins"]["entries"] or self.meta["turn"] or (self._resumed and self.items)
         if not fields.get("context_only") and prior_input:
+            # * The inbox holds steering, even when delayed. Only the controller defers a separate queued turn.
             arrival = self._arrival(_receipt or self._message_receipt(delivered), delivered,
-                                    steering=handed_off or bool(fields.get("queued")))
+                                    steering=handoff_mode == "steer" or bool(fields.get("queued")),
+                                    queued=handoff_mode == "queue")
             if self.edited_pending:
                 rollback = [*rollback, self.provider.note(arrival)]
         if self._checkpoint_id and not fields.get("queued") and not fields.get("context_only"):
@@ -856,11 +867,14 @@ class Agent:
             self.meta["last_activity_at"] = delivered
 
     def _arrival(self, receipt: _timers.MessageReceipt, delivered: float, *, steering: bool,
-                 suppress_resume: bool = False) -> str:
+                 queued: bool = False, suppress_resume: bool = False) -> str:
         received, previous = receipt
         stamp = _timers.local(received)
-        text = (_timers.STEERING if steering else "[harness] user message received ") + stamp
-        if delivered - received >= 60:
+        if queued:
+            text = "[harness] queued user message received " + stamp
+        else:
+            text = (_timers.STEERING if steering else "[harness] user message received ") + stamp
+        if queued or delivered - received >= 60:
             text += f" | delivered {_timers.local(delivered)}"
         since = _timers.local(previous)
         idle = (self._resumed and not suppress_resume) or received - previous >= 60 or stamp[:10] != since[:10]
@@ -2128,7 +2142,8 @@ class Agent:
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
-            if isinstance(exc, Exception) and not isinstance(exc, Cancelled):
+            aborted = self._cancel.is_set() and isinstance(exc, _ABORT_ERRORS)
+            if isinstance(exc, Exception) and not isinstance(exc, Cancelled) and not aborted:
                 self._pending_model_error = _errors.failure_fields(exc)
             if isinstance(exc, StreamFailure) and self._response_retry_after is not None:
                 exc.retry_after = max(self._response_retry_after, exc.retry_after or 0)
@@ -2244,8 +2259,12 @@ class Agent:
         self._retry_waited = 0.0
         try:
             return self._call_model()
-        except Cancelled:
-            self._intercept_model_error()
+        except Cancelled as exc:
+            # * Stop can race the transport exception before the retry handler checks cancellation.
+            if isinstance(exc.__context__, _ABORT_ERRORS):
+                self._pending_model_error = None
+            else:
+                self._intercept_model_error()
             raise
         except Exception as exc:
             # * Only the caller knows whether a rejected history can be repaired or summarized.
@@ -2759,6 +2778,7 @@ class Agent:
             Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
+        _subagent_progress.mark_shell_inheritance(env)
         env["FREEHAND_SESSION"] = str(self.h)
         if windows:
             env.pop("FREEHAND_UPDATE_TURN", None)
@@ -2779,7 +2799,7 @@ class Agent:
                 outfile = job.log_path
             shell_args.enter_context(self.subagent_jobs.workspace.artifact(outfile))
             f = shell_args.enter_context(open(outfile, "wb"))
-            f.write(f"$ {cmd}\n".encode())
+            header = f.write(f"$ {cmd}\n".encode())
             f.flush()
             raw_tail = None
             if tool_name == "powershell":
@@ -2819,14 +2839,12 @@ class Agent:
                     except (ProcessLookupError, PermissionError):
                         pass
                 if job and not cancelled:
-                    if background:
-                        rc, progress = None, time.monotonic()
-                    else:
-                        rc, progress = _bash_jobs.foreground_wait(p, f, timeout)
+                    rc = self.bash_jobs.wait_for_handoff(job, p, f, header, timeout, background=background,
+                                                         activity=activity, resources=shell_args)
                     if rc is None:
                         receipt = self.bash_jobs.start(
                             job, p, shell_args, f, activity=activity, parent=call_id or str(k), command=cmd,
-                            description=args.get("description"), cwd=cwd, started=t1, progress=progress)
+                            description=args.get("description"), cwd=cwd, started=t1)
                         self.meta["bash_calls"] += 1
                         self.journal("tool_result", call_id=call_id or str(k), background=True,
                                      output=receipt["output_log"], **receipt)
@@ -3219,7 +3237,11 @@ class Agent:
             if not prepared:
                 self.sync()
             # * Direct input uses the latest lease owner's activity. Queued input already has its snapshot.
-            receipt, handed_off = _handoff if follow_up and _handoff else (self._message_receipt(received_at), False)
+            if follow_up and _handoff:
+                receipt, steer = _handoff
+                handoff_mode = "steer" if steer else "queue"
+            else:
+                receipt, handoff_mode = self._message_receipt(received_at), None
             turn_started = False
             try:
                 if text is not None and not follow_up and not context_only:
@@ -3249,7 +3271,7 @@ class Agent:
                     if context_only:
                         fields["context_only"] = True
                     self._deliver_prompt(text, images or [], preamble=preamble, _receipt=receipt,
-                                         handed_off=handed_off, **fields)
+                                         handoff_mode=handoff_mode, **fields)
                     if not context_only:
                         refs = self.meta["user_origins"]["entries"][-1].get("attachments", []) if images else []
                         self.observe("user_delivered", pictures=[Path(r["path"]).name for r in refs])

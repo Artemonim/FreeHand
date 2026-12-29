@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import compaction, context_files, shellenv, user_origins
+    from . import compaction, context_files, shellenv, user_origins, winshell
 else:
     import compaction
     import context_files
     import shellenv
     import user_origins
+    import winshell
 
 
 def _sha(text: str) -> str:
@@ -522,12 +523,20 @@ def _replace(item: dict[str, Any], size: int, prefix: str) -> dict[str, Any]:
     raise ValueError("cannot safely replace the generated context in this user message")
 
 
+def shell_line(command_shell: str | None) -> str:
+    """Keep the login-shell hint for Bash, but name the selected native Windows host directly."""
+    if command_shell in winshell.WINDOWS_COMMAND_SHELLS:
+        return f"shell: {command_shell}"
+    shell = Path(os.environ.get("SHELL") or "sh").name
+    return f"shell: {shell} (commands run in bash -lc)"
+
+
 def _base(agent: Any, snapshot: context_files.Snapshot) -> str:
     cwd = Path(agent.cfg.get("workdir") or os.getcwd())
     if __package__ == "freehand.runtime":
         from freehand.session import environment
 
-        return snapshot.render(environment(cwd, model=agent.cfg.get("model")))
+        return snapshot.render(environment(cwd, model=agent.cfg.get("model"), command_shell=agent.command_shell))
     return snapshot.render(f"cwd: {cwd}")
 
 

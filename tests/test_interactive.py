@@ -421,15 +421,17 @@ def test_rewind_restores_the_conversation_and_files_before_a_message(tmp_path):
 
 
 def test_fork_goes_on_in_a_copy_and_leaves_the_session_as_it_was(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
     with closing(FakeResponses([[say("first reply")], [say("second reply")]])) as srv:
         session.save_setting("api_base", srv.url)
-        before = session.create(tmp_path, interactive=True)
-        with closing(control.Controller(before, tmp_path)) as c:
+        before = session.create(project, interactive=True)
+        with closing(control.Controller(before, project)) as c:
             c.send("remember 42")
             wait_until(lambda: not c.busy, what="the first reply")
             items = len(c.agent.items)
             branch = c.branch(0)
-        with closing(control.Controller(branch, tmp_path)) as c:
+        with closing(control.Controller(branch, project)) as c:
             assert branch != before and len(c.agent.items) == items
             c.send("what was it?")
             wait_until(lambda: not c.busy, what="the reply on the branch")

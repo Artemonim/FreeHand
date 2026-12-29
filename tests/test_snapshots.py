@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 
+import json
 import subprocess
 import time
 from contextlib import closing
@@ -11,7 +12,7 @@ import pytest
 from fakes import FakeResponses, call, developer_texts, say
 from waiting import wait_until
 from freehand import control, session
-from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
+from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, ignores_case
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -431,3 +432,438 @@ def test_a_file_the_person_already_put_back_is_left_alone(tmp_path):
     (work / "a.txt").write_text("a0\n")
     assert snaps.preview_restore_to(c1) == []
     assert snaps.restore_to(c1, require_end=True) == []
+
+
+
+def _turn_end(snaps: Snapshots, commit: str) -> None:
+    found = snaps.diff(commit, max_chars=0)
+    snaps.finish(commit, found["to"])
+
+
+def _store_entries(snaps: Snapshots, entries: list[dict]) -> None:
+    snaps.index.write_text(json.dumps(entries), encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["undo", "rewind", "partial", "force"])
+def test_env_and_cache_unignored_inside_turn_survive_all_restore_modes(tmp_path, mode):
+    work = tmp_path / "repo"
+    work.mkdir()
+    git(work, "init", "-q")
+    rules = ".env\ncache/\n"
+    (work / ".gitignore").write_text(rules)
+    (work / ".env").write_text("ENV=initial\n")
+    (work / "cache" / "sub").mkdir(parents=True)
+    (work / "cache" / "sub" / "data.bin").write_bytes(b"cached-bytes")
+    (work / "node_modules" / "pkg").mkdir(parents=True)
+    (work / "node_modules" / "pkg" / "index.js").write_text("module\n")
+    (work / "code.txt").write_text("base\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+
+    commit = snaps.checkpoint("edit ignores")
+    assert commit
+    entry = snaps.entries()[-1]
+    assert ".env" in entry["ignored"] and "cache/" in entry["ignored"]
+    assert "node_modules/" in entry["ignored"]
+    assert not any(p.startswith("node_modules/") and p != "node_modules/" for p in entry["ignored"])
+    stored = git(work, f"--git-dir={snaps.git_dir}", "ls-tree", "-r", "--name-only", commit).splitlines()
+    assert "code.txt" in stored
+    assert not {".env", "cache/sub/data.bin", "node_modules/pkg/index.js"} & set(stored)
+
+    # * The turn drops the ignore rules and creates ordinary neighbours beside the formerly ignored paths.
+    (work / ".gitignore").write_text("")
+    (work / "code.txt").write_text("turn\n")
+    (work / ".env2").write_text("ordinary env2\n")
+    (work / "cache2").mkdir()
+    (work / "cache2" / "new.txt").write_text("ordinary cache2\n")
+    _turn_end(snaps, commit)
+
+    if mode == "undo":
+        snaps.undo(require_end=True)
+    elif mode == "force":
+        snaps.undo(require_end=True, force=True)
+    elif mode == "rewind":
+        snaps.restore_to(commit, require_end=True)
+    else:
+        snaps.restore_paths(commit, [".env", "cache/sub/data.bin", ".gitignore", "code.txt",
+                                     ".env2", "cache2/new.txt"])
+        assert len(snaps.entries()) == 1
+
+    assert (work / ".env").read_text() == "ENV=initial\n"
+    assert (work / "cache" / "sub" / "data.bin").read_bytes() == b"cached-bytes"
+    assert (work / "node_modules" / "pkg" / "index.js").read_text() == "module\n"
+    assert not (work / ".env2").exists() and not (work / "cache2").exists()
+    assert (work / "code.txt").read_text() == "base\n"
+    assert (work / ".gitignore").read_text() == rules
+    if mode != "partial":
+        assert snaps.entries() == []
+
+
+def test_ignored_boundaries_and_common_parent_do_not_protect_other_files(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".gitignore").write_text("secret.env\nout/*.dat\n")
+    (work / "secret.env").write_text("token=initial\n")
+    (work / "out").mkdir()
+    (work / "out" / "first.dat").write_text("one\n")
+    (work / "out" / "second.dat").write_text("two\n")
+    (work / "out" / "readme.md").write_text("readme\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("turn")
+
+    (work / ".gitignore").write_text("")
+    (work / "secret.env2").write_text("not ignored before\n")
+    (work / "secret.env.bak").write_text("sibling prefix\n")
+    (work / "out" / "new.txt").write_text("ordinary child of shared parent\n")
+    _turn_end(snaps, commit)
+    snaps.undo(require_end=True)
+
+    assert (work / "secret.env").read_text() == "token=initial\n"
+    assert (work / "out" / "first.dat").read_text() == "one\n"
+    assert (work / "out" / "second.dat").read_text() == "two\n"
+    assert (work / "out" / "readme.md").read_text() == "readme\n"
+    assert not (work / "secret.env2").exists() and not (work / "secret.env.bak").exists()
+    assert not (work / "out" / "new.txt").exists()
+
+
+@pytest.mark.parametrize("fault", ["stderr-warning", "exit-failure", "unterminated", "invalid-utf8"])
+def test_inventory_git_fault_disables_checkpoint_without_saving_then_recovers(tmp_path, monkeypatch, fault):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".env").write_text("ENV=1\n")
+    (work / "a.txt").write_text("a0\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    good = snaps.checkpoint("good-before")
+    assert good and snaps.disabled is None
+    before_bytes = snaps.index.read_bytes()
+
+    real_run = subprocess.run
+    inject = {"on": True}
+
+    def fake_run(command, *args, **kwargs):
+        if (inject["on"] and isinstance(command, (list, tuple))
+                and "ls-files" in command and "--ignored" in command):
+            if fault == "stderr-warning":
+                return subprocess.CompletedProcess(command, 0, stdout=b".env\0", stderr=b"warning: unreadable dir\n")
+            if fault == "exit-failure":
+                return subprocess.CompletedProcess(command, 128, stdout=b".env\0", stderr=b"")
+            if fault == "unterminated":
+                return subprocess.CompletedProcess(command, 0, stdout=b".env", stderr=b"")
+            return subprocess.CompletedProcess(command, 0, stdout=b"\xff\0", stderr=b"")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert snaps.checkpoint("faulty") is None
+    assert snaps.disabled
+    assert snaps.index.read_bytes() == before_bytes
+    assert [e["label"] for e in snaps.entries()] == ["good-before"]
+
+    inject["on"] = False
+    recovered = snaps.checkpoint("good-after")
+    assert recovered and snaps.disabled is None
+    assert [e["label"] for e in snaps.entries()] == ["good-before", "good-after"]
+    (work / "a.txt").write_text("a1\n")
+    _turn_end(snaps, recovered)
+    snaps.undo(require_end=True)
+    assert (work / "a.txt").read_text() == "a0\n"
+
+
+@pytest.mark.parametrize("bad_ignored", ["not-a-list", ["ok", ""]], ids=["string", "empty-item"])
+def test_malformed_ignored_record_aborts_restore_before_any_mutation(tmp_path, bad_ignored):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("a0\n")
+    (work / ".env").write_text("ENV=1\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("turn")
+    (work / "a.txt").write_text("a1\n")
+    (work / "new.txt").write_text("new\n")
+    _turn_end(snaps, commit)
+
+    entries = snaps.entries()
+    entries[-1]["ignored"] = bad_ignored
+    _store_entries(snaps, entries)
+    saved_bytes = snaps.index.read_bytes()
+    called = []
+
+    def hook():
+        called.append(True)
+
+    for operation in (
+        lambda: snaps.undo(require_end=True, before_apply=hook),
+        lambda: snaps.restore_to(commit, require_end=True, force=True, before_apply=hook),
+        lambda: snaps.restore_paths(commit, ["a.txt"], before_apply=hook),
+    ):
+        with pytest.raises(SnapshotError):
+            operation()
+
+    assert called == []
+    assert (work / "a.txt").read_text() == "a1\n" and (work / "new.txt").read_text() == "new\n"
+    assert (work / ".env").read_text() == "ENV=1\n"
+    assert snaps.index.read_bytes() == saved_bytes
+
+
+def test_external_unignore_between_turns_keeps_later_visible_edits_in_preview_and_rewind(tmp_path):
+    work = tmp_path / "repo"
+    work.mkdir()
+    git(work, "init", "-q")
+    exclude = work / ".git" / "info" / "exclude"
+    original_exclude = exclude.read_text()
+    exclude.write_text(original_exclude + "\nlocal.log\n")
+    (work / "local.log").write_text("local-v1\n")
+    (work / "other.txt").write_text("o1\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+
+    first = snaps.checkpoint("turn 1")
+    assert "local.log" in snaps.entries()[-1]["ignored"]
+    (work / "other.txt").write_text("o2\n")
+    _turn_end(snaps, first)
+
+    # * External exclusion changes in .git/info/exclude between turns, without touching any tracked ignore file.
+    exclude.write_text(original_exclude)
+    second = snaps.checkpoint("turn 2")
+    assert "local.log" not in snaps.entries()[-1]["ignored"]
+    (work / "local.log").write_text("local-v2-agent\n")
+    (work / "second_only.txt").write_text("created in turn 2\n")
+    _turn_end(snaps, second)
+
+    preview = {row["path"]: row["status"] for row in snaps.preview_restore_to(first)}
+    assert preview.get("local.log") == "M" and "second_only.txt" in preview
+    assert ("M", "local.log") in snaps.restore_changes(first)
+
+    snaps.restore_to(first, require_end=True)
+    assert (work / "local.log").read_text() == "local-v1\n"
+    assert (work / "other.txt").read_text() == "o1\n"
+    assert not (work / "second_only.txt").exists()
+
+
+def test_file_becoming_ignored_in_turn_does_not_create_blocking_false_deletion(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "local.log").write_text("log-body\n")
+    (work / "keep.txt").write_text("k0\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("turn")
+    (work / ".gitignore").write_text("local.log\n")
+    (work / "keep.txt").write_text("k-agent\n")
+    (work / "added.txt").write_text("added\n")
+    _turn_end(snaps, commit)
+    assert "local.log" in snaps.entries()[-1].get("end_ignored", [])
+
+    snaps.undo(require_end=True)
+    assert (work / "local.log").read_text() == "log-body\n"
+    assert (work / "keep.txt").read_text() == "k0\n"
+    assert not (work / "added.txt").exists() and not (work / ".gitignore").exists()
+
+
+@pytest.mark.parametrize("replacement", ["file", "dir"])
+def test_late_ignored_replacement_of_deleted_path_blocks_force_and_partial_before_mutation(tmp_path, replacement):
+    work = tmp_path / "repo"
+    work.mkdir()
+    git(work, "init", "-q")
+    exclude = work / ".git" / "info" / "exclude"
+    original_exclude = exclude.read_text()
+    (work / "victim").write_text("v0\n")
+    (work / "del.txt").write_text("del0\n")
+    (work / "keep.txt").write_text("keep0\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+
+    commit = snaps.checkpoint("turn")
+    (work / "victim").unlink()
+    (work / "del.txt").unlink()
+    (work / "keep.txt").write_text("keep-agent\n")
+    (work / "added.txt").write_text("added\n")
+    _turn_end(snaps, commit)
+    assert not snaps.entries()[-1].get("end_ignored")
+
+    # * Only after the turn ends does the person ignore and manually recreate the deleted path.
+    exclude.write_text(original_exclude + "\nvictim\n")
+    if replacement == "file":
+        (work / "victim").write_text("manual-file\n")
+    else:
+        (work / "victim").mkdir()
+        (work / "victim" / "inner.txt").write_text("manual-inner\n")
+
+    called = []
+
+    def hook():
+        called.append(True)
+
+    for operation in (
+        lambda: snaps.undo(require_end=True, force=True, before_apply=hook),
+        lambda: snaps.restore_to(commit, require_end=True, force=True, before_apply=hook),
+        lambda: snaps.restore_paths(commit, ["victim", "keep.txt"], before_apply=hook),
+    ):
+        with pytest.raises(SnapshotError):
+            operation()
+
+        assert called == []
+        assert (work / "keep.txt").read_text() == "keep-agent\n"
+        assert not (work / "del.txt").exists() and (work / "added.txt").read_text() == "added\n"
+        assert len(snaps.entries()) == 1
+    if replacement == "file":
+        assert (work / "victim").read_text() == "manual-file\n"
+    else:
+        assert (work / "victim" / "inner.txt").read_text() == "manual-inner\n"
+
+    # * Partial restore of an unaffected neighbour succeeds without touching the manual replacement.
+    snaps.restore_paths(commit, ["keep.txt"])
+    assert (work / "keep.txt").read_text() == "keep0\n"
+    assert (work / "victim").exists()
+
+    # * With the obstruction removed, the turn's real deletions and additions are still restored by Undo.
+    if replacement == "file":
+        (work / "victim").unlink()
+    else:
+        (work / "victim" / "inner.txt").unlink()
+        (work / "victim").rmdir()
+    exclude.write_text(original_exclude)
+    snaps.undo(require_end=True)
+    assert (work / "victim").read_text() == "v0\n" and (work / "del.txt").read_text() == "del0\n"
+    assert not (work / "added.txt").exists() and snaps.entries() == []
+
+
+def test_force_rewind_and_put_back_keep_ignored_file_untouched(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".gitignore").write_text(".env\n")
+    (work / ".env").write_text("ENV=keep\n")
+    (work / "keep.txt").write_text("base\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("turn")
+    (work / "keep.txt").write_text("agent\n")
+    _turn_end(snaps, commit)
+    (work / "keep.txt").write_text("human\n")
+
+    snaps.restore_to(commit, require_end=True, force=True)
+    assert (work / "keep.txt").read_text() == "base\n"
+    assert (work / ".env").read_text() == "ENV=keep\n"
+    assert snaps.overwritten is not None
+
+    (work / ".env").write_text("ENV=human-later\n")
+    before, paths = snaps.overwritten
+    assert paths == ["keep.txt"]
+    done = snaps.restore_paths(before, paths)
+    assert done == [("M", "keep.txt")]
+    assert (work / "keep.txt").read_text() == "human\n"
+    assert (work / ".env").read_text() == "ENV=human-later\n"
+
+
+def test_legacy_checkpoint_with_end_without_ignored_keeps_planned_undo_and_resume(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("a0\n")
+    (work / "gone.txt").write_text("g0\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("legacy")
+    (work / "a.txt").write_text("a1\n")
+    (work / "gone.txt").unlink()
+    (work / "added.txt").write_text("added\n")
+    _turn_end(snaps, commit)
+
+    entries = snaps.entries()
+    del entries[-1]["ignored"]
+    _store_entries(snaps, entries)
+
+    preview = {row["path"]: row["status"] for row in snaps.preview_restore_to(commit)}
+    assert preview == {"a.txt": "M", "added.txt": "A", "gone.txt": "D"}
+    snaps.undo(require_end=True)
+    assert (work / "a.txt").read_text() == "a0\n" and (work / "gone.txt").read_text() == "g0\n"
+    assert not (work / "added.txt").exists() and snaps.entries() == []
+
+    # * A continuation of a legacy record without an inventory key still keeps its two intervals for Undo.
+    legacy = snaps.checkpoint("legacy continuation")
+    assert legacy
+    (work / "a.txt").write_text("legacy-1\n")
+    _turn_end(snaps, legacy)
+    entries = snaps.entries()
+    del entries[-1]["ignored"]
+    _store_entries(snaps, entries)
+    resumed = snaps.resume(legacy)
+    (work / "b.txt").write_text("from continuation\n")
+    _turn_end(snaps, resumed)
+    snaps.undo(require_end=True)
+    assert (work / "a.txt").read_text() == "a0\n" and not (work / "b.txt").exists()
+
+
+def test_legacy_checkpoint_without_end_keeps_end_guard_and_legacy_fallback(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("a0\n")
+    sess = tmp_path / "session"
+    sess.mkdir()
+    snaps = Snapshots(sess, work)
+    commit = snaps.checkpoint("no end")
+    entries = snaps.entries()
+    del entries[-1]["ignored"]
+    _store_entries(snaps, entries)
+    (work / "a.txt").write_text("a1\n")
+    (work / "added.txt").write_text("added\n")
+
+    with pytest.raises(SnapshotError):
+        snaps.undo(require_end=True)
+    with pytest.raises(SnapshotError):
+        snaps.restore_to(commit, require_end=True)
+    assert (work / "a.txt").read_text() == "a1\n" and (work / "added.txt").exists()
+    assert len(snaps.entries()) == 1
+
+    # * Explicit non-require_end Undo retains the pre-plan restore behaviour for old checkpoints.
+    snaps.undo(require_end=False)
+    assert (work / "a.txt").read_text() == "a0\n" and not (work / "added.txt").exists()
+    assert snaps.entries() == []
+
+
+def test_controller_retry_after_ignore_rule_tool_and_manual_delete_undo_restores_turns_not_log(tmp_path):
+    work = tmp_path / "project"
+    work.mkdir()
+    (work / "local.log").write_text("keep-log\n")
+    (work / "a.txt").write_text("base-a\n")
+    failure = ("error", 400, {"error": {"type": "invalid_request_error", "message": "bad input"}})
+    srv = FakeResponses([
+        [call("bash", 1, command="printf 'local.log\\n' >> .gitignore && printf 'a1\\n' > a.txt")],
+        failure,
+        [call("bash", 2, command="printf 'a2\\n' > a.txt && printf 'b\\n' > b.txt")],
+        [say("done")],
+    ])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(work, interactive=True)
+        with closing(control.Controller(d, work)) as controller:
+            controller.send("ignore local log and edit files")
+            wait_until(lambda: not controller.busy and bool(controller.state().get("retry_id")),
+                       what="the failed first attempt")
+            retry_id = controller.state()["retry_id"]
+            assert (work / "local.log").read_text() == "keep-log\n"
+            assert "local.log" in controller.snaps.entries()[-1].get("end_ignored", [])
+
+            # * The person removes the now-ignored file between the failed attempt and its continuation.
+            (work / "local.log").unlink()
+            assert controller.retry_model(retry_id) == "started"
+            wait_until(lambda: not controller.busy and len(srv.requests) == 4, what="the retried turn")
+            assert (work / "b.txt").exists() and (work / "a.txt").read_text() == "a2\n"
+
+            undone = controller.undo()
+            paths = {row["path"] for row in undone["files"]}
+            assert {"a.txt", "b.txt"} <= paths and "local.log" not in paths
+            assert not (work / "local.log").exists()
+            assert (work / "a.txt").read_text() == "base-a\n"
+            assert not (work / "b.txt").exists() and not (work / ".gitignore").exists()
+    finally:
+        srv.close()

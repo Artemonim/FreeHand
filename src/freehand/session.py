@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
-import os
 import platform
 import re
 import time
@@ -23,6 +22,7 @@ from freehand.runtime import checkpoint_store, checkpoint_summaries, context_fil
 from freehand.runtime import user_origins as origins
 from freehand.runtime.agent import (COMMAND_TOOLS, DEFAULT_CONFIG, NO_RESULT, VANILLA_TOOLS, Agent, apply_vanilla,
                                     user_origins)
+from freehand.runtime.context_updates import shell_line
 from freehand.sessions import context as _context
 from freehand.sessions import history_cut, rewind
 from freehand.sessions import model_catalog as _model_catalog
@@ -975,13 +975,12 @@ def set_trust(cwd: Path, trusted: bool) -> None:
 project_files = _context.project_files
 
 
-def environment(cwd: Path, model: str | None = None) -> str:
+def environment(cwd: Path, model: str | None = None, command_shell: str | None = None) -> str:
     now = datetime.now().astimezone()
     offset = now.strftime("%z")
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
-    shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", shell_line(command_shell),
              f"date: {now:%Y-%m-%d}", f"time: {now:%H:%M} {offset[:3]}:{offset[3:5]}"]
     modalities = model_metadata(model).get("input_modalities") if model else None
     normalized = (str(value).strip().lower() for value in modalities or [])
@@ -1003,13 +1002,13 @@ _model_invocation = _context._model_invocation
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True, model: str | None = None, *,
-                  preamble: dict[str, Any] | None = None) -> str:
+                  command_shell: str | None = None, preamble: dict[str, Any] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's and where the skills are. *project* is False in a folder the person does not trust,
     whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
     snapshot = context_files.read(cwd, project, strict=False)
-    block = snapshot.render(environment(cwd, model=model), max_chars)
+    block = snapshot.render(environment(cwd, model=model, command_shell=command_shell), max_chars)
     if preamble is not None:
         preamble.update(base=block, files=snapshot.baseline())
     return block

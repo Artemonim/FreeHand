@@ -13,10 +13,11 @@ from typing import Any
 from freehand.runtime import diagnostics as diag
 from freehand.runtime.errors import USAGE_LIMIT_CODE
 from freehand.runtime.subagent_config import PROVIDERS
+from freehand.runtime.tools_registry import COMMAND_TOOLS
 
 _OUTCOME = {"ok": "ok", "error": "err", "timed_out": "timeout", "violation": "violation",
             "cancelled": "cancel", "interrupted": "cancel"}
-_TOOLS = ("edit_file", "write_file", "bash")
+_TOOLS = ("edit_file", "write_file", *COMMAND_TOOLS)
 _SUMS = ("ws_fallbacks", "retry_waits", "throttle_waits", "throttle_wait_s", "reasoning_drop_events", "compactions")
 _SENSITIVE = re.compile(
     r"authorization|bearer|password|secret|token|api[ _-]?key|auth\.json|"
@@ -217,6 +218,8 @@ def table(groups: list[dict[str, Any]]) -> str:
         lines.append("  " + "  ".join(cell.rjust(len(title)) for cell, title in zip(cells, headers, strict=True)))
         tools = []
         for name, values in row["tools"].items():
+            if name in COMMAND_TOOLS and not values["calls"]:
+                continue
             kinds = " ".join(f"{k}={_number(v['pct'])}%" for k, v in values["by_kind"].items())
             pct = "-" if values["error_pct"] is None else _number(values["error_pct"]) + "%"
             tools.append(f"{name} {_number(values['calls'])} ({pct}{' ' + kinds if kinds else ''})")

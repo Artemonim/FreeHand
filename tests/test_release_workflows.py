@@ -44,7 +44,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert 'python: ["3.12", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
-    for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):
+    for command in ("ruff check --quiet src tests .github/scripts tools/ci", "node --check", "uv build", "actionlint"):
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
@@ -165,7 +165,7 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     source = (WORKFLOWS / "desktop-release.yml").read_text()
     package = job(source, "package")
     assert "needs: checks" in package
-    assert "pytest" not in package and "pyflakes" not in package
+    assert "pytest" not in package and "ruff" not in package
     for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
         assert command in package
     bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.js").read_text()

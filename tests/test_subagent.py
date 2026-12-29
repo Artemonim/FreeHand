@@ -6252,7 +6252,7 @@ def _new_reader(clock: _TrackingClock, what: str) -> int:
 
 @contextmanager
 def _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
-                     outer_script, inner_script, inner_prompt):
+                     outer_script, inner_script, inner_prompt, *, outer_models=None, inner_models=None):
     """Start an outer Freehand leader and an inner worker session in isolated relay run dirs."""
     monkeypatch.setenv("FREEHAND_TEST_STUB_RUN_DIR", "1")
     monkeypatch.setenv("FREEHAND_TEST_STUB_EMPTY_STDOUT", "1")
@@ -6261,8 +6261,10 @@ def _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inne
     parent_tmp = tmp_path / "agent-runs" / "outer-parent" / "tmp"
     parent_tmp.mkdir(parents=True)
     monkeypatch.setenv("AGENTRELAY_TEMP", str(parent_tmp))
-    outer_models = {"lead": {"provider": "Freehand", "model": "test/lead", "timeout_s": 21600}}
-    inner_models = {"worker": {"provider": "Pi", "model": "test/inner", "timeout_s": 3600}}
+    if outer_models is None:
+        outer_models = {"lead": {"provider": "Freehand", "model": "test/lead", "timeout_s": 21600}}
+    if inner_models is None:
+        inner_models = {"worker": {"provider": "Pi", "model": "test/inner", "timeout_s": 3600}}
     with ExitStack() as resources:
         outer_server = FakeResponses(outer_script)
         resources.callback(outer_server.close)
@@ -6628,7 +6630,8 @@ def test_nested_progress_shared_by_parallel_children_and_hard_deadline(tmp_path,
         assert not waiting.done()
         raw = marker.read_bytes()
         assert re.fullmatch(rb"[1-9][0-9]*\n", raw) and len(raw) <= 32
-        assert {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress"}
+        wait_until(lambda: {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress", "freehand-jobs.json"},
+                   what="exact relay snapshot files after atomic replacement")
 
         published = nested_marker_value(marker)
         inner_clock.set(200)
@@ -6666,7 +6669,8 @@ def test_nested_progress_shared_by_parallel_children_and_hard_deadline(tmp_path,
         assert re.fullmatch(rb"[1-9][0-9]*\n", stable) and len(stable) <= 32
         assert int(stable) == published
         assert nested_marker_value(parent_marker) == outer_seq
-        assert {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress"}
+        wait_until(lambda: {entry.name for entry in run_tmp.iterdir()} == {"freehand-progress", "freehand-jobs.json"},
+                   what="exact relay snapshot files after atomic replacement")
         assert (run_dir / "stdout.txt").read_bytes() == b""
         assert (run_dir / "stderr.txt").read_bytes() == b""
 
@@ -6683,3 +6687,1010 @@ def test_nested_progress_shared_by_parallel_children_and_hard_deadline(tmp_path,
         assert waited["status"] == "ok" and waited["running"] == []
         result, = waited["completed"]
         assert result["job_id"] == outer_job.id and result["status"] == "ok"
+
+
+# * C2: measured bash_jobs progress and bounded owned-attempt job trees.
+
+_C2_BASH_WORKER = r"""
+import socket
+import sys
+
+mode = sys.argv[1]
+out = sys.stdout.buffer
+
+if mode == "noop":
+    pass
+elif mode == "fast":
+    out.write(b"fast-final-burst\n")
+    out.flush()
+else:
+    tag, port = sys.argv[2], int(sys.argv[3])
+    conn = socket.create_connection(("127.0.0.1", port), timeout=30)
+    try:
+        conn.sendall((tag + " ready\n").encode("ascii"))
+        for raw in conn.makefile("rb"):
+            parts = raw.decode("ascii").strip().split(" ")
+            if parts and parts[0] == "release":
+                break
+            if len(parts) == 2 and parts[0] == "emit":
+                out.write((parts[1] + "\n").encode("ascii"))
+                out.flush()
+                conn.sendall(("done " + parts[1] + "\n").encode("ascii"))
+    finally:
+        conn.close()
+"""
+
+
+_C2_HOOK_PROBE = r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+runtime_dir = sys.argv[1]
+report_path = Path(sys.argv[2])
+new_tmp = Path(sys.argv[3])
+tmp_root = sys.argv[4]
+os.environ["TMP"] = os.environ["TEMP"] = tmp_root
+sys.path.insert(0, runtime_dir)
+from subagent_progress import ProgressPublisher
+
+initial_temp = os.environ.get("AGENTRELAY_TEMP")
+inherited_temp = os.environ.get("FREEHAND_INHERITED_RELAY_TEMP")
+inherited_pub = ProgressPublisher.from_relay()
+if inherited_pub is not None:
+    inherited_pub.publish(1000.0)
+os.environ["AGENTRELAY_TEMP"] = str(new_tmp)
+new_pub = ProgressPublisher.from_relay()
+if new_pub is not None:
+    new_pub.publish(1000.0)
+report_path.write_text(json.dumps({
+    "initial_temp": initial_temp,
+    "inherited_temp": inherited_temp,
+    "inherited_publisher": inherited_pub is not None,
+    "new_publisher": new_pub is not None,
+}), encoding="utf-8")
+"""
+
+
+class _C2Gate:
+    """Loopback command/ack channel; closing a socket unblocks its worker without polling sleeps."""
+
+    def __init__(self) -> None:
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen()
+        self.server.settimeout(20)
+        self.port = self.server.getsockname()[1]
+        self.streams: dict[str, tuple[socket.socket, object]] = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def wait_ready(self, worker_id: str) -> None:
+        deadline = time.monotonic() + 20
+        while worker_id not in self.streams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"timed out waiting for worker {worker_id}")
+            self.server.settimeout(remaining)
+            try:
+                conn, _ = self.server.accept()
+            except socket.timeout as exc:
+                raise AssertionError(f"timed out waiting for worker {worker_id}") from exc
+            conn.settimeout(20)
+            stream = conn.makefile("rb")
+            parts = stream.readline().decode("ascii").strip().split(" ")
+            if len(parts) != 2 or parts[1] != "ready":
+                stream.close()
+                conn.close()
+                raise AssertionError(f"unexpected worker handshake: {parts!r}")
+            self.streams[parts[0]] = (conn, stream)
+
+    def emit(self, worker_id: str, token: str) -> None:
+        self.wait_ready(worker_id)
+        conn, stream = self.streams[worker_id]
+        conn.sendall(f"emit {token}\n".encode("ascii"))
+        reply = stream.readline()
+        if reply != f"done {token}\n".encode("ascii"):
+            raise AssertionError(f"worker {worker_id} did not acknowledge {token}: {reply!r}")
+
+    def release(self, worker_id: str) -> None:
+        entry = self.streams.pop(worker_id, None)
+        if entry is not None:
+            conn, stream = entry
+            try:
+                conn.sendall(b"release\n")
+            except OSError:
+                pass
+            stream.close()
+            conn.close()
+
+    def close(self) -> None:
+        for worker_id in list(self.streams):
+            self.release(worker_id)
+        self.server.close()
+
+
+def _c2_py_cmd(script: Path, *args) -> str:
+    parts = [Path(sys.executable).as_posix(), Path(script).as_posix(), *(str(arg) for arg in args)]
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def _c2_write_bash_worker(tmp_path: Path) -> Path:
+    script = tmp_path / "c2_shell_probe.py"
+    script.write_text(_C2_BASH_WORKER, encoding="utf-8")
+    return script
+
+
+def _c2_sidecar_rows(path: Path) -> list:
+    from freehand.runtime import job_tree
+    tree = job_tree.read(path)
+    return _c2_flat_rows(tree["children"]) if tree else []
+
+
+def _c2_flat_rows(rows: list) -> list:
+    found = []
+    for row in rows:
+        found.append(row)
+        found.extend(_c2_flat_rows(row.get("children", [])))
+    return found
+
+
+def _c2_sidecar_row(path: Path, job_id: str) -> dict | None:
+    matches = [row for row in _c2_sidecar_rows(path) if row["job_id"] == job_id]
+    return matches[0] if matches else None
+
+
+def _c2_view_item(items: list, job_id: str) -> dict | None:
+    matches = [item for item in items if item["job_id"] == job_id]
+    return matches[0] if matches else None
+
+
+def _c2_outer_status(agent, job_id: str) -> dict:
+    status = json.loads(agent.subagent_jobs.tool({"action": "status"}))
+    assert status["status"] == "ok", status
+    matches = [row for row in status["running"] if row["job_id"] == job_id]
+    assert len(matches) == 1, status
+    return matches[0]
+
+
+def _c2_start_wait(clock, pool, tool, args: dict, value: float, what: str):
+    """Submit a blocking tool call and wait until its deadline read observed value."""
+    before = set(clock.readers_at(value))
+    future = pool.submit(tool, args)
+    wait_until(lambda: any(clock.read_count(ident, value) >= 1
+                           for ident in clock.readers_at(value) - before), what=what)
+    return future
+
+
+def _c2_clock_ids(prefix: str, count: int) -> list[str]:
+    return [f"{prefix}{index:032x}" for index in range(count)]
+
+
+def _c2_lead_outer_script() -> list:
+    return [
+        [call("subagent", 1, description="Lead", prompt="lead task", model="lead", background=True)],
+        [say("lead started")],
+    ]
+
+
+def _c2_release_hook(relay_gate, released: set, pid: int | None) -> None:
+    if pid is not None and pid not in released:
+        released.add(pid)
+        try:
+            relay_gate.release(pid)
+        except KeyError:
+            pass
+
+
+def test_bash_jobs_progress_publishes_real_bytes_and_tracks_waiting(tmp_path, relay, relay_gate, monkeypatch):
+    """Only new output.log bytes move the counter; foreground/direct waits alone mark waiting_on."""
+    monkeypatch.delenv("FREEHAND_INHERITED_RELAY_TEMP", raising=False)
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          _c2_lead_outer_script(), [[say("inner idle")]], "run inner") as sessions:
+        assert sessions.inner_running.result(timeout=20)[0] == "replied"
+        inner, outer = sessions.inner, sessions.outer
+        assert inner.command_tool == "bash"
+        assert inner.subagent_jobs.upstream is not None
+        marker, sidecar = sessions.marker, sessions.run_tmp / "freehand-jobs.json"
+        outer_worker = _new_reader(outer_clock, "the outer worker thread")
+        outer_job, = jobs_for_route(outer, "lead")
+        outer_trace, = [trace for trace in traces(relay) if trace["pid"] == sessions.outer_pid]
+        assert outer_trace["timeout_s"] == "21600" and outer_job.id
+        script = _c2_write_bash_worker(tmp_path)
+
+        with ThreadPoolExecutor(max_workers=4) as pool, _C2Gate() as gate:
+            try:
+                fg_cmd = _c2_py_cmd(script, "gated", "fg1", gate.port)
+                canary_desc = "SECRET-DESC-CANARY-7f3a"
+                inner_clock.set(10.0)
+                fg_future = pool.submit(inner.tool_bash,
+                                        {"command": fg_cmd, "description": canary_desc, "background": False,
+                                         "timeout_s": 60}, 901)
+                gate.wait_ready("fg1")
+                wait_until(lambda: any(row["job_id"].startswith("bjob_") for row in _c2_sidecar_rows(sidecar)),
+                           what="foreground bash row in sidecar")
+                bash_rows = [row for row in _c2_sidecar_rows(sidecar) if row["job_id"].startswith("bjob_")]
+                fg_bash_id, = [row["job_id"] for row in bash_rows]
+                brow = _c2_sidecar_row(sidecar, fg_bash_id)
+                assert brow["waiting"] is True and brow["state"] == "running" and brow["children"] == []
+                assert brow["label"] == "bash"
+                assert set(brow) == {"job_id", "label", "state", "started_ms", "progress_ms", "waiting", "children"}
+                assert brow["started_ms"] == 10000 and brow["progress_ms"] == 10000
+                raw_sidecar = sidecar.read_bytes()
+                assert len(raw_sidecar) <= 8192
+                raw_text = raw_sidecar.decode("ascii")
+                for secret in (canary_desc, fg_cmd, str(script), str(tmp_path)):
+                    assert secret not in raw_text
+                assert nested_marker_value(marker) == 0
+                assert (inner.h / "bash_jobs" / fg_bash_id / "output.log").is_file()
+
+                outer_clock.set(10.0)
+                _wait_for_poll(outer_clock, outer_worker, 10.0, "outer poll with foreground bash row")
+                status_row = _c2_outer_status(outer, outer_job.id)
+                assert status_row["job_id"] == outer_job.id and status_row["waiting_on"] == [fg_bash_id]
+                item = _c2_view_item(status_row["children"], fg_bash_id)
+                assert item is not None and item["kind"] == "bash_jobs"
+                assert item["description"] == "bash" and item["state"] == "running"
+                assert set(item) == {"job_id", "state", "age_s", "idle_s", "kind", "description"}
+                outer_clock.set(15.5)
+                item = _c2_view_item(_c2_outer_status(outer, outer_job.id)["children"], fg_bash_id)
+                assert item["age_s"] == pytest.approx(5.5) and item["idle_s"] == pytest.approx(5.5)
+
+                inner_clock.set(11.0)
+                gate.emit("fg1", "chunk-1")
+                wait_until(lambda: nested_marker_value(marker) == 1,
+                           what="first foreground output chunk publishes before exit")
+                wait_until(lambda: (_c2_sidecar_row(sidecar, fg_bash_id) or {}).get("progress_ms") == 11000,
+                           what="sidecar progress_ms advances on first foreground chunk")
+                assert not fg_future.done()
+                log_bytes = (inner.h / "bash_jobs" / fg_bash_id / "output.log").read_bytes()
+                assert log_bytes.startswith(f"$ {fg_cmd}\n".encode()) and b"chunk-1\n" in log_bytes
+                assert b"chunk-2" not in log_bytes
+
+                inner_clock.set(12.0)
+                gate.emit("fg1", "chunk-2")
+                wait_until(lambda: nested_marker_value(marker) == 2,
+                           what="second foreground output chunk advances integer marker")
+                assert not fg_future.done()
+                gate.release("fg1")
+                fg_result = fg_future.result(timeout=15)
+                assert "chunk-1" in fg_result and "chunk-2" in fg_result and "[exit 0" in fg_result
+                wait_until(lambda: _c2_sidecar_row(sidecar, fg_bash_id) is None,
+                           what="finished foreground row removed")
+
+                inner_clock.set(13.0)
+                fast_cmd = _c2_py_cmd(script, "fast")
+                fast_out = inner.tool_bash({"command": fast_cmd, "description": "fast burst", "background": False,
+                                            "timeout_s": 15}, 902)
+                assert "fast-final-burst" in fast_out and "[exit 0" in fast_out
+                assert marker.read_bytes() == b"3\n"
+
+                inner_clock.set(14.0)
+                noop_out = inner.tool_bash({"command": _c2_py_cmd(script, "noop"), "description": "silent command",
+                                            "background": False, "timeout_s": 15}, 903)
+                assert "[exit 0" in noop_out and marker.read_bytes() == b"3\n"
+
+                inner_clock.set(14.5)
+                bg_cmd = _c2_py_cmd(script, "gated", "bg1", gate.port)
+                receipt = json.loads(inner.tool_bash({"command": bg_cmd, "background": True, "timeout_s": 60,
+                                                     "description": "BG-SECRET-DESC"}, 904))
+                assert receipt["status"] == "running_in_background"
+                bg_id = receipt["job_id"]
+                assert bg_id.startswith("bjob_")
+                gate.wait_ready("bg1")
+                wait_until(lambda: [r["job_id"] for r in _c2_sidecar_rows(sidecar)] == [bg_id],
+                           what="only background bash row remains")
+                assert _c2_sidecar_row(sidecar, bg_id)["waiting"] is False
+                assert nested_marker_value(marker) == 3
+                outer_clock.set(20.0)
+                _wait_for_poll(outer_clock, outer_worker, 20.0, "outer poll with background bash row")
+                status_row = _c2_outer_status(outer, outer_job.id)
+                assert status_row["waiting_on"] == []
+                assert _c2_view_item(status_row["children"], bg_id)["kind"] == "bash_jobs"
+
+                bg_wait = pool.submit(inner.bash_jobs.tool, {"action": "wait", "job_ids": [bg_id], "timeout_s": 30})
+                wait_until(lambda: (_c2_sidecar_row(sidecar, bg_id) or {}).get("waiting") is True,
+                           what="direct blocking bash_jobs wait marks target")
+                outer_clock.set(21.0)
+                _wait_for_poll(outer_clock, outer_worker, 21.0, "outer poll during direct bash_jobs wait")
+                assert _c2_outer_status(outer, outer_job.id)["waiting_on"] == [bg_id]
+
+                inner_clock.set(22.0)
+                gate.emit("bg1", "chunk-1")
+                wait_until(lambda: nested_marker_value(marker) == 4,
+                           what="background output bytes publish progress")
+                assert not bg_wait.done()
+                inner_clock.set(23.0)
+                gate.emit("bg1", "chunk-2")
+                gate.release("bg1")
+                waited = json.loads(bg_wait.result(timeout=15))
+                assert waited["status"] == "ok" and waited["completed"][0]["job_id"] == bg_id
+                wait_until(lambda: _c2_sidecar_row(sidecar, bg_id) is None,
+                           what="settled background bash row removed")
+                outer_clock.set(25.0)
+                _wait_for_poll(outer_clock, outer_worker, 25.0, "outer poll after background bash settled")
+                status_row = _c2_outer_status(outer, outer_job.id)
+                assert status_row["waiting_on"] == [] and _c2_view_item(status_row["children"], bg_id) is None
+                assert re.fullmatch(rb"[1-9][0-9]*\n", marker.read_bytes())
+            finally:
+                gate.close()
+                outer.cancel(wait=False)
+                inner.cancel(wait=False)
+
+
+def test_bash_jobs_progress_keeps_parent_active_and_reports_tree_on_no_progress(
+        tmp_path, relay, relay_gate, monkeypatch):
+    """Inner bash bytes prevent false parent no_progress and real status/no_progress expose safe child trees."""
+    monkeypatch.delenv("FREEHAND_INHERITED_RELAY_TEMP", raising=False)
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    inner_script = [
+        [say("inner idle")],
+        [call("subagent", 1, description="Pi freeform description canary", prompt="PROMPT-SECRET-CANARY-9",
+              model="worker", background=True)],
+        [say("worker started")],
+    ]
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          _c2_lead_outer_script(), inner_script, "run inner") as sessions:
+        assert sessions.inner_running.result(timeout=20)[0] == "replied"
+        inner, outer = sessions.inner, sessions.outer
+        marker, sidecar = sessions.marker, sessions.run_tmp / "freehand-jobs.json"
+        outer_worker = _new_reader(outer_clock, "the outer worker thread")
+        outer_job, = jobs_for_route(outer, "lead")
+        assert inner.submit("spawn worker")[0] == "replied"
+        pi_pid = relay_gate.next()["pid"]
+        pi_job, = jobs_for_route(inner, "worker")
+        pi_id = pi_job.id
+        script = _c2_write_bash_worker(tmp_path)
+        bash_canary = "BASH-DESC-CANARY-2b"
+
+        released_pids: set[int] = set()
+
+        def release_once(pid):
+            _c2_release_hook(relay_gate, released_pids, pid)
+
+        try:
+            with _C2Gate() as gate, ThreadPoolExecutor(max_workers=4) as pool:
+                try:
+                    bash_cmd = _c2_py_cmd(script, "ticks", "ticks1", gate.port)
+                    inner_clock.set(100.0)
+                    receipt = json.loads(inner.tool_bash({"command": bash_cmd, "background": True,
+                                                         "timeout_s": 120, "description": bash_canary}, 911))
+                    bg_id = receipt["job_id"]
+                    gate.wait_ready("ticks1")
+                    wait_until(lambda: _c2_sidecar_row(sidecar, pi_id) is not None and
+                               _c2_sidecar_row(sidecar, bg_id) is not None, what="both inner jobs in sidecar")
+                    raw_sidecar = sidecar.read_bytes()
+                    assert len(raw_sidecar) <= 8192
+                    raw_text = raw_sidecar.decode("ascii")
+                    for secret in ("PROMPT-SECRET-CANARY-9", "Pi freeform description canary", bash_canary,
+                                   bash_cmd, str(script), "worker"):
+                        assert secret not in raw_text
+                    pi_raw = _c2_sidecar_row(sidecar, pi_id)
+                    assert pi_raw["label"] == "Pi" and pi_raw["waiting"] is False
+
+                    outer_clock.set(100.0)
+                    _wait_for_poll(outer_clock, outer_worker, 100.0, "outer initial poll with child jobs")
+                    status_row = _c2_outer_status(outer, outer_job.id)
+                    pi_item = _c2_view_item(status_row["children"], pi_id)
+                    bash_item = _c2_view_item(status_row["children"], bg_id)
+                    assert pi_item["kind"] == "subagent_jobs" and pi_item["route"] == "Pi"
+                    assert pi_item["state"] in ("queued", "running", "no_progress")
+                    assert bash_item["kind"] == "bash_jobs" and bash_item["description"] == "bash"
+                    assert pi_item["age_s"] >= 0 and pi_item["idle_s"] >= 0
+
+                    w1 = pool.submit(outer.subagent_jobs.tool, {"action": "wait", "timeout_s": 14400})
+                    for step, outer_value, inner_value in ((1, 200.0, 101.0), (2, 490.0, 102.0),
+                                                           (3, 780.0, 103.0), (4, 1070.0, 104.0)):
+                        outer_clock.set(outer_value)
+                        inner_clock.set(inner_value)
+                        gate.emit("ticks1", f"tick-{step}")
+                        wait_until(lambda n=step: nested_marker_value(marker) == n,
+                                   what=f"bash tick {step} published")
+                        wait_until(lambda: _c2_outer_status(outer, outer_job.id)["idle_s"] == 0.0,
+                                   what=f"outer progress clock refreshed by bash tick {step}")
+                        assert not w1.done() and _c2_outer_status(outer, outer_job.id)["progress"] == "active"
+                    assert outer_clock.now() - 100.0 > 600
+
+                    outer_clock.set(1370.0)
+                    r1 = json.loads(w1.result(timeout=15))
+                    assert r1["status"] == "timed_out" and r1["reason"] == "no_progress"
+                    np_row = next(row for row in r1["running"] if row["job_id"] == outer_job.id)
+                    assert np_row["progress"] == "no_progress" and np_row["waiting_on"] == []
+                    assert _c2_view_item(np_row["children"], pi_id)["route"] == "Pi"
+                    assert _c2_view_item(np_row["children"], bg_id)["kind"] == "bash_jobs"
+
+                    w2 = pool.submit(outer.subagent_jobs.tool, {"action": "wait", "timeout_s": 14400})
+                    outer_clock.set(1670.0)
+                    r2 = json.loads(w2.result(timeout=15))
+                    assert r2["status"] == "timed_out" and r2["reason"] == "no_progress"
+
+                    outer_clock.set(1700.0)
+                    inner_clock.set(110.0)
+                    gate.emit("ticks1", "tick-5")
+                    wait_until(lambda: nested_marker_value(marker) == 5, what="post-silence bash bytes publish")
+                    wait_until(lambda: _c2_outer_status(outer, outer_job.id)["progress"] == "active",
+                               what="bash bytes restore active progress after repeated no_progress")
+                    w3 = pool.submit(outer.subagent_jobs.tool, {"action": "wait", "timeout_s": 14400})
+                    outer_clock.set(2000.0)
+                    r3 = json.loads(w3.result(timeout=15))
+                    assert r3["status"] == "timed_out" and r3["reason"] == "no_progress"
+
+                    inner_wait = pool.submit(inner.subagent_jobs.tool,
+                                             {"action": "wait", "job_ids": [pi_id], "timeout_s": 600})
+                    wait_until(lambda: (_c2_sidecar_row(sidecar, pi_id) or {}).get("waiting") is True,
+                               what="inner blocking subagent_jobs wait marks selected target")
+                    outer_clock.set(2010.0)
+                    _wait_for_poll(outer_clock, outer_worker, 2010.0, "outer poll while inner waits on child")
+                    assert _c2_outer_status(outer, outer_job.id)["waiting_on"] == [pi_id]
+
+                    release_once(pi_pid)
+                    pi_done = json.loads(inner_wait.result(timeout=15))
+                    assert pi_done["status"] == "ok" and pi_done["completed"][0]["job_id"] == pi_id
+                    wait_until(lambda: _c2_sidecar_row(sidecar, pi_id) is None,
+                               what="completed Pi child removed from tree")
+                finally:
+                    gate.close()
+                    release_once(pi_pid)
+                    inner.bash_jobs.stop()
+                    inner.cancel(wait=False)
+                    outer.cancel(wait=False)
+        finally:
+            release_once(pi_pid)
+            _c2_release_hook(relay_gate, released_pids, sessions.outer_pid)
+
+
+def test_parent_sidecar_faults_and_limits_stay_isolated_from_timeouts(tmp_path, relay, relay_gate, monkeypatch):
+    """Malformed/oversized/wrong-schema sidecars never corrupt status or ordinary timeout/no_progress."""
+    monkeypatch.delenv("FREEHAND_INHERITED_RELAY_TEMP", raising=False)
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          _c2_lead_outer_script(), [[say("inner idle")]], "run inner") as sessions:
+        assert sessions.inner_running.result(timeout=20)[0] == "replied"
+        outer = sessions.outer
+        outer_worker = _new_reader(outer_clock, "the outer worker thread")
+        outer_job, = jobs_for_route(outer, "lead")
+        sidecar = sessions.run_tmp / "freehand-jobs.json"
+
+        def bash_row(key, label="bash", state="running", start=1000, last=2000, waiting=False):
+            return dict(job_id=key, label=label, state=state, started_ms=start, progress_ms=last,
+                        waiting=waiting, children=[])
+
+        ids = _c2_clock_ids("bjob_", 20)
+        extra_field = bash_row(ids[0])
+        extra_field["command"] = "echo SECRET"
+        bad_bool = dict(bash_row(ids[1]), started_ms=True, progress_ms=True)
+        depth5 = dict(job_id="job_" + "a" * 32, label="Freehand", state="running", started_ms=1,
+                      progress_ms=2, waiting=False, children=[])
+        node = depth5
+        for _ in range(4):
+            child = dict(job_id="job_" + "b" * 32, label="Freehand", state="running", started_ms=1,
+                         progress_ms=2, waiting=False, children=[])
+            node["children"] = [child]
+            node = child
+        depth5_doc = {"children": [depth5], "truncated": False}
+        payloads = [
+            b'{"children": [broken',
+            json.dumps({"children": [], "truncated": False}).encode().ljust(9000, b" "),
+            json.dumps({"children": [extra_field], "truncated": False}).encode(),
+            json.dumps({"children": [bad_bool], "truncated": False}).encode(),
+            json.dumps({"children": [bash_row(k) for k in ids[:17]], "truncated": False}).encode(),
+            json.dumps(depth5_doc).encode(),
+            json.dumps({"children": [bash_row("bjob_" + "c" * 32, label="bash; echo SECRET")],
+                        "truncated": False}).encode(),
+        ]
+        for index, payload in enumerate(payloads):
+            value = float(index + 1) * 10.0
+            outer_clock.set(value)
+            sidecar.write_bytes(payload)
+            _wait_for_poll(outer_clock, outer_worker, value, f"outer poll after bad sidecar {index}")
+            row = _c2_outer_status(outer, outer_job.id)
+            assert row["job_id"] == outer_job.id and row["progress"] in ("active", "no_progress")
+            assert row["children"] == [] and row["waiting_on"] == []
+
+        good_bash = dict(bash_row(ids[0], start=12000, last=12000), waiting=False)
+        good_tree = {
+            "children": [
+                dict(job_id="job_" + "1" * 32, label="Freehand", state="running", started_ms=10000,
+                     progress_ms=15000, waiting=True, children=[good_bash]),
+                dict(job_id="job_" + "2" * 32, label="Pi", state="no_progress", started_ms=5000,
+                     progress_ms=6000, waiting=False, children=[]),
+            ],
+            "truncated": True,
+        }
+        outer_clock.set(200.0)
+        sidecar.write_bytes(json.dumps(good_tree, separators=(",", ":")).encode())
+        _wait_for_poll(outer_clock, outer_worker, 200.0, "outer poll with valid sidecar tree")
+        row = _c2_outer_status(outer, outer_job.id)
+        assert row["children_truncated"] is True and row["waiting_on"] == ["job_" + "1" * 32]
+        top_freehand = _c2_view_item(row["children"], "job_" + "1" * 32)
+        assert top_freehand["age_s"] == pytest.approx(190.0) and top_freehand["idle_s"] == pytest.approx(185.0)
+        nested_bash = _c2_view_item(top_freehand["children"], ids[0])
+        assert nested_bash["kind"] == "bash_jobs" and nested_bash["description"] == "bash"
+        assert nested_bash["age_s"] == pytest.approx(188.0) and nested_bash["idle_s"] == pytest.approx(188.0)
+
+        outer_clock.set(500.0)
+        sidecar.write_bytes(b"!" * 9000)
+        sessions.marker.write_bytes(b"1\n")
+        _wait_for_poll(outer_clock, outer_worker, 500.0, "outer poll of counter despite oversized sidecar")
+        row = _c2_outer_status(outer, outer_job.id)
+        assert row["idle_s"] == 0.0 and row["progress"] == "active"
+        assert row["children"] == [] and row["waiting_on"] == []
+
+        released: set[int] = set()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    hard_wait = _c2_start_wait(outer_clock, pool, outer.subagent_jobs.tool,
+                                               {"action": "wait", "timeout_s": 120}, 500.0,
+                                               "ordinary timeout wait computed deadline")
+                    outer_clock.set(620.0)
+                    hard = json.loads(hard_wait.result(timeout=15))
+                    assert hard["status"] == "timed_out" and hard["reason"] == "timeout"
+                    hrow = next(r for r in hard["running"] if r["job_id"] == outer_job.id)
+                    assert hrow["job_id"] == outer_job.id and hrow["progress"] == "active"
+                    assert "children" not in hrow and "waiting_on" not in hrow
+                finally:
+                    outer.cancel(wait=False)
+                    sessions.inner.cancel(wait=False)
+        finally:
+            _c2_release_hook(relay_gate, released, sessions.outer_pid)
+
+
+def test_headless_run_drains_jobs_and_writes_final_empty_sidecar(tmp_path, relay, relay_gate, monkeypatch):
+    """Real headless loop drain waits on unreleased background child, then leaves an empty final sidecar."""
+    from freehand.runtime import job_tree
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "fh-home"))
+    run_tmp = tmp_path / "agent-runs" / "headless-c2" / "tmp"
+    run_tmp.mkdir(parents=True)
+    monkeypatch.setenv("AGENTRELAY_TEMP", str(run_tmp))
+    monkeypatch.delenv("FREEHAND_INHERITED_RELAY_TEMP", raising=False)
+
+    script = _c2_write_bash_worker(tmp_path)
+    released_pids: set[int] = set()
+
+    def release_once(pid):
+        _c2_release_hook(relay_gate, released_pids, pid)
+
+    with _C2Gate() as gate:
+        hold_cmd = _c2_py_cmd(script, "quiet", "quiet1", gate.port)
+        turns = [
+            [call("bash", 1, command=hold_cmd, background=True, description="Hold CI step")],
+            [call("subagent", 2, description="Background worker", prompt="hold worker", model="worker",
+                  background=True)],
+            [say("launched background jobs")],
+        ]
+        srv = FakeResponses(turns)
+        pi_pid = None
+        try:
+            h = make_session(tmp_path / "headless-home", srv.url, auth="none", command_shell="bash",
+                             subagent=relay_config(relay.script, {"worker": {"provider": "Pi", "model": "test/w",
+                                                                           "timeout_s": 600}},
+                                                   audit="off", auto_background=False))
+            agent = Agent(h)
+            agent.log_to_stderr = False
+            sidecar = run_tmp / "freehand-jobs.json"
+            marker = run_tmp / "freehand-progress"
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    try:
+                        running = pool.submit(agent.run)
+                        pi_pid = relay_gate.next()["pid"]
+                        pi_job, = jobs_for_route(agent, "worker")
+                        pi_id = pi_job.id
+                        assert pi_job.background is True
+
+                        def draining_wait():
+                            tree = job_tree.read(sidecar)
+                            if tree is None:
+                                return False
+                            rows = _c2_flat_rows(tree["children"])
+                            if not rows or any(row["job_id"] != pi_id for row in rows):
+                                return False
+                            return rows[0]["waiting"] is True and job_tree.view(tree, 0.0)["waiting_on"] == [pi_id]
+
+                        wait_until(draining_wait,
+                                   what="drain marks unreleased background child waiting without foreground rows")
+                        assert not running.done()
+                        assert not agent.bash_jobs.active() and agent.subagent_jobs.active()
+                        pi_row = _c2_sidecar_row(sidecar, pi_id)
+                        assert pi_row is not None and pi_row["waiting"] is True and pi_row["label"] == "Pi"
+                        release_once(pi_pid)
+                        assert running.result(timeout=25) == 0
+                    finally:
+                        gate.close()
+                        release_once(pi_pid)
+                        agent.cancel(wait=False)
+            finally:
+                agent.cancel()
+
+            def empty_snapshot():
+                tree = job_tree.read(sidecar)
+                return tree is not None and tree["children"] == [] and tree["truncated"] is False
+
+            wait_until(empty_snapshot, what="final empty sidecar snapshot after headless drain")
+            view = job_tree.view(job_tree.read(sidecar), 100.0)
+            assert view["waiting_on"] == [] and view["children"] == []
+            if marker.exists():
+                assert re.fullmatch(rb"[1-9][0-9]*\n", marker.read_bytes())
+        finally:
+            release_once(pi_pid)
+            srv.close()
+
+
+def test_hook_and_shell_descendants_isolate_parent_progress_files(tmp_path, monkeypatch):
+    """Real hooks.run_event config and shell tool isolate progress files while allowing a new attempt."""
+    from freehand import hooks
+    from freehand.runtime import subagent_progress
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(tmp_path))
+    home = tmp_path / "hook-home"
+    home.mkdir()
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    parent_tmp = tmp_path / "agent-runs" / "attempt-parent" / "tmp"
+    new_hook_tmp = tmp_path / "agent-runs" / "attempt-hook" / "tmp"
+    new_shell_tmp = tmp_path / "agent-runs" / "attempt-shell" / "tmp"
+    for directory in (parent_tmp, new_hook_tmp, new_shell_tmp):
+        directory.mkdir(parents=True)
+    stale = str(tmp_path / "agent-runs" / "attempt-stale" / "tmp")
+    monkeypatch.setenv("AGENTRELAY_TEMP", str(parent_tmp))
+    monkeypatch.setenv("FREEHAND_INHERITED_RELAY_TEMP", stale)
+
+    marker = parent_tmp / "freehand-progress"
+    sidecar = parent_tmp / "freehand-jobs.json"
+    sidecar_bytes = b'{"children":[],"truncated":false}'
+    marker.write_bytes(b"7\n")
+    sidecar.write_bytes(sidecar_bytes)
+
+    probe = tmp_path / "c2_hook_probe.py"
+    probe.write_text(_C2_HOOK_PROBE, encoding="utf-8")
+    runtime_dir = str(Path(subagent_progress.__file__).resolve().parent)
+
+    hook_report = tmp_path / "hook-report.json"
+    hook_cmd = _c2_py_cmd(probe, runtime_dir, hook_report, new_hook_tmp, str(tmp_path))
+    (home / "config.json").write_text(
+        json.dumps({"hooks": {"pre_bash": [{"command": hook_cmd, "timeout_s": 30}]}}), encoding="utf-8")
+    assert hooks.run_event("pre_bash", {"command": "echo SECRET-HOOK-CMD"}, tmp_path, blocking=True) is None
+
+    report_hook = json.loads(hook_report.read_text(encoding="utf-8"))
+    assert report_hook["initial_temp"] == str(parent_tmp)
+    assert report_hook["inherited_temp"] == str(parent_tmp)
+    assert report_hook["inherited_publisher"] is False and report_hook["new_publisher"] is True
+    assert (new_hook_tmp / "freehand-progress").read_bytes() == b"1\n"
+    assert marker.read_bytes() == b"7\n" and sidecar.read_bytes() == sidecar_bytes
+
+    srv = FakeResponses([[say("unused")]])
+    try:
+        h = make_session(tmp_path / "shell-agent", srv.url, auth="none", command_shell="bash")
+        agent = Agent(h)
+        agent.log_to_stderr = False
+        agent.start()
+        try:
+            shell_report = tmp_path / "shell-report.json"
+            shell_cmd = _c2_py_cmd(probe, runtime_dir, shell_report, new_shell_tmp, str(tmp_path))
+            out = agent.tool_bash({"command": shell_cmd, "description": "Probe shell inheritance",
+                                   "background": False, "timeout_s": 30}, 71)
+            assert "[exit 0" in out, out
+        finally:
+            agent.cancel()
+    finally:
+        srv.close()
+
+    report_shell = json.loads(shell_report.read_text(encoding="utf-8"))
+    assert report_shell["initial_temp"] == str(parent_tmp)
+    assert report_shell["inherited_temp"] == str(parent_tmp)
+    assert report_shell["inherited_publisher"] is False and report_shell["new_publisher"] is True
+    assert (new_shell_tmp / "freehand-progress").read_bytes() == b"1\n"
+    assert marker.read_bytes() == b"7\n"
+    wait_until(lambda: sidecar.read_bytes() == sidecar_bytes, what="parent sidecar restored to final empty snapshot")
+    assert os.environ["AGENTRELAY_TEMP"] == str(parent_tmp)
+    assert os.environ["FREEHAND_INHERITED_RELAY_TEMP"] == stale
+
+
+def test_job_tree_sidecar_bounds_and_publisher_rate_limit(tmp_path):
+    """Dense schema/cap guards on sidecar snapshots and integer counter write budget (invariant guard)."""
+    from freehand.runtime import job_tree, subagent_progress
+
+    path = tmp_path / "freehand-jobs.json"
+
+    def b_row(key, label="bash", state="running", start=1000, last=2000, waiting=False, children=None):
+        return dict(job_id=key, label=label, state=state, started_ms=start, progress_ms=last,
+                    waiting=waiting, children=list(children or []))
+
+    def f_row(index, children=()):
+        return dict(job_id="job_" + f"{index:032x}", label="Freehand", state="running",
+                    started_ms=1, progress_ms=2, waiting=False, children=list(children))
+
+    def chain(depth):
+        if depth <= 0:
+            return []
+        return [f_row(depth, chain(depth - 1))]
+
+    def write_doc(doc) -> bool:
+        path.write_bytes(json.dumps(doc).encode() if isinstance(doc, dict) else doc)
+        return job_tree.read(path) is not None
+
+    assert write_doc({"children": chain(4), "truncated": False})
+    assert not write_doc({"children": chain(5), "truncated": False})
+    assert write_doc({"children": [b_row(k) for k in _c2_clock_ids("bjob_", 16)], "truncated": False})
+    assert not write_doc({"children": [b_row(k) for k in _c2_clock_ids("bjob_", 17)], "truncated": False})
+    # * Total budget spans levels, not only top-level rows.
+    sixteen_mixed = [f_row(i, [b_row(f"bjob_{i:08x}{j:024x}") for j in range(3)]) for i in range(4)]
+    assert write_doc({"children": sixteen_mixed, "truncated": False})
+    seventeen_mixed = [dict(row) for row in sixteen_mixed]
+    seventeen_mixed[0] = f_row(0, [*seventeen_mixed[0]["children"], b_row("bjob_" + "e" * 32)])
+    assert not write_doc({"children": seventeen_mixed, "truncated": False})
+
+    base = b_row("bjob_" + "d" * 32)
+    raw_valid = json.dumps({"children": [base], "truncated": False}).encode()
+    assert write_doc(raw_valid.ljust(8192, b" "))
+    assert not write_doc(raw_valid.ljust(8193, b" "))
+
+    invalid_rows = []
+    for field in ("command", "cwd", "prompt", "description", "label_extra"):
+        bad = dict(base)
+        bad[field] = "SECRET"
+        invalid_rows.append(bad)
+    invalid_rows.extend([
+        dict(base, job_id="../escape"),
+        dict(base, label="custom-alias"),
+        dict(base, state="finished"),
+        dict(base, started_ms=True, progress_ms=True),
+        dict(base, progress_ms=base["started_ms"] - 1),
+        dict(base, waiting=1),
+        b_row("job_" + "c" * 32, label="Pi", children=[base]),
+        {k: v for k, v in base.items() if k != "waiting"},
+        dict(base, children=None),
+    ])
+    for bad in invalid_rows:
+        assert not write_doc({"children": [bad], "truncated": False}), bad
+    assert not write_doc({"children": [], "truncated": "yes"})
+    assert not write_doc({"children": [], "truncated": False, "extra": 1})
+    assert not write_doc(b'{"children": []')
+
+    counter_path = tmp_path / "nested" / "freehand-progress"
+    counter_path.parent.mkdir()
+    publisher = subagent_progress.ProgressPublisher(counter_path)
+    publisher.publish(10.0)
+    publisher.publish(10.24)
+    assert counter_path.read_bytes() == b"1\n"
+    publisher.publish(10.25)
+    assert counter_path.read_bytes() == b"2\n"
+
+    reg_dir = tmp_path / "reg-cap"
+    reg_dir.mkdir()
+    reg_path = reg_dir / "freehand-jobs.json"
+    reg = job_tree.Registry(reg_path, 0)
+    keys = _c2_clock_ids("bjob_", 24)
+    for index, key in enumerate(keys):
+        reg.record(key, "bash", "running", 1.0, 2.0, foreground=index < 2)
+    reg.record("job_" + "a" * 32, "Freehand", "running", 1.0, 2.0, foreground=False,
+               nested={"children": chain(6), "truncated": False})
+    wait_until(lambda: job_tree.read(reg_path) is not None and job_tree.read(reg_path)["truncated"],
+               what="coalesced bounded registry snapshot written")
+    tree = job_tree.read(reg_path)
+    assert len(_c2_flat_rows(tree["children"])) <= 16 and tree["truncated"] is True
+    assert reg_path.stat().st_size <= 8192
+
+    def max_depth(rows):
+        return max((1 + max_depth(r["children"]) for r in rows), default=0) if rows else 0
+
+    assert max_depth(tree["children"]) <= 4
+    view = job_tree.view(tree, 10.0)
+    assert view["children_truncated"] is True and view["waiting_on"]
+    assert set(view["waiting_on"]).issubset(set(keys[:2]))
+
+    hand_path = tmp_path / "reg-handoff" / "freehand-jobs.json"
+    hand_path.parent.mkdir()
+    hand = job_tree.Registry(hand_path, 0)
+    hand_key = "bjob_" + "9" * 32
+    bg_key = "bjob_" + "8" * 32
+    hand.record(hand_key, "bash", "running", 10.0, 20.0, foreground=True)
+    hand.record(bg_key, "bash", "running", 10.0, 20.0, foreground=False)
+    wait_until(lambda: (job_tree.read(hand_path) is not None and
+                        job_tree.view(job_tree.read(hand_path), 30.0)["waiting_on"] == [hand_key]),
+               what="foreground row reported in waiting_on")
+    started_before = _c2_sidecar_row(hand_path, hand_key)["started_ms"]
+    hand.command(hand_key, handoff=True)
+    wait_until(lambda: (job_tree.read(hand_path) is not None and
+                        job_tree.view(job_tree.read(hand_path), 30.0)["waiting_on"] == [] and
+                        _c2_sidecar_row(hand_path, hand_key) is not None),
+               what="handoff clears waiting_on without dropping active job")
+    assert _c2_sidecar_row(hand_path, hand_key)["started_ms"] == started_before
+    view = job_tree.view(job_tree.read(hand_path), 30.0)
+    assert {item["job_id"] for item in view["children"]} == {hand_key, bg_key}
+    hand.remove(hand_key)
+    hand.remove(bg_key)
+    wait_until(lambda: job_tree.read(hand_path) is not None and
+               job_tree.read(hand_path)["children"] == [], what="registry removes settled rows")
+
+
+
+def test_pi_same_provider_routes_resolve_distinct_names_in_status_and_no_progress(
+        tmp_path, relay, relay_gate, monkeypatch):
+    """Two distinct Pi aliases shared by inner and outer catalogs resolve by ID while sidecar stays closed."""
+    from freehand.runtime import job_tree
+
+    monkeypatch.delenv("FREEHAND_INHERITED_RELAY_TEMP", raising=False)
+    # * Non-hex letters in aliases prove raw hex route_ids never embed the route names.
+    alias_zulu, alias_yankee = "pi-zulu-route", "pi-yankee-branch"
+    desc_zulu, desc_yankee = "DESC-CANARY-ZULU-6Q", "DESC-CANARY-YANKEE-9W"
+    prompt_zulu, prompt_yankee = "PROMPT-CANARY-ZULU-8R", "PROMPT-CANARY-YANKEE-4T"
+    shared_pi = {
+        alias_zulu: {"provider": "Pi", "model": "test/pi-zulu", "timeout_s": 3600},
+        alias_yankee: {"provider": "Pi", "model": "test/pi-yankee", "timeout_s": 3600},
+    }
+    outer_models = {
+        "lead": {"provider": "Freehand", "model": "test/lead", "timeout_s": 21600},
+        **shared_pi,
+    }
+    inner_script = [
+        [call("subagent", 1, description=desc_zulu, prompt=prompt_zulu, model=alias_zulu, background=True)],
+        [call("subagent", 2, description=desc_yankee, prompt=prompt_yankee, model=alias_yankee, background=True)],
+        [say("both Pi routes launched")],
+    ]
+    outer_clock, inner_clock = _TrackingClock(), _TrackingClock()
+    with _nested_sessions(tmp_path, relay, relay_gate, monkeypatch, outer_clock, inner_clock,
+                          _c2_lead_outer_script(), inner_script, "run inner",
+                          outer_models=outer_models, inner_models=dict(shared_pi)) as sessions:
+        assert sessions.inner_running.result(timeout=20)[0] == "replied"
+        inner, outer = sessions.inner, sessions.outer
+        marker, sidecar = sessions.marker, sessions.run_tmp / "freehand-jobs.json"
+        outer_worker = _new_reader(outer_clock, "the outer worker thread")
+        outer_job, = jobs_for_route(outer, "lead")
+        job_zulu, = jobs_for_route(inner, alias_zulu)
+        job_yankee, = jobs_for_route(inner, alias_yankee)
+        assert job_zulu.id != job_yankee.id
+        held_pids = [relay_gate.next()["pid"], relay_gate.next()["pid"]]
+        released: set[int] = set()
+
+        def release_once(pid):
+            _c2_release_hook(relay_gate, released, pid)
+
+        try:
+            wait_until(lambda: _c2_sidecar_row(sidecar, job_zulu.id) is not None and
+                       _c2_sidecar_row(sidecar, job_yankee.id) is not None,
+                       what="both Pi child rows written to inner sidecar")
+            raw_sidecar = sidecar.read_bytes()
+            assert len(raw_sidecar) <= 8192
+            raw_text = raw_sidecar.decode("ascii")
+            for secret in (alias_zulu, alias_yankee, desc_zulu, desc_yankee, prompt_zulu, prompt_yankee):
+                assert secret not in raw_text
+
+            tree = job_tree.read(sidecar)
+            assert tree is not None and tree["truncated"] is False
+            rows_by_id = {row["job_id"]: row for row in tree["children"]}
+            zulu_raw, yankee_raw = rows_by_id[job_zulu.id], rows_by_id[job_yankee.id]
+            for row in (zulu_raw, yankee_raw):
+                assert set(row) == {"job_id", "label", "state", "started_ms", "progress_ms",
+                                    "waiting", "children", "route_id"}
+                assert row["label"] == "Pi" and row["children"] == []
+                assert re.fullmatch(r"[0-9a-f]{16}", row["route_id"])
+            assert zulu_raw["route_id"] != yankee_raw["route_id"]
+            marker_before = nested_marker_value(marker)
+
+            outer_clock.set(10.0)
+            _wait_for_poll(outer_clock, outer_worker, 10.0, "outer poll with two Pi sidecar rows")
+            status_row = _c2_outer_status(outer, outer_job.id)
+            status_zulu = _c2_view_item(status_row["children"], job_zulu.id)
+            status_yankee = _c2_view_item(status_row["children"], job_yankee.id)
+            assert status_zulu is not None and status_yankee is not None
+            assert status_zulu["kind"] == "subagent_jobs" and status_yankee["kind"] == "subagent_jobs"
+            assert status_zulu["route"] == alias_zulu and status_yankee["route"] == alias_yankee
+
+            pool = ThreadPoolExecutor(max_workers=2)
+            try:
+                outer_clock.set(20.0)
+                waiting = _c2_start_wait(outer_clock, pool, outer.subagent_jobs.tool,
+                                         {"action": "wait", "job_ids": [outer_job.id], "timeout_s": 14400},
+                                         20.0, "outer wait computed deadline")
+                # * All prior clock reads were <= 20.0, so >320s later exceeds NO_PROGRESS_S even if a
+                # * late startup poll set last_progress at 20.0; silent fake time never drifts on its own.
+                outer_clock.set(345.0)
+                timed_out = json.loads(waiting.result(timeout=15))
+                assert timed_out["status"] == "timed_out" and timed_out["reason"] == "no_progress"
+                np_row = next(row for row in timed_out["running"] if row["job_id"] == outer_job.id)
+                assert np_row["progress"] == "no_progress"
+                np_zulu = _c2_view_item(np_row["children"], job_zulu.id)
+                np_yankee = _c2_view_item(np_row["children"], job_yankee.id)
+                assert np_zulu is not None and np_yankee is not None
+                assert np_zulu["route"] == alias_zulu and np_yankee["route"] == alias_yankee
+                assert nested_marker_value(marker) == marker_before
+                assert not job_zulu.ready and not job_yankee.ready and not outer_job.ready
+            finally:
+                outer.cancel(wait=False)
+                pool.shutdown(wait=True)
+        finally:
+            for pid in held_pids:
+                release_once(pid)
+            inner.cancel(wait=False)
+            outer.cancel(wait=False)
+
+
+def test_job_tree_route_id_closed_schema_and_provider_fallback(tmp_path):
+    """Closed route_id schema on top/nested/shell rows and provider fallback without mocked internals."""
+    from freehand.runtime import job_tree
+
+    path = tmp_path / "freehand-jobs.json"
+    zulu_id = job_tree.route_id("Pi", "pi-zulu-route")
+    yankee_id = job_tree.route_id("Pi", "pi-yankee-branch")
+    assert re.fullmatch(r"[0-9a-f]{16}", zulu_id) and zulu_id != yankee_id
+
+    def sub_row(key, label="Pi", rid=zulu_id, children=None):
+        row = dict(job_id=key, label=label, state="running", started_ms=1000, progress_ms=2000,
+                   waiting=False, children=list(children or []))
+        if rid is not None:
+            row["route_id"] = rid
+        return row
+
+    def bash_row(key):
+        return dict(job_id=key, label="powershell", state="running", started_ms=1000,
+                    progress_ms=2000, waiting=False, children=[])
+
+    def read_rows(rows):
+        path.write_bytes(json.dumps({"children": rows, "truncated": False}).encode("ascii"))
+        return job_tree.read(path)
+
+    parent_models = {
+        "pi-zulu-route": {"provider": "Pi", "model": "test/a"},
+        "pi-yankee-branch": {"provider": "Pi", "model": "test/b"},
+        "kimi-yankee": {"provider": "Kimi", "model": "test/k"},
+    }
+    routes = job_tree.route_index(parent_models)
+    assert routes[("Pi", zulu_id)] == "pi-zulu-route" and routes[("Pi", yankee_id)] == "pi-yankee-branch"
+    # * Ambiguity guard lives in route_index's `provider if key in routes else alias` branch: two real
+    # * aliases of one provider hash to distinct keys, so collision injection would require mocking
+    # * route_id; by contract we verify missing/mismatched keys fall back without monkeypatching it.
+
+    nested_child = sub_row("job_" + "b" * 32, rid=yankee_id)
+    freehand_parent = sub_row("job_" + "1" * 32, label="Freehand", rid=None, children=[nested_child])
+    known_top = sub_row("job_" + "5" * 32, rid=zulu_id)
+    missing_id = sub_row("job_" + "2" * 32, rid=None)
+    other_provider = sub_row("job_" + "3" * 32, rid=job_tree.route_id("Kimi", "kimi-yankee"))
+    unknown_route = sub_row("job_" + "4" * 32, rid=job_tree.route_id("Pi", "pi-unlisted-route"))
+    shell = bash_row("bjob_" + "c" * 32)
+    tree = read_rows([freehand_parent, known_top, missing_id, other_provider, unknown_route, shell])
+    assert tree is not None
+
+    view = job_tree.view(tree, 10.0, routes)
+    top_by_id = {item["job_id"]: item for item in view["children"]}
+    nested_item = top_by_id["job_" + "1" * 32]["children"][0]
+    assert nested_item["route"] == "pi-yankee-branch" and top_by_id["job_" + "5" * 32]["route"] == "pi-zulu-route"
+    assert top_by_id["job_" + "2" * 32]["route"] == "Pi"
+    assert top_by_id["job_" + "3" * 32]["route"] == "Pi"
+    assert top_by_id["job_" + "4" * 32]["route"] == "Pi"
+    shell_item = top_by_id["bjob_" + "c" * 32]
+    assert shell_item["kind"] == "bash_jobs" and shell_item["description"] == "powershell"
+    assert "route" not in shell_item and "route_id" not in shell_item
+
+    shell_with_id = dict(bash_row("bjob_" + "d" * 32), route_id=zulu_id)
+    extra_route_key = dict(sub_row("job_" + "e" * 32), route="pi-zulu-route")
+    extra_alias_key = dict(sub_row("job_" + "f" * 32), alias="pi-zulu-route")
+    bad_rows = [
+        shell_with_id,
+        dict(sub_row("job_" + "0" * 32), route_id=None),
+        sub_row("job_" + "6" * 32, rid=123),
+        sub_row("job_" + "7" * 32, rid=True),
+        sub_row("job_" + "8" * 32, rid="ABCDEF0123456789"),
+        sub_row("job_" + "9" * 32, rid="a" * 15),
+        sub_row("job_" + "a" * 32, rid="a" * 17),
+        extra_route_key,
+        extra_alias_key,
+    ]
+    for bad in bad_rows:
+        assert read_rows([bad]) is None, bad
+    nested_bad = sub_row("job_" + "1" * 32, label="Freehand", rid=None,
+                         children=[sub_row("job_" + "c" * 32, rid="ABCDEF0123456789")])
+    assert read_rows([nested_bad]) is None

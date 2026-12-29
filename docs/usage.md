@@ -402,10 +402,14 @@ create no snapshots, so Undo and code rewind cannot restore their edits. In Web 
 one turn at a time. Sessions in the same folder share a private snapshot repository in `~/.freehand/snapshots/`.
 In a Git repository, Freehand reads the project's own objects instead of copying them and never writes to your
 repository, index or branches. Snapshots exclude files ignored by `.gitignore`, files over 1 MB (data, media, archives)
-and folders that can be recreated (`node_modules`, `.venv`, `venv`, `__pycache__`, tool caches). A file left out once
-stays out for the session. The initial snapshot of each turn runs alongside the first model call, so the call starts
-without delay. The model's first command waits for the snapshot to finish. Undo is off when the working directory
-is your home directory.
+and folders that can be recreated (`node_modules`, `.venv`, `venv`, `__pycache__`, tool caches). Files excluded for
+size stay out for the session. The initial snapshot runs alongside the first model call. The model's first command
+waits for it to finish. Undo is off when the working directory is your home directory.
+
+New checkpoints record the names of ignored files, not their contents. If a `.gitignore` edit or a branch switch
+makes an existing `.env` visible during the turn, Undo won't treat it as a new file to delete. For an ignored
+directory, Freehand records just its root, so new files inside it may also be kept. **For older checkpoints without
+this list, review the files marked as added before Undo or Rewind:** restoring the checkpoint can delete them.
 
 **Try again** continues the same message. One Undo covers the original work and its continuations. If you changed
 files between attempts, Freehand records the work in separate intervals so it can keep your intervening edits.

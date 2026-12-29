@@ -30,7 +30,7 @@ Freehand has one design rule: **minimal for the model, complete for the human.**
 
 ```bash
 uv sync --extra dev
-uv run pyflakes src tests
+uv run ruff check --quiet src tests
 uv run pytest -q
 ```
 

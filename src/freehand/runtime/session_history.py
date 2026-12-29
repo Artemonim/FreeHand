@@ -80,8 +80,10 @@ def validate_arguments(args: dict[str, Any]) -> None:
     offset, window = args.get("offset", 0), args.get("window", 0)
     if type(offset) is not int or not 0 <= offset <= 2**53 - 1 or key == "batch_id" and offset:
         raise HistoryError("offset must be a non-negative safe integer for a message, job or search")
-    if type(window) is not int or not 0 <= window <= MAX_WINDOW or window and key in ("query", "batch_id"):
-        raise HistoryError(f"window requires msg_id or job_id and must be between 0 and {MAX_WINDOW}")
+    if type(window) is not int or not 0 <= window <= MAX_WINDOW:
+        raise HistoryError(f"window must be an integer between 0 and {MAX_WINDOW}")
+    if window and key in ("query", "batch_id"):
+        raise HistoryError(f"window is not supported with {key}; use msg_id or job_id")
 
 
 def user_text(event: dict[str, Any]) -> str:

@@ -134,7 +134,7 @@ checkout, lockfile, tools, frozen history and evidence unchanged across comparis
 
 ```sh
 uv sync --locked --extra dev
-uv run pyflakes src tests .github/scripts
+uv run ruff check --quiet src tests .github/scripts
 uv run pytest -q                                  # everything, as before
 uv run pytest -q --suite=core --durations=20       # no Chrome needed
 uv run pytest -q --suite=browser --require-browser --shard=2/3 --durations=20

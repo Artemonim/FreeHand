@@ -15,7 +15,7 @@ import time
 import uuid
 from functools import cached_property
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Iterator, NamedTuple
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple
 
 if __package__:
     from . import atomicfile, subagent, timers
@@ -133,22 +133,15 @@ def _tail(stream: BinaryIO, header: int, lines: int, limit: int) -> dict[str, An
 
 
 def foreground_wait(proc: subprocess.Popen | winprocess.WindowsBashProcess, output: BinaryIO,
-                    timeout: int) -> tuple[int | None, float]:
-    """Preserve the last growth time across automatic handoff, even for an already silent command."""
-    progress = time.monotonic()
-    deadline = progress + timeout
-    size = output.tell()
+                    deadline: float, observe: Callable[[int], None]) -> int | None:
+    """Sample the same open log and keep the original foreground budget across observations."""
     while True:
         try:
-            return proc.wait(timeout=min(_POLL, max(0, deadline - time.monotonic()))), progress
+            return proc.wait(timeout=min(_POLL, max(0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
-            current = os.fstat(output.fileno()).st_size
-            now = time.monotonic()
-            if current > size:
-                progress = now
-            size = current
-            if now >= deadline:
-                return None, progress
+            observe(os.fstat(output.fileno()).st_size)
+            if time.monotonic() >= deadline:
+                return None
 
 
 class _Index:
@@ -263,6 +256,7 @@ class _Job:
         self.delivered = self.indexed = False
         self.stop = threading.Event()
         self.foreground_stopped = False
+        self.observed = 0
         self.last_progress = time.monotonic()
 
     @property
@@ -281,6 +275,7 @@ class Manager:
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
+        self.upstream = agent.subagent_jobs.upstream
         self.jobs: dict[str, _Job] = {}
         self._owned: set[str] = set()
         self.staged: dict[str, _Receipt] = {}
@@ -362,9 +357,30 @@ class Manager:
             header = len(f"$ {event['command']}\n".encode())
             return _tail(stream, header, lines, self._limit(limit))
 
+    def wait_for_handoff(self, job: _Job, proc: Any, output: BinaryIO, header: int, timeout: int, *,
+                         background: bool, activity: contextlib.ExitStack,
+                         resources: contextlib.ExitStack) -> int | None:
+        """Bind observations before the first wait, independently of background registration and delivery."""
+        # * The child shares the file offset and can already have written or exited before the first observation.
+        job.output, job.observed = output, header
+        job.last_progress = time.monotonic()
+        if self.upstream is not None:
+            now = self.agent.subagent_jobs.clock.monotonic()
+            activity.callback(self.upstream.jobs.remove, job.id)
+            resources.callback(self._close_foreground, job)
+            self.upstream.jobs.record(job.id, self.agent.command_tool, "running", now, now, foreground=not background)
+        if background:
+            return None
+        return foreground_wait(proc, output, job.last_progress + timeout, lambda size: self._progress(job, size))
+
+    def _close_foreground(self, job: _Job) -> None:
+        # * The monitor owns the last sample after transfer. Otherwise the log is still open on every exit path.
+        if not job.handed_off:
+            self._progress(job, final=True)
+
     def start(self, job: _Job, proc: Any, resources: contextlib.ExitStack, output: BinaryIO, *,
               activity: contextlib.ExitStack, parent: str, command: str, description: Any,
-              cwd: str, started: float, progress: float) -> dict[str, Any]:
+              cwd: str, started: float) -> dict[str, Any]:
         """Transfer ownership before dropping the foreground cancellation target or closing its resources."""
         self.agent._retain_session()
         try:
@@ -372,9 +388,8 @@ class Manager:
             if not (self.root / ".state" / "meta.json").exists():
                 self.agent.save_meta()
             job.proc = proc
-            job.output = output
             info = os.fstat(output.fileno())
-            job.last_progress = progress
+            self._progress(job, info.st_size)
             job.event = dict(job_id=job.id, session_id=self.agent.meta["session_id"], session_root=str(self.root),
                              parent_call_id=parent, parent_turn=self.agent.meta["turn"], tool=self.agent.command_tool,
                              command=command, description=description if isinstance(description, str) else "",
@@ -395,6 +410,8 @@ class Manager:
                     job.stop.set()
             job.resources = resources.pop_all()
             job.activity = activity.pop_all()
+            if self.upstream is not None:
+                self.upstream.jobs.command(job.id, handoff=True)
             self._publish(job)
             threading.Thread(target=self._monitor, args=(job,), name="freehand-command", daemon=True).start()
         except BaseException:
@@ -444,23 +461,31 @@ class Manager:
                 self.changed.notify_all()
         self._observe(event)
 
-    def _progress(self, job: _Job, *, final: bool = False) -> None:
-        try:
-            size = os.fstat(job.output.fileno()).st_size
-        except (OSError, ValueError):
-            size = job.event["bytes_written"]
+    def _progress(self, job: _Job, size: int | None = None, *, final: bool = False) -> None:
+        if size is None:
+            try:
+                size = os.fstat(job.output.fileno()).st_size
+            except (OSError, ValueError):
+                size = job.observed
         with self.changed:
             if final:
                 # * Waiters use the last growth time throughout cleanup and the post-command hook.
                 job.output = None
-            if size == job.event["bytes_written"]:
+            if size == job.observed:
                 return
-            if size > job.event["bytes_written"]:
+            advanced = size > job.observed
+            job.observed = size
+            if advanced:
                 job.last_progress = time.monotonic()
-            job.event = dict(job.view(), bytes_written=size, revision=job.event["revision"] + 1)
-            self.changed.notify_all()
+            if job.event:
+                job.event = dict(job.view(), bytes_written=size, revision=job.event["revision"] + 1)
+                self.changed.notify_all()
+        if advanced and self.upstream is not None:
+            now = self.agent.subagent_jobs.clock.monotonic()
+            self.upstream.publish(now)
+            self.upstream.jobs.command(job.id, progress=now)
         # * Byte ticks are transient. Persisting each tick would grow the journal with the output stream.
-        if not final:
+        if job.event and not final:
             self._observe(job.event)
 
     def stop_foreground(self, proc: Any, job: _Job) -> None:
@@ -587,13 +612,22 @@ class Manager:
         with self.changed:
             self._signal(list(self.jobs.values()))
 
+    def _wait_settled(self, jobs: list[_Job]) -> None:
+        remaining = [job for job in jobs if not job.settled]
+        if not remaining:
+            return
+        with contextlib.ExitStack() as waiting:
+            if self.upstream is not None:
+                waiting.enter_context(self.upstream.jobs.waiting(job.id for job in remaining))
+            self.changed.wait_for(lambda: all(job.settled for job in remaining))
+
     def drain(self, *, cancel: bool = False) -> None:
         with self.changed:
             jobs = list(self.jobs.values())
             if cancel:
                 self._signal(jobs)
             if not getattr(self.local, "observing", False):
-                self.changed.wait_for(lambda: all(job.settled for job in jobs))
+                self._wait_settled(jobs)
 
     def confirm_before_conversion(self) -> None:
         """Retire saved receipts before API conversion or compaction replaces transcript items."""
@@ -720,7 +754,8 @@ class Manager:
         except (OSError, ValueError, RecursionError, RuntimeError) as exc:
             self.agent.observe("log", message=f"Cannot acknowledge command results: {exc}")
 
-    def _wait(self, jobs: list[_Job], args: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
+    def _wait(self, jobs: list[_Job], args: dict[str, Any],
+              waiting: contextlib.ExitStack | None) -> tuple[str, str, list[dict[str, Any]]]:
         timeout, idle = args.get("timeout_s"), args.get("idle_timeout_s")
         if timeout is None and idle is None:
             idle = 120
@@ -748,6 +783,9 @@ class Manager:
                         return "timed_out", "idle_timeout", []
             if deadline is not None and now >= deadline:
                 return "timed_out", "timeout", []
+            if waiting is not None and self.upstream is not None:
+                waiting.enter_context(self.upstream.jobs.waiting(job.id for job in remaining))
+                waiting = None
             self.changed.wait(wake - now)
 
     @staticmethod
@@ -823,7 +861,7 @@ class Manager:
                         raise ValueError("unknown command job in this session")
             with self.changed:
                 self._signal(jobs)
-                self.changed.wait_for(lambda: all(job.settled for job in jobs))
+                self._wait_settled(jobs)
             return self._collect(jobs, "cancel", tail_lines, defer=defer, acknowledge_completed=acknowledge_completed)
         finally:
             self.agent._release_session()
@@ -842,9 +880,9 @@ class Manager:
             if action == "wait":
                 start = self.agent.timers.monotonic()
                 events = None
-                with self.changed:
+                with self.changed, contextlib.ExitStack() as waiting:
                     jobs = [job for job in jobs if self._uncollected(job)]
-                    status, reason, fired = self._wait(jobs, args)
+                    status, reason, fired = self._wait(jobs, args, waiting)
                     if reason in ("timer", "followup"):
                         events = [job.view() for job in jobs if self._uncollected(job)]
                 if events is not None:

@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, Generator
 
 try:
-    from . import subagent_audit as _audit
+    from . import job_tree, subagent_audit as _audit
 except ImportError:
+    import job_tree
     import subagent_audit as _audit
 
 _RUN_SCAN_BATCH = 4096
@@ -26,6 +27,7 @@ _ACP_READ_BYTES = 256 * 1024
 _ACP_MAX_TOOLS = 8192
 _OWNER_CLOCK_SLACK_NS = 2_000_000_000
 _NESTED_PROGRESS = "freehand-progress"
+_INHERITED_TEMP = "FREEHAND_INHERITED_RELAY_TEMP"
 _MAX_SEQUENCE = 2**63 - 1
 _WRITE_INTERVAL_S = 0.25
 
@@ -114,11 +116,20 @@ def _owned_run_dir(root: Path, attempt: dict[str, Any]) -> Path | None:
     return next(_scan_run_dirs(root, attempt), None)
 
 
+def mark_shell_inheritance(env: dict[str, str]) -> None:
+    """Shell descendants share scratch space, not ownership of the relay's progress files."""
+    env.pop(_INHERITED_TEMP, None)
+    directory = env.get("AGENTRELAY_TEMP")
+    if directory and os.path.isabs(directory) and Path(directory) == Path(os.environ.get("AGENTRELAY_TEMP", "")):
+        env[_INHERITED_TEMP] = directory
+
+
 class ProgressPublisher:
     """Share one sequence and write budget across the delegated Freehand run's workers."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self.jobs = job_tree.Registry(path.with_name(job_tree.FILENAME), _WRITE_INTERVAL_S)
         self._lock = threading.Lock()
         self._sequence = 0
         self._next_write = -float("inf")
@@ -127,6 +138,9 @@ class ProgressPublisher:
     def from_relay(cls) -> ProgressPublisher | None:
         directory = Path(os.environ.get("AGENTRELAY_TEMP", ""))
         if not directory.is_absolute() or directory.name != "tmp":
+            return None
+        # * A new relay attempt can inherit the shell marker but gets its own directory.
+        if directory == Path(os.environ.get(_INHERITED_TEMP, "")):
             return None
         try:
             # * An isolated runtime can inherit a different relay's temporary directory.
@@ -180,6 +194,7 @@ class _RunProgress:
 
     def __init__(self) -> None:
         self.run: Path | None = None
+        self.tree: dict[str, Any] | None = None
         self._scan: Generator[Path | None, None, None] | None = None
 
     def close(self) -> None:
@@ -217,8 +232,9 @@ class RawProgress(_RunProgress):
         try:
             run = self.live_run(attempt)
         except (OSError, RuntimeError, ValueError):
-            return False
+            run = None
         if run is None:
+            self.tree = None
             return False
         advanced = False
         for name in ("stdout.txt", "stderr.txt"):
@@ -240,6 +256,12 @@ class RawProgress(_RunProgress):
             if sequence > self._sequence:
                 self._sequence = sequence
                 advanced = True
+            # * A snapshot explains a wait, never advances it. Reuse this poll's verified attempt only.
+            path = run / "tmp" / job_tree.FILENAME
+            try:
+                self.tree = job_tree.read(path) if _regular_file(path) else None
+            except OSError:
+                self.tree = None
         return advanced
 
 
