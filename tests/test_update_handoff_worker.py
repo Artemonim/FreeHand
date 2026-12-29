@@ -642,7 +642,8 @@ def _fields(text: str) -> dict[str, str]:
     return result
 
 
-def _stage_request(mod, rig: HandoffRig, host, status: str = "queued", phase: str = "handoff", clock=None):
+def _stage_request(mod, rig: HandoffRig, host, status: str = "queued", phase: str = "handoff", clock=None,
+                   *, legacy_pending: bool = False):
     request_id = uuid.uuid4().hex
     directory = mod.folder(request_id)
     directory.mkdir(parents=True, exist_ok=True)
@@ -653,23 +654,22 @@ def _stage_request(mod, rig: HandoffRig, host, status: str = "queued", phase: st
     pins = mod.release(rig.root, rig.target)
     active_clock = clock or mod.time
     now = active_clock.time()
-    ttl = mod.PENDING_SECONDS if status == "waiting" else mod.HANDSHAKE_SECONDS
     record = mod.save(
         {"id": request_id, "root": mod.digest(mod.identity(rig.root)), "binding": host.binding(), **pins},
         status=status, phase=phase, reason="", head=pins["base"], was_running=None,
-        created=now, expires=now + ttl,
+        created=now, expires=None if status == "waiting" else now + mod.HANDSHAKE_SECONDS,
     )
     mod.atomic(mod.admission.directory() / "latest.json", {"id": request_id})
     if status == "queued":
-        # Simulate the foreground requester completing ready -> waiting under queue.lock.
+        # * Staged workers need a stand-in for the foreground requester under queue.lock.
         def acknowledge_ready(seconds):
             if seconds >= 1.0:
                 return
             with mod.queue():
                 current = mod.read(rig.root, request_id, owner=True)
                 if current["status"] == "ready":
-                    mod.save(current, status="waiting", phase="idle",
-                             expires=mod.time.time() + mod.PENDING_SECONDS)
+                    expires = active_clock.time() + 1800 if legacy_pending else None
+                    mod.save(current, status="waiting", phase="idle", expires=expires)
         active_clock.hooks.append(acknowledge_ready)
     return record
 
@@ -1355,9 +1355,9 @@ def test_expired_handshake_and_pending_request_allow_fresh_request(rig: HandoffR
     mod.time = clock
     host = _make_host(mod, rig)
     rig.set_service(daemon=True if status == "waiting" else False, app=False)
-    record = _stage_request(mod, rig, host)
+    record = _stage_request(mod, rig, host, legacy_pending=status == "waiting")
     if status == "ready":
-        # Ready is still pre-acknowledgement and bounded by its 60-second handshake deadline.
+        # * Ready is still pre-acknowledgement and bounded by its 60-second handshake deadline.
         record["status"] = "ready"
         record["phase"] = "handoff"
         record["expires"] = clock.time() - 1
@@ -2258,4 +2258,344 @@ def test_stop_rejects_stale_web_json_after_processes_exit(rig: HandoffRig):
     assert (rig.home / "web.json").exists()
     assert not rig.events("build") and not rig.events("restart")
     assert result["head"] == rig.base and rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert not update_admission.closed()
+
+
+@pytest.mark.parametrize("branch", ["cancel", "release"])
+def test_real_cli_unlimited_wait_survives_clock_jumps_and_cancel_or_promote(rig: HandoffRig, capsys, branch: str):
+    """Real request-update ACK yields explicit null expiry that neither wall bound nor 1800s ends."""
+    mod = _module_for(rig, f"unlimited_wait_{branch}")
+    mod.time = FakeClock()
+    owner_host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=False)
+    rig.service["session_busy"] = True
+    fg_out: dict = {}
+    rid_box: list[str] = []
+
+    def run_foreground() -> None:
+        try:
+            fg_out["rc"] = mod.main(["request-update", "--target", rig.target, "--reviewed"])
+        except BaseException as exc:
+            fg_out["error"] = exc
+
+    foreground = threading.Thread(target=run_foreground, daemon=True)
+    foreground.start()
+    worker_clock = FakeClock()
+    worker_errors: list[BaseException] = []
+    worker_box: dict = {}
+    worker_thread: threading.Thread | None = None
+    slot_lock = threading.Lock()
+    step_ready = threading.Event()
+    slot: dict = {"target": None, "phase": 0, "result": None}
+    rid = None
+
+    try:
+        def registered_or_done() -> bool:
+            if not foreground.is_alive():
+                return True
+            if not rid_box:
+                with mod.queue():
+                    found = mod.latest()
+                if found is not None:
+                    rid_box.append(found)
+            return bool(rid_box) and rig.task_registered(rid_box[0])
+
+        wait_until(registered_or_done, timeout=20, what="scheduler registration")
+        assert "error" not in fg_out and rid_box, fg_out
+        rid = rid_box[0]
+        assert rig.task_registered(rid), "foreground exited before scheduler registration"
+
+        staged_mod = _module_for(rig, f"staged_wait_{branch}", source_dir=mod.folder(rid))
+        staged_mod.time = worker_clock
+        staged_host = _make_host(staged_mod, rig)
+        staged_host.bridge = staged_mod.folder(rid) / "tools/update_handoff.ps1"
+
+        def on_worker_sleep(seconds: float) -> None:
+            # * Busy polls sleep POLL_SECONDS (>= 1s); the ready handshake loop sleeps 0.2s.
+            if seconds < 1.0:
+                return
+            capture = False
+            with slot_lock:
+                if slot["target"] is not None and slot["phase"] == 0:
+                    # * Arm the target wall and let one full real busy iteration run at it.
+                    worker_clock.wall = slot["target"]
+                    slot["phase"] = 1
+                elif slot["phase"] == 1:
+                    # * Claim once so later polls never overwrite the published snapshot.
+                    slot["phase"] = 2
+                    capture = True
+            if not capture:
+                return
+            # * Never hold slot_lock across queue(); FakeClock advanced wall by POLL_SECONDS again.
+            with staged_mod.queue():
+                current = staged_mod.read(rig.root, rid, owner=True)
+            snapshot = (worker_clock.wall, current["status"], current["reason"])
+            with slot_lock:
+                slot["result"] = snapshot
+                slot["phase"] = 3
+                step_ready.set()
+
+        worker_clock.hooks.append(on_worker_sleep)
+
+        def run_worker_thread() -> None:
+            try:
+                worker_box["result"] = staged_mod.run_worker(staged_host, rid)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker_thread = threading.Thread(target=run_worker_thread, daemon=True)
+        worker_thread.start()
+        foreground.join(timeout=30)
+        assert not foreground.is_alive() and "error" not in fg_out, fg_out
+        req_fields = _fields(capsys.readouterr().out)
+        assert fg_out["rc"] == 0 and req_fields.get("ID") == rid
+        assert req_fields["STATUS"] == "waiting" and req_fields["PHASE"] == "idle"
+        assert req_fields["BASE"] == rig.base and req_fields["TARGET"] == rig.target
+        assert "EXPIRES" not in req_fields
+
+        with mod.queue():
+            acked = mod.read(rig.root, rid, owner=True)
+        assert acked["status"] == "waiting" and acked["phase"] == "idle"
+        assert "expires" in acked and acked["expires"] is None
+        created = acked["created"]
+
+        # * Each wall jump must hold through a real read at the new wall; 1800 and pre-created edges included.
+        for target_wall in (created + 1800.0, created + 3600.0, created - 3600.0, created + 5400.0):
+            with slot_lock:
+                slot["result"] = None
+                slot["target"] = target_wall
+                slot["phase"] = 0
+                step_ready.clear()
+            wait_until(
+                lambda: step_ready.is_set() or bool(worker_errors) or not worker_thread.is_alive(),
+                timeout=20,
+                what=f"busy poll after wall jump to {target_wall}",
+            )
+            assert not worker_errors and worker_thread.is_alive(), (worker_errors, worker_box.get("result"))
+            with slot_lock:
+                snapshot = slot["result"]
+            assert snapshot is not None
+            wall, status, reason = snapshot
+            assert target_wall <= wall <= target_wall + mod.POLL_SECONDS
+            assert status == "waiting" and reason == "session"
+
+        if branch == "cancel":
+            first = mod.inspect_request(owner_host, rid, cancel=True)
+            second = mod.inspect_request(owner_host, rid, cancel=True)
+            assert (first["status"], first["reason"]) == ("cancelled", "operator")
+            assert (second["status"], second["reason"]) == ("cancelled", "operator")
+        else:
+            rig.service["session_busy"] = False
+
+        worker_thread.join(timeout=60)
+        assert not worker_thread.is_alive() and not worker_errors and "result" in worker_box
+        result = worker_box["result"]
+        assert result["id"] == rid and rig.git(rig.root, "rev-parse", "HEAD") == result["head"]
+        assert not update_admission.closed()
+        if branch == "cancel":
+            assert result["status"] == "cancelled" and result["reason"] == "operator" and result["head"] == rig.base
+            assert rig.service["session_busy"] is True and rig.read_state()["daemon_running"] is True
+            assert rig.service["shutdowns"] == [] and not rig.events("build")
+        else:
+            assert result["status"] == "succeeded" and result["phase"] == "done"
+            assert result["head"] == rig.target and result["target"] == rig.target
+            assert rig.git(rig.root, "rev-parse", "HEAD") == rig.target
+            assert len(rig.service["shutdowns"]) == 1 and len(rig.events("build")) == 1
+            assert not (update_admission.directory() / "generation.pending").exists()
+    finally:
+        if foreground.is_alive() or (worker_thread is not None and worker_thread.is_alive()):
+            try:
+                mod.inspect_request(owner_host, rid, cancel=True)
+            except (mod.Refused, OSError):
+                # * Best-effort cleanup only; normal-path outcomes are asserted above.
+                pass
+        foreground.join(timeout=15)
+        if worker_thread is not None:
+            worker_thread.join(timeout=15)
+
+
+@pytest.mark.parametrize("case", ["confirmed", "wall_jumps_unconfirmed", "legacy_numeric_expiry"])
+def test_failed_idle_resume_delayed_confirmation_and_deadlines(rig: HandoffRig, case: str):
+    """Failed-idle notice survives null expires via real revision API and keeps monotonic 10s and legacy bounds."""
+    mod = _module_for(rig, f"idle_confirm_{case}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    rig.set_service(daemon=True, app=True)
+    record = _stage_resume_request(mod, rig, host, clock=clock, with_revision=False)
+    rid = record["id"]
+    origin = _origin_for(rig)
+    respond, pulse_state = _desktop_pulse_responder(rig)
+    ctrl = {
+        "moved": False, "failed_start_mono": None, "last_sleep": None,
+        "legacy_exp": None, "confirmed": False, "wall_dir": 1, "walls": set(),
+    }
+
+    def drive(seconds: float) -> None:
+        respond()
+        with mod.queue():
+            current = mod.read(rig.root, rid, owner=True)
+            if current["status"] == "waiting" and case == "legacy_numeric_expiry" and ctrl["legacy_exp"] is None:
+                legacy_exp = current["created"] + 1800
+                mod.save(current, expires=legacy_exp)
+                ctrl["legacy_exp"] = legacy_exp
+        if current["status"] == "waiting":
+            if pulse_state["seen_len"] > 0 and not ctrl["moved"]:
+                _commit_candidate(rig, case)
+                ctrl["moved"] = True
+            return
+        if current["status"] != "failed" or current["phase"] != "idle":
+            return
+        if ctrl["failed_start_mono"] is None:
+            # * FakeClock.sleep advanced mono by seconds before invoking this first failed/idle poll hook.
+            ctrl["failed_start_mono"] = clock.mono - seconds
+        ctrl["last_sleep"] = seconds
+        elapsed = clock.mono - ctrl["failed_start_mono"]
+        if elapsed > 60.0:
+            # * Fail on virtual monotonic overrun directly rather than trusting the loop deadline to exit.
+            pytest.fail("failed/idle confirmation wait exceeded 60s of virtual monotonic time")
+        if case == "confirmed":
+            if not ctrl["confirmed"]:
+                clock.wall = current["created"] + 7200
+                if elapsed >= 2.0:
+                    # * Publish outside queue.lock after failed/idle entry so the poll loop must observe it.
+                    update_resume.confirm(current, REVISION_FIXTURE)
+                    ctrl["confirmed"] = True
+        elif case == "wall_jumps_unconfirmed":
+            ctrl["wall_dir"] = -ctrl["wall_dir"]
+            clock.wall = current["created"] + ctrl["wall_dir"] * 500_000
+            ctrl["walls"].add(clock.wall)
+        elif case == "legacy_numeric_expiry":
+            # * Stay inside the numeric deadline for 3s of monotonic time, then cross expires well before 10s.
+            offset = 120 if elapsed >= 3.0 else -120
+            clock.wall = ctrl["legacy_exp"] + offset
+
+    clock.hooks.append(drive)
+    result = _run_staged_worker(mod, rig, rid)
+
+    assert ctrl["moved"] and result["status"] == "failed" and result["phase"] == "idle"
+    assert result["reason"] == "candidate-changed" and result["head"] == rig.base
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base
+    assert rig.service["shutdowns"] == [] and rig.read_state()["app_running"] is True
+    assert not rig.events("build") and not rig.events("restart") and not update_admission.closed()
+
+    elapsed = clock.mono - ctrl["failed_start_mono"]
+    if case == "confirmed":
+        assert ctrl["confirmed"] and 2.0 <= elapsed < 10.0
+        assert result["resume_status"] == "started" and result["resume_reason"] == ""
+        assert "expires" in result and result["expires"] is None
+        assert result["resume_destination"]["app"] == origin["app"]
+        assert len(_start_posts(rig)) == 1 and _start_posts(rig)[0]["payload"] == {"result": "started"}
+        assert _run_staged_worker(mod, rig, rid)["resume_status"] == "started"
+        assert mod.inspect_request(host, rid)["resume_status"] == "started"
+        assert len(_start_posts(rig)) == 1, "a consumed notice never starts the turn a second time"
+    elif case == "wall_jumps_unconfirmed":
+        assert result["resume_status"] == "skipped" and result["resume_reason"] == "turn-unconfirmed"
+        assert "resume_revision" not in result and "expires" in result and result["expires"] is None
+        assert _start_posts(rig) == []
+        assert 10.0 - 1e-6 <= elapsed <= 10.0 + ctrl["last_sleep"] + 1e-6
+        assert len(ctrl["walls"]) == 2 and max(ctrl["walls"]) - min(ctrl["walls"]) >= 999_000
+    else:
+        assert result["resume_status"] == "skipped" and result["resume_reason"] == "turn-unconfirmed"
+        assert _start_posts(rig) == []
+        assert result["expires"] == ctrl["legacy_exp"] and result["expires"] is not None
+        assert 3.0 <= elapsed < 10.0 and clock.wall >= ctrl["legacy_exp"]
+
+
+@pytest.mark.parametrize("status", ["queued", "ready", "waiting"])
+def test_numeric_deadline_bounds_via_status_and_cancel_cli(rig: HandoffRig, status: str, capsys):
+    """Numeric deadlines stay inclusive at created and exclusive at expires on both CLI paths."""
+    mod = _module_for(rig, f"numeric_bounds_{status}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    phase = "idle" if status == "waiting" else "handoff"
+    record = _stage_request(mod, rig, host, status=status, phase=phase, clock=clock)
+    clock.hooks.clear()
+    rid = record["id"]
+    created = clock.time()
+    ttl = 60 if status in ("queued", "ready") else 1800
+    expires = created + ttl
+
+    for offset, live in ((-1.0, False), (0.0, True), (float(ttl - 1), True), (float(ttl), False)):
+        record = mod.save(record, status=status, phase=phase, reason="", head=rig.base,
+                          was_running=None, created=created, expires=expires)
+        clock.wall = created + offset
+        with filelock.hold(mod.folder(rid) / "worker.lock"):
+            assert mod.main(["update-status", "--id", rid]) == 0
+            fields = _fields(capsys.readouterr().out)
+            assert fields["ID"] == rid and fields["STATUS"] == (status if live else "expired")
+            assert float(fields["EXPIRES"]) == expires
+            assert fields["REASON"] == ("" if live else "deadline")
+
+            cancel_rc = mod.main(["cancel-update", "--id", rid])
+            cancel_fields = _fields(capsys.readouterr().out)
+            if live:
+                assert cancel_rc == 0 and cancel_fields["STATUS"] == "cancelled"
+                assert mod.main(["cancel-update", "--id", rid]) == 0
+                assert _fields(capsys.readouterr().out)["STATUS"] == "cancelled"
+            else:
+                assert cancel_rc == 1 and cancel_fields["STATUS"] == "failed"
+                assert cancel_fields["REASON"] == "too-late"
+                assert mod.read(rig.root, rid, owner=True)["status"] == "expired"
+
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base and rig.service["shutdowns"] == []
+
+
+@pytest.mark.parametrize("status,expires_mode", [
+    ("waiting", "null"),
+    ("waiting", "missing"),
+    ("queued", "null"),
+    ("queued", "missing"),
+    ("ready", "null"),
+    ("ready", "missing"),
+])
+def test_null_expiry_is_unlimited_only_for_explicit_waiting_key(
+    rig: HandoffRig, status: str, expires_mode: str, capsys,
+):
+    """Only waiting with an explicit expires:null key is unbounded; other null/missing states still expire."""
+    mod = _module_for(rig, f"null_expiry_{status}_{expires_mode}")
+    clock = FakeClock()
+    mod.time = clock
+    host = _make_host(mod, rig)
+    phase = "idle" if status == "waiting" else "handoff"
+    record = _stage_request(mod, rig, host, status=status, phase=phase, clock=clock)
+    clock.hooks.clear()
+    rid = record["id"]
+    created = clock.time()
+    if expires_mode == "null":
+        record = mod.save(record, expires=None)
+    else:
+        record.pop("expires", None)
+        record = mod.save(record)
+
+    with filelock.hold(mod.folder(rid) / "worker.lock"):
+        if status == "waiting" and expires_mode == "null":
+            for wall in (created - 3600.0, created, created + 1800.0, created + 7200.0):
+                clock.wall = wall
+                assert mod.main(["update-status", "--id", rid]) == 0
+                fields = _fields(capsys.readouterr().out)
+                assert fields["STATUS"] == "waiting" and "EXPIRES" not in fields
+
+            clock.wall = created + 7200.0
+            assert mod.main(["cancel-update", "--id", rid]) == 0
+            cancelled = _fields(capsys.readouterr().out)
+            assert cancelled["STATUS"] == "cancelled" and "EXPIRES" not in cancelled
+            clock.wall = created - 3600.0
+            assert mod.main(["cancel-update", "--id", rid]) == 0
+            again = _fields(capsys.readouterr().out)
+            assert again["STATUS"] == "cancelled" and "EXPIRES" not in again
+            assert mod.read(rig.root, rid, owner=True)["reason"] == "operator"
+        else:
+            # * Well inside any handshake TTL so expiry can only come from null/missing field semantics.
+            clock.wall = created + 10.0
+            assert mod.main(["update-status", "--id", rid]) == 0
+            fields = _fields(capsys.readouterr().out)
+            assert fields["STATUS"] == "expired" and fields["REASON"] == "deadline"
+            assert "EXPIRES" not in fields
+            assert mod.main(["cancel-update", "--id", rid]) == 1
+            cancel_fields = _fields(capsys.readouterr().out)
+            assert cancel_fields["STATUS"] == "failed" and cancel_fields["REASON"] == "too-late"
+
+    assert rig.git(rig.root, "rev-parse", "HEAD") == rig.base and rig.service["shutdowns"] == []
     assert not update_admission.closed()

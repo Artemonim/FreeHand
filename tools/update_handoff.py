@@ -29,7 +29,6 @@ from freehand.update_resume import REQUEST_ID, SHA, atomic, digest, identity, qu
 
 CANDIDATE = "refs/heads/integration/next"
 HANDSHAKE_SECONDS = 60
-PENDING_SECONDS = 1800
 POLL_SECONDS = 3
 DESKTOP_PREPARE_SECONDS = 20
 DESKTOP_CONFIRM_SECONDS = 5
@@ -499,8 +498,15 @@ def read(root: Path, request_id: str, *, owner: bool = False, previous: bool = F
             return save(record, resume_status="skipped", resume_reason="worker-exited")
         return record
     require(request_id == latest(), "superseded")
-    if status in CANCELLABLE and not record["created"] <= time.time() < record["expires"]:
-        return save(record, status="expired", reason="deadline")
+    if status in CANCELLABLE:
+        # * Only an explicit null after acknowledgement removes the deadline. Older workers store a timestamp.
+        expires = record.get("expires")
+        if expires is None:
+            expired = status != "waiting" or "expires" not in record
+        else:
+            expired = not record["created"] <= time.time() < expires
+        if expired:
+            return save(record, status="expired", reason="deadline")
     if not owner and status != "queued":
         try:
             with filelock.hold(directory / "worker.lock", blocking=False):
@@ -608,7 +614,7 @@ def enqueue(host: Windows, target: str, *, auto_resume: bool = False) -> Record:
                 with queue():
                     record = read(host.root, request_id)
                     if record["status"] == "ready":
-                        return save(record, status="waiting", phase="idle", expires=time.time() + PENDING_SECONDS)
+                        return save(record, status="waiting", phase="idle", expires=None)
                     if record["status"] != "queued":
                         return record
                 time.sleep(0.2)
@@ -713,7 +719,9 @@ def deliver_resume(host: Windows, record: Record, attempt: Attempt) -> Record:
         if record["phase"] == "idle":
             # * A failed probe can precede the requesting turn's final save. Hold no admission or queue lock here.
             deadline = time.monotonic() + CONFIRM_TURN_SECONDS
-            while not record.get("resume_revision") and time.monotonic() < deadline and time.time() < record["expires"]:
+            expires = record["expires"]
+            while (not record.get("resume_revision") and time.monotonic() < deadline
+                   and (expires is None or time.time() < expires)):
                 time.sleep(0.2)
                 with queue():
                     current = read(host.root, record["id"], owner=True)
