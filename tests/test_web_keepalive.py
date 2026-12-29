@@ -14,7 +14,9 @@ from freehand import session
 from freehand.runtime import auth, prompt_cache, providers
 from waiting import wait_until
 from test_cache_probe import OPENROUTER, VirtualClock
-from test_keepalive import CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_wire_prefix, canonical
+from test_keepalive import (
+    CHAT_USAGE, RESPONSES_USAGE, SocketBarrier, assert_single_ping_meta, assert_wire_prefix, canonical,
+)
 from test_provider_http import route_https_to_loopback
 import test_subagent as delegation
 import test_web_e2e as e2e
@@ -147,7 +149,7 @@ def test_idle_api_is_manual_current_turn_only_and_has_an_independent_ledger(clie
         suffix = assert_wire_prefix(srv.requests[0], srv.requests[1], providers.RESPONSES)
         assert suffix[-1] == {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "."}]}
         assert (controller.dir / "transcript.json").read_bytes() == before
-        assert (controller.dir / ".state" / "meta.json").read_bytes() == meta_before
+        assert_single_ping_meta(controller.dir / ".state" / "meta.json", meta_before)
         assert controller.agent.meta["input_tokens"] == 1000
         assert state["totals"]["input_tokens"] == 1000 and state["totals"]["pings"] == 1
         assert state["totals"]["cost_usd"] == pytest.approx(0.00195)
@@ -290,7 +292,8 @@ def test_openrouter_neon_idle_keepalive_keeps_the_authenticated_prefix(client, m
         assert suffix[-2]["reasoning_details"] == reasoning
         assert observed["totals"]["cached_tokens"] == 900
         assert observed["totals"]["reported_usd"] == pytest.approx(ping_cost)
-        assert transcript_path.read_bytes() == transcript_before and meta_path.read_bytes() == meta_before
+        assert transcript_path.read_bytes() == transcript_before
+        assert_single_ping_meta(meta_path, meta_before, cost_usd=ping_cost)
     finally:
         stop_if_active(client, controller, sid)
         close_keepalive(controller, clock)

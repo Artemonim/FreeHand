@@ -80,7 +80,7 @@ def resume_binding(state: Any, *, allow_empty_hint: bool = False,
     return binding
 
 
-def update_resume_usage(agent: Any, state: Any) -> None:
+def update_resume_usage(agent: Any, state: Any, *, before: dict[str, Any] | None = None) -> None:
     """Serialize cumulative counter comparisons without creating a new continuation."""
     path = catalog_path(agent)
     try:
@@ -90,9 +90,26 @@ def update_resume_usage(agent: Any, state: Any) -> None:
             if not isinstance(binding, dict) or binding.get("relay_session_id") != state.relay_session:
                 raise ValueError("resume binding changed")
             previous = binding.get("usage_baseline")
-            delta_usage, cumulative = _usage.advance(state.usage, previous)
-            binding["usage_baseline"] = cumulative
-            write_json(path, data)
+            anchor = previous
+            unchanged = False
+            if before is not None:
+                initial = before.get("usage")
+                if isinstance(initial, dict) and initial.get("source") == "freehand.meta":
+                    # * Discard pre-launch growth, but never subtract a regressed snapshot directly.
+                    if _usage.normalize(initial) != _usage.normalize(previous):
+                        _, anchor = _usage.advance(initial, previous)
+                else:
+                    initial = previous
+                # * Canonicalization alone (e.g. marking an already unknown price untrusted) is not
+                # * an observation. A regression still needs the retained high-water mark and quarantine.
+                unchanged = _usage.normalize(initial) == _usage.normalize(anchor) == _usage.normalize(state.usage)
+            delta_usage, cumulative = _usage.advance(state.usage, anchor)
+            if not unchanged and cumulative != previous:
+                binding["usage_baseline"] = cumulative
+                # * A crash can separate the catalog replace from the terminal journal append. This
+                # * receipt identifies the last advance, not a second cumulative counter.
+                binding["usage_receipt"] = {"job_id": state.job_id, "usage": delta_usage}
+                write_json(path, data)
             state.usage = delta_usage
     except (OSError, ValueError) as exc:
         fallback = _usage.normalize()
@@ -111,7 +128,7 @@ def remember(agent: Any, state: Any, *, allow_empty_hint: bool = False,
     binding = resume_binding(state, allow_empty_hint=allow_empty_hint, session_id=session_id)
     if binding is None:
         return None
-    if state.provider == "Freehand" and state.report is not None:
+    if state.provider == "Freehand" and (state.report is not None or state.usage.get("source") == "freehand.meta"):
         binding["usage_baseline"] = state.usage
     opaque = uuid.uuid4().hex
     path = catalog_path(agent)

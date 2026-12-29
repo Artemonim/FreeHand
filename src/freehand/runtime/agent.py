@@ -430,6 +430,9 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store(_auth.home_path()).has_login()
 
 
+cost_at_api_prices = _subagent_usage.cost_at_api_prices
+
+
 def validate_session_config(data: dict[str, Any]) -> None:
     """Validate shared settings before migration and when loading a session snapshot."""
     _compaction.validate(data.get("compaction"))
@@ -514,6 +517,8 @@ class Agent:
         self._cancel_lock = threading.Lock()
         self._journal_lock = threading.RLock()
         self._meta_lock = threading.Lock()
+        self._keepalive_log_offset = 0
+        self._keepalive_logged = ""
         self._delegations = _subagent_usage.Ledger(self.log_dir / "journal.jsonl")
         # * The provider ID and planned log belong only to the thread executing this tool call.
         self._shell_call = threading.local()
@@ -569,7 +574,8 @@ class Agent:
         # * Process-scoped subagent policy, independent of legacy transcript-only read_only sessions.
         self.subagent_read_only = os.environ.get(_shellenv.ENV_SUBAGENT_READ_ONLY) == "1"
         self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
-                                            lambda: self.observe("keepalive"), clock=keepalive_clock)
+                                            lambda: self.observe("keepalive"), clock=keepalive_clock,
+                                            on_ledger=self._sync_keepalive)
         self.keepalive_idle = False
         self._in_turn = False
         self._keepalive_wire: tuple[dict[str, Any], str, dict[str, str]] | None = None
@@ -627,10 +633,14 @@ class Agent:
                 "todos_preserved": bool(committed and self.meta.get("todos_preserved"))}
 
     # ---- files -------------------------------------------------------------------------------------------------- #
-    def log(self, msg: str) -> None:
+    def _harness_line(self, msg: str) -> str:
         line = f"{time.strftime('%H:%M:%S')} {msg}"
         with open(self.log_dir / "harness.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        return line
+
+    def log(self, msg: str) -> None:
+        line = self._harness_line(msg)
         if self.log_to_stderr:
             print(line, file=sys.stderr, flush=True)
         self.observe("log", message=msg)
@@ -1885,6 +1895,8 @@ class Agent:
         # * A retry can fail again without changing a single transcript item.
         changed_retry = theirs and disk.get("model_retry") != self.meta.get("model_retry")
         if not theirs or (theirs == self.transcript_sha and not changed_origins and not changed_retry):
+            if isinstance(disk, dict):
+                self._sync_keepalive(disk)
             return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
@@ -1910,18 +1922,86 @@ class Agent:
                     self._saved_origins = copy.deepcopy(self.meta["user_origins"])
             return totals
 
+    def _sync_keepalive(self, saved: dict[str, Any] | None = None) -> None:
+        """A billed ping can settle after the foreground writer has finished or changed."""
+        with self._meta_lock:
+            totals = self.keepalive.snapshot(saved if saved is not None else self.meta)
+            self.meta.update(totals)
+        if (self.read_only or not totals.get("keepalive_pings")
+                or saved is not None and totals.items() <= saved.items()
+                and self._keepalive_logged == self._keepalive_line(totals)):
+            return
+        try:
+            self._retain_session(create_parents=False)
+            try:
+                with self._meta_lock:
+                    disk = read_json(self.state_dir / "meta.json", None)
+                    if (not isinstance(disk, dict) or disk.get("session_id") != self.meta["session_id"]
+                            or _routes.pending(self.h)):
+                        return
+                    # * Never publish the foreground's unfinished root usage or replace a newer job snapshot.
+                    totals = self.keepalive.snapshot(disk)
+                    self.meta.update(totals)
+                    if not totals.items() <= disk.items():
+                        disk.update(totals)
+                        write_json(self.state_dir / "meta.json", disk)
+                    self._log_keepalive_locked(disk)
+            finally:
+                self._release_session()
+        except SessionBusy:
+            # * The current owner or the next resume can replay the journal without a competing meta write.
+            return
+        except (OSError, ValueError, RecursionError) as exc:
+            self.observe("log", message=f"Cannot save keep-alive usage: {type(exc).__name__}")
+
+    @staticmethod
+    def _keepalive_line(meta: dict[str, Any]) -> str:
+        fields = ("keepalive_cost_usd", "keepalive_cost_known", "keepalive_cost_lower_bound",
+                  "keepalive_cost_at_api_prices", "keepalive_pings", "keepalive_unknown_pings")
+        return " ".join(f"{key}={json.dumps(meta[key])}" for key in fields if key in meta)
+
+    def _log_keepalive_locked(self, meta: dict[str, Any]) -> None:
+        if self.read_only or not meta.get("keepalive_pings"):
+            return
+        message = self._keepalive_line(meta)
+        if self._keepalive_logged == message:
+            return
+        try:
+            self._retain_session(create_parents=False)
+            try:
+                # * A branch inherits metadata but not the harness. Check the log itself, including failed closes.
+                try:
+                    with (self.log_dir / "harness.log").open("rb") as stream:
+                        stream.seek(self._keepalive_log_offset)
+                        suffix = b" " + message.encode()
+                        for line in stream:
+                            if line.rstrip().endswith(suffix):
+                                self._keepalive_logged = message
+                        self._keepalive_log_offset = stream.tell()
+                except FileNotFoundError:
+                    self._keepalive_log_offset = 0
+                if self._keepalive_logged != message:
+                    self._harness_line(message)
+                    self._keepalive_logged = message
+            finally:
+                self._release_session()
+        except (OSError, SessionBusy) as exc:
+            # * Metadata is already committed. A later save or replay can retry the diagnostic independently.
+            self.observe("log", message=f"Cannot log keep-alive usage: {type(exc).__name__}")
+
     def _prepare_meta_locked(self, meta: dict[str, Any], disk: Any) -> None:
         if isinstance(disk, dict) and disk.get("user_origins") not in (self._saved_origins, meta["user_origins"]):
             raise SessionConfigError("Another client changed the conversation. Reload it before saving.")
         meta["session_id"] = self._saved_session_id(disk)
         meta["elapsed_s"] = round(now() - meta["t0"], 1)
         meta.update(self._delegations.snapshot())
+        meta.update(self.keepalive.snapshot(disk))
 
     def _write_meta_locked(self, meta: dict[str, Any]) -> None:
-        path = self.state_dir / "meta.json"
-        disk = read_json(path, None)
+        disk = read_json(self.state_dir / "meta.json", None)
         self._prepare_meta_locked(meta, disk)
-        write_json(path, meta)
+        write_json(self.state_dir / "meta.json", meta)
+        self._log_keepalive_locked(meta)
         if isinstance(disk, dict) and "rollback_cards" in disk and "rollback_cards" not in meta:
             self._discard_card_backup()
 
@@ -1953,6 +2033,7 @@ class Agent:
         """Resume after a restart. Returns True when a previous state existed."""
         meta = read_json(self.state_dir / "meta.json", None)
         if not meta:
+            self.meta.update(self.keepalive.snapshot(None))
             return False
         self._saved_origins = meta.get("user_origins")
         self.meta.pop("pending_edit_report", None)
@@ -1960,6 +2041,11 @@ class Agent:
         for key in ("manual_images", "pending_manual_images", "rollback_manual_images", "rollback_cards"):
             self.meta.pop(key, None)
         self.meta.update(meta, session_id=self._saved_session_id(meta))
+        if meta.get("model_calls"):
+            # * Preserve a legacy plan charge before a later request replaces the last authentication kind.
+            self.meta["cost_at_api_prices"] = cost_at_api_prices(meta)
+            if meta.get("run_cost_usd") is not None:
+                self.meta["run_cost_at_api_prices"] = cost_at_api_prices(meta, run=True)
         try:
             _manual_images.check_pending(self)
             self.meta["user_origins"] = user_origins(meta)
@@ -1981,6 +2067,7 @@ class Agent:
                     # * Unreadable legacy journals cannot prove an ID. Digest checks still apply.
                     self.log("Cannot verify legacy user message IDs against the journal.")
         self.subagent_totals()
+        self._sync_keepalive(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self._unverified_recovery = False
         self.context_est = None
@@ -2484,6 +2571,8 @@ class Agent:
         else:
             reason = "request_unavailable"
         model, coding = self._pricing_route()
+        if request is not None:
+            model = str(request.body.get("model") or model)
         override = coding and bool(self.cfg.get("pricing_per_token"))
         prefix = _keepalive.Prefix(policy, request, mode, ended, tokens, model, self.meta["turn"], prices, reason,
                                    pricing_override=override)
@@ -2527,6 +2616,10 @@ class Agent:
             cost = 0.0
             has_cost = False
             m["cost_known"] = False
+        # * Config can change without another call. Mixed usage cannot be attributed to the last selected model.
+        m["cost_model"] = priced if not m["model_calls"] or m.get("cost_model") == priced else None
+        at_api_prices = has_cost and (coding or m.get("auth") == "chatgpt")
+        m["cost_at_api_prices"] = m.get("cost_at_api_prices") is True or at_api_prices
         m["model_calls"] += 1
         m["input_tokens"] += inp
         m["cached_tokens"] += cached
@@ -2535,6 +2628,7 @@ class Agent:
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
         if m.get("run_cost_usd") is not None:
+            m["run_cost_at_api_prices"] = m.get("run_cost_at_api_prices") is True or at_api_prices
             m["run_cost_usd"] = round(m["run_cost_usd"] + cost, 6) if has_cost else None
         m["last_context_tokens"] = inp
         self.context_est = None
@@ -2914,12 +3008,12 @@ class Agent:
             return f"{turn}:{user}"
         return None
 
-    def _retain_session(self) -> None:
+    def _retain_session(self, *, create_parents: bool = True) -> None:
         # * The last child can outlive its submitting thread. Keep the same OS lock across that handoff.
         with self._session_guard:
             if not self._session_refs:
                 path = _filelock.session_lock_path(self.h)
-                if os.name != "nt":
+                if create_parents and os.name != "nt":
                     path.parent.mkdir(parents=True, exist_ok=True)
                 with contextlib.ExitStack() as lease:
                     try:
@@ -3226,7 +3320,7 @@ class Agent:
             turn_started = False
             try:
                 if text is not None and not follow_up and not context_only:
-                    self.meta["run_cost_usd"] = 0.0
+                    self.meta.update(run_cost_usd=0.0, run_cost_at_api_prices=False)
                     self._run_started = monotonic()
                 if clear_cancel:
                     self.reset_cancel()

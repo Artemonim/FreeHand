@@ -830,6 +830,34 @@ def _interrupted_acp(state: _Call, run: Path) -> None:
         pass
 
 
+def _reportless_freehand_run(root: Path, meta: dict[str, Any], attempt: dict[str, Any]) -> Path | None:
+    """Prefer the live binding; a reused PID outside the exact attempt interval is not evidence."""
+    started, ended = attempt.get("started_ns"), attempt.get("ended_ns")
+    if not attempt.get("released") or started is None or ended is None or "pid" not in attempt:
+        return None
+    if any(key in meta for key in ("relay_run_dir", "run_observed_ns", "run_owner_ns")):
+        observed, owner = meta.get("run_observed_ns"), meta.get("run_owner_ns")
+        run = _run_dir(meta.get("relay_run_dir"), root)
+        if (run is None or meta.get("pid") != attempt["pid"] or meta.get("started_ns") != started
+                or type(observed) is not int or type(owner) is not int or not started <= owner <= observed <= ended
+                or not _owns_run(run, attempt, observed) or (run / "owner.pid").stat().st_mtime_ns != owner):
+            return None
+        return run
+    # * Filter before checking uniqueness: the normal relay scan allows clock slack around both ends.
+    match = None
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", entry.name):
+                continue
+            run = _run_dir(entry.path, root)
+            if (run is not None and _owns_run(run, attempt, ended)
+                    and started <= (run / "owner.pid").stat().st_mtime_ns <= ended):
+                if match is not None:
+                    return None
+                match = run
+    return match
+
+
 def _capture_attempt(state: _Call, attempt: dict[str, Any], suffix: str, report: Path) -> None:
     """Index files that exist and preserve the provider logs when their run directory is known."""
     assert state.call_dir is not None
@@ -851,7 +879,10 @@ def _capture_attempt(state: _Call, attempt: dict[str, Any], suffix: str, report:
             if state.provider in _ACP_PROVIDERS and run != _owned_run_dir(root, attempt):
                 return
         if run is None and state.report is None:
-            run = _owned_run_dir(root, attempt)
+            if state.provider == "Freehand":
+                run = _reportless_freehand_run(root, state.start_meta, attempt)
+            else:
+                run = _owned_run_dir(root, attempt)
         if run is None:
             return
         attempt["relay_run_dir"] = str(run)
@@ -1134,6 +1165,22 @@ def _release_stdin(proc: subprocess.Popen, attempt: dict[str, Any]) -> None:
         pass
 
 
+def bind_live_run(state: _Call, attempt: dict[str, Any], run: Path) -> None:
+    """Pin one observed run before the relay PID can be reused after a parent crash."""
+    observed = time.time_ns()
+    if not attempt.get("released") or not _owns_run(run, attempt, observed):
+        return
+    try:
+        owner_ns = (run / "owner.pid").stat().st_mtime_ns
+        if not attempt["started_ns"] <= owner_ns <= observed:
+            return
+        state.start_meta.update(relay_run_dir=str(run), run_observed_ns=observed, run_owner_ns=owner_ns)
+        _write_json(state.call_dir / "meta.json", dict(state.start_meta, status="running"))
+    except (OSError, ValueError) as exc:
+        # * Missing recovery evidence must not prevent normal reap and accounting.
+        attempt["usage_save_error"] = str(exc)[:500]
+
+
 def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict[str, Any]:
     assert state.call_dir is not None and state.cwd is not None
     attempt: dict[str, Any] = {"number": len(state.attempts) + 1, "exit_code": None}
@@ -1184,6 +1231,13 @@ def _attempt(agent: Any, state: _Call, args: list[str], deadline: float) -> dict
                 attempt["pid"] = proc.pid
                 if os.name == "nt":
                     job = _attach_live_job(proc)
+                if state.provider == "Freehand":
+                    # * A legacy retry cannot inherit the first process's run binding.
+                    for key in ("relay_run_dir", "run_observed_ns", "run_owner_ns"):
+                        state.start_meta.pop(key, None)
+                    state.start_meta.update(pid=proc.pid, started_ns=attempt["started_ns"],
+                                            allow_delegation=state.allow_delegation)
+                    _write_json(state.call_dir / "meta.json", dict(state.start_meta, status="running"))
                 exited = _exit_check(proc, stack)
                 agent._check_cancel()
                 if agent.clock.monotonic() >= deadline:
@@ -1457,19 +1511,65 @@ def _measure_child(agent: Any, state: _Call, before: dict[str, Any] | None) -> N
         report = _diag.read_meta(Path(attempt["report"]))
         if state.status == "error":
             state.measurements["error_code"] = _diag.failure_code(report, state.reason)
-    if state.provider != "Freehand":
+    if state.provider != "Freehand" or (not state.report and not state.diagnostic_session):
         return
-    sessions = _auth.home_path() / "sessions"
-    sid = report.get("session_id") or state.relay_session
-    if not sid:
-        sid = _owned_freehand_session(state, attempt, sessions)
-    if (not _diag.valid_session(sid) or sessions / sid == Path(agent.h)
+    sid = state.diagnostic_session or report.get("session_id")
+    if (not _diag.valid_session(sid) or sid == state.start_meta.get("session_id")
             or state.relay_session is not None and sid != state.relay_session
-            or not _diagnostic_identity(report, state.model, state.cwd)):
+            or not _diagnostic_identity(report, state.model, state.cwd)
+            or report.get("run_dir") and not attempt.get("relay_run_dir")
+            or state.status == "cancelled" and not state.diagnostic_session):
         return
-    state.diagnostic_session = sid
-    prompt = _contract(state) if state.relay_session is not None else None
-    state.measurements.update(_diag.collect(sessions / sid, before, prompt))
+    directory = _freehand_tree(agent.h, sid, state.cwd, state.model)
+    if directory is not None:
+        state.diagnostic_session = sid
+        prompt = _contract(state) if state.relay_session is not None else None
+        state.measurements.update(_diag.collect(directory, before, prompt))
+
+
+def _freehand_binding(parent: Path, sid: str, cwd: str, model: str) -> tuple[Path, bool] | None:
+    """Bind a saved session to its workspace and report whether its config declares the expected model."""
+    if not _diag.valid_session(sid) or not isinstance(cwd, str) or not cwd or not isinstance(model, str) or not model:
+        return None
+    sessions = _auth.home_path() / "sessions"
+    try:
+        directory = _run_dir(str(sessions / sid), sessions)
+        if directory is None or directory.resolve() == Path(parent).resolve():
+            return None
+        info = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        if (not isinstance(info, dict) or info.get("id") != sid or not isinstance(info.get("cwd"), str)
+                or not _same_dir(info["cwd"], cwd)):
+            return None
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or ("workdir" in config and (
+                not isinstance(config["workdir"], str) or not _same_dir(config["workdir"], cwd))):
+            return None
+        if "model" in config and config["model"] != model:
+            return None
+        return directory, "model" in config
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _freehand_tree(parent: Path, sid: str, cwd: str, model: str) -> Path | None:
+    """Accounting needs a model binding before it can open the child's private state."""
+    binding = _freehand_binding(parent, sid, cwd, model)
+    return binding[0] if binding and binding[1] else None
+
+
+def _freehand_meta(directory: Path, state: _Call, sid: str) -> dict[str, Any] | None:
+    """Validate and return one atomic snapshot, never a path to reread after validation."""
+    meta = json.loads((directory / ".state" / "meta.json").read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or meta.get("model", state.model) != state.model:
+        return None
+    meta_sid = meta.get("session_id")
+    # * Legacy timestamped children keep a separate provider UUID across continuations.
+    if meta_sid != sid and not (
+            state.resume_id is not None and sid == state.relay_session
+            and re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", sid)
+            and isinstance(meta_sid, str) and re.fullmatch(r"[0-9a-f]{32}", meta_sid)):
+        return None
+    return meta
 
 
 def _freehand_resumable_session(agent: Any, state: _Call, integrity: dict[str, Any]) -> str | None:
@@ -1491,34 +1591,17 @@ def _freehand_resumable_session(agent: Any, state: _Call, integrity: dict[str, A
             sid = report["session_id"]
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
                 return None
-        directory = _run_dir(str(sessions / sid), sessions)
-        if directory is None or directory.resolve() == Path(agent.h).resolve():
+        binding = _freehand_binding(agent.h, sid, state.cwd, state.model)
+        if binding is None:
             return None
-        info = json.loads((directory / "session.json").read_text(encoding="utf-8"))
-        if (not isinstance(info, dict) or info.get("id") != sid or not isinstance(info.get("cwd"), str)
-                or not _same_dir(info["cwd"], state.cwd)):
-            return None
-        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or ("workdir" in config and (
-                not isinstance(config["workdir"], str) or not _same_dir(config["workdir"], state.cwd))):
-            return None
+        directory, configured_model = binding
         # * The first transcript write can precede the first metadata write. Corrupt metadata still fails closed.
         try:
-            meta = json.loads((directory / ".state" / "meta.json").read_text(encoding="utf-8"))
+            meta = _freehand_meta(directory, state, sid)
         except FileNotFoundError:
             meta = {}
-        else:
-            if not isinstance(meta, dict):
-                return None
-            meta_sid = meta.get("session_id")
-            # * Legacy timestamped children keep a separate provider UUID across continuations.
-            if meta_sid != sid and not (
-                    state.resume_id is not None and sid == state.relay_session
-                    and re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", sid)
-                    and isinstance(meta_sid, str) and re.fullmatch(r"[0-9a-f]{32}", meta_sid)):
-                return None
-        models = [source["model"] for source in (config, meta) if "model" in source]
-        if not models or any(model != state.model for model in models):
+        # * Legacy continuation checks can obtain the only model declaration from metadata.
+        if meta is None or (not configured_model and "model" not in meta):
             return None
         transcript = json.loads((directory / "transcript.json").read_text(encoding="utf-8"))
         return sid if _has_freehand_prompt(transcript) else None
@@ -1533,36 +1616,202 @@ def _usage_fallback(state: _Call, usage: dict[str, Any]) -> dict[str, Any]:
     return usage
 
 
-def _attempt_usage(state: _Call, attempt: dict[str, Any]) -> dict[str, Any]:
+def _owned_freehand_snapshot(agent: Any, state: _Call, attempt: dict[str, Any]) -> dict[str, Any] | None:
+    """An interrupted call needs a positive launch binding, independent of continuation eligibility."""
+    report = state.report or {}
+    sid = _owned_freehand_session(state, attempt, _auth.home_path() / "sessions")
+    if not sid and state.status == "ok" and _diag.valid_session(report.get("session_id")):
+        # * Older successful relays bind a session by report without a JSONL session header.
+        sid = report["session_id"]
+    if (not sid or sid == state.start_meta.get("session_id")
+            or state.start_meta.get("relay_session_id") not in (None, sid)):
+        return None
+    if not report and attempt.get("report") and _regular_file(Path(attempt["report"])):
+        report = _diag.read_meta(Path(attempt["report"]))
+    reported_run = report.get("run_dir")
+    if (not _diagnostic_identity(report, state.model, state.cwd) or report.get("model_check") == "mismatch"
+            or report.get("session_id") not in (None, "", sid)
+            or reported_run and (not isinstance(reported_run, str)
+                                 or not _same_dir(reported_run, attempt["relay_run_dir"]))):
+        return None
+    directory = _freehand_tree(agent.h, sid, state.cwd, state.model)
+    if directory is None:
+        return None
+    meta = _freehand_usage_meta(directory, state, sid)
+    if meta is not None:
+        state.diagnostic_session = sid
+    return meta
+
+
+def _freehand_usage_meta(directory: Path, state: _Call, sid: str) -> dict[str, Any] | None:
+    """Require the same metadata identity at launch and after reap."""
+    try:
+        meta = _freehand_meta(directory, state, sid)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if meta is None or any(key in meta and (not isinstance(meta[key], str) or not _same_dir(meta[key], state.cwd))
+                           for key in ("cwd", "workdir")):
+        return None
+    return meta
+
+
+def _attempt_usage(agent: Any, state: _Call, attempt: dict[str, Any], *, recovery: bool = False) -> dict[str, Any]:
     report = state.report
-    if not report or _identity_error(report, state):
-        return _usage_fallback(state, _usage.normalize())
-    sid = report.get("session_id")
+    unknown = _usage_fallback(state, _usage.normalize())
+    if report and _identity_error(report, state):
+        return unknown
+    if not report and state.provider != "Freehand":
+        return unknown
+    sid = (report or {}).get("session_id")
     if not isinstance(sid, str):
         sid = ""
     # * A verified report can stand alone. File-backed usage also requires a bound relay run.
     try:
         run = Path(attempt["relay_run_dir"]) if attempt.get("relay_run_dir") else None
-        if (run is None or "pid" not in attempt or not _owns_run(run, attempt, attempt["ended_ns"])
-                or (state.provider == "Freehand" and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid))):
+        if run is None or "ended_ns" not in attempt or not _owns_run(run, attempt, attempt["ended_ns"]):
+            if recovery or not report:
+                return unknown
             return _usage_fallback(state, _usage.read(state.provider, None, sid, None, report=report))
         child = None
         prompt_id = None
+        stdout = attempt.get("relay_stdout")
         if state.provider in _ACP_PROVIDERS:
             progress = _acp_progress(report.get("acp_progress")) or _read_acp_progress(run)
             if progress and progress["method"] == "session/prompt":
                 prompt_id = progress["request_id"]
         elif state.provider == "Freehand":
-            home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
-            sessions = home / "sessions"
-            directory = _run_dir(str(sessions / sid), sessions)
-            if directory is not None:
-                child = directory / ".state" / "meta.json"
-        stdout = attempt.get("relay_stdout")
+            if recovery or attempt.get("exit_code") is not None:
+                child = _owned_freehand_snapshot(agent, state, attempt)
+            if child is not None:
+                sid = state.diagnostic_session
+            elif recovery or not report:
+                return unknown
+            elif not _diag.valid_session(sid):
+                return _usage_fallback(state, _usage.read(state.provider, None, sid, None, report=report))
+            elif state.status == "ok" and sid != state.start_meta.get("session_id"):
+                # * A report-only legacy tree lacks both descriptors. A conflicting one cannot fall back.
+                sessions = _auth.home_path() / "sessions"
+                directory = _run_dir(str(sessions / sid), sessions)
+                if (directory is not None and directory.resolve() != Path(agent.h).resolve()
+                        and not (directory / "session.json").exists() and not (directory / "config.json").exists()):
+                    child = directory / ".state" / "meta.json"
+            if not report or recovery:
+                # * An unfinished stdout stream identifies the child but cannot attest to its counters.
+                return _usage_fallback(state, _usage.read("Freehand", None, sid, child))
         return _usage_fallback(state, _usage.read(state.provider, Path(stdout) if stdout else None, sid, child,
                                                  report=report, prompt_id=prompt_id))
     except (OSError, ValueError, RecursionError):
-        return _usage_fallback(state, _usage.normalize())
+        return unknown
+
+
+def _resume_delivered(agent: Any, state: _Call, peers: list[Path] | None) -> bool:
+    """Even a lone job can lose the child lease to an external submission after the header."""
+    if peers is None:
+        if agent.resume_ambiguous:
+            return False
+        prompt = _contract(state)
+    else:
+        if state.start_meta.get("resume_ambiguous"):
+            return False
+        own = state.call_dir / "prompt.md"
+        prompt = _diag._prompt(_diag.recovery_prompt(own))
+        if any(peer != own and _diag._prompt(_diag.recovery_prompt(peer)) in ("", prompt) for peer in peers):
+            return False
+    before = state.start_meta.get("diagnostics_baseline")
+    if not prompt or not isinstance(before, dict) or not state.diagnostic_session:
+        return False
+    directory = _auth.home_path() / "sessions" / state.diagnostic_session
+    return bool(_diag.collect(directory, before, prompt))
+
+
+def _finalize_usage(agent: Any, state: _Call, attempt: dict[str, Any], *,
+                    recovery_peers: list[Path] | None = None) -> None:
+    """Convert a cumulative child snapshot to this job's usage exactly once, before publication."""
+    if state.status == "cancelled" and not state.released:
+        return
+    recovery = recovery_peers is not None
+    usage = _attempt_usage(agent, state, attempt, recovery=recovery)
+    if usage.get("source") is None and state.usage.get("source") is not None:
+        return
+    resume = state.provider == "Freehand" and state.resume_id is not None and usage.get("source") is not None
+    success = (state.report or {}).get("status") == "ok" and (recovery or attempt.get("exit_code") == 0)
+    # * A pinned new child can already include an operator's continuation by the time the parent reopens.
+    if (recovery and not success and state.provider == "Freehand" and state.resume_id is None
+            and state.diagnostic_session and usage.get("source") == "freehand.meta"
+            and _diag.mixed_session(_auth.home_path() / "sessions" / state.diagnostic_session)):
+        state.usage = _usage_fallback(state, state.usage)
+        return
+    # * The header precedes lease acquisition. A stopped contender may see the winner's counters.
+    if resume and not success and not _resume_delivered(agent, state, recovery_peers):
+        state.usage = _usage_fallback(state, state.usage)
+        return
+    state.usage = usage
+    if resume:
+        # * No bound counters means no observation, not a zero or a loss of trust in the last anchor.
+        before = None if success else state.start_meta["diagnostics_baseline"]
+        _update_resume_usage(agent, state, before=before)
+
+
+def recover_usage(agent: Any, path: Path, meta: dict[str, Any],
+                  peers: list[Path]) -> tuple[dict[str, Any], str | None]:
+    """Recover one interrupted Freehand job without issuing or extending a continuation."""
+    state = _Call()
+    state.provider, state.route, state.model = meta.get("provider"), meta.get("route"), meta.get("model")
+    state.allow_delegation = meta.get("allow_delegation") is True
+    unknown = _usage_fallback(state, state.usage), None
+    pid, started = meta.get("pid"), meta.get("started_ns")
+    now = time.time_ns()
+    ended = meta.get("ended_ns")
+    if (state.provider != "Freehand" or meta.get("session_id") != agent.meta["session_id"]
+            or "requested_resume_id" not in meta or type(pid) is not int or not 0 < pid < 2**32
+            or type(started) is not int or not 0 < started <= now):
+        return unknown
+    state.call_dir = path.parent
+    state.start_meta, state.job_id, state.cwd = meta, meta["job_id"], meta.get("cwd")
+    state.status, state.resume_id = "interrupted", meta["requested_resume_id"]
+    sid = meta.get("relay_session_id")
+    if type(ended) is int and started <= ended <= now and isinstance(meta.get("usage"), dict):
+        # * This job already settled its counters before the shared audit. Never apply its delta again.
+        return _usage.normalize(meta["usage"], meta["usage"].get("source")), None
+    try:
+        if state.resume_id is not None:
+            if not _diag.valid_session(sid) or not isinstance(state.resume_id, str) or not state.resume_id:
+                return unknown
+            binding = _catalog.saved_binding(agent, state.resume_id)
+            if (not isinstance(binding, dict) or binding.get("relay_session_id") != sid
+                    or any(binding.get(key) != meta.get(key) for key in ("provider", "route", "model"))
+                    or not isinstance(binding.get("cwd"), str) or not isinstance(state.cwd, str)
+                    or not _same_dir(binding["cwd"], state.cwd)):
+                return unknown
+            state.relay_session = sid
+            receipt = binding.get("usage_receipt")
+            if (isinstance(receipt, dict) and receipt.get("job_id") == state.job_id
+                    and isinstance(receipt.get("usage"), dict)):
+                usage = receipt["usage"]
+                return _usage.normalize(usage, usage.get("source")), None
+        # * A later relay can own the same PID. Only the directory observed by the live worker is eligible.
+        observed = meta.get("run_observed_ns")
+        owner_ns = meta.get("run_owner_ns")
+        if type(observed) is not int or type(owner_ns) is not int or not started <= owner_ns <= observed <= now:
+            return unknown
+        root = (Path(tempfile.gettempdir()) / "agent-runs").resolve(strict=True)
+        run = _run_dir(meta.get("relay_run_dir"), root)
+        attempt = {"pid": pid, "started_ns": started, "ended_ns": observed}
+        if (run is None or not _owns_run(run, attempt, observed)
+                or (run / "owner.pid").stat().st_mtime_ns != owner_ns
+                or not _regular_file(run / "stdout.txt")):
+            return unknown
+        attempt.update(relay_run_dir=str(run), relay_stdout=str(run / "stdout.txt"))
+        report = path.with_name("report.json")
+        if _regular_file(report):
+            attempt["report"] = str(report)
+            state.report = _load_report(report)
+        _finalize_usage(agent, state, attempt, recovery_peers=peers)
+        if state.catalog_error:
+            meta["catalog_error"] = state.catalog_error
+        return state.usage, state.diagnostic_session
+    except (OSError, ValueError, RecursionError):
+        return unknown
 
 
 def _integrity(state: _Call, after: _Snapshot | None) -> dict[str, Any]:
@@ -1705,6 +1954,7 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
             "require_status": state.require_status, "answer_chars": len(answer),
             "max_output_chars": state.limit, "summary_truncated": truncated,
             "integrity": full, "audit_limitations": AUDIT_LIMITATIONS,
+            "output_sha256": state.output_sha256,
             "result": result, "logs": logs, "relay_run_dir": (state.attempts[-1].get("relay_run_dir")
                                                               if state.attempts else None),
         }
@@ -1981,11 +2231,20 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
         state.start_meta["reasoning"] = _diag.reasoning(state.reasoning)
         if state.provider == "Freehand":
             state.start_meta["requested_resume_id"] = state.resume_id
-        if state.provider == "Freehand" and _diag.valid_session(state.relay_session):
-            directory = _auth.home_path() / "sessions" / state.relay_session
-            if directory != Path(agent.h):
-                state.start_meta.update(relay_session_id=state.relay_session,
-                                        diagnostics_baseline=_diag.baseline(directory))
+            if _diag.valid_session(state.relay_session) and state.relay_session != agent.session_id:
+                state.start_meta["relay_session_id"] = state.relay_session
+                if agent.resume_overlap:
+                    state.start_meta.update(resume_overlap=True, resume_ambiguous=agent.resume_ambiguous)
+                directory = _freehand_tree(agent.h, state.relay_session, state.cwd, state.model)
+                if directory is not None:
+                    before = _diag.baseline(directory)
+                    # * An operator can resume the child independently between two jobs of this parent.
+                    meta = _freehand_usage_meta(directory, state, state.relay_session)
+                    if meta is not None:
+                        initial = _usage.read("Freehand", None, state.relay_session, meta)
+                        if initial.get("source"):
+                            before["usage"] = _usage_fallback(state, initial)
+                    state.start_meta["diagnostics_baseline"] = before
         try:
             _write_json(state.call_dir / "meta.json", dict(state.start_meta, status="running"))
         except (OSError, ValueError) as exc:
@@ -2000,19 +2259,29 @@ def execute(agent: Any, state: _Call, cancelled: type[Exception]) -> BaseExcepti
     finally:
         # * A shared audit can delay publication until the slowest child finishes.
         state.duration_s = time.monotonic() - started
-        before = state.start_meta.pop("diagnostics_baseline", {} if state.resume_id else None)
         if state.attempts:
             latest = state.attempts[-1]
-            state.usage = _attempt_usage(state, latest)
-            if state.resume_id and state.provider == "Freehand" and "pid" in latest and state.report is not None:
-                # * A report-less timeout provides no counters to replace the last observed baseline.
-                _update_resume_usage(agent, state)
+            _finalize_usage(agent, state, latest)
+            if state.provider == "Freehand" and state.usage.get("source") and "ended_ns" in latest:
+                # * Persist only this job's result across the shared audit, not a second child baseline.
+                try:
+                    sid = state.diagnostic_session or (state.report or {}).get("session_id")
+                    settled = dict(state.start_meta, status="running", ended_ns=latest["ended_ns"],
+                                   usage=state.usage, relay_session_id=sid)
+                    _write_json(state.call_dir / "meta.json", settled)
+                except (OSError, ValueError) as exc:
+                    latest["usage_save_error"] = str(exc)[:500]
+        before = state.start_meta.pop("diagnostics_baseline", {} if state.resume_id else None)
+        if state.attempts:
             _measure_child(agent, state, before)
     return None
 
 
 def mark_cancelled(state: _Call) -> None:
     state.status, state.reason = "cancelled", "cancelled"
+    # * Only an unreleased barrier proves no work ran. A second stop never clears a reaped job's delta.
+    if state.provider == "Freehand" and not state.released and state.usage == _usage.normalize():
+        state.usage = _usage.normalize(dict.fromkeys(_usage.COUNTERS, 0))
 
 
 def compose(agent: Any, state: _Call) -> str:

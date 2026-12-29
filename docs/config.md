@@ -983,7 +983,24 @@ one session only.
 
 `max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn
-numbers and usage totals remain cumulative. `max_cost_usd` still limits the total cost of the session.
+numbers and usage totals remain cumulative. `max_cost_usd` limits the cumulative root conversation cost only.
+
+### Session costs and cache keepalive
+
+`≈` means the amount includes a ChatGPT or Kimi Coding estimate at API prices, not a subscription bill.
+The marker follows priced calls across connection changes. A model ID or the current connection alone cannot
+identify a past Coding charge. `freehand stats` does not reprice a recorded unknown.
+
+`freehand stats` and HTML exports show keepalive separately from root calls and team costs. The ping ledger
+projects `keepalive_cost_usd` into `.state/meta.json` and `log/harness.log` without changing root `cost_usd`.
+No priced pings means `null`, not zero. With both priced and unpriced pings, `+` in HTML or `+ unpriced` in
+stats marks a lower bound. With only unpriced pings the cost is `unknown`. No pings means no keepalive row.
+Reports reconcile the journal with saved charges. HTML includes the session's full history, while `freehand stats`
+counts a ping with the same run ID and ping number only once across the selected sessions, including branches.
+
+If a ping caches less than a quarter of its input (including zero cached tokens), `cache_miss` stops the cycle.
+For 300 seconds the session blocks both tool and idle pings to that endpoint and effective model. The cooldown
+is in memory only; other routes remain eligible.
 
 ## Environment variables
 

@@ -311,6 +311,24 @@ def _resume_rows(stream: BinaryIO, journal: _Journal, prompt: str) -> bool:
     return journal.submissions == 1
 
 
+def _mixed_rows(stream: BinaryIO, journal: _Journal) -> bool:
+    for row in _records(stream):
+        journal.add(row)
+        if journal.submissions > 1 or row.get("kind") == "model_retry":
+            return True
+    return False
+
+
+def mixed_session(directory: Path) -> bool:
+    """Require positive evidence of a later submission or manual retry before rejecting totals."""
+    try:
+        with (directory / "log" / "journal.jsonl").open("rb") as stream:
+            return _mixed_rows(stream, _Journal(False))
+    except OSError:
+        # * Missing or unreadable journals cannot prove that another submission ran.
+        return False
+
+
 def collect(directory: Path, before: dict[str, Any] | None, prompt: str | None = None) -> dict[str, Any]:
     """Read one child's direct activity. Only a new session can use counters without a delivery receipt."""
     meta = read_meta(directory / ".state" / "meta.json")
@@ -353,12 +371,8 @@ def collect(directory: Path, before: dict[str, Any] | None, prompt: str | None =
                 journal.seed(tail, offset)
                 if not _resume_rows(stream, journal, expected):
                     return {}
-            else:
-                for row in _records(stream):
-                    journal.add(row)
-                    # * A later submission or manual retry also invalidates cumulative metadata on recovery.
-                    if journal.submissions > 1 or row.get("kind") == "model_retry":
-                        return {}
+            elif _mixed_rows(stream, journal):
+                return {}
     except OSError:
         return result if before is None else {}
     journal.merge(result)

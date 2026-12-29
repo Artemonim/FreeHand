@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    from . import keepalive_request, prompt_cache, providers
+    from . import keepalive_request, prompt_cache, providers, routes
 except ImportError:
     import keepalive_request
     import prompt_cache
     import providers
+    import routes
 
 MIN_INTERVAL_S = 30
+MISS_COOLDOWN_S = 300
 COUNTERS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens")
 
 
@@ -80,6 +82,8 @@ class Ledger:
     priced_hits: int = 0
     counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
     sequences: dict[str, int] = field(default_factory=dict, repr=False)
+    cost_at_api_prices: bool = False
+    offset: int = field(default=0, repr=False)
 
     def add(self, row: dict[str, Any]) -> bool:
         if row.get("dispatched") is not True:
@@ -93,10 +97,12 @@ class Ledger:
         cost = prompt_cache.amount(row.get("cost_usd"))
         if cost is None:
             self.unknown_pings += 1
-        elif row.get("cost_source") == "reported":
-            self.reported_usd += cost
         else:
-            self.estimated_usd += cost
+            self.cost_at_api_prices |= row.get("cost_at_api_prices") is True
+            if row.get("cost_source") == "reported":
+                self.reported_usd += cost
+            else:
+                self.estimated_usd += cost
         discount = prompt_cache.amount(row.get("cache_discount_usd"))
         if discount is not None:
             self.cache_discount_usd += discount
@@ -112,26 +118,65 @@ class Ledger:
     def public(self) -> dict[str, Any]:
         return {"pings": self.pings, "cost_usd": round(self.cost, 9) if self.pings > self.unknown_pings else None,
                 "reported_usd": round(self.reported_usd, 9), "estimated_usd": round(self.estimated_usd, 9),
-                "unknown_pings": self.unknown_pings,
+                "unknown_pings": self.unknown_pings, "cost_known": self.unknown_pings == 0,
+                "cost_lower_bound": 0 < self.unknown_pings < self.pings,
                 "cache_discount_usd": round(self.cache_discount_usd, 9) if self.priced_hits else None, **self.counts}
 
+    def metadata(self) -> dict[str, Any]:
+        """Keep ping usage separate from model usage, including when no ping has a price."""
+        totals = self.public()
+        fields = ("pings", "unknown_pings", "cost_usd", "cost_known", "cost_lower_bound", *COUNTERS)
+        return {"keepalive_cost_at_api_prices": self.cost_at_api_prices,
+                **{f"keepalive_{key}": totals[key] for key in fields}}
 
-def read_ledger(path: Path) -> Ledger:
-    ledger = Ledger()
+
+def read_ledger(path: Path, ledger: Ledger | None = None) -> Ledger:
+    """Catch up across lease handoffs without rescanning the whole conversation at each save."""
+    if ledger is None:
+        ledger = Ledger()
     try:
-        with path.open(encoding="utf-8", errors="replace") as journal:
+        with path.open("rb") as journal:
+            journal.seek(ledger.offset)
             for line in journal:
-                if '"keepalive"' not in line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and row.get("kind") == "keepalive":
-                    ledger.add(row)
+                if b'"keepalive"' in line or not line.endswith(b"\n"):
+                    try:
+                        row = json.loads(line.decode("utf-8", errors="replace"))
+                    except (ValueError, RecursionError):
+                        if not line.endswith(b"\n"):
+                            break
+                    else:
+                        if isinstance(row, dict) and row.get("kind") == "keepalive":
+                            ledger.add(row)
+                ledger.offset += len(line)
     except OSError:
+        # * The journal may not exist yet or may be temporarily unreadable. Keep the last confirmed snapshot.
         pass
     return ledger
+
+
+def _projection(ledger: Ledger, saved: Any, unjournaled: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    missing = saved.get("keepalive_unjournaled") if isinstance(saved, dict) else None
+    if isinstance(missing, list):
+        for row in missing:
+            if (isinstance(row, dict) and isinstance(row.get("run_id"), str)
+                    and type(row.get("ping")) is int and ledger.add(row)):
+                unjournaled[row["run_id"]] = row
+    totals = ledger.metadata()
+    if unjournaled:
+        totals["keepalive_unjournaled"] = list(unjournaled.values())
+    # * A missing or partial journal is not evidence that a previously saved charge disappeared.
+    if isinstance(saved, dict):
+        prior = prompt_cache.amount(saved.get("keepalive_cost_usd"))
+        cost = totals["keepalive_cost_usd"]
+        if (_tokens(saved.get("keepalive_pings")) > totals["keepalive_pings"]
+                or prior is not None and (cost is None or cost < prior)):
+            return {key: saved[key] for key in totals if key in saved}
+    return totals
+
+
+def report_snapshot(path: Path, saved: dict[str, Any], ledger: Ledger) -> dict[str, Any]:
+    """Reconcile a fresh report ledger without a live manager or a session write."""
+    return _projection(read_ledger(path, ledger), saved, {})
 
 
 def _tokens(value: Any) -> int:
@@ -196,19 +241,28 @@ class Run:
     ping: int = 0
 
 
+def _route(request: keepalive_request.Request) -> tuple[str, str]:
+    # * A wire override can change the model without changing the profile or configured alias.
+    return routes.normalized_api_base(request.url), str(request.body.get("model"))
+
+
 class Manager:
     def __init__(self, journal: Path, record: Callable[..., None], publish: Callable[[], None], *,
-                 clock: Any = None, transport: type[keepalive_request.Transport] = keepalive_request.Transport):
+                 clock: Any = None, transport: type[keepalive_request.Transport] = keepalive_request.Transport,
+                 on_ledger: Callable[[], None] | None = None):
         self.clock = clock if clock is not None else Clock()
         self.transport = transport
         self.record, self.publish = record, publish
+        self.journal, self.on_ledger = journal, on_ledger
         self.ledger = read_ledger(journal)
+        self._unjournaled: dict[str, dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.generation = 0
         self.closed = False
         self.prefix: Prefix | None = None
         self.run: Run | None = None
         self.idle_current: Callable[[], bool] = lambda: True
+        self._cooldowns: dict[tuple[str, str], float] = {}
 
     def _stop(self) -> None:
         run, self.run = self.run, None
@@ -236,14 +290,38 @@ class Manager:
     def retain(self, generation: int, prefix: Prefix) -> None:
         with self.lock:
             if not self.closed and generation == self.generation:
+                at = self.clock.monotonic()
+                self._cooldowns = {key: end for key, end in self._cooldowns.items() if end > at}
+                if prefix.request is not None and _route(prefix.request) in self._cooldowns:
+                    prefix.reason = "cache_miss"
+                    prefix.request = None
                 self.prefix = prefix
 
-    def sync_ledger(self, rows: list[dict[str, Any]]) -> bool:
-        changed = False
+    def snapshot(self, saved: Any) -> dict[str, Any]:
         with self.lock:
-            for row in rows:
-                if row.get("kind") == "keepalive":
-                    changed = self.ledger.add(row) or changed
+            read_ledger(self.journal, self.ledger)
+            return _projection(self.ledger, saved, self._unjournaled)
+
+    def sync_ledger(self, rows: list[dict[str, Any]], *, failed_run: Run | None = None) -> bool:
+        pings = [row for row in rows if row.get("kind") == "keepalive" and row.get("dispatched") is True]
+        if not pings:
+            return False
+        with self.lock:
+            before = self.ledger.pings
+            read_ledger(self.journal, self.ledger)
+            for row in pings:
+                # * Rows without a stable identity can only be consumed once by journal offset.
+                if isinstance(row.get("run_id"), str) and type(row.get("ping")) is int:
+                    if self.ledger.add(row) and failed_run is not None:
+                        # * A later sequence in this run would mask the gap when replay reads the journal first.
+                        if self._owns(failed_run):
+                            self._stop()
+                        keys = ("run_id", "ping", "dispatched", "cost_usd", "cost_source", "cost_at_api_prices",
+                                "cache_discount_usd", *COUNTERS)
+                        self._unjournaled[row["run_id"]] = {key: row[key] for key in keys}
+            changed = self.ledger.pings != before
+        if changed and self.on_ledger is not None:
+            self.on_ledger()
         return changed
 
     def complete(self, turn: str) -> None:
@@ -373,6 +451,8 @@ class Manager:
             if not self._owns(run):
                 raise providers.StreamInterrupted("keep-alive cancelled")
             at = self.clock.monotonic()
+            if self._cooldowns.get(_route(request), at) > at:
+                raise providers.StreamInterrupted("keep-alive cache miss cooldown")
             if at >= prefix.renewed_at + prefix.policy.ttl - prefix.policy.latency:
                 raise providers.StreamInterrupted("the cache expired")
             if prefix.idle_until is not None and at >= prefix.idle_until:
@@ -465,6 +545,7 @@ class Manager:
         details = details if isinstance(details, dict) else {}
         inp = _tokens(usage.get("input_tokens"))
         cached = min(inp, _tokens(details.get("cached_tokens")))
+        miss = 4 * cached < inp
         written = min(inp - cached, _tokens(details.get("cache_write_tokens")))
         out = _tokens(usage.get("output_tokens"))
         output_details = usage.get("output_tokens_details")
@@ -479,7 +560,7 @@ class Manager:
             end_reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
             if not inp:
                 error = "usage_unavailable"
-            elif not cached:
+            elif miss:
                 error = "cache_miss"
             elif out > request.cap:
                 error = "output_cap_unsupported"
@@ -494,15 +575,24 @@ class Manager:
             run.transport = None
             if not ours and error == "transport_error":
                 error = "cancelled"
+            if run.dispatched and miss and (error == "cache_miss" or "cached_tokens" in details):
+                key = _route(request)
+                self._cooldowns[key] = max(at + MISS_COOLDOWN_S, self._cooldowns.get(key, at))
+                # * A late billed response can outlive invalidate() and find another prefix already armed.
+                current = self.prefix
+                if not ours and current and current.request is not None and _route(current.request) == key:
+                    current.reason = "cache_miss"
+                    current.request = None
+                    self._stop()
             row = {"turn": prefix.turn, "completed_turn": prefix.completed_turn, "run_id": run.id,
                    "ping": run.ping, "mode": prefix.mode, "model": prefix.model,
                    "dispatched": run.dispatched, "reason": error,
                    "http_status": status, "input_tokens": inp, "cached_tokens": cached, "cache_write_tokens": written,
                    "output_tokens": out, "reasoning_tokens": reasoning, "cost_usd": cost, "cost_source": source,
+                   "cost_at_api_prices": providers.kimi_coding({"api_base": keepalive_request.chat_base(request.url)}),
                    "cache_discount_usd": (cached * max(0., rates.input - rates.cached_input)
                                           if rates and cached else None),
                    "latency_s": round(at - started, 3)}
-            self.ledger.add(row)
             prefix.ledger.add(row)
             if (not ours and self.prefix is prefix and prefix.mode == "idle" and prefix.reason is None
                     and run.dispatched and cost is None and prefix.limit() is not None):
@@ -524,8 +614,11 @@ class Manager:
                     prefix.request = None
                     self._stop()
         if run.dispatched or ours:
+            failed_run = None
             try:
                 self.record("keepalive", **row)
             except OSError:
-                pass
+                # * A failed close can leave a complete row. Check the journal before retaining a fallback.
+                failed_run = run
+            self.sync_ledger([{"kind": "keepalive", **row}], failed_run=failed_run)
         self.publish()
