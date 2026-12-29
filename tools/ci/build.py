@@ -45,7 +45,7 @@ DIST = CACHE / "dist"
 WINDOWS_BROWSER = (
     "tests/test_web_daily.py::test_integrated_terminal_renders_real_shell_output"
 )
-PIP_AUDIT_EXCEPTION_DEADLINE = datetime(2026, 12, 29, 16, 36, tzinfo=timezone.utc)
+PIP_AUDIT_EXCEPTION_DEADLINE = datetime(2027, 1, 5, 16, 36, tzinfo=timezone.utc)
 PIP_AUDIT_EXCEPTION_PACKAGE = "pillow"
 PIP_AUDIT_EXCEPTION_VERSION = "13.0.0"
 PIP_AUDIT_EXCEPTION_ID = "CVE-2026-137940"

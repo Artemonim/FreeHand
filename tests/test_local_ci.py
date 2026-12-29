@@ -99,7 +99,7 @@ PILLOW_AUDIT_ADVISORY = {
     "aliases": ["GHSA-rr9w-vmjp-9cg9"],
 }
 PILLOW_AUDIT_NOW = datetime(2026, 12, 22, 16, 36, tzinfo=timezone.utc)
-PILLOW_AUDIT_DEADLINE = datetime(2026, 12, 29, 16, 36, tzinfo=timezone.utc)
+PILLOW_AUDIT_DEADLINE = datetime(2027, 1, 5, 16, 36, tzinfo=timezone.utc)
 
 
 def _csharp_compiler():
@@ -2125,7 +2125,7 @@ def test_security_pillow_exception_report_is_visible_and_never_cached(
         "version": "13.0.0",
         "id": "CVE-2026-137940",
         "alias": "GHSA-rr9w-vmjp-9cg9",
-        "expires_at_utc": "2026-12-29T16:36:00Z",
+        "expires_at_utc": "2027-01-05T16:36:00Z",
     }
     assert stage["details"]["pip_audit_exception"] == expected_exception
     assert [
@@ -2136,7 +2136,7 @@ def test_security_pillow_exception_report_is_visible_and_never_cached(
         "13.0.0",
         "CVE-2026-137940",
         "GHSA-rr9w-vmjp-9cg9",
-        "2026-12-29T16:36:00Z",
+        "2027-01-05T16:36:00Z",
     )
     for value in visible:
         assert value in stage["note"]
