@@ -358,9 +358,9 @@ def stage_record(record: dict, challenge: str, *, write_latest: bool = True) -> 
     return record
 
 
-def accept_handshake(record: dict, challenge: str, *, now: float | None = None) -> dict:
+def accept_handshake(record: dict, challenge: str) -> dict:
     current = json.loads(json.dumps(record))
-    current.update(status="waiting", phase="idle", expires=(now if now is not None else time.time()) + 1800)
+    current.update(status="waiting", phase="idle", expires=None)
     return stage_record(current, challenge)
 
 
@@ -408,7 +408,7 @@ def base_record(rig: HubRig, sid: str, cursor: str, *, origin: dict | None = Non
         "base": "1" * 40, "target": "2" * 40, "tree": "3" * 40,
         "checkout": update_resume.digest("checkout-" + sid),
         "status": "queued", "phase": "handoff", "reason": "", "head": "1" * 40, "was_running": None,
-        "created": now, "expires": now + 1800,
+        "created": now, "expires": now + 60,
         "resume": {
             "version": 1, "session": sid, "cursor": cursor,
             "origin": origin or origin_identity(build=rig.hub.build),

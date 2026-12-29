@@ -51,8 +51,12 @@ shell environment, credentials, session files or command text.
 Only issue the last command to withdraw a request. Handoff rejects `-Force`, `-SkipBuild`, `-NoRestart` and
 `-DryRun`. It never registers an automatic update at logon. A successful request prints `ID` and `STATUS=waiting`
 after the independent worker confirms its bindings. A second live request is refused. The launch handshake
-expires in 60 seconds. An accepted request has 30 minutes to enter the stop phase. The deadline never kills an
-installation or an active session. Keep both worktrees and the installation unchanged until the worker finishes.
+expires in 60 seconds (`queued` or `ready`). Once accepted, a request waits for idle without a time limit.
+Changes to the system clock do not expire it. Cancel by ID if you no longer want the update. Keep both worktrees
+and the installation unchanged until the worker finishes.
+
+The update that first installs unlimited waiting still uses the previously installed worker and its 30-minute
+idle deadline. Existing requests keep their recorded deadlines. Unlimited waiting applies to subsequent requests.
 
 ## Continue the requesting conversation (optional)
 
@@ -103,8 +107,10 @@ continuing manually. There is no automatic second attempt, including after a cra
 
 ## Progress and recovery
 
-`update-status` defaults to the latest request. Read `STATUS`, `PHASE`, `REASON`, `BASE`, `TARGET`, `TREE`, `HEAD`,
-`EXPIRES` (Unix seconds) and, once stop is authorized, `WAS_RUNNING`. The request directory under
+`update-status` defaults to the latest request. Read `STATUS`, `PHASE`, `REASON`, `BASE`, `TARGET`, `TREE`, `HEAD`
+and, once stop is authorized, `WAS_RUNNING`. `EXPIRES` (Unix seconds) appears only for a numeric deadline.
+Acceptance sets `expires` to `null` in `state.json` when switching to `waiting`, so the CLI omits `EXPIRES`.
+The request directory under
 `%USERPROFILE%\.freehand-update\<request-id>` contains the staged worker and atomic `state.json`. Keep it
 available throughout the operation. If a partial checkout prevents running the wrapper, inspect that file
 and verify the actual branch, HEAD, tree and working status directly. After a crash the last recorded HEAD
@@ -123,9 +129,8 @@ Keep-Alive, cache probes and integrated terminals. Close standalone servers and 
 
 When Desktop is open, the worker first asks that instance to prepare while the service still accepts draft saves.
 `waiting` with `REASON=desktop-busy` leaves the window usable. Finish the send or dismiss its folder trust
-question, let attachments load, resolve any failed attachments and close open dialogs. The worker retries until
-cancellation or the request deadline. This preparation never answers a trust question, sends a message or
-replaces a draft.
+question, let attachments load, resolve any failed attachments and close open dialogs. The worker retries while
+Desktop is busy unless you cancel. This preparation never answers a trust question, sends a message or replaces a draft.
 An idle window briefly pauses input while it saves drafts and confirms readiness. Desktop verifies the daemon
 PID and must confirm the same attempt again after admission closes. A service restart cannot overlap this pause.
 
