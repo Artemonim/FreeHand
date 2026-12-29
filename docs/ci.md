@@ -57,9 +57,15 @@ shell to check connectivity. The client is a machine tool, not a FreeHand Python
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
 uv sync --locked --extra dev --group ci --python 3.13
 
-.\ci.ps1 -Fast -SkipLaunch   # Routine checks
+.\ci.ps1 -Fast -SkipLaunch   # Default for development, including ordinary commits and merges
 .\ci.ps1 -SkipLaunch         # Full checks, including browser, audits and packaging
 ```
+
+Use the [project rules](../AGENTS.md#commands) to choose the profile. Fast runs the core tests without coverage.
+It does not replace Full for changes to Desktop, dependencies or lockfiles, or when a skipped stage is needed.
+A passing Fast report can satisfy the [commit hook](#local-git-hooks) but has `ci.full_scope=false`. Before an
+[update](update-handoff.md#approve-and-request), run Full on the clean, committed candidate and verify
+`ci.passed=true`, `ci.full_scope=true`, `ci.dirty=false` and the exact `ci.head`.
 
 On Windows, `ci.ps1` checks arguments, local configuration and the interpreter before requesting a slot.
 Use `ciq status --json` in another shell to see `freehand` waiting or running with label `Fast` or `Full` and the

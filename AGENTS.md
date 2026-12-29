@@ -5,9 +5,11 @@ do the same.
 
 ## Commands
 
-Use local CI from the repository root for routine and final verification, including merge commits.
-The default agent command is `.\ci.ps1 -Fast -SkipLaunch` in PowerShell 7. Run individual tests or test files
-only to debug a failure or reproduce a defect. After a fix, rerun CI to verify the result.
+From the repository root in PowerShell 7, use `.\ci.ps1 -Fast -SkipLaunch` by default, including for final
+verification before ordinary commits and merges. A passing Fast run is sufficient unless Full is required below.
+Commit only after a successful run with a fresh `.ci_cache/report.json` matching HEAD, the worktree and the index.
+An interrupted run or a stale report does not count. Run individual tests or test files only to debug a failure
+or reproduce a defect. After a fix, rerun CI to verify the result.
 
 If the CI environment is missing, prepare it once from the repository root.
 
@@ -16,9 +18,10 @@ $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.ci_cache/venv313'
 uv sync --locked --extra dev --group ci --python 3.13
 ```
 
-Fast omits coverage, browser tests, dependency audits and packaging. Use `.\ci.ps1 -SkipLaunch` for full local
-verification, including when changing `desktop/` so CI runs the dependency audit as well as both Desktop checks.
-Both commands skip the CLI smoke test. GitHub CI runs the full cross-platform and browser matrix.
+Use `.\ci.ps1 -SkipLaunch` (Full) for releases and update candidates, changes to `desktop/`, dependencies or
+lockfiles, and work requiring browser tests, coverage, dependency audits or packaging. Fast skips those stages.
+Use Full when debugging CI or investigating a failure that Fast cannot explain. A Full pass does not excuse
+an unresolved Fast failure. Both commands skip the CLI smoke test. GitHub CI runs the cross-platform and browser matrix.
 
 CI checks stdlib-only runtime imports with its own interpreter. For changes to `src/freehand/runtime/`, also
 verify imports on the minimum version when CI uses a newer Python (`winprocess` is Windows-only).
