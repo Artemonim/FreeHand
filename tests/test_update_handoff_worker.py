@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
 import uuid
 
 import pytest
@@ -288,8 +289,60 @@ class FakeClock:
         return getattr(time, name)
 
 
+def _git(env: dict[str, str], cwd: Path, *args: str) -> str:
+    out = subprocess.run(
+        ["git", "--no-optional-locks", *args], cwd=cwd, env=_git_env(env),
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert out.returncode == 0, f"git {args}: {out.stderr}"
+    return out.stdout.strip()
+
+
+class _GitTemplate(NamedTuple):
+    root: Path
+    base: str
+    target: str
+    tree: str
+
+
+def _build_git_template(directory: Path) -> _GitTemplate:
+    """Keep both branches in a standalone repo so no worktree paths survive copying."""
+    root = directory / "primary"
+    root.mkdir()
+    profile = directory / "profile"
+    profile.mkdir()
+    env = {**os.environ, "HOME": str(profile), "USERPROFILE": str(profile), "XDG_CONFIG_HOME": str(profile)}
+
+    def git(*args: str) -> str:
+        return _git(env, root, *args)
+
+    git("init", "-b", "dev")
+    git("config", "user.name", "Synthetic Test")
+    git("config", "user.email", "synthetic@example.invalid")
+    git("config", "core.autocrlf", "false")
+    (root / ".gitignore").write_text("dist/\n__pycache__/\n*.pyc\n", encoding="utf-8")
+    for name in _load_worker(ROOT / "tools/update_handoff.py", "worker_paths_for_copy").SNAPSHOT:
+        dst = root / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, dst)
+    (root / "release-marker.txt").write_text("base release\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    git("checkout", "-b", "integration/next")
+    (root / "release-marker.txt").write_text("reviewed release\n", encoding="utf-8")
+    (root / "reviewed-feature.txt").write_text("candidate content\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "target")
+    target = git("rev-parse", "HEAD")
+    tree = git("rev-parse", "HEAD^{tree}")
+    git("checkout", "dev")
+    return _GitTemplate(root, base, target, tree)
+
+
 class HandoffRig:
-    def __init__(self, tmp_path: Path, monkeypatch, shim_dir: Path):
+    def __init__(self, tmp_path: Path, monkeypatch, assets: tuple[Path, _GitTemplate]):
+        shim_dir, template = assets
         self.base_dir = tmp_path
         self.profile = tmp_path / "profile"
         self.local = tmp_path / "local"
@@ -300,7 +353,7 @@ class HandoffRig:
         self.candidate = tmp_path / "repos" / "candidate"
         self.bdir = tmp_path / "boundary"
         self.fakebin = tmp_path / "fakebin"
-        for path in (self.profile, self.local, self.roaming, self.home, self.temp, self.root,
+        for path in (self.profile, self.local, self.roaming, self.home, self.temp,
                      self.bdir, self.fakebin, self.root.parent):
             path.mkdir(parents=True, exist_ok=True)
         self.root = self.root.resolve()
@@ -339,7 +392,7 @@ class HandoffRig:
                 monkeypatch.delenv(key, raising=False)
         env_updates = {
             "USERPROFILE": str(self.profile), "HOME": str(self.profile), "LOCALAPPDATA": str(self.local),
-            "APPDATA": str(self.roaming), "FREEHAND_HOME": str(self.home),
+            "APPDATA": str(self.roaming), "FREEHAND_HOME": str(self.home), "XDG_CONFIG_HOME": str(self.profile),
             "TEMP": str(self.temp), "TMP": str(self.temp),
             "PATH": str(self.fakebin) + os.pathsep + os.environ.get("PATH", ""),
             "FAKE_BRIDGE_SCRIPT": str(script), "FAKE_BRIDGE_PYTHON": str(Path(sys.executable).resolve()),
@@ -349,7 +402,10 @@ class HandoffRig:
             monkeypatch.setenv(key, value)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
-        self._make_git_pair()
+        # * Copy bytes rather than preserving read-only attributes on Windows Git objects.
+        shutil.copytree(template.root, self.root, copy_function=shutil.copyfile)
+        self.git(self.root, "worktree", "add", str(self.candidate), "integration/next")
+        self.base, self.target, self.tree = template.base, template.target, template.tree
         self._start_service()
 
     def _write_bundle(self, directory: Path, tag: str) -> None:
@@ -362,37 +418,7 @@ class HandoffRig:
         (directory / "update-admission.json").write_text(json.dumps({"protocol": 1, **hashes}), encoding="utf-8")
 
     def git(self, cwd: Path, *args: str) -> str:
-        out = subprocess.run(
-            ["git", "--no-optional-locks", *args], cwd=cwd, env=_git_env(self.env),
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
-        )
-        assert out.returncode == 0, f"git {args}: {out.stderr}"
-        return out.stdout.strip()
-
-    def _make_git_pair(self) -> None:
-        self.git(self.root, "init", "-b", "dev")
-        self.git(self.root, "config", "user.name", "Synthetic Test")
-        self.git(self.root, "config", "user.email", "synthetic@example.invalid")
-        self.git(self.root, "config", "core.autocrlf", "false")
-        (self.root / ".gitignore").write_text("dist/\n__pycache__/\n*.pyc\n", encoding="utf-8")
-        for name in _load_worker(ROOT / "tools/update_handoff.py", "worker_paths_for_copy").SNAPSHOT:
-            src = ROOT / name
-            dst = self.root / name
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-        (self.root / "release-marker.txt").write_text("base release\n", encoding="utf-8")
-        self.git(self.root, "add", ".")
-        self.git(self.root, "commit", "-m", "base")
-        self.base = self.git(self.root, "rev-parse", "HEAD")
-
-        self.git(self.root, "worktree", "add", "-b", "integration/next", str(self.candidate))
-        self.git(self.candidate, "config", "core.autocrlf", "false")
-        (self.candidate / "release-marker.txt").write_text("reviewed release\n", encoding="utf-8")
-        (self.candidate / "reviewed-feature.txt").write_text("candidate content\n", encoding="utf-8")
-        self.git(self.candidate, "add", ".")
-        self.git(self.candidate, "commit", "-m", "target")
-        self.target = self.git(self.candidate, "rev-parse", "HEAD")
-        self.tree = self.git(self.candidate, "rev-parse", "HEAD^{tree}")
+        return _git(self.env, cwd, *args)
 
     def _save_state_unlocked(self, state: dict) -> None:
         (self.bdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
@@ -569,8 +595,12 @@ class HandoffRig:
         self.thread.join(timeout=10)
 
 
+# * The lock polling module registers the same fixture under its own module node.
+_TEMPLATE = pytest.StashKey[_GitTemplate]()
+
+
 @pytest.fixture(scope="session")
-def pwsh_shim(tmp_path_factory):
+def pwsh_shim(tmp_path_factory, request):
     if not WINDOWS:
         pytest.skip("Windows update worker")
     csc = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
@@ -585,7 +615,10 @@ def pwsh_shim(tmp_path_factory):
         cwd=out, capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    return out
+    stash = request.session.stash
+    if _TEMPLATE not in stash:
+        stash[_TEMPLATE] = _build_git_template(tmp_path_factory.mktemp("handoff-git"))
+    return out, stash[_TEMPLATE]
 
 
 @pytest.fixture()

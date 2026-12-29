@@ -233,6 +233,36 @@ finally:
 """
 
 
+STAGE_HANDLE_SHIM = r"""STAGE_HANDLE_HELPER = __STAGE_HANDLE_HELPER_SOURCE__
+
+
+def start_stage_helper(control, label, out_path, mode):
+    import subprocess
+
+    control.mkdir(parents=True, exist_ok=True)
+    ready = control / ("ready-" + label + ".json")
+    pending = ready.with_suffix(".pending")
+    stop = control / ("stop-" + label)
+    for path in (ready, pending, stop):
+        path.unlink(missing_ok=True)
+    signal = ready if mode == "shared" else pending
+    # * No pipe inheritance: helper holds only its own .out handle and never blocks uv.exe pipes.
+    subprocess.Popen(
+        [sys.executable, "-c", STAGE_HANDLE_HELPER, str(out_path), mode, str(signal), str(stop)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        close_fds=True,
+    )
+    if mode == "deny_read":
+        # * Only the launcher that owns this stdout can release it before checking the lock.
+        request = Path(os.environ["FAKE_UV_DENY_REQUEST"])
+        request.write_text(str(ready), encoding="utf-8")
+    return ready
+""".replace("__STAGE_HANDLE_HELPER_SOURCE__", repr(STAGE_HANDLE_HELPER))
+
+
 UV_SHIM = '''"""Boundary uv shim: runs real production build.py and stubs only external tool responses."""
 import json
 import os
@@ -330,22 +360,16 @@ def run_coverage(args):
     raise SystemExit("fake uv: unsupported coverage command " + command)
 
 
-STAGE_HANDLE_HELPER = __STAGE_HANDLE_HELPER_SOURCE__
+__STAGE_HANDLE_SHIM__
 
 
 def run_stage_handle_hook(build_args, kind):
-    import subprocess
     import time
 
     result_path = Path(build_args[build_args.index("--result") + 1])
     out_path = result_path.resolve().with_suffix(".out")
     label = os.environ["FAKE_UV_HANDLE_STAGE"]
     control = Path(os.environ["FAKE_UV_HANDLE_DIR"])
-    control.mkdir(parents=True, exist_ok=True)
-    ready = control / ("ready-" + label + ".json")
-    stop = control / ("stop-" + label)
-    ready.unlink(missing_ok=True)
-    stop.unlink(missing_ok=True)
 
     rc = 0
     if kind in ("shared_ok", "deny_ok"):
@@ -356,15 +380,10 @@ def run_stage_handle_hook(build_args, kind):
         raise SystemExit("unknown FAKE_UV_HANDLE_KIND " + kind)
 
     mode = "shared" if kind == "shared_ok" else "deny_read"
-    # * No pipe inheritance: helper holds only its own .out handle and never blocks uv.exe pipes.
-    subprocess.Popen(
-        [sys.executable, "-c", STAGE_HANDLE_HELPER, str(out_path), mode, str(ready), str(stop)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        close_fds=True,
-    )
+    ready = start_stage_helper(control, label, out_path, mode)
+    if mode == "deny_read":
+        return 7 if kind == "deny_missing" else rc
+
     deadline = time.monotonic() + 15
     text = ""
     while time.monotonic() < deadline:
@@ -376,13 +395,10 @@ def run_stage_handle_hook(build_args, kind):
             if ":" in text:
                 break
         time.sleep(0.02)
-    parts = text.split(":")
-    if len(parts) != 2 or parts[1] != "1":
+    pid, _, acquired = text.partition(":")
+    if not pid.isdigit() or acquired != "1":
         raise SystemExit("handle helper failed to open " + str(out_path) + ": " + repr(text))
-    if kind == "shared_ok":
-        print(os.environ["FAKE_UV_HANDLE_MARKER"], flush=True)
-    if kind == "deny_missing":
-        return 7
+    print(os.environ["FAKE_UV_HANDLE_MARKER"], flush=True)
     return rc
 
 
@@ -616,7 +632,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-'''.replace("__STAGE_HANDLE_HELPER_SOURCE__", repr(STAGE_HANDLE_HELPER))
+'''.replace("__STAGE_HANDLE_SHIM__", STAGE_HANDLE_SHIM)
 
 NPM_SHIM = '''"""Boundary npm shim for local CI contract tests."""
 import os
@@ -753,12 +769,49 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
+# * The x64 .NET Framework launcher can duplicate redirected stdout before Main. That extra reader
+# * survives closing STD_OUTPUT_HANDLE and blocks the deny-read helper. Only uv needs the x86 launcher.
+UV_LAUNCHER_PLATFORM = "/platform:x86"
+
 LAUNCHER_TEMPLATE = """using System;
 using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 public static class FakeToolLauncher
 {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int id);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private static void ConfirmDenyRead(string request)
+    {
+        string ready = File.ReadAllText(request);
+        string pending = Path.ChangeExtension(ready, ".pending");
+        // * PowerShell's redirected stdout includes read access, incompatible with the helper's share mode.
+        const int StdOutputHandle = -11;
+        if (!CloseHandle(GetStdHandle(StdOutputHandle)))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        Stopwatch timer = Stopwatch.StartNew();
+        while (!File.Exists(pending))
+        {
+            if (timer.Elapsed.TotalSeconds >= 15) throw new TimeoutException(pending);
+            System.Threading.Thread.Sleep(20);
+        }
+        string result = File.ReadAllText(pending);
+        // * The Windows venv redirector has a different PID from the interpreter holding the handle.
+        string[] fields = result.Split(':');
+        int pid;
+        if (fields.Length != 2 || !int.TryParse(fields[0], out pid) || pid <= 0 || fields[1] != "1")
+            throw new IOException("Handle helper failed: " + result);
+        // * A late acquisition after launcher exit must never satisfy the report-side check.
+        File.Move(pending, ready);
+    }
+
     private static string Quote(string value)
     {
         if (value.Length == 0) return "\\"\\"";
@@ -803,6 +856,15 @@ public static class FakeToolLauncher
         info.CreateNoWindow = true;
         info.RedirectStandardOutput = true;
         info.RedirectStandardError = true;
+        string control = Environment.GetEnvironmentVariable("FAKE_UV_HANDLE_DIR")
+            ?? Environment.GetEnvironmentVariable("CAL_FAKE_HANDLE_DIR");
+        string request = null;
+        if (control != null)
+        {
+            // * Nested launchers must never consume another stage's request.
+            request = Path.Combine(control, Guid.NewGuid().ToString("N") + ".request");
+            info.EnvironmentVariables["FAKE_UV_DENY_REQUEST"] = request;
+        }
         using (Process process = Process.Start(info))
         {
             // * Drain both pipes concurrently without decoding or mixing protocol bytes.
@@ -810,6 +872,15 @@ public static class FakeToolLauncher
             var error = process.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
             System.Threading.Tasks.Task.WaitAll(output, error);
             process.WaitForExit();
+            if (request != null && File.Exists(request))
+            {
+                try { ConfirmDenyRead(request); }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("Deny-read handshake failed: " + ex.Message);
+                    return 98;
+                }
+            }
             return process.ExitCode;
         }
     }
@@ -869,6 +940,7 @@ def ci_shims(tmp_path_factory):
                     str(compiler),
                     "/nologo",
                     "/target:exe",
+                    UV_LAUNCHER_PLATFORM if tool == "uv" else "/platform:anycpu",
                     f"/out:{out_dir / (tool + '.exe')}",
                     source.name,
                 ],
@@ -5498,19 +5570,23 @@ def test_ci_passing_report_allows_hook_commit_then_drift_blocks(tmp_path, ci_shi
     )
 
 
-def _stage_helper_pid(control: Path, stage: str) -> int | None:
+def _stage_helper_pid(
+    control: Path, stage: str, *, cleanup: bool = False
+) -> int | None:
     ready = control / f"ready-{stage}.json"
+    if cleanup and not ready.is_file():
+        ready = ready.with_suffix(".pending")
     if not ready.is_file():
         return None
     text = ready.read_text(encoding="utf-8").strip()
-    parts = text.split(":")
-    return int(parts[0]) if parts and parts[0].isdigit() else None
+    pid, _, acquired = text.partition(":")
+    return int(pid) if pid.isdigit() and acquired == "1" else None
 
 
 def _stop_stage_helper(control: Path, stage: str) -> None:
     """Release a stage-output handle helper via its stop file and reap the process without orphans."""
     (control / f"stop-{stage}").write_text("stop", encoding="utf-8")
-    pid = _stage_helper_pid(control, stage)
+    pid = _stage_helper_pid(control, stage, cleanup=True)
     if pid is None:
         return
     deadline = time.monotonic() + 5.0

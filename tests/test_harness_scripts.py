@@ -591,6 +591,10 @@ def _require_hidden_stub(exe: Path, *, wait: bool, pid: int | None = None) -> No
         raise RuntimeError("Missing or invalid hidden-console receipt from the desktop stub")
 
 
+# * Cache only immutable PE bytes per worker, never paths or receipts from another case.
+_STUB_IMAGES: dict[str, bytes] = {}
+
+
 def _stub_exe(tmp_path: Path, *, wait: bool = False) -> Path:
     # * Interactive scheduled actions cannot inherit the caller's CREATE_NO_WINDOW flag.
     mode = "wait" if wait else "exit"
@@ -598,6 +602,8 @@ def _stub_exe(tmp_path: Path, *, wait: bool = False) -> Path:
     stub_dir.mkdir(parents=True, exist_ok=True)
     source = stub_dir / "FreehandStub.cs"
     exe = stub_dir / "FreehandStub.exe"
+    if not exe.is_file() and mode in _STUB_IMAGES:
+        exe.write_bytes(_STUB_IMAGES[mode])
     if exe.is_file():
         _require_gui_subsystem(exe)
         return exe
@@ -608,11 +614,12 @@ def _stub_exe(tmp_path: Path, *, wait: bool = False) -> Path:
             str(_csharp_compiler()), "/nologo", "/target:winexe",
             "/out:FreehandStub.exe", "FreehandStub.cs",
         ],
-        cwd=str(stub_dir), capture_output=True, text=True, timeout=60,
+        cwd=str(stub_dir), capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert exe.is_file()
     _require_gui_subsystem(exe)
+    _STUB_IMAGES[mode] = exe.read_bytes()
     return exe
 
 

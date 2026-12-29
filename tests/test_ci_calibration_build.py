@@ -17,7 +17,8 @@ from test_local_ci import (
     FAKE_PSD1,
     FAKE_PSM1,
     LAUNCHER_TEMPLATE,
-    STAGE_HANDLE_HELPER,
+    STAGE_HANDLE_SHIM,
+    UV_LAUNCHER_PLATFORM,
     _csharp_compiler,
     _process_alive,
     _stage_helper_pid,
@@ -39,39 +40,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-STAGE_HANDLE_HELPER = __STAGE_HANDLE_HELPER_SOURCE__
+__STAGE_HANDLE_SHIM__
 
 
 def run_locked_inventory(rest):
     result_path = Path(rest[rest.index("--result") + 1])
     out_path = result_path.resolve().with_suffix(".out")
     control = Path(os.environ["CAL_FAKE_HANDLE_DIR"])
-    control.mkdir(parents=True, exist_ok=True)
-    ready = control / "ready-inventory.json"
-    stop = control / "stop-inventory"
-    ready.unlink(missing_ok=True)
-    stop.unlink(missing_ok=True)
-    subprocess.Popen(
-        [sys.executable, "-c", STAGE_HANDLE_HELPER, str(out_path), "deny_read", str(ready), str(stop)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=NO_WINDOW, close_fds=True,
-    )
-    deadline = time.monotonic() + 15
-    text = ""
-    while time.monotonic() < deadline:
-        if ready.is_file():
-            try:
-                text = ready.read_text(encoding="utf-8")
-            except OSError:
-                text = ""
-            if ":" in text:
-                break
-        time.sleep(0.02)
-    if text.split(":")[-1:] != ["1"]:
-        raise SystemExit("inventory handle helper failed: " + repr(text))
+    start_stage_helper(control, "inventory", out_path, "deny_read")
     print("locked inventory failure before exit", flush=True)
     return 3
 
@@ -119,7 +97,7 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-'''.replace("__STAGE_HANDLE_HELPER_SOURCE__", repr(STAGE_HANDLE_HELPER))
+'''.replace("__STAGE_HANDLE_SHIM__", STAGE_HANDLE_SHIM)
 
 FIXTURE_CONFTEST = '''"""Minimal --suite/--shard selection matching the project's JUnit sharding semantics."""
 import hashlib
@@ -171,7 +149,7 @@ def build_shims(tmp_path_factory):
         encoding="utf-8",
     )
     result = subprocess.run(
-        [str(csc), "/nologo", "/target:exe", f"/out:{directory / 'uv.exe'}", source.name],
+        [str(csc), "/nologo", "/target:exe", UV_LAUNCHER_PLATFORM, f"/out:{directory / 'uv.exe'}", source.name],
         cwd=directory, env=_base_process_env(), capture_output=True, text=True, timeout=120,
         creationflags=NO_WINDOW,
     )

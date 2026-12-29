@@ -1127,6 +1127,19 @@ To be filled by root Techlead from raw measured runs (no estimates presented as 
   read and PID-checked removal, for at most one second per operation. Surface persistent errors: treating one
   as a missing file could launch a duplicate. A second lock could deadlock cleanup. Stop and investigate any
   recurrence on the fixed path; do not relax the test or launch deadline.
+- Windows fixture costs and reliability (2026-12-29, based on `ba39a21`, eight workers, Fast with `-NoCache`):
+  - The control failed after 603,798 ms (`test` 581,749 ms; 4,224 passed, 55 skipped, one failed). The helper
+    in `test_unreadable_failure_stage_output_writes_partial_log_and_report` was no longer alive at the check.
+    Its stdout owner waited for the helper to deny reads, but the owner's own read access prevented that open.
+    In a direct Windows probe the open failed 32/32 times before stdout closed and succeeded 32/32 afterwards.
+  - Reuse one unlinked Git template per pytest worker and immutable Desktop stub bytes per mode. Each case keeps
+    its own repository copy, real linked worktree, processes and receipts. Fast: 566,711 ms (`test` 541,706 ms).
+  - For the deny-read scenarios, finish draining the child, release the launcher's stdout, then acknowledge the
+    helper's actual lock before launcher exit. Only the test `uv.exe` targets x86: on this Windows x64 host the
+    .NET Framework AnyCPU and x64 launchers kept another stdout handle in 16/16 probes each; x86 did not in
+    16/16. Revisit on another runtime or a recurring failure, not by relaxing the timeouts or assertions.
+    Fast after both changes: 636,773 ms (`test` 619,178 ms). Both green runs had 4,225 passes and 55 skips.
+  - No overall speedup follows from these single runs on different trees. They are not calibration samples.
 - MC2b: **not calibrated**. Keep `8` / `ordering=False` / `1.5 GiB` provisionally. Shared CIQD admission is
   available. Use the [comparison driver](docs/ci.md#comparing-windows-test-runners) on one clean, verified
   integration commit, not a different test population on the development branch. Keep calibration results separate
