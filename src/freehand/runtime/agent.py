@@ -566,6 +566,8 @@ class Agent:
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
         self.read_only = False
+        # * Process-scoped subagent policy, independent of legacy transcript-only read_only sessions.
+        self.subagent_read_only = os.environ.get(_shellenv.ENV_SUBAGENT_READ_ONLY) == "1"
         self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
                                             lambda: self.observe("keepalive"), clock=keepalive_clock)
         self.keepalive_idle = False
@@ -592,6 +594,7 @@ class Agent:
         return _tools_registry.compose_session_tools(
             self.user, self.command_shell, background_capable=background, subagent_specs=subagent_specs,
             file_tools=self.cfg["file_tools"]["enabled"],
+            subagent_read_only=self.subagent_read_only,
             checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
             todo_tool=self.todo_enabled,
             timer_tool=self.timer_enabled,
@@ -1311,7 +1314,7 @@ class Agent:
             self.prompt += _timers.PROMPT_NOTE
         if _subagent.available(self):
             self.prompt += _subagent.PROMPT_NOTE
-        if not disabled and self.cfg["file_tools"]["enabled"]:
+        if not disabled and self.cfg["file_tools"]["enabled"] and not self.subagent_read_only:
             self.prompt += _filetools.PROMPT_NOTE
         if not disabled and self.cfg["bash_jobs"]["enabled"]:
             self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"]["auto_background"])

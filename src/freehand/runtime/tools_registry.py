@@ -218,6 +218,7 @@ def compose_session_tools(
     todo_tool: bool,
     timer_tool: bool,
     session_history: bool,
+    subagent_read_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Compose one session's tool list in wire order from explicit availability."""
     specs = tool_specs(user, command_shell, background_capable=background_capable)
@@ -225,7 +226,7 @@ def compose_session_tools(
         specs.append(_bash_jobs.tool_spec())
     if subagent_specs is not None:
         specs.extend(subagent_specs)
-    if file_tools:
+    if file_tools and not subagent_read_only:
         specs.extend(_filetools.tool_specs())
     if checkpoint_tool:
         specs.append(_checkpointtool.tool_spec())

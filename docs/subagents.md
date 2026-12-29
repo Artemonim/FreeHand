@@ -369,7 +369,11 @@ restrict them to that directory. Use provider tool restrictions where available.
 
 - `read_only` is the default. It gives the child a read-only instruction, applies configured provider
   arguments for the mode and can audit the working directory before and after the call. The instruction asks
-  the child to use `git --no-optional-locks` for read-only commands such as `status` and `diff`.
+  the child to use `git --no-optional-locks` for read-only commands such as `status` and `diff`. Every `read_only`
+  launch sets `FREEHAND_SUBAGENT_READ_ONLY=1`, even when delegation is blocked, while `no_tools` never inherits
+  it. A Freehand child in this mode is not offered `write_file` or `edit_file`, omits the file-writing prompt
+  note and rejects those calls at dispatch as disabled. Shell commands and other tools remain available;
+  this is not a sandbox, and the workspace audit still applies.
 - `no_tools` asks the child not to use tools and runs the same audit. For Freehand it also disables
   model tools at the runtime level. For other providers, configure native tool restrictions if supported.
 - `read_write` allows changes. If Git auditing is available, changes are reported as observations, not
@@ -419,20 +423,34 @@ calls), `timeout` (snapshot deadline exceeded), `busy` (all four scan slots busy
 path, Git read failure or worker failure), `budget` (entry or Git output budget), `stopped` (Stop or
 cancellation interrupted a snapshot), `error` (worker start or Git cleanup failure), `disabled`
 (`audit: "off"`), `unavailable` (`audit: "git"` outside a worktree), or empty for a clean audit. When a
-confirmed change coincides with an incomplete cause, `status` remains `changed`, `reason_kind` reports the
-incomplete cause and `reason` keeps both texts.
-`underlying_status` still reports the child result status before an audit-driven override: a confirmed change yields
-`status: "violation"` with `underlying_status: "ok"` for a successful child, while an incomplete audit for a
-successful restricted call yields `status: "error"` with `underlying_status: "ok"`. Timeout statuses and the
-fail-closed `AUDITED` contract, `resume_id` and retry rules below are unchanged.
+confirmed change coincides with an incomplete cause, `reason_kind` reports the incomplete cause, `reason`
+keeps both texts and the confirmed change lists are preserved.
+`underlying_status` still reports the child result status before an audit-driven override. Without overlap,
+a confirmed change in a restricted call keeps `integrity.status: "changed"` and yields result
+`status: "violation"` with `underlying_status: "ok"` for a successful child, including when the snapshot is
+incomplete. With overlap, `integrity.status` is `observed` (changes are not attributed to the restricted
+child), but an incomplete snapshot still yields result `status: "error"` with `underlying_status: "ok"` and
+`resume_id: null` instead of a successful result. A snapshot without confirmed changes that is still
+incomplete likewise yields `status: "error"` and `underlying_status: "ok"` for a successful restricted call.
+Timeout statuses and the fail-closed `AUDITED` contract, `resume_id` and retry rules below are unchanged.
 
 Calls in a parallel group that share a `cwd` share snapshots; a change is evidence about the directory, not
-about which child made it. If `read_write` overlaps a restricted call in the same directory, the report marks
-the overlap so it does not treat the shared changes as a violation by the restricted call.
+about which child made it. If `read_write` overlaps a restricted call in the same directory, the report sets
+`concurrent_read_write_in_same_cwd: true` and marks `integrity.status` as `observed`, even when the diff is
+empty, so shared changes are not treated as a violation by the restricted call.
 
-When a parent runs a shell command or edits files, or a writable child runs in an overlapping directory,
-a background restricted job can observe those changes. Freehand reports the overlap and the changed paths
-as `observed`. Without concurrent activity, a restricted child changing files still reports a violation.
+When a parent runs a shell command or edits files in an overlapping directory, the report sets
+`concurrent_parent_activity_in_same_cwd: true`. If the complete audit detects no changes and only parent
+activity overlapped, `integrity.status` stays `clean` and `integrity.reason` records both the concurrent
+parent activity and the absence of detected changes. If the complete audit detects changes while parent
+activity or a writable child overlaps, Freehand reports `integrity.status` as `observed` with the overlap
+markers rather than attributing changes to one restricted child. If that overlapping snapshot is also
+incomplete, `incomplete: true` is preserved alongside `reason_kind` and the confirmed change lists, and a
+successful restricted call receives result `status: "error"` (`underlying_status: "ok"`, no `resume_id`),
+neither `ok` nor `violation`. Without concurrent overlap, confirmed changes in a restricted call still report
+`integrity.status: "changed"` and result `status: "violation"`, even when incomplete. An `incomplete` status
+without confirmed changes is never relabelled `clean` by overlap. For `read_write` calls, confirmed changes
+remain `observed`, not `violation`, as before.
 
 The audit excludes the calls' artifact directories and the parent session's journal and resume catalog. It
 does not undo changes or detect writes outside `cwd`, transient changes restored before the second snapshot,

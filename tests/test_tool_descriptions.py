@@ -17,7 +17,7 @@ from fakes import (
 from test_progress_updates import agent
 
 from freehand.control import doing
-from freehand.runtime import shellenv, todotool
+from freehand.runtime import filetools, shellenv, todotool
 from freehand.runtime.agent import tool_specs
 
 
@@ -412,3 +412,52 @@ def test_timer_prompt_note_and_tool_follow_exact_gating_transitions(tmp_path, mo
         monkeypatch.delenv(shellenv.ENV_DISABLE_TOOLS)
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
+def test_subagent_read_only_wire_schema_and_instructions_omit_file_tools(
+        tmp_path, monkeypatch, provider):
+    """A read_only child process is not offered or instructed to use file-writing tools."""
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+    script = {"openai-responses": [[say("Done")]], "openai-chat": [{"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
+    try:
+        a = agent(tmp_path / provider, srv, provider, file_tools={"enabled": True})
+        assert a.subagent_read_only is True and a.read_only is False
+        assert a.submit("hi")[0] == "replied"
+        request = srv.requests[0]
+        names = {spec.get("function", spec)["name"] for spec in request["tools"]}
+        assert {"write_file", "edit_file"}.isdisjoint(names)
+        assert a.command_tool in names and "view_image" in names
+        if provider == "openai-responses":
+            instructions = request["instructions"]
+        else:
+            parts = [message.get("content") for message in request.get("messages", [])
+                     if message.get("role") in ("system", "developer")]
+            instructions = "\n".join(part if isinstance(part, str) else json.dumps(part) for part in parts)
+        assert filetools.PROMPT_NOTE not in instructions
+        assert "write_file" not in instructions and "edit_file" not in instructions
+    finally:
+        srv.close()
+
+
+def test_subagent_read_only_env_is_scoped_to_each_created_agent(tmp_path, monkeypatch):
+    """The read_only child policy belongs to one Agent instance and does not alter legacy read_only mode."""
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+    restricted_model = FakeResponses([[say("Done")]])
+    try:
+        restricted = agent(tmp_path / "restricted", restricted_model, file_tools={"enabled": True})
+        assert restricted.subagent_read_only is True and restricted.read_only is False
+        assert {"write_file", "edit_file"}.isdisjoint({tool["name"] for tool in restricted.tools})
+        assert filetools.PROMPT_NOTE not in restricted.prompt
+        monkeypatch.delenv(shellenv.ENV_SUBAGENT_READ_ONLY)
+        ordinary_model = FakeResponses([[say("Done")]])
+        try:
+            ordinary = agent(tmp_path / "ordinary", ordinary_model, file_tools={"enabled": True})
+            assert ordinary.subagent_read_only is False and ordinary.read_only is False
+            assert {"write_file", "edit_file"} <= {tool["name"] for tool in ordinary.tools}
+            assert filetools.PROMPT_NOTE in ordinary.prompt
+        finally:
+            ordinary_model.close()
+    finally:
+        restricted_model.close()

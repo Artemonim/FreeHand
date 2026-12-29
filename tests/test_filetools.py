@@ -569,3 +569,43 @@ def test_chat_does_not_run_file_tools_after_a_reply_is_cut_off(tmp_path, offline
     results = {message["tool_call_id"] for message in second["messages"] if message["role"] == "tool"}
     assert errors == {item["call_id"]: "error" for item in calls}
     assert results == errors.keys() and not _journal(agent, "tool_result")
+
+
+def test_subagent_read_only_blocks_foreign_file_tools_and_runs_shell(
+        tmp_path, offline_model, monkeypatch):
+    """A read_only child process rejects unadvertised file writes while a harmless shell still runs."""
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    existing = work / "existing.txt"
+    existing.write_bytes(b"before\n")
+    write = call("write_file", 1, description="Create a new file", path="created.txt", content="new\n")
+    edit = call("edit_file", 2, description="Change the existing file", path="existing.txt",
+                edits=[{"old_text": "before", "new_text": "after"}])
+    shell = call("bash", 3, description="Print a harmless value", command="printf shell-ok")
+    model = offline_model([[write, edit, shell], [say("Done")]])
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+    agent = _standalone(tmp_path, model, enabled=True)
+
+    assert agent.subagent_read_only is True
+    advertised = {spec.get("function", spec)["name"] for spec in agent.tools}
+    assert {"write_file", "edit_file"}.isdisjoint(advertised)
+    assert agent.submit("Try the calls")[0] == "replied"
+
+    assert not (work / "created.txt").exists()
+    assert existing.read_bytes() == b"before\n"
+    first, second = model.requests
+    assert {"write_file", "edit_file"}.isdisjoint(
+        {spec.get("function", spec)["name"] for spec in first["tools"]})
+    outputs = _response_outputs(second["input"])
+    assert set(outputs) == {write["call_id"], edit["call_id"], shell["call_id"]}
+    assert "write_file" in outputs[write["call_id"]] and "edit_file" in outputs[edit["call_id"]]
+    assert "shell-ok" in outputs[shell["call_id"]]
+    errors = _journal(agent, "tool_error")
+    assert {(entry["call_id"], entry["tool"], entry["error_kind"]) for entry in errors} == {
+        (write["call_id"], "write_file", "disabled"),
+        (edit["call_id"], "edit_file", "disabled"),
+    }
+    reports = _journal(agent, "tool_result")
+    assert [entry["tool"] for entry in reports] == ["bash"]
+    assert reports[0]["call_id"] == shell["call_id"] and reports[0]["exit_code"] == 0
+    assert "shell-ok" in reports[0]["text"]

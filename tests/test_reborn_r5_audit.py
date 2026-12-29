@@ -9,11 +9,14 @@ from pathlib import Path
 import pytest
 
 import test_subagent as fixtures
+from fakes import call, say
 from freehand import session
 from freehand.runtime import subagent
 
 
 relay = fixtures.relay
+job_session = fixtures.job_session
+relay_gate = fixtures.relay_gate
 
 
 def _make_agent(tmp_path: Path, relay, **overrides):
@@ -125,6 +128,58 @@ def test_confirmed_change_and_read_error_share_one_incomplete_snapshot(tmp_path,
         assert integrity["reason_kind"] == "read_error"
         assert created in integrity["created"]
         assert unreadable in integrity["unreadable"]
+
+
+def test_mixed_overlap_incomplete_audit_keeps_restricted_error_and_writer_ok(
+        job_session, relay_gate, monkeypatch):
+    """Shared mixed snapshots preserve overlap and read error without attributing the writer's change."""
+    monkeypatch.setenv("FREEHAND_TEST_STUB_SCENARIO", "mixed-access")
+    tools = [
+        call("subagent", 1, description="Restricted", prompt="restricted", model="route",
+             mode="read_only", execution="parallel"),
+        call("subagent", 2, description="Writer", prompt="writer", model="route",
+             mode="read_write", execution="parallel"),
+    ]
+    agent, _, pool = job_session([tools, [say("finished")]])
+    work = Path(agent.cfg["workdir"]).resolve()
+    blocked = work / "blocked.txt"
+    blocked.write_text("blocked", encoding="utf-8")
+    _deny_lstat(monkeypatch, blocked)
+    running = pool.submit(agent.submit, "Run a reader and a writer together")
+    try:
+        children = [relay_gate.next(), relay_gate.next()]
+        for child in children:
+            relay_gate.release(child["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        if not running.done():
+            agent.cancel()
+    assert (work / "created.txt").read_text(encoding="utf-8") == "created"
+    assert blocked.read_text(encoding="utf-8") == "blocked"
+    outputs = fixtures.tool_outputs(agent)
+    by_mode = {result["mode"]: result for result in outputs}
+    assert set(by_mode) == {"read_only", "read_write"}
+    created = str((work / "created.txt").resolve())
+    unreadable = str(blocked.resolve())
+    restricted = by_mode["read_only"]
+    assert restricted["status"] == "error" and restricted["underlying_status"] == "ok"
+    assert restricted["resume_id"] is None
+    for integrity in (restricted["integrity"], _full_integrity(restricted)):
+        assert integrity["status"] == "observed"
+        assert integrity["incomplete"] is True
+        assert integrity["reason_kind"] == "read_error"
+        assert integrity["concurrent_read_write_in_same_cwd"] is True
+        assert created in integrity["created"] and unreadable in integrity["unreadable"]
+        assert integrity["reason"]
+    writer = by_mode["read_write"]
+    assert writer["status"] == "ok" and "underlying_status" not in writer
+    for integrity in (writer["integrity"], _full_integrity(writer)):
+        assert integrity["status"] == "observed"
+        assert integrity["incomplete"] is True
+        assert integrity["reason_kind"] == "read_error"
+        assert integrity["concurrent_read_write_in_same_cwd"] is True
+        assert created in integrity["created"] and unreadable in integrity["unreadable"]
+        assert integrity["reason"]
 
 
 def test_default_timeout_module_hook_reaches_background_result(tmp_path, relay, monkeypatch):

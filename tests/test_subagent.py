@@ -2086,6 +2086,69 @@ def test_background_read_only_audit_distinguishes_overlapping_writes_from_child_
         assert not audit.get("concurrent_parent_activity_in_same_cwd")
 
 
+def test_background_read_only_overlapping_parent_read_stays_clean(job_session, relay_gate):
+    """A read-only parent command keeps a background restricted audit clean with parent overlap recorded."""
+    script = [
+        [call("subagent", 1, description="Read files", prompt="Inspect files", model="route",
+              background=True, mode="read_only"),
+         call("bash", 2, description="Read a probe file", command="cat probe.txt")],
+        [call("subagent_jobs", 3, action="wait")],
+        [say("finished")],
+    ]
+    agent, server, pool = job_session(script, file_tools={"enabled": True})
+    work = Path(agent.cfg["workdir"])
+    probe = work / "probe.txt"
+    probe.write_text("probe-content\n", encoding="utf-8")
+    before = {path.relative_to(work).as_posix(): path.read_bytes()
+              for path in work.rglob("*") if path.is_file()}
+    shell_started, allow_shell, shell_done = threading.Event(), threading.Event(), threading.Event()
+
+    def observe(kind, event):
+        if event.get("call_id") != "call_bash_2":
+            return
+        if kind == "tool_start":
+            shell_started.set()
+            allow_shell.wait(20)
+        elif kind == "tool_end":
+            shell_done.set()
+
+    agent.observer = observe
+    running = pool.submit(agent.submit, "Read while a background reader inspects the directory")
+    try:
+        assert shell_started.wait(20)
+        child = relay_gate.next()
+        allow_shell.set()
+        assert shell_done.wait(20)
+        relay_gate.release(child["pid"])
+        assert running.result(timeout=20) == ("replied", "finished")
+    finally:
+        allow_shell.set()
+        if not running.done():
+            agent.cancel()
+
+    after = {path.relative_to(work).as_posix(): path.read_bytes()
+             for path in work.rglob("*") if path.is_file()}
+    assert after == before
+    outputs = {item["call_id"]: item["output"] for item in server.requests[1]["input"]
+               if item.get("type") == "function_call_output"}
+    assert "probe-content" in outputs["call_bash_2"]
+    waited = job_call_result(server.requests[2]["input"], "subagent_jobs", 3)
+    assert waited["status"] == "ok"
+    result, = waited["completed"]
+    assert result["status"] == "ok" and result["resume_id"]
+    preview = result["integrity"]
+    assert preview["status"] == "clean" and preview["incomplete"] is False
+    assert preview["concurrent_parent_activity_in_same_cwd"] is True
+    assert preview["counts"] == {"created": 0, "modified": 0, "deleted": 0, "unreadable": 0}
+    assert preview["reason"]
+    full = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))["integrity"]
+    assert full["status"] == "clean" and full["incomplete"] is False
+    assert full["concurrent_parent_activity_in_same_cwd"] is True
+    assert not full.get("concurrent_read_write_in_same_cwd")
+    assert full["created"] == full["modified"] == full["deleted"] == full["unreadable"] == []
+    assert full["reason"]
+
+
 @pytest.mark.parametrize("edited_transcript,stop_before_request", [
     (False, False), (True, False), (True, True),
 ], ids=["unmodified", "rejected-edit", "rejected-edit-after-stop"])
@@ -3799,7 +3862,7 @@ def test_allow_delegation_contract_and_launch_guards(tmp_path, relay, provider, 
     else:
         assert "Do not delegate to another subagent." in trace["prompt"]
         assert trace["disable_subagent"] == "1"
-        assert trace["max_depth"] is None and trace["read_only"] is None and trace["depth"] == "1"
+        assert trace["max_depth"] is None and trace["read_only"] == "1" and trace["depth"] == "1"
     if provider == "Freehand":
         assert ("--no-subagent" in trace["provider_args"]) is (not allow)
     else:
@@ -3920,7 +3983,7 @@ def test_allow_delegation_preserves_explicit_route_restrictions(tmp_path, relay,
     launched = traces(relay)
     assert len(launched) == attempts
     assert all(trace["disable_subagent"] == "1" for trace in launched)
-    assert all(trace["max_depth"] is None and trace["read_only"] is None for trace in launched)
+    assert all(trace["max_depth"] is None and trace["read_only"] == "1" for trace in launched)
     if "--no-tools" in route_args:
         assert all(trace["disable_tools"] == "1" for trace in launched)
         assert all("--no-tools" in trace["provider_args"] for trace in launched)
@@ -3930,6 +3993,30 @@ def test_allow_delegation_preserves_explicit_route_restrictions(tmp_path, relay,
         with_ban = [trace for trace in launched if "--no-subagent" in trace["provider_args"]]
         without_ban = [trace for trace in launched if "--no-subagent" not in trace["provider_args"]]
         assert len(with_ban) == 1 and len(without_ban) == attempts - 1
+
+
+def test_no_tools_child_does_not_inherit_read_only_env_from_a_read_only_parent(
+        job_session, relay, monkeypatch):
+    """A read_only parent's environment must not leak its mode into a no_tools child."""
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+    models = {"route": {"provider": "Freehand", "model": "fh/model", "allow_delegation": True}}
+    script = [
+        [call("subagent", 1, description="No tools", prompt="no tools task", model="route",
+              mode="no_tools")],
+        [say("finished")],
+    ]
+    agent, server, pool = job_session(script, models, settings={"max_depth": 2})
+    assert agent.subagent_read_only is True and agent.read_only is False
+    assert pool.submit(agent.submit, "Delegate without tools").result(timeout=20) == (
+        "replied", "finished")
+    result = job_call_result(server.requests[1]["input"], "subagent", 1)
+    assert result["status"] == "ok"
+    trace, = traces(relay)
+    assert "Mode: no_tools" in trace["prompt"]
+    assert trace["read_only"] is None
+    assert trace["disable_tools"] == "1" and trace["disable_subagent"] == "1"
+    assert trace["max_depth"] is None and trace["depth"] == "1"
+    assert "--no-tools" in trace["provider_args"] and "--no-subagent" in trace["provider_args"]
 
 
 def _skewed_fstat(real_fstat, base, offset_ns=1_000_000_000):

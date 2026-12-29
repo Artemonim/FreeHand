@@ -1032,8 +1032,10 @@ def _launch_env(envelope: Path, state: _Call) -> dict[str, str]:
         env[_shellenv.ENV_DISABLE_SUBAGENT] = "1"
     else:
         env[_shellenv.ENV_SUBAGENT_MAX_DEPTH] = str(state.depth_limit)
-        if state.mode == "read_only":
-            env[_shellenv.ENV_SUBAGENT_READ_ONLY] = "1"
+    if state.mode == "read_only":
+        env[_shellenv.ENV_SUBAGENT_READ_ONLY] = "1"
+    else:
+        env.pop(_shellenv.ENV_SUBAGENT_READ_ONLY, None)
     env[_shellenv.ENV_SUBAGENT_DEPTH] = _child_depth()
     # * Both attempts keep the original tool ban when a legacy relay rejects --no-tools.
     if _freehand_tools_blocked(state):
@@ -1580,10 +1582,13 @@ def _integrity(state: _Call, after: _Snapshot | None) -> dict[str, Any]:
         if mixed:
             reasons.append("a writable subagent shared an overlapping directory during this audit")
         full["reason"] = ", ".join(filter(None, reasons))
+    # * Observed records evidence attribution, while incomplete still gates restricted results in _compose.
     if full["status"] == "changed" and observing:
         full["status"] = "observed"
-    elif full["status"] == "clean" and (parent or mixed):
+    elif full["status"] == "clean" and mixed:
         full["status"] = "observed"
+    elif full["status"] == "clean" and parent:
+        full["reason"] += "; no workspace changes were detected in the audit"
     return full
 
 
@@ -1600,7 +1605,7 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
         status = "violation"
         state.reason = ("working directory changed" + (f" ({state.reason})" if state.reason else ""))
     elif status == "ok" and state.mode in AUDITED and (
-            full["status"] == "incomplete" or (retried_acp and not _integrity_confirmed(full))):
+            full["incomplete"] or (retried_acp and not _integrity_confirmed(full))):
         status = "error"
         state.reason = "integrity audit incomplete"
     report = state.report or {}

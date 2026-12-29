@@ -303,6 +303,9 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
     if _subagent.tools_disabled():
         error = f"{call.name}: tools are disabled for this process; nothing was run"
         call.error_kind = "disabled"
+    elif getattr(agent, "subagent_read_only", False):
+        error = f"{call.name}: write and edit file tools are disabled in a read_only subagent; nothing was run"
+        call.error_kind = "disabled"
     elif not agent.cfg["file_tools"]["enabled"]:
         error = f"{call.name}: file tools are disabled; nothing was run"
         call.error_kind = "disabled"
