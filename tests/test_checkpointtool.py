@@ -13,11 +13,12 @@ import pytest
 from edit_helpers import (decoded_image_bytes, edit_transcript, expected_webp, image_data_url, journal_records,
                           make_png, read_transcript, request_notes, user_item)
 from fake_providers import FakeChat
-from fakes import FakeResponses, call, make_session, meta, say, send_json, send_sse
+from fakes import FakeResponses, call, make_session, meta, say, send_json, send_sse, signed_in_store
 from freehand import control, export, session
 from freehand.runtime import agent as agent_module
-from freehand.runtime import atomicfile, checkpointtool, compaction, providers, shellenv
-from freehand.runtime.agent import Agent
+from freehand.runtime import attachments, atomicfile, checkpointtool, cliff, compaction, providers, shellenv
+from freehand.runtime.agent import Agent, Cancelled
+from test_provider_http import route_https_to_loopback
 from test_providers import cutoff_server
 
 RESPONSES, CHAT = providers.RESPONSES, providers.CHAT
@@ -2071,5 +2072,712 @@ def test_t25_mixed_checkpoint_rejects_all_side_effects_and_solo_retry_works(tmp_
         assert_paired(provider, read_transcript(h))
         assert not (Path(agent.cfg["workdir"]) / "solo_side_effect.txt").exists()
         assert [b["title"] for b in _blocks_on_disk(h)] == ["Solo"]
+    finally:
+        srv.close()
+
+
+def _r5d_cliff_kind(body: dict) -> str:
+    tools = body.get("tools") or []
+    if len(tools) == 1:
+        spec = tools[0].get("function", tools[0])
+        if spec.get("name") == "checkpoint" and spec.get("parameters", {}).get("additionalProperties") is False:
+            return "cliff"
+    if not tools:
+        return "summary"
+    return "main"
+
+
+def _r5d_dsml_call(name: str, params: list[tuple[str, str]]) -> str:
+    bar = "\uff5c"
+    open_tag = f"<{bar}DSML{bar}"
+    close_tag = f"</{bar}DSML{bar}"
+    parts = [f"{open_tag} calls>", f'{open_tag} invoke name="{name}">']
+    for key, value in params:
+        parts.append(f'{open_tag} parameter name="{key}" string="true">{value}{close_tag} parameter>')
+    parts.append(f"{close_tag} invoke>{close_tag} calls>")
+    return "".join(parts)
+
+
+def _r5d_cliff_compact_entry(provider: str, summary: str, *, dsml: bool = False, **extra):
+    args = {"action": "compact", "summary": summary, **extra}
+    if dsml:
+        return {"content": _r5d_dsml_call("checkpoint", [(k, str(v)) for k, v in args.items()])}
+    return tool_call(provider, "checkpoint", 50, **args)
+
+
+def _r5d_cliff_usage(provider: str, state: dict):
+    def usage(body, *_):
+        kind = _r5d_cliff_kind(body)
+        inp = {"cliff": 11_111, "summary": 2222, "main": 4321}[kind]
+        out = 20
+        if kind == "cliff" and state.get("bad_cliff_usage"):
+            if state["bad_cliff_usage"] == "details":
+                bad_key = "prompt_tokens_details" if provider == CHAT else "input_tokens_details"
+                base = ({"prompt_tokens": inp, "completion_tokens": out} if provider == CHAT else
+                        {"input_tokens": inp, "output_tokens": out})
+                return {**base, bad_key: [1]}
+            inp = "N/A"
+        if kind == "summary" and state.get("bad_summary_usage"):
+            inp = "N/A"
+        state.setdefault("usage_log", []).append((kind, 0 if isinstance(inp, str) else inp))
+        if provider == CHAT:
+            return {"prompt_tokens": inp, "completion_tokens": out,
+                    "prompt_tokens_details": {"cached_tokens": 0}}
+        return {"input_tokens": inp, "output_tokens": out,
+                "input_tokens_details": {"cached_tokens": 0}}
+
+
+    return usage
+
+
+def _r5d_start_cliff_agent(tmp_path: Path, provider: str, srv, sub: str = "edge", **config):
+    compaction_cfg = {"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16384,
+                      **config.pop("compaction", {})}
+    opts = {
+        "provider": provider, "model": "fake-cliff-model" if provider == RESPONSES else "chat-cliff-model",
+        "auth": "none", "status_line": False, "context_window": 128_000,
+        "checkpoint_tool": {"enabled": True}, "compaction": compaction_cfg,
+    }
+    opts.update(config)
+    if opts.get("model") is None:
+        opts.pop("model", None)
+    h = make_session(tmp_path / sub, srv.url, **opts)
+    a = Agent(h)
+    a.log_to_stderr = False
+    a.start()
+    return h, a
+
+
+def _r5d_warm_for_cliff(h: Path, a: Agent, srv, provider: str, *, image_part: dict | None = None):
+    bodies = ["a1 " + "z" * 20000, "a2 " + "q" * 6000, "a3 " + "r" * 6000, "a4 short"]
+    for idx, text in enumerate(bodies):
+        srv.script.append(reply(provider, text))
+        prompt = "task four padded " + "u" * 1500 if idx == 3 else f"warm prompt {idx}"
+        images = [image_part] if idx == 0 and image_part is not None else None
+        assert a.submit(prompt, images=images) == ("replied", text)
+    a.meta["compaction_usage"] = {**compaction.usage_checkpoint(a), "tokens": 96_000}
+
+
+def _r5d_stage_edge(srv, entries: list) -> int:
+    n = len(srv.requests)
+    del srv.script[n:]
+    srv.script.extend(entries)
+    return n
+
+
+def _r5d_edge_counts(srv, start: int) -> dict[str, int]:
+    kinds = [_r5d_cliff_kind(b) for b in srv.requests[start:]]
+    return {name: kinds.count(name) for name in ("cliff", "summary", "main")}
+
+
+@pytest.mark.parametrize("provider,dsml", [
+    pytest.param(RESPONSES, False, id="responses"),
+    pytest.param(CHAT, False, id="chat-native"),
+    pytest.param(CHAT, True, id="chat-dsml"),
+])
+def test_r5d_cliff_success_wire_schema_choice_and_ephemeral_directive(tmp_path, provider, dsml):
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)(
+        [], usage=_r5d_cliff_usage(provider, {}))
+    try:
+        # * Seed an active checkpoint block so cliff validation must preserve its identity.
+        srv.script.extend([
+            tool_call(provider, "checkpoint", 1, action="add", title="KeepDesign", content="constraint body"),
+            reply(provider, "block added"),
+        ])
+        h, a = _r5d_start_cliff_agent(
+            tmp_path, provider, srv,
+            **({"model": "deepseek/deepseek-chat", "api_base": srv.url + "/v1"} if dsml else {}))
+        assert a.submit("create design block")[0] == "replied"
+        # * Build enough non-protected history for a valid compact cut.
+        warm_texts = ["a1 " + "z" * 20000, "a2 " + "q" * 6000, "a3 " + "r" * 6000, "a4 short"]
+        for idx, text in enumerate(warm_texts):
+            srv.script.append(reply(provider, text))
+            prompt = "task four padded " + "u" * 1500 if idx == 3 else f"warm {idx}"
+            assert a.submit(prompt) == ("replied", text)
+        a.meta["compaction_usage"] = {**compaction.usage_checkpoint(a), "tokens": 96_000}
+
+        block_ids_before = {b["id"] for b in _blocks_on_disk(h)}
+        assert len(block_ids_before) == 1
+        origin_ids_before = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        calls_before = a.meta["model_calls"]
+        input_before = a.meta["input_tokens"]
+        cost_before = a.meta["cost_usd"]
+
+        entry = _r5d_cliff_compact_entry(provider, "Cliff summary decisions", dsml=dsml)
+        start = _r5d_stage_edge(srv, [entry, reply(provider, "after cliff main")])
+        result = a.submit("edge task continues")
+
+        assert result == ("replied", "after cliff main")
+        counts = _r5d_edge_counts(srv, start)
+        assert counts == {"cliff": 1, "summary": 0, "main": 1}
+        cliff_body = next(b for b in srv.requests[start:] if _r5d_cliff_kind(b) == "cliff")
+        tools = cliff_body.get("tools") or []
+        assert len(tools) == 1
+        spec = tools[0].get("function", tools[0])
+        schema = spec["parameters"]
+        assert spec["name"] == "checkpoint"
+        assert set(schema["properties"]) == {"action", "summary"}
+        assert set(schema["required"]) == {"action", "summary"}
+        assert schema["properties"]["action"]["enum"] == ["compact"]
+        assert schema["properties"]["summary"]["minLength"] == 1
+        assert schema["additionalProperties"] is False
+        assert json.dumps(cliff_body, ensure_ascii=False).count(cliff.DIRECTIVE) == 1
+
+        if provider == RESPONSES:
+            assert cliff_body["tool_choice"] == {"type": "function", "name": "checkpoint"}
+            assert cliff_body["parallel_tool_calls"] is False
+            assert "max_output_tokens" in cliff_body
+        else:
+            assert cliff_body["tool_choice"] == "auto"
+
+        saved_txt = (h / "transcript.json").read_text(encoding="utf-8")
+        assert cliff.DIRECTIVE not in saved_txt
+        assert not any(cliff.DIRECTIVE in json.dumps(r, ensure_ascii=False)
+                       for r in journal_records(h, "user"))
+        after_origins = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        assert origin_ids_before <= after_origins and len(after_origins) == len(origin_ids_before) + 1
+        assert {b["id"] for b in _blocks_on_disk(h)} == block_ids_before
+        assert_paired(provider, read_transcript(h))
+        compact_receipts = [r for args, r in checkpoint_receipts(provider, a.items)
+                            if args.get("action") == "compact"]
+        assert len(compact_receipts) == 1 and compact_receipts[0]["status"] == "ok"
+        assert compact_receipts[0]["compacted_items"] > 0
+        assert not journal_records(h, "compaction")
+
+        # * Cliff and main usage both count toward cost, but only main sets the next context baseline.
+        assert a.meta["model_calls"] - calls_before == 2
+        assert a.meta["input_tokens"] - input_before == 11_111 + 4321
+        assert a.meta["last_context_tokens"] == 4321
+        assert a.meta["cost_usd"] > cost_before
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("mode", [
+    "text", "add", "extra_args", "empty_summary", "no_shrink", "incomplete", "refusal", "http400_tool_choice",
+    "http500_error",
+])
+def test_r5d_cliff_rejections_run_one_external_fallback_even_if_disabled(tmp_path, provider, mode):
+    if mode == "text":
+        cliff_entry = reply(provider, "plain prose instead of tool call")
+    elif mode == "add":
+        cliff_entry = tool_call(provider, "checkpoint", 50, action="add",
+                                title="RejectedBlock", content="must never be written")
+    elif mode == "extra_args":
+        cliff_entry = tool_call(provider, "checkpoint", 50, action="compact",
+                                summary="must not apply extra args", keep_recent_turns=0,
+                                fold_users=["f" * 32])
+    elif mode == "empty_summary":
+        cliff_entry = tool_call(provider, "checkpoint", 50, action="compact", summary="")
+    elif mode == "no_shrink":
+        cliff_entry = tool_call(provider, "checkpoint", 50, action="compact", summary="Q" * 40_000)
+    elif mode == "incomplete":
+        cliff_entry = (("response", {"status": "incomplete", "output": [say("cut off")]})
+                       if provider == RESPONSES else {"content": "cut off", "finish_reason": "length"})
+    elif mode == "refusal":
+        cliff_entry = (("response", {"status": "completed", "refusal": {"type": "refusal"}, "output": []})
+                       if provider == RESPONSES else
+                       ("json", {"content": "no", "refusal": {"type": "refusal", "refusal": "no"}}))
+    elif mode == "http500_error":
+        cliff_entry = ("error", 500, {"error": {"type": "server_error",
+                                               "message": "upstream service temporarily unavailable"}})
+    else:
+        cliff_entry = ("error", 400, {"error": {"type": "invalid_request_error",
+                                               "code": "invalid_request_error",
+                                               "message": "Invalid tool_choice value for this route"}})
+
+    state: dict = {}
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([], usage=_r5d_cliff_usage(provider, state))
+    try:
+        h, a = _r5d_start_cliff_agent(
+            tmp_path, provider, srv,
+            request_max_retries=4, overload_max_retries=4,
+            compaction={"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16384},
+        )
+        _r5d_warm_for_cliff(h, a, srv, provider)
+        origin_ids_before = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        blocks_before = copy.deepcopy(_blocks_on_disk(h))
+
+        # * A failed cliff service call goes straight to one external summary without cliff retries.
+        entries = [cliff_entry, reply(provider, "external summary body"), reply(provider, "main after fallback")]
+        start = _r5d_stage_edge(srv, entries)
+        result = a.submit("edge with non-ideal cliff response")
+
+        assert result == ("replied", "main after fallback")
+        counts = _r5d_edge_counts(srv, start)
+        assert counts["cliff"] == 1 and counts["main"] == 1 and counts["summary"] == 1
+        commits = journal_records(h, "compaction")
+        assert len(commits) == 1
+        assert commits[0]["reason"] == "overflow" and commits[0]["fallback"] is True
+        assert not journal_records(h, "compaction_failed")
+        assert_paired(provider, read_transcript(h))
+        origin_ids_after = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        assert origin_ids_before <= origin_ids_after
+
+        titles_after = {b["title"] for b in _blocks_on_disk(h)}
+        assert "RejectedBlock" not in titles_after
+        if mode == "add":
+            assert [b["title"] for b in _blocks_on_disk(h)] == [b["title"] for b in blocks_before]
+        assert not any(r.get("folded_users") for r in journal_records(h, "tool_result"))
+    finally:
+        srv.close()
+
+
+def test_r5d_cliff_no_fit_skips_cliff_and_uses_one_bounded_fallback(tmp_path):
+    state = {"in": 1000}
+    srv = FakeResponses([[say("a1 " + "z" * 12000)], [say("a2")],
+                         [say("external sum for oversized")], [say("main after nofit skip")]],
+                        usage=lambda b, k: {"input_tokens": 4321, "output_tokens": 20})
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv, context_window=32_768,
+                                      compaction={"enabled": False, "keep_recent_tokens": 400,
+                                                  "reserve_tokens": 16_384})
+        a.submit("w1")
+        state["in"] = 30_000
+        # * A padded warm prompt keeps the fallback cut non-split so one summary task is enough.
+        a.submit("task four padded " + "u" * 1500)
+        cp = compaction.usage_checkpoint(a)
+        a.meta["compaction_usage"] = {**cp, "tokens": 30_000}
+        start = _r5d_stage_edge(srv, [[say("external sum for oversized")], [say("main after nofit skip")]])
+
+        assert a.submit("edge above fit budget") == ("replied", "main after nofit skip")
+        assert _r5d_edge_counts(srv, start) == {"cliff": 0, "summary": 1, "main": 1}
+        assert len(journal_records(h, "compaction")) == 1
+    finally:
+        srv.close()
+
+
+def test_r5d_cliff_fallback_failure_is_bounded_context_full_without_loop(tmp_path):
+    srv = FakeResponses([])
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv)
+        _r5d_warm_for_cliff(h, a, srv, RESPONSES)
+        # * Once per-episode recovery succeeded, a further overflow ends context_full without another recovery.
+        overflow = ("error", 400, {"error": {"code": "context_length_exceeded",
+                                            "message": "maximum context length exceeded again"}})
+        start = _r5d_stage_edge(srv, [
+            [say("cliff declined with text")],
+            [say("one external recovery summary")],
+            overflow,
+            [say("must never be reached")],
+        ])
+        status, summary = a.submit("context still full after recovery")
+        assert status == "context_full" and isinstance(summary, str)
+        assert _r5d_edge_counts(srv, start) == {"cliff": 1, "summary": 1, "main": 1}
+        assert len(journal_records(h, "compaction")) == 1
+        assert not journal_records(h, "compaction_failed")
+        saved = json.dumps(read_transcript(h), ensure_ascii=False)
+        assert "task four padded" in saved and "context still full after recovery" in saved
+    finally:
+        srv.close()
+
+
+def test_r5d_cliff_no_shrink_candidate_and_failed_fallback_context_full(tmp_path):
+    # * Protected tiny user messages cannot shrink below the cliff threshold.
+    srv = FakeResponses([])
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv, context_window=32_768,
+                                      compaction={"enabled": False, "keep_recent_tokens": 100})
+        for i in range(3):
+            srv.script.append([say(f"ok {i}")])
+            assert a.submit(f"short {i}")[0] == "replied"
+        a.meta["compaction_usage"] = {**compaction.usage_checkpoint(a), "tokens": 20_000}
+        before_txt = (h / "transcript.json").read_text(encoding="utf-8")
+        start = _r5d_stage_edge(srv, [[call("checkpoint", 50, action="compact", summary="c")]])
+
+        status, _ = a.submit("tiny context forced above threshold")
+        assert status == "context_full"
+        counts = _r5d_edge_counts(srv, start)
+        assert counts["cliff"] == 1 and counts["main"] == 0
+        assert not journal_records(h, "compaction")
+        # * Failed recovery must preserve original user history rather than stripping it.
+        assert "short 0" in before_txt and "tiny context forced above threshold" in json.dumps(read_transcript(h))
+        after_users = [item_text(it) for it in read_transcript(h) if it.get("role") == "user"]
+        for expected_user in ("short 0", "short 1", "short 2", "tiny context forced above threshold"):
+            assert expected_user in after_users
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("kind", ["body_413", "media_413_retry_compact", "media_413_retry_413"])
+def test_r5d_cliff_payload_413_priority_and_media_retry_bound(tmp_path, provider, kind):
+    png = make_png(4, 5, b"cliff-old-media")
+    img_part = {"type": "input_image", "image_url": image_data_url(png)}
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([])
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, provider, srv)
+        if kind == "body_413":
+            _r5d_warm_for_cliff(h, a, srv, provider)
+            edge = [("error", 413, {"error": {"message": "request body exceeds size limit"}})]
+        else:
+            _r5d_warm_for_cliff(h, a, srv, provider, image_part=img_part)
+            if kind == "media_413_retry_compact":
+                edge = [
+                    ("error", 413, {"error": {"message": "image content exceeds size limit"}}),
+                    _r5d_cliff_compact_entry(provider, "cliff after single media omission"),
+                    reply(provider, "main after media cliff retry"),
+                ]
+            else:
+                edge = [
+                    ("error", 413, {"error": {"message": "image content exceeds size limit"}}),
+                    ("error", 413, {"error": {"message": "image content still exceeds size limit"}}),
+                ]
+        start = _r5d_stage_edge(srv, edge)
+        result = a.submit("edge media question")
+
+        if kind == "body_413":
+            assert result[0] == "payload_too_large"
+            assert _r5d_edge_counts(srv, start) == {"cliff": 1, "summary": 0, "main": 0}
+            assert not journal_records(h, "image_eviction")
+        elif kind == "media_413_retry_compact":
+            assert result == ("replied", "main after media cliff retry")
+            assert _r5d_edge_counts(srv, start) == {"cliff": 2, "summary": 0, "main": 1}
+            assert len(journal_records(h, "image_eviction")) == 1
+            cliff_bodies = [b for b in srv.requests[start:] if _r5d_cliff_kind(b) == "cliff"]
+            assert attachments.OMITTED in json.dumps(cliff_bodies[1], ensure_ascii=False)
+        else:
+            assert result[0] == "payload_too_large"
+            assert _r5d_edge_counts(srv, start) == {"cliff": 2, "summary": 0, "main": 0}
+            assert len(journal_records(h, "image_eviction")) == 1
+        assert not journal_records(h, "compaction")
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("malformed", ["token", "details"])
+def test_r5d_cliff_invalid_usage_runs_one_fallback_without_counting_bad_tokens(tmp_path, provider, malformed):
+    state = {"bad_cliff_usage": malformed}
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([],
+                                                                 usage=_r5d_cliff_usage(provider, state))
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, provider, srv)
+        _r5d_warm_for_cliff(h, a, srv, provider)
+        input_before = a.meta["input_tokens"]
+        calls_before = a.meta["model_calls"]
+        start = _r5d_stage_edge(srv, [
+            _r5d_cliff_compact_entry(provider, "unused invalid usage cliff"),
+            reply(provider, "summary after bad cliff usage"),
+            reply(provider, "main after bad cliff usage"),
+        ])
+        state["usage_log"] = []
+
+        assert a.submit("edge with broken cliff usage") == ("replied", "main after bad cliff usage")
+        counts = _r5d_edge_counts(srv, start)
+        assert counts["cliff"] == 1 and counts["main"] == 1 and counts["summary"] == 1
+        expected_input = sum(amt for kind, amt in state["usage_log"] if kind != "cliff")
+        expected_calls = sum(1 for kind, _ in state["usage_log"] if kind != "cliff")
+        assert a.meta["input_tokens"] - input_before == expected_input
+        assert a.meta["model_calls"] - calls_before == expected_calls
+        assert len(journal_records(h, "compaction")) == 1
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+def test_r5d_fallback_summary_malformed_usage_ends_context_full_without_main_retry(tmp_path, provider):
+    state = {"bad_summary_usage": True}
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([],
+                                                                 usage=_r5d_cliff_usage(provider, state))
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, provider, srv, context_window=None)
+        # * Unknown window disables predictive cliff, leaving one reactive force summary on overflow.
+        for i in range(4):
+            text = f"old summary source {i} " + "s" * (12_000 if i == 0 else 3000)
+            srv.script.append(reply(provider, text))
+            prompt = "task four padded " + "u" * 1500 if i == 3 else f"warm {i}"
+            assert a.submit(prompt) == ("replied", text)
+        start = _r5d_stage_edge(srv, [
+            ("error", 400, {"error": {"code": "context_length_exceeded", "message": "prompt is too long"}}),
+            reply(provider, "unused malformed usage summary"),
+        ])
+        input_before = a.meta["input_tokens"]
+
+        status, _ = a.submit("trigger overflow with bad summary usage")
+        assert status == "context_full"
+        assert _r5d_edge_counts(srv, start) == {"cliff": 0, "summary": 1, "main": 1}
+        # * Failed calls do not add input tokens or overwrite the last accepted usage baseline.
+        assert a.meta["input_tokens"] == input_before
+        assert not journal_records(h, "compaction")
+        assert journal_records(h, "compaction_failed")
+        saved = json.dumps(read_transcript(h), ensure_ascii=False)
+        assert "old summary source 0" in saved and "trigger overflow with bad summary usage" in saved
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+def test_r5d_cliff_cancel_before_commit_keeps_live_transcript(tmp_path, provider):
+    holder = {}
+
+    def cancel_inside_cliff(body):
+        holder["a"].cancel()
+        return _r5d_cliff_compact_entry(provider, "CANCELLED_CANDIDATE_SUMMARY") if provider == RESPONSES else (
+            _r5d_cliff_compact_entry(provider, "CANCELLED_CANDIDATE_SUMMARY"))
+
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([])
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, provider, srv)
+        _r5d_warm_for_cliff(h, a, srv, provider)
+        holder["a"] = a
+        start = _r5d_stage_edge(srv, [cancel_inside_cliff, reply(provider, "should not be reached")])
+        with pytest.raises(Cancelled):
+            a.submit("cancel during edge request")
+
+        assert _r5d_edge_counts(srv, start)["cliff"] == 1
+        assert _r5d_edge_counts(srv, start)["main"] == 0
+        assert "CANCELLED_CANDIDATE_SUMMARY" not in (h / "transcript.json").read_text(encoding="utf-8")
+        assert not journal_records(h, "compaction")
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("provider", PROVIDER_LIST)
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_r5d_cliff_rechecks_late_arrivals_without_second_cliff_or_extra_force(tmp_path, provider, size):
+    marker = f"LATE_ARRIVAL_{size.upper()}_UNIQUE"
+    late_text = marker if size == "small" else marker + " " + "x" * 90_000
+    window = 32_768 if size == "large" else 128_000
+    holder = {}
+
+    def cliff_with_arrival(body):
+        holder["a"].queue_message(late_text)
+        return _r5d_cliff_compact_entry(provider, "cliff summary before late arrival")
+
+    srv = (FakeResponses if provider == RESPONSES else FakeChat)([])
+    try:
+        h, a = _r5d_start_cliff_agent(
+            tmp_path, provider, srv, context_window=window,
+            compaction={"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16_384},
+        )
+        _r5d_warm_for_cliff(h, a, srv, provider)
+        cp_tokens = 17_000 if window == 32_768 else 96_000
+        a.meta["compaction_usage"] = {**compaction.usage_checkpoint(a), "tokens": cp_tokens}
+        holder["a"] = a
+        # * Script both external summary and main so per-kind callbacks tolerate extra service calls.
+        start = _r5d_stage_edge(srv, [
+            cliff_with_arrival,
+            reply(provider, "external summary after arrival"),
+            reply(provider, "main after arrival recovery"),
+        ])
+        # * Per-kind callbacks route summary and main replies independently of the request count.
+        def route_reply(body):
+            if _r5d_cliff_kind(body) == "summary":
+                return reply(provider, "external summary after arrival")
+            return reply(provider, "main after arrival recovery")
+
+        srv.script[start + 1:] = [route_reply, route_reply]
+
+        assert a.submit("edge with concurrent arrival") == ("replied", "main after arrival recovery")
+        counts = _r5d_edge_counts(srv, start)
+        assert counts["cliff"] == 1 and counts["main"] == 1
+        if size == "small":
+            assert counts["summary"] == 0 and not journal_records(h, "compaction")
+        else:
+            assert counts["summary"] >= 1 and len(journal_records(h, "compaction")) == 1
+        main_body = next(b for b in reversed(srv.requests[start:]) if _r5d_cliff_kind(b) == "main")
+        wire_text = json.dumps(main_body, ensure_ascii=False)
+        assert marker in wire_text and marker in json.dumps(read_transcript(h), ensure_ascii=False)
+        assert not a.has_pending_input()
+    finally:
+        srv.close()
+
+
+def test_r5d_checkpoint_disabled_and_unknown_window_and_vanilla_skip_cliff(tmp_path, monkeypatch):
+    # * With checkpoint_tool disabled the edge path uses one external fallback and no cliff.
+    srv = FakeResponses([[say("a1 " + "z" * 20000)], [say("a2 short")],
+                         [say("fallback without checkpoint")], [say("main without checkpoint")]])
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv, context_window=128_000,
+                                      checkpoint_tool={"enabled": False})
+        a.submit("w1")
+        a.submit("task four padded " + "u" * 1500)
+        a.meta["compaction_usage"] = {**compaction.usage_checkpoint(a), "tokens": 96_000}
+        start = _r5d_stage_edge(srv, [
+            [say("fallback without checkpoint")], [say("main without checkpoint")]])
+        assert a.submit("edge with checkpoint disabled")[0] == "replied"
+        assert _r5d_edge_counts(srv, start) == {"cliff": 0, "summary": 1, "main": 1}
+        assert len(journal_records(h, "compaction")) == 1
+    finally:
+        srv.close()
+
+    # * An unknown context window never triggers predictive cliff even when checkpoint_tool is enabled.
+    srv_unknown = FakeResponses([[say("plain main without window")]])
+    try:
+        h2, a2 = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv_unknown, sub="unknown-win",
+                                        context_window=None)
+        assert a2.submit("unknown window prompt") == ("replied", "plain main without window")
+        assert _r5d_edge_counts(srv_unknown, 0) == {"cliff": 0, "summary": 0, "main": 1}
+        assert not journal_records(h2, "compaction")
+    finally:
+        srv_unknown.close()
+
+    # * Vanilla mode keeps reactive emergency recovery with zero predictive cliff requests.
+    monkeypatch.setenv("FREEHAND_VANILLA", "1")
+    srv_van = FakeResponses([])
+    try:
+        h3, a3 = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv_van, sub="vanilla-edge",
+                                        context_window=200_000,
+                                        compaction={"enabled": False, "keep_recent_tokens": 400,
+                                                    "reserve_tokens": 16_384})
+        warm_texts = ["a1 " + "z" * 20000, "a2 " + "q" * 6000, "a3 " + "r" * 6000, "a4 short"]
+        for idx, text in enumerate(warm_texts):
+            srv_van.script.append([say(text)])
+            prompt = "task four padded " + "u" * 1500 if idx == 3 else f"vanilla warm {idx}"
+            assert a3.submit(prompt) == ("replied", text)
+        start = _r5d_stage_edge(srv_van, [
+            ("error", 400, {"error": {"code": "context_length_exceeded", "message": "prompt is too long"}}),
+            [say("vanilla summary")], [say("vanilla after recovery")],
+        ])
+        result = a3.submit("vanilla overflow")
+        assert result == ("replied", "vanilla after recovery")
+        assert _r5d_edge_counts(srv_van, start) == {"cliff": 0, "summary": 1, "main": 2}
+        assert len(journal_records(h3, "compaction")) == 1
+    finally:
+        srv_van.close()
+
+
+def test_r5d_payload_413_on_external_summary_does_not_recompact_or_evict_images(tmp_path):
+    png = make_png(4, 5, b"unrelated-to-summary-img")
+    img_part = {"type": "input_image", "image_url": image_data_url(png)}
+    srv = FakeResponses([])
+    try:
+        h, a = _r5d_start_cliff_agent(
+            tmp_path, RESPONSES, srv, context_window=None,
+            compaction={"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16_384},
+        )
+        bodies = ["a1 " + "z" * 20000, "a2 " + "q" * 6000, "a3 " + "r" * 6000, "a4 short"]
+        for idx, text in enumerate(bodies):
+            srv.script.append([say(text)])
+            prompt = "task four padded " + "u" * 1500 if idx == 3 else f"img warm {idx}"
+            images = [img_part] if idx == 0 else None
+            assert a.submit(prompt, images=images) == ("replied", text)
+        imgs_before = sum(1 for it in read_transcript(h) if '"input_image"' in json.dumps(it))
+        start = _r5d_stage_edge(srv, [
+            ("error", 400, {"error": {"code": "context_length_exceeded",
+                                      "message": "maximum context length exceeded"}}),
+            ("error", 413, {"error": {"message": "request body exceeds size limit"}}),
+            [say("must not retry main after summary payload failure")],
+        ])
+        result = a.submit("main overflow then summary 413")
+
+        assert result[0] == "payload_too_large"
+        assert _r5d_edge_counts(srv, start) == {"cliff": 0, "summary": 1, "main": 1}
+        assert not journal_records(h, "compaction")
+        assert len(journal_records(h, "compaction_failed")) == 1
+        assert not journal_records(h, "image_eviction")
+        after_items = read_transcript(h)
+        imgs_after = sum(1 for it in after_items if '"input_image"' in json.dumps(it))
+        saved = json.dumps(after_items, ensure_ascii=False)
+        assert attachments.OMITTED not in saved and imgs_before >= 1 and imgs_after == imgs_before
+        assert "task four padded" in saved and "main overflow then summary 413" in saved
+    finally:
+        srv.close()
+
+
+def test_r5d_cliff_rearms_only_after_real_shrink_and_new_growth(tmp_path):
+    state = {"main_in": 1000}
+
+    def usage(body, _k):
+        kind = _r5d_cliff_kind(body)
+        inp = 11_111 if kind == "cliff" else (2222 if kind == "summary" else state["main_in"])
+        return {"input_tokens": inp, "output_tokens": 20}
+
+    srv = FakeResponses([], usage=usage)
+    try:
+        h, a = _r5d_start_cliff_agent(tmp_path, RESPONSES, srv)
+        _r5d_warm_for_cliff(h, a, srv, RESPONSES)
+
+        # * A successful predictive cliff is followed by a main request with a small reported usage.
+        start1 = _r5d_stage_edge(srv, [
+            [call("checkpoint", 60, action="compact", summary="first real cliff shrink")],
+            [say("main after first cliff")],
+        ])
+        assert a.submit("first edge episode")[0] == "replied"
+        assert _r5d_edge_counts(srv, start1) == {"cliff": 1, "summary": 0, "main": 1}
+
+        # * Below-threshold turns stay quiet and a later reported usage baseline sets up the next crossing.
+        state["main_in"] = 96_000
+        start2 = _r5d_stage_edge(srv, [[say("ordinary main before new crossing")]])
+        assert a.submit("between episodes")[0] == "replied"
+        assert _r5d_edge_counts(srv, start2) == {"cliff": 0, "summary": 0, "main": 1}
+
+        # * Re-arming after real shrink allows one fresh cliff on a later crossing.
+        start3 = _r5d_stage_edge(srv, [
+            [call("checkpoint", 61, action="compact", summary="second cliff after fresh growth")],
+            [say("main after second cliff")],
+        ])
+        assert a.submit("second edge episode")[0] == "replied"
+        assert _r5d_edge_counts(srv, start3) == {"cliff": 1, "summary": 0, "main": 1}
+        assert_paired(RESPONSES, read_transcript(h))
+        receipts = [r for r in journal_records(h, "tool_result") if r.get("tool") == "checkpoint"]
+        assert len(receipts) == 2 and all(r.get("status") == "ok" for r in receipts)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("auth_mode,named_key,expected_auth", [
+    pytest.param("chatgpt", False, "chatgpt", id="auth-chatgpt"),
+    pytest.param("auto", False, "chatgpt", id="auth-auto-signin"),
+    pytest.param("api_key", True, "api_key", id="auth-api-key-control"),
+    pytest.param("auto", True, "api_key", id="auth-auto-named-key"),
+])
+def test_signin_cap_plan_skips_cliff_to_external_summary_and_api_key_cliffs(
+    tmp_path, isolated_home, monkeypatch, auth_mode, named_key, expected_auth,
+):
+    """SIGNIN-CAP: ChatGPT sign-in has no supported hard output cap, so cliff is skipped locally to 1× fallback."""
+    plan_token = "fake-signin-cap-plan-token"
+    key_token = "fake-signin-cap-api-key"
+    is_plan = expected_auth == "chatgpt"
+    monkeypatch.setenv("SIGNIN_CAP_TEST_KEY", key_token)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    signed_in_store(isolated_home, access=plan_token)
+    srv = FakeResponses([], usage=lambda b, k: {
+        "input_tokens": 4321, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 0},
+    })
+    try:
+        route_https_to_loopback(srv, monkeypatch, "api.openai.com")
+        h, a = _r5d_start_cliff_agent(
+            tmp_path, RESPONSES, srv, auth=auth_mode, api_base="https://api.openai.com/v1",
+            api_key_env="SIGNIN_CAP_TEST_KEY" if named_key else None, max_output_tokens=4096,
+        )
+        _r5d_warm_for_cliff(h, a, srv, RESPONSES)
+        origin_ids_before = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        items_count_before = len(a.items)
+
+        entries = ([[say("external summary after local signin skip")], [say("main after signin fallback")]]
+                   if is_plan else
+                   [[call("checkpoint", 60, action="compact", summary="Bounded API-key cliff summary")],
+                    [say("main after api-key cliff")]])
+        start = _r5d_stage_edge(srv, entries)
+        expected_reply = "main after signin fallback" if is_plan else "main after api-key cliff"
+
+        result = a.submit("edge request at the shared cliff threshold")
+
+        bodies = srv.requests[start:]
+        assert meta(h)["auth"] == expected_auth
+        assert [_r5d_cliff_kind(b) for b in bodies] == (["summary", "main"] if is_plan else ["cliff", "main"])
+        assert not journal_records(h, "model_error")
+        assert not journal_records(h, "compaction_failed")
+        for body, headers in zip(bodies, srv.headers[start:], strict=True):
+            assert headers["Authorization"] == f"Bearer {plan_token if is_plan else key_token}"
+        for body in srv.requests:
+            assert body["store"] is False and body["stream"] is True
+            if is_plan:
+                assert "max_output_tokens" not in body
+        if is_plan:
+            commits = journal_records(h, "compaction")
+            assert len(commits) == 1 and commits[0]["reason"] == "overflow" and commits[0]["fallback"] is True
+            assert len(a.items) < items_count_before
+            assert any("external summary after local signin skip" in item_text(it) for it in read_transcript(h))
+        else:
+            cap = bodies[0].get("max_output_tokens")
+            assert type(cap) is int and 0 < cap <= 4096
+        assert result == ("replied", expected_reply)
+        origin_ids_after = {e["msg_id"] for e in a.meta["user_origins"]["entries"]}
+        assert origin_ids_before <= origin_ids_after
+        assert_paired(RESPONSES, read_transcript(h))
     finally:
         srv.close()

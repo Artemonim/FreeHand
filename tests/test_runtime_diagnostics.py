@@ -1569,3 +1569,77 @@ def test_timer_disabled_list_error_kind_and_diagnostics(tmp_path):
     assert diag["tool_calls_by_name"] == {"timer": 1}
     assert diag["tool_errors_by_name"] == {"timer": {"total": 1, "by_kind": {"disabled": 1}}}
     assert diag["compactions"] == 0
+
+
+@pytest.mark.parametrize("wire_format,malformed_kind", [
+    ("responses", "token_count"),
+    ("responses", "details"),
+    ("chat", "token_count"),
+    ("chat", "details"),
+])
+def test_malformed_main_usage_is_terminal_error_without_retry_or_counter_loss(
+        tmp_path, wire_format, malformed_kind):
+    counter = {"n": 0}
+
+    def usage(*_args):
+        k = counter["n"]
+        counter["n"] += 1
+        if wire_format == "chat":
+            body = {"prompt_tokens": 500, "completion_tokens": 25,
+                    "prompt_tokens_details": {"cached_tokens": 40},
+                    "completion_tokens_details": {"reasoning_tokens": 5}}
+        else:
+            body = {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 40},
+                    "output_tokens": 25, "output_tokens_details": {"reasoning_tokens": 5}}
+        if k >= 1:
+            token_key = "prompt_tokens" if wire_format == "chat" else "input_tokens"
+            key = token_key if malformed_kind == "token_count" else token_key + "_details"
+            body[key] = "N/A" if malformed_kind == "token_count" else [1]
+        return body
+
+    if wire_format == "chat":
+        srv = FakeChat([{"content": "warm usage answer"}, {"content": "broken usage answer"},
+                        {"content": "unexpected extra call"}], usage=usage)
+    else:
+        srv = FakeResponses([[say("warm usage answer")], [say("broken usage answer")],
+                             [say("unexpected extra call")]], usage=usage)
+    try:
+        cfg = {"auth": "none", "request_max_retries": 4, "stream_max_retries": 4,
+               "compaction": {"enabled": False}, "checkpoint_tool": {"enabled": False}}
+        if wire_format == "chat":
+            cfg.update(provider="openai-chat", model="some/model")
+        agent = _new_agent(tmp_path, srv, name="usage-f1", **cfg)
+        sleeps = []
+        agent._sleep = sleeps.append
+
+        assert agent.submit("warmup usage question") == ("replied", "warm usage answer")
+        counter_keys = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
+                        "reasoning_tokens", "cost_usd")
+        before = {key: agent.meta[key] for key in counter_keys}
+        assert before["input_tokens"] > 0 and before["output_tokens"] > 0
+
+        status, summary = agent.submit("malformed usage question")
+        assert status == "error" and status != "context_full"
+        assert isinstance(summary, str) and summary
+        # * One warmup request plus the single failed main request: no retries, summary, or cliff.
+        assert len(srv.requests) == 2
+        assert not sleeps and not _rows(agent.h, "model_retry_wait")
+        assert not _rows(agent.h, "model_retry") and not agent.meta.get("model_retry")
+        assert not _rows(agent.h, "compaction")
+
+        saved_meta = json.loads((agent.h / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert agent.meta["status"] == saved_meta["status"] == "error"
+        assert saved_meta["finish_summary"] == summary
+        for key in counter_keys:
+            assert agent.meta[key] == before[key]
+            assert saved_meta[key] == before[key]
+
+        turn_ends = _rows(agent.h, "turn_end")
+        assert turn_ends and turn_ends[-1]["status"] == "error"
+        assert any(r.get("terminal") is True for r in _rows(agent.h, "model_error"))
+
+        saved_items = json.loads((agent.h / "transcript.json").read_text(encoding="utf-8"))["items"]
+        persisted = json.dumps(saved_items, ensure_ascii=False)
+        assert "warmup usage question" in persisted and "malformed usage question" in persisted
+    finally:
+        srv.close()

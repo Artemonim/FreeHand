@@ -110,11 +110,22 @@ class FakeResponses:
                 else:
                     output = srv.script[k](body) if callable(srv.script[k]) else srv.script[k]
                 if isinstance(output, tuple) and output and output[0] == "error":
-                    send_json(self, output[1], output[2])
+                    send_json(self, output[1], output[2], output[3] if len(output) > 3 else None)
+                    return
+                if isinstance(output, tuple) and output and output[0] == "raw":
+                    data = output[2].encode("utf-8") if isinstance(output[2], str) else output[2]
+                    self.send_response(output[1])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 if isinstance(output, tuple) and output and output[0] == "sse":
                     send_sse(self, output[1], headers=output[2] if len(output) > 2 else None)
                     return
+                overrides = dict(output[1]) if isinstance(output, tuple) and output and output[0] == "response" else {}
+                if overrides:
+                    output = overrides.get("output") or []
                 output = [{"type": "reasoning", "id": f"rs{k}", "summary": [],
                            "encrypted_content": f"enc{k}"}] + list(output)
                 usage = srv.usage(body, k) if callable(srv.usage) else dict(srv.usage) if srv.usage is not None else {
@@ -123,6 +134,7 @@ class FakeResponses:
                 }
                 resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": output,
                         "usage": usage}
+                resp.update(overrides)
                 if body.get("stream"):
                     send_sse(self, stream_events(resp))
                 else:

@@ -106,7 +106,7 @@ class FakeResponsesWS:
                     spec = entry if isinstance(entry, dict) else {"output": entry}
                     k += 1
                     resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": spec["output"],
-                            "usage": {"input_tokens": 100, "output_tokens": 5}}
+                            "usage": spec.get("usage") or {"input_tokens": 100, "output_tokens": 5}}
                     events = list(stream_events(resp))
                     for ev in events[:-1]:
                         send(ev)
@@ -126,7 +126,7 @@ class FakeResponsesWS:
                     if steer and spec.get("continue") is not None:
                         k += 1
                         nxt = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": spec["continue"],
-                               "usage": {"input_tokens": 120, "output_tokens": 3}}
+                               "usage": spec.get("continue_usage") or {"input_tokens": 120, "output_tokens": 3}}
                         for ev in stream_events(nxt):
                             send(ev)
 

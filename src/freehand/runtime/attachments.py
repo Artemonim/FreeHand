@@ -265,8 +265,68 @@ def links(root: Path, refs: list[dict[str, Any]]) -> str:
     return "".join(reference(ref) for ref in refs)
 
 
+OMITTED = "[image omitted: provider payload size limit]"
+
+
+def _active_slots(item: dict[str, Any], provider: str, order: list[str]) -> list[int]:
+    """Oldest-first omission leaves a suffix, even when consecutive slots have identical bytes."""
+    parts = list(content._image_parts(item, provider))
+    start = len(order) - len(parts)
+    blocks = item.get("content")
+    if start < 0 or not isinstance(blocks, list):
+        raise ValueError("cannot match image slots")
+    if start:
+        slots = blocks[-len(order):]
+        if (len(slots) != len(order) or any(providers._plain([p]) != OMITTED for p in slots[:start])
+                or slots[start:] != parts):
+            raise ValueError("cannot verify omitted image slots")
+    local = []
+    for index, part in enumerate(parts, start):
+        key, _, state = content._classify_image(part, provider)
+        if state == "inline":
+            local.append(index)
+        else:
+            key = "external:" + content.sha(key.encode("utf-8", "surrogatepass"))
+        if key != order[index]:
+            raise ValueError("changed image slot")
+    return local
+
+
 def replay_caption(anchor: str, receipt: str) -> str:
     return f"[harness] session_history {anchor} {receipt}"
+
+
+def replay_captions(events: dict[str, dict[str, Any]]) -> dict[str, tuple[str, list[str]]]:
+    """A history lookup is as old as its own delivery, not the original image it recalls."""
+    result = {}
+    for ref, event in events.items():
+        anchor = event.get("anchor")
+        if (event["kind"] == "tool_result" and event.get("tool") == "session_history" and event.get("ok") is True
+                and message_ids.valid(anchor) and anchor in events):
+            keys = [r["sha256"] for r in metadata(events[anchor])]
+            if keys:
+                result[replay_caption(anchor, ref)] = ref, keys
+    return result
+
+
+def replay_receipt(item: dict[str, Any], provider: str, captions: dict[str, tuple[str, list[str]]]) -> str | None:
+    """Match the exact journal caption separately from the text replacing any omitted slots."""
+    blocks = item.get("content")
+    if item.get("role") != "user" or not captions:
+        return None
+    text = providers._plain(blocks)
+    if replay := captions.get(text):
+        receipt, hashes = replay
+        if [key for key, _, _ in content._images([item], provider)] != ["bytes:" + sha for sha in hashes]:
+            raise ValueError("cannot verify the recalled images of a message")
+        return receipt
+    if not isinstance(blocks, list) or not (replay := captions.get(providers._plain(blocks[:1]))):
+        return None
+    receipt, hashes = replay
+    if len(blocks) != len(hashes) + 1:
+        raise ValueError("cannot verify the recalled images of a message")
+    _active_slots(item, provider, ["bytes:" + sha for sha in hashes])
+    return receipt
 
 
 def folded_replays(agent: Any, items: list[dict[str, Any]], originals: set[int], folds: list[str]) -> set[int]:
@@ -280,16 +340,10 @@ def folded_replays(agent: Any, items: list[dict[str, Any]], originals: set[int],
     events = message_ids.visible_records(
         agent.log_dir / "journal.jsonl", ("tool_result",),
         select=lambda e: e.get("tool") == "session_history" and e.get("ok") is True and e.get("anchor") in anchors)
-    captions = {replay_caption(e["anchor"], e["msg_id"]): anchors[e["anchor"]] for e in events}
+    captions = {replay_caption(e["anchor"], e["msg_id"]): (e["msg_id"], anchors[e["anchor"]]) for e in events}
     retired = set()
     for index, item in enumerate(items):
-        if index in originals or item.get("role") != "user":
-            continue
-        expected = captions.get(providers._plain(item.get("content")))
-        if expected:
-            keys = [key for key, _, _ in content._images([item], agent.provider.name)]
-            if keys != ["bytes:" + sha for sha in expected]:
-                raise ValueError("cannot verify the recalled images of a folded message")
+        if index not in originals and replay_receipt(item, agent.provider.name, captions):
             retired.add(index)
     return retired
 
@@ -443,10 +497,17 @@ class CheckpointImages:
             import manual_images
         entries = agent.meta["user_origins"]["entries"]
         # * A refreshed preamble changes the active digest even when recent attachments remain inline.
-        users = {i: entries[n]["attachments"] for i, n in matched.items()
-                 if i < len(items) and "attachments" in entries[n]
-                 and any(content._classify_image(p, agent.provider.name)[2] == "inline"
-                         for p in content._image_parts(items[i], agent.provider.name))}
+        users = {}
+        for i, n in matched.items():
+            entry = entries[n]
+            if i >= len(items) or "attachments" not in entry or not any(
+                    state == "inline" for _, _, state in content._images([items[i]], agent.provider.name)):
+                continue
+            order = entry.get("image_order", ["bytes:" + sha for sha in entry["images"]])
+            slots = _active_slots(items[i], agent.provider.name, order)
+            local = [j for j, key in enumerate(order) if key.startswith("bytes:")]
+            refs = dict(zip(local, entry["attachments"], strict=True))
+            users[i] = [refs[j] for j in slots]
         bound = manual_images.positions(agent.meta.get("manual_images", []), items, agent.provider.name)
         manual = {}
         labels = set()

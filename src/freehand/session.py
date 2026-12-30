@@ -286,6 +286,13 @@ def fit_effort(effort: Any, efforts: list[str]) -> Any:
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
+def _model_window(config: dict[str, Any], model: str, models: dict[str, Any] | None = None) -> int | None:
+    extra = config.get("request_extra")
+    if config.get("provider") == providers.CHAT and isinstance(extra, dict):
+        model = extra.get("model") or model
+    return context_window(model, cache=models, provider=config.get("provider"), api_base=config.get("api_base"))
+
+
 def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] | None = None,
                   effort_tables: list[dict[str, dict[str, str]]] | None = None) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
@@ -300,8 +307,7 @@ def model_changes(config: dict[str, Any], model: str, *, models: dict[str, Any] 
         # * Per-model options cannot replace a connection's service, credential or session identity.
         changed.update({k: v for k, v in (options.get(model) or {}).items() if k in changed and v is not None})
     if not changed.get("context_window"):
-        changed["context_window"] = context_window(model, cache=models, provider=config.get("provider"),
-                                                   api_base=config.get("api_base"))
+        changed["context_window"] = _model_window({**config, **changed}, model, models)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model, tables=effort_tables))
     if fitted != effort:
@@ -443,7 +449,20 @@ def _connection_model_options(settings: dict[str, Any], provider: str, target: s
     return {"model_options": options, **chat_defaults(matches[0])}
 
 
-apply_chat_overrides = routes.apply_chat_overrides
+def apply_chat_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    """Resolve automatic windows after explicit model choices remove inherited Chat overrides."""
+    routes.apply_chat_overrides(config, overrides)
+    if (config.get("provider") != providers.CHAT or not {"model", "request_extra"}.intersection(overrides)
+            or "context_window" in overrides):
+        return
+    model = config["model"]
+    defaults = config.get("model_defaults") or {}
+    options = (config.get("model_options") or {}).get(model) or {}
+    # * Legacy snapshots without defaults cannot distinguish a user limit from an inferred one.
+    if "context_window" not in defaults and config.get("context_window"):
+        return
+    config["context_window"] = (options.get("context_window") or defaults.get("context_window")
+                                or _model_window(config, model))
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
@@ -500,9 +519,6 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     model = str(overrides.get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides)
-    if "context_window" not in config and config.get("model"):
-        config["context_window"] = context_window(str(config["model"]), provider=config.get("provider"),
-                                                  api_base=config.get("api_base"))
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     apply_chat_overrides(config, overrides)
     # * A named key or sign-in mode would otherwise be reused unconditionally at the new address.

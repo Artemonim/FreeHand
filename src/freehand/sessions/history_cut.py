@@ -64,6 +64,7 @@ def baseline(meta: dict[str, Any], original: list[dict[str, Any]], provider: str
             selected["rolling_summary"] = registry["rolling_summary"]
         result["user_origins"] = selected
         result.pop("compaction_usage", None)
+        result.pop("context_notice", None)
     retained = original if keep is None else [original[i] for i in sorted(keep)]
     manual_images.retain(result, original, retained, provider)
     for key in ("rollback_manual_images", "rollback_user_origins", "rollback_cards", "pending_edit_report",

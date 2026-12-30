@@ -60,6 +60,14 @@ class FakeChat(_Server):
             if isinstance(entry, tuple) and entry and entry[0] == "error":
                 send_json(handler, entry[1], entry[2], entry[3] if len(entry) > 3 else None)
                 return
+            if isinstance(entry, tuple) and entry and entry[0] == "raw":
+                data = entry[2].encode("utf-8") if isinstance(entry[2], str) else entry[2]
+                handler.send_response(entry[1])
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+                return
             u = usage(body) if callable(usage) else dict(usage) if usage is not None else {
                 "prompt_tokens": 1000 + k, "completion_tokens": 30,
                 "prompt_tokens_details": {"cached_tokens": 800}, "completion_tokens_details": {"reasoning_tokens": 5},
@@ -67,6 +75,8 @@ class FakeChat(_Server):
             if isinstance(entry, tuple) and entry[0] == "json":
                 e = entry[1]
                 msg = {"role": "assistant", "content": e.get("content")}
+                if "refusal" in e:
+                    msg["refusal"] = e["refusal"]
                 if e.get("tool_calls"):
                     msg["tool_calls"] = [{"id": f"call_{k}_{n}", "type": "function",
                                           "function": {"name": t[0], "arguments": json.dumps(t[1])},

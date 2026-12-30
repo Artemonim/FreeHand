@@ -12,7 +12,7 @@ from typing import Any, TextIO
 
 from freehand import __version__, export, hooks, session, usercommands
 from freehand.runtime import filetools
-from freehand.runtime.agent import COMMAND_TOOLS, Agent, Cancelled, SessionBusy, SessionConfigError
+from freehand.runtime.agent import COMMAND_TOOLS, HEADLESS_FAILURES, Agent, Cancelled, SessionBusy, SessionConfigError
 from freehand.textutil import clean, compaction_note, duration, edit_note, kfmt, past_tense, status_text, viewed_note
 
 JSON_SCHEMA = 1
@@ -60,7 +60,8 @@ class JsonEvents:
                        "call_id": data.get("call_id")})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
+                      "repetition_loop"):
             self.emit({"type": kind, **data})
 
 
@@ -459,7 +460,7 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
                                                display=original, source=original, preamble=preamble)
             if status == "done":
                 status = "replied"
-            rc = 1 if status in ("error", "stopped_usage_limit") else 0
+            rc = 1 if status in HEADLESS_FAILURES else 0
     except (SessionBusy, SessionConfigError) as exc:
         print(clean(exc), file=stderr, flush=True)
         if isinstance(renderer, JsonEvents):
@@ -475,6 +476,7 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
     meta = agent.meta
     if isinstance(renderer, JsonEvents):
         renderer.emit({"type": "result", "status": status, "summary": summary,
+                       **(agent._turn_error if status == "error" else {}),
                        "session": str(session_dir), "model": agent.cfg.get("model"),
                        "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
                                                           "cache_write_tokens", "output_tokens", "reasoning_tokens",

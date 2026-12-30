@@ -11,8 +11,10 @@ import json
 from typing import Any
 
 if __package__:
-    from . import timers
+    from . import errors, shellenv, timers
 else:
+    import errors
+    import shellenv
     import timers
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
@@ -137,20 +139,50 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _request_fingerprint(agent: Any, items: list[dict[str, Any]]) -> str:
+    cfg = agent.cfg
+    fields = [cfg.get("model"), agent.provider.name, cfg.get("api_base"), cfg.get("send_reasoning"),
+              cfg.get("request_extra"), agent.prompt, agent.tools]
+    # * The first reasoning_details in a new tail can make Chat resend reasoning throughout the prefix.
+    if agent.provider.name == "openai-chat" and not shellenv.vanilla_enabled():
+        fields.append(agent.provider.reasoning_policy(cfg, items))
+    return fingerprint(fields)
+
+
 def usage_checkpoint(agent: Any) -> dict[str, Any]:
     return {"count": len(agent.items), "prefix": fingerprint(agent.items),
-            "request": fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])}
+            "request": _request_fingerprint(agent, agent.items)}
 
 
-def context_tokens(agent: Any) -> int:
-    baseline = agent.meta.get("compaction_usage") or {}
+def has_messages_override(agent: Any) -> bool:
+    """A fixed Chat message list cannot shrink when the local transcript changes."""
+    extra = agent.cfg.get("request_extra")
+    return (agent.provider.name == "openai-chat" and not shellenv.vanilla_enabled()
+            and isinstance(extra, dict) and "messages" in extra)
+
+
+def estimate_history(agent: Any, items: list[dict[str, Any]], start: int = 0) -> int:
+    """Count sent reasoning, not private fields retained for later route changes."""
+    if agent.provider.name == "openai-chat" and not shellenv.vanilla_enabled():
+        return estimate(agent.provider.history(agent.cfg, items, estimate_from=start))
+    return estimate(items[start:] if start else items)
+
+
+def estimate_context(agent: Any, items: list[dict[str, Any]]) -> int:
+    """A rewritten history cannot borrow usage from a different request prefix."""
+    return estimate(agent.prompt) + estimate(agent.tools) + estimate_history(agent, items)
+
+
+def context_tokens(agent: Any, items: list[dict[str, Any]] | None = None) -> int:
+    if items is None:
+        items = agent.items
+    baseline = getattr(agent, "_main_usage", None) or agent.meta.get("compaction_usage") or {}
     count = baseline.get("count", 0)
-    if (baseline.get("tokens", 0) > 0 and count <= len(agent.items)
-            and baseline.get("prefix") == fingerprint(agent.items[:count])
-            and baseline.get("request") == fingerprint(
-                [agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])):
-        return baseline["tokens"] + estimate(agent.items[count:])
-    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+    if (baseline.get("tokens", 0) > 0 and count <= len(items)
+            and baseline.get("prefix") == fingerprint(items[:count])
+            and baseline.get("request") == _request_fingerprint(agent, items)):
+        return baseline["tokens"] + estimate_history(agent, items, count)
+    return estimate_context(agent, items)
 
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -282,13 +314,5 @@ def prompt(items: list[dict[str, Any]], provider: Any, previous: str = "", split
 
 
 def overflow(exc: Any) -> bool:
-    import re
-    body = str(getattr(exc, "body", ""))
-    if re.search(r"rate limit|too many requests|throttl", body, re.I):
-        return False
-    return (getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == "context_length_exceeded"
-            or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
-                              r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
-                              r"maximum prompt length|exceeded model token limit|context window exceeds|"
-                              r"reduce the length of the messages|exceeds the available context size|"
-                              r"exceeded the model's context size", body, re.I)))
+    """Only an explicit context limit can authorize rewriting text history."""
+    return errors.request_size(exc) == "context"
