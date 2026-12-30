@@ -20,6 +20,11 @@ verify the installation. If `run.ps1 update` exits with code `2` (`Busy`), do no
 for idle and retry. Omitting the action also means immediate update. Use `.\run.ps1 status` for the ordinary
 read-only installation report.
 
+Local builds (`npm run app` and `npm run dist`) run `node scripts/ensure-deps.js` before bundling the CLI.
+The script compares the root lockfile, npm's hidden lockfile and installed package versions, running
+`npm ci --include=dev` only when they disagree or an installed package is missing or mismatched. A clean tree
+never invokes npm, and the script neither reads nor writes CI stamps or other persistent markers.
+
 A full build stamps the installed Desktop shell, app and bundled daemon with their hashes and admission protocol.
 A missing or mismatched stamp requires manual repair. An older running server cannot accept a handoff shutdown.
 Keep the machine signed in. The demand-only task runs in the same interactive Windows session at limited privilege.

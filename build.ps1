@@ -402,10 +402,6 @@ function Invoke-DesktopBuild {
     Write-Field 'BUILD_LOG' $log
     Push-Location $DesktopDir
     try {
-        if (-not (Test-Path -LiteralPath (Join-Path $DesktopDir 'node_modules\electron'))) {
-            & npm ci
-            if ($LASTEXITCODE -ne 0) { throw ('npm ci failed with {0}' -f $LASTEXITCODE) }
-        }
         & npm run app *>&1 | Tee-Object -FilePath $log | Out-Null
         if ($LASTEXITCODE -ne 0) { throw ('npm run app failed with {0}; see {1}' -f $LASTEXITCODE, $log) }
         if ($IsWindows) {

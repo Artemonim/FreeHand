@@ -10,8 +10,8 @@
   "scripts": {
     "start": "electron .",
     "smoke": "node scripts/test.js smoke",
-    "app": "npm run bundle:cli && node scripts/dev-app.js",
-    "dist": "npm run bundle:cli && electron-builder",
+    "app": "node scripts/ensure-deps.js && npm run bundle:cli && node scripts/dev-app.js",
+    "dist": "node scripts/ensure-deps.js && npm run bundle:cli && electron-builder",
     "bundle:cli": "node scripts/bundle-cli.js",
     "test:build-deps": "node scripts/test.js build-deps",
     "test:updates": "node scripts/test.js updates"
@@ -92,7 +92,7 @@
   },
   "author": "Microsoft Corporation",
   "overrides": {
-    "minimatch@>=7 <11.0.1": "^11.0.10",
+    "minimatch@>=7 <11.0.25": "^11.0.31",
     "plist@<5.0.1": "5.0.1",
     "semver@>=7 <7.8.6": "7.8.6",
     "tar@<=8.1.5": "^8.2.3"
