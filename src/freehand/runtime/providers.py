@@ -39,11 +39,12 @@ from typing import Any, Callable, Iterator
 
 if __package__:
     from . import auth as _auth
-    from . import chat_dialects, model_caps, timers
+    from . import chat_dialects, filetools, model_caps, timers
     from .shellenv import ENV_DISABLE_TOOLS
 else:
     import auth as _auth
     import chat_dialects
+    import filetools
     import model_caps
     import timers
     from shellenv import ENV_DISABLE_TOOLS
@@ -318,7 +319,7 @@ def _checked_reply(reply: dict[str, Any]) -> dict[str, Any]:
     else:
         calls = (item for item in output or [] if item.get("type") == "function_call")
     for call in calls:
-        if call.get("name") not in ("write_file", "edit_file"):
+        if call.get("name") not in filetools.ALL_NAMES:
             continue
         try:
             parsed = json.loads(call.get("arguments") or "{}")
@@ -436,10 +437,8 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         tools = []
         for spec in agent.tools:
-            if (spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", "write_file", "edit_file",
-                                     "checkpoint", "todo", "session_history", "timer")
-                    or spec.get("name") in ("bash", "powershell", "cmd")
-                    and "background" in spec.get("parameters", {}).get("properties", {})):
+            if spec.get("name") in ("subagent", "subagent_jobs", "bash_jobs", *filetools.ALL_NAMES,
+                                    "checkpoint", "todo", "session_history", "timer", "bash", "powershell", "cmd"):
                 # * Strict mode would require every property and drop the optional ones.
                 tools.append({**spec, "strict": False})
             else:

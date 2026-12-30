@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from fake_providers import FakeChat
@@ -37,7 +38,7 @@ def assert_checkpoint_schema(schema: dict) -> None:
 def test_tool_protocol_always_requires_description_and_returns_fresh_specs():
     specs = tool_specs("someone")
     params = specs[0]["parameters"]
-    assert set(params["properties"]) == {"command", "timeout_s", "description"}
+    assert set(params["properties"]) == {"command", "timeout_s", "description", "cwd"}
     assert params["required"] == ["command", "description"]
     description = params["properties"]["description"]
     assert description["type"] == "string"
@@ -119,7 +120,8 @@ def test_default_bash_jobs_exposes_optional_background_and_jobs_tool_on_all_prov
         assert lookup["properties"]["offset"]["minimum"] == 0
         assert lookup["properties"]["window"]["minimum"] == 0
         if provider == "openai-responses":
-            for spec in (command_spec, jobs_spec, checkpoint_spec, history_spec, tools["timer"][0]):
+            for spec in (command_spec, jobs_spec, checkpoint_spec, history_spec, tools["timer"][0],
+                         tools["read_file"][0], tools["grep"][0], tools["glob"][0]):
                 assert spec.get("strict") is False
     finally:
         srv.close()
@@ -142,11 +144,11 @@ def test_disabled_bash_jobs_keeps_canonical_command_schema_on_all_providers(tmp_
         canonical = tool_specs(a.user, a.command_shell)[0]
         assert inner["name"] == "bash" and inner["description"] == canonical["description"]
         assert schema == canonical["parameters"]
-        assert set(schema["properties"]) == {"command", "timeout_s", "description"}
+        assert set(schema["properties"]) == {"command", "timeout_s", "description", "cwd"}
         assert schema["required"] == ["command", "description"]
         assert "background" not in schema["properties"]
         if provider == "openai-responses":
-            assert "strict" not in spec
+            assert spec["strict"] is False
         image_inner = image_spec.get("function", image_spec)
         image_schema = image_inner["parameters"]
         assert image_inner["name"] == "view_image"
@@ -417,7 +419,7 @@ def test_timer_prompt_note_and_tool_follow_exact_gating_transitions(tmp_path, mo
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
 def test_subagent_read_only_wire_schema_and_instructions_omit_file_tools(
         tmp_path, monkeypatch, provider):
-    """A read_only child process is not offered or instructed to use file-writing tools."""
+    """A read_only child keeps file reads but is not offered or instructed to use file-writing tools."""
     monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
     script = {"openai-responses": [[say("Done")]], "openai-chat": [{"content": "Done"}]}[provider]
     srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
@@ -428,6 +430,7 @@ def test_subagent_read_only_wire_schema_and_instructions_omit_file_tools(
         request = srv.requests[0]
         names = {spec.get("function", spec)["name"] for spec in request["tools"]}
         assert {"write_file", "edit_file"}.isdisjoint(names)
+        assert {"read_file", "grep", "glob"} <= names
         assert a.command_tool in names and "view_image" in names
         if provider == "openai-responses":
             instructions = request["instructions"]
@@ -461,3 +464,56 @@ def test_subagent_read_only_env_is_scoped_to_each_created_agent(tmp_path, monkey
             ordinary_model.close()
     finally:
         restricted_model.close()
+
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell", "cmd"])
+@pytest.mark.parametrize("background_capable", [False, True])
+def test_cwd_schema_is_optional_string_for_every_shell_and_jobs_mode(shell, background_capable):
+    spec = tool_specs("root", shell, background_capable=background_capable)[0]
+    schema = spec["parameters"]
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["command", "description"]
+    assert schema["properties"]["cwd"]["type"] == "string"
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
+@pytest.mark.parametrize("mode", ["default", "checkpoint-off", "vanilla"])
+def test_subagent_include_checkpoints_wire_gating(tmp_path, monkeypatch, provider, mode):
+    for key in shellenv.GUARD_ENV:
+        monkeypatch.delenv(key, raising=False)
+    if mode == "vanilla":
+        monkeypatch.setenv(shellenv.ENV_VANILLA, "1")
+    extra = {"checkpoint_tool": {"enabled": False}} if mode == "checkpoint-off" else {}
+    delegation = {
+        "enabled": True,
+        "default_model": "alpha",
+        "relay_script": str(tmp_path / "relay.ps1"),
+        "models": {"alpha": {"provider": "Pi", "model": "pi/model"}},
+    }
+    script = {"openai-responses": [[say("Done")]], "openai-chat": [{"content": "Done"}]}[provider]
+    srv = {"openai-responses": FakeResponses, "openai-chat": FakeChat}[provider](script)
+    try:
+        a = agent(tmp_path, srv, provider, subagent=delegation, **extra)
+        assert a.submit("inspect delegation schema")[0] == "replied"
+        wire_tools = {item.get("function", item)["name"]: item.get("function", item)
+                      for item in srv.requests[0]["tools"]}
+        assert "subagent" in wire_tools
+        subagent_params = wire_tools["subagent"]["parameters"]
+        assert subagent_params["additionalProperties"] is False
+        assert subagent_params["required"] == ["description", "prompt"]
+        assert ("checkpoint" in wire_tools) is (mode == "default")
+        if mode == "default":
+            field = subagent_params["properties"]["include_checkpoints"]
+            assert field["type"] == "array"
+            assert field["items"]["type"] == "string"
+            pattern = field["items"]["pattern"]
+            assert re.fullmatch(pattern, "b0123456789")
+            assert not re.fullmatch(pattern, "c0123456789")
+            assert not re.fullmatch(pattern, "b0123456789ff")
+            if provider == "openai-responses":
+                assert wire_tools["subagent"]["strict"] is False
+        else:
+            assert "include_checkpoints" not in subagent_params["properties"]
+    finally:
+        srv.close()

@@ -33,8 +33,8 @@ BASE_TOOL_SETTINGS = {
 
 def default_tool_names(command="bash"):
     """Expected wire order for a session without optional delegation."""
-    return [command, "view_image", "bash_jobs", "write_file", "edit_file", "checkpoint", "todo", "session_history",
-            "timer"]
+    return [command, "view_image", "bash_jobs", "write_file", "edit_file", "read_file", "grep", "glob",
+            "checkpoint", "todo", "session_history", "timer"]
 
 
 def load_runtime(session: Path):

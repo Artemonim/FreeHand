@@ -17,8 +17,13 @@ else:
     import context_files
 
 
-DEFAULTS = {"enabled": True}
+DEFAULTS = {"enabled": True, "read_tools": True}
+# * Display and export use NAMES to identify edits with a diff, not arbitrary file calls.
 NAMES = ("write_file", "edit_file")
+READ_NAMES = ("read_file", "grep", "glob")
+ALL_NAMES = (*NAMES, *READ_NAMES)
+MAX_PATTERN = 512
+MAX_ROWS = 200
 PROMPT_NOTE = ("\nPrefer write_file to create, overwrite or append to UTF-8 files instead of using shell scripts.\n"
                "Use edit_file for precise text replacements, with enough context to match uniquely.\n")
 
@@ -62,12 +67,18 @@ def payload_sizes(name: str, args: Any) -> dict[str, int]:
 def settings(raw: Any) -> dict[str, bool]:
     if not isinstance(raw, dict) or type(raw.get("enabled", DEFAULTS["enabled"])) is not bool:
         raise ValueError("file_tools must be an object with a boolean enabled setting")
-    return {"enabled": raw.get("enabled", DEFAULTS["enabled"])}
+    if type(raw.get("read_tools", DEFAULTS["read_tools"])) is not bool:
+        raise ValueError("file_tools.read_tools must be boolean")
+    return {key: raw.get(key, default) for key, default in DEFAULTS.items()}
 
 
 def tool_specs() -> list[dict[str, Any]]:
     description = {"type": "string", "description": "Brief active title in the user's language. Do not copy file text."}
     common = {"description": description, "path": {"type": "string"}}
+    search = {"description": description, "path": {"type": "string", "description": "File or tree. Defaults to ."}}
+    pattern = {"type": "string", "minLength": 1, "maxLength": MAX_PATTERN}
+    glob = {**pattern, "description": "Case-sensitive basename (*.py) or relative path (src/**/*.py)."}
+    line = {"type": "integer", "minimum": 1}
     edit = {"type": "object", "required": ["old_text", "new_text"], "additionalProperties": False,
             "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"},
                            "replace_all": {"type": "boolean"}}}
@@ -82,6 +93,20 @@ def tool_specs() -> list[dict[str, Any]]:
                         "once unless replace_all is true (default false).",
          "parameters": {"type": "object", "required": [*common, "edits"], "additionalProperties": False,
                         "properties": {**common, "edits": {"type": "array", "minItems": 1, "items": edit}}}},
+        {"type": "function", "name": "read_file",
+         "description": "Read numbered UTF-8 lines (1-based, inclusive). Starts at line 1 by default. "
+                        f"Up to {MAX_ROWS} lines; continue with start_line if truncated.",
+         "parameters": {"type": "object", "required": [*common], "additionalProperties": False,
+                        "properties": {**common, "start_line": line, "end_line": line}}},
+        {"type": "function", "name": "grep",
+         "description": "Search UTF-8 files recursively for a case-sensitive literal pattern, not a regex. Up to "
+                        f"{MAX_ROWS} matching lines with paths and line numbers. Narrow path or glob if incomplete.",
+         "parameters": {"type": "object", "required": ["description", "pattern"], "additionalProperties": False,
+                        "properties": {**search, "pattern": pattern, "glob": glob}}},
+        {"type": "function", "name": "glob",
+         "description": f"List up to {MAX_ROWS} matching UTF-8 file paths recursively. Narrow path if incomplete.",
+         "parameters": {"type": "object", "required": ["description", "pattern"], "additionalProperties": False,
+                        "properties": {**search, "pattern": glob}}},
     ]
 
 
@@ -95,9 +120,31 @@ def display_args(name: str, args: Any) -> dict[str, str]:
 
 def validate_arguments(name: str, args: dict[str, Any]) -> None:
     for key in ("description", "path"):
-        if not args[key].strip() or "\0" in args[key]:
+        if key == "path" and key not in args and name in ("grep", "glob"):
+            continue
+        value = args.get(key)
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
             raise ValueError(f"{key} must be nonempty and contain no NUL")
-        args[key].encode("utf-8")
+        value.encode("utf-8")
+    if name == "read_file":
+        if args.keys() - {"description", "path", "start_line", "end_line"}:
+            raise ValueError("unexpected read_file argument")
+        start = args.get("start_line", 1)
+        end = args.get("end_line", start)
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+            raise ValueError("start_line and end_line must be positive integers with start_line <= end_line")
+        return
+    if name in ("grep", "glob"):
+        patterns = ("pattern", "glob") if name == "grep" else ("pattern",)
+        if args.keys() - {"description", "path", *patterns}:
+            raise ValueError(f"unexpected {name} argument")
+        for key in patterns:
+            value = args.get(key, "*" if key == "glob" else "")
+            if (not isinstance(value, str) or not 1 <= len(value) <= MAX_PATTERN
+                    or any(c in value for c in "\0\r\n")):
+                raise ValueError(f"{key} must be 1–{MAX_PATTERN} characters without NUL or line breaks")
+            value.encode("utf-8")
+        return
     if name == "write_file":
         if args.keys() - {"description", "path", "mode", "content"}:
             raise ValueError("unexpected write_file argument")
@@ -226,7 +273,9 @@ def _diff(path: str, before: str, after: str) -> tuple[int, int, str]:
 
 def run(name: str, args: dict[str, Any], workdir: Path, check_cancel: Callable[[], None], *,
         written: Callable[[Path, bytes], None] | None = None) -> dict[str, Any]:
-    """Execute a validated call after the snapshot gate opens."""
+    """Execute a validated write or edit after the snapshot gate opens."""
+    if name not in NAMES:
+        raise ValueError(f"{name} is not a file mutation")
     label = args["path"]
     path = workdir / label
     if path.is_symlink():

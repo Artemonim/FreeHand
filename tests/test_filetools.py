@@ -16,10 +16,11 @@ from threading import Event
 from markdown_it import MarkdownIt
 import pytest
 
+from conftest import symlink_or_skip
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, expected_prompt, make_session, say, transcript
 from freehand import export, headless, session
-from freehand.runtime import providers, shellenv
+from freehand.runtime import filetools, fileread, providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, tool_specs
 from test_providers import cutoff_server
 
@@ -76,7 +77,7 @@ def test_write_file_creates_parents_overwrites_large_utf8_and_appends(tmp_path, 
                        [say("Done")]])
     model = offline_model(script)
     agent = _standalone(tmp_path, model, enabled=None)
-    assert agent.cfg["file_tools"] == {"enabled": True}
+    assert agent.cfg["file_tools"] == {"enabled": True, "read_tools": True}
     events = []
     agent.observer = lambda kind, data: events.append((kind, data)) if kind.startswith("tool_") else None
 
@@ -609,3 +610,536 @@ def test_subagent_read_only_blocks_foreign_file_tools_and_runs_shell(
     assert [entry["tool"] for entry in reports] == ["bash"]
     assert reports[0]["call_id"] == shell["call_id"] and reports[0]["exit_code"] == 0
     assert "shell-ok" in reports[0]["text"]
+
+
+
+def _tool_specs_in(request):
+    return {item.get("function", item)["name"]: item.get("function", item) for item in request["tools"]}
+
+
+def _chat_tool_outputs(request):
+    return {item["tool_call_id"]: item["content"] for item in request["messages"] if item["role"] == "tool"}
+
+
+def _numbered_lines(text):
+    return [line for line in text.splitlines() if re.match(r"^\d+: ", line)]
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
+def test_read_tools_run_by_default_through_agent_without_shell(tmp_path, offline_model, monkeypatch, provider):
+    work = tmp_path / "work"
+    (work / "src" / "sub").mkdir(parents=True)
+    (work / "src" / "a.py").write_text('print("x")\nneedle here\n', encoding="utf-8")
+    (work / "src" / "sub" / "b.py").write_text("needle deep\n", encoding="utf-8")
+    (work / "src" / "notes.txt").write_text("needle note\n", encoding="utf-8")
+    args = [
+        ("read_file", {"description": "Read module", "path": "src/a.py"}),
+        ("grep", {"description": "Find needle", "pattern": "needle"}),
+        ("glob", {"description": "List python files", "pattern": "*.py"}),
+    ]
+    if provider == providers.CHAT:
+        monkeypatch.setenv("FREEHAND_TEST_READTOOLS_KEY", "test-key")
+        model = offline_model([{"tool_calls": args}, {"content": "Done"}], FakeChat)
+        agent = _standalone(tmp_path, model, enabled=None, provider=provider,
+                            auth="api_key", api_key_env="FREEHAND_TEST_READTOOLS_KEY")
+    else:
+        model = offline_model([[call(name, i, **kw) for i, (name, kw) in enumerate(args)], [say("Done")]])
+        agent = _standalone(tmp_path, model, enabled=None)
+    events = []
+    agent.observer = lambda kind, data: events.append((kind, data)) if kind == "tool_end" else None
+
+    assert agent.submit("Inspect files without a shell")[0] == "replied"
+
+    assert agent.meta["bash_calls"] == 0
+    first = model.requests[0]
+    specs = _tool_specs_in(first)
+    for name in ("read_file", "grep", "glob", "write_file", "edit_file", agent.command_tool):
+        assert name in specs
+    assert set(specs["read_file"]["parameters"]["required"]) == {"description", "path"}
+    for name in ("grep", "glob"):
+        assert set(specs[name]["parameters"]["required"]) == {"description", "pattern"}
+        assert specs[name]["parameters"]["additionalProperties"] is False
+    results = {row["call_id"]: row for row in _journal(agent, "tool_result")}
+    assert {row["tool"] for row in results.values()} == {"read_file", "grep", "glob"}
+    shown = _chat_tool_outputs(model.requests[-1]) if provider == providers.CHAT else _response_outputs(
+        model.requests[-1]["input"])
+    assert set(shown) == set(results)
+    for call_id, row in results.items():
+        assert row["status"] == "ok" and shown[call_id] == row["text"]
+    texts = {row["tool"]: row["text"] for row in results.values()}
+    assert _numbered_lines(texts["read_file"]) == ["1: print(\"x\")", "2: needle here"]
+    assert "src/a.py:2: needle here" in texts["grep"] and "src/sub/b.py:1: needle deep" in texts["grep"]
+    assert "src/notes.txt:1: needle note" in texts["grep"]
+    glob_rows = [line for line in texts["glob"].splitlines() if not line.startswith("[")]
+    assert glob_rows == ["src/a.py", "src/sub/b.py"]
+    assert [data["name"] for _, data in events] == ["read_file", "grep", "glob"]
+
+
+@pytest.mark.parametrize("argument_patch", [
+    {"start_line": 0},
+    {"start_line": 4, "end_line": 2},
+    {"start_line": True},
+    {"end_line": False},
+    {"start_line": 1.5},
+    {"start_line": "2"},
+    {"path": "   "},
+], ids=["zero-start", "inverted", "bool-start", "bool-end", "float-start", "str-start", "blank-path"])
+def test_read_file_rejects_invalid_ranges_types_and_bool(tmp_path, offline_model, argument_patch):
+    target = tmp_path / "work" / "data.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    secret = "TOP_SECRET_LINE_CONTENT"
+    target.write_text(f"one\n{secret}\nthree\n", encoding="utf-8")
+    bad_args = {"description": "Bad read", "path": "data.txt", **argument_patch}
+    model = offline_model([[call("read_file", 1, **bad_args)], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Try invalid range")[0] == "replied"
+
+    error, = _journal(agent, "tool_error")
+    assert error["tool"] == "read_file" and error["error_kind"] == "invalid_args"
+    assert not _journal(agent, "tool_result")
+    shown = _response_outputs(model.requests[1]["input"])[error["call_id"]]
+    assert shown == error["error"] and secret not in shown
+
+
+def test_read_file_ranges_bom_crlf_cr_and_empty_files(tmp_path, offline_model):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    raw = codecs.BOM_UTF8 + "α first\r\nβ second\rlone third\nfourth".encode("utf-8")
+    (work / "mixed.txt").write_bytes(raw)
+    (work / "empty.txt").write_bytes(b"")
+    requests = [
+        call("read_file", 1, description="All", path="mixed.txt"),
+        call("read_file", 2, description="From two", path="mixed.txt", start_line=2),
+        call("read_file", 3, description="To two", path="mixed.txt", end_line=2),
+        call("read_file", 4, description="Two to three", path="mixed.txt", start_line=2, end_line=3),
+        call("read_file", 5, description="Only four", path="mixed.txt", start_line=4, end_line=4),
+        call("read_file", 6, description="Empty", path="empty.txt"),
+        call("read_file", 7, description="Past end", path="mixed.txt", start_line=9),
+    ]
+    model = offline_model([requests, [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Read line variants")[0] == "replied"
+
+    assert not _journal(agent, "tool_error")
+    results = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+    assert _numbered_lines(results["call_read_file_1"]) == [
+        "1: α first", "2: β second", "3: lone third", "4: fourth"]
+    assert _numbered_lines(results["call_read_file_2"]) == [
+        "2: β second", "3: lone third", "4: fourth"]
+    assert _numbered_lines(results["call_read_file_3"]) == ["1: α first", "2: β second"]
+    assert _numbered_lines(results["call_read_file_4"]) == ["2: β second", "3: lone third"]
+    assert _numbered_lines(results["call_read_file_5"]) == ["4: fourth"]
+    assert not _numbered_lines(results["call_read_file_6"])
+    assert not _numbered_lines(results["call_read_file_7"])
+    assert all("\r" not in text and "\ufeff" not in text for text in results.values())
+
+
+def test_grep_literal_case_glob_anchor_and_glob_matching(tmp_path, offline_model):
+    work = tmp_path / "work"
+    (work / "sub" / "deep").mkdir(parents=True)
+    (work / "top.py").write_text("a.b*(c)+[x] needle\nNEEDLE upper\n", encoding="utf-8")
+    (work / "regex.py").write_text("axb*(c)oo[x] needle\n", encoding="utf-8")
+    (work / "sub" / "inner.py").write_text("a.b*(c)+[x] needle\n", encoding="utf-8")
+    (work / "sub" / "deep" / "leaf.py").write_text("plain needle\n", encoding="utf-8")
+    (work / "sub" / "readme.txt").write_text("a.b*(c)+[x] needle\n", encoding="utf-8")
+    external = tmp_path / "external-search"
+    external.mkdir()
+    (external / "outside.py").write_text("external literal needle\n", encoding="utf-8")
+    calls = [
+        call("grep", 1, description="Literal metachars", pattern="a.b*(c)+[x]"),
+        call("grep", 2, description="Case check", pattern="NEEDLE"),
+        call("grep", 3, description="Glob filter", pattern="needle", glob="*.py"),
+        call("grep", 4, description="External path", pattern="external literal", path=str(external)),
+        call("glob", 5, description="Basename glob", pattern="*.py"),
+        call("glob", 6, description="Double star", pattern="sub/**/*.py"),
+        call("glob", 7, description="Root anchored", pattern="./*.py"),
+        call("glob", 8, description="Subdir root", pattern="*.py", path="sub"),
+    ]
+    model = offline_model([calls, [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Search variants")[0] == "replied"
+
+    assert not _journal(agent, "tool_error")
+    texts = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+
+    def paths_with(text, token):
+        return sorted(line.split(":", 1)[0] for line in text.splitlines()
+                      if not line.startswith("[") and token in line)
+
+    assert paths_with(texts["call_grep_1"], "needle") == ["sub/inner.py", "sub/readme.txt", "top.py"]
+    assert texts["call_grep_2"].splitlines() == ["top.py:2: NEEDLE upper"]
+    glob_grep_rows = [line for line in texts["call_grep_3"].splitlines() if not line.startswith("[")]
+    assert glob_grep_rows and all(line.split(":", 1)[0].endswith(".py") for line in glob_grep_rows)
+    assert not any("readme.txt" in line for line in glob_grep_rows)
+    assert "outside.py:1: external literal needle" in texts["call_grep_4"]
+
+    def glob_paths(key):
+        return [line for line in texts[key].splitlines() if not line.startswith("[")]
+
+    assert glob_paths("call_glob_5") == [
+        "regex.py", "sub/deep/leaf.py", "sub/inner.py", "top.py"]
+    assert glob_paths("call_glob_6") == ["sub/deep/leaf.py", "sub/inner.py"]
+    assert glob_paths("call_glob_7") == ["regex.py", "top.py"]
+    assert glob_paths("call_glob_8") == ["sub/deep/leaf.py", "sub/inner.py"]
+
+
+def test_search_skips_binary_service_dirs_and_explicit_paths(tmp_path, offline_model):
+    work = tmp_path / "work"
+    for folder in (".git", "node_modules/pkg", "sub/.venv"):
+        (work / folder).mkdir(parents=True)
+    (work / "good.txt").write_text("token visible\n", encoding="utf-8")
+    (work / "bin.dat").write_bytes(b"token\0binary-secret")
+    (work / "bad.txt").write_bytes(b"token\xff\xfeinvalid-secret")
+    (work / ".git" / "config.txt").write_text("token git-internal\n", encoding="utf-8")
+    (work / "node_modules" / "pkg" / "index.js").write_text("token module-internal\n", encoding="utf-8")
+    (work / "sub" / ".venv" / "lib.txt").write_text("token venv-internal\n", encoding="utf-8")
+    model = offline_model([[
+        call("grep", 1, description="Search text", pattern="token"),
+        call("glob", 2, description="List text", pattern="*"),
+        call("grep", 3, description="Explicit skipped dir", pattern="token", path=".git"),
+        call("read_file", 4, description="Explicit binary", path="bin.dat"),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Search exclusions")[0] == "replied"
+
+    results = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+    errors = {row["call_id"]: row for row in _journal(agent, "tool_error")}
+    assert "token visible" in results["call_grep_1"]
+    for leaked in ("git-internal", "module-internal", "venv-internal"):
+        assert leaked not in results["call_grep_1"] and leaked not in results["call_glob_2"]
+    assert "binary_nul=1" in results["call_grep_1"] and "invalid_utf8=1" in results["call_grep_1"]
+    assert "directories=" in results["call_grep_1"] and "binary_nul=1" in results["call_glob_2"]
+    assert "good.txt" in results["call_glob_2"]
+    assert "bin.dat" not in results["call_glob_2"] and "bad.txt" not in results["call_glob_2"]
+    glob_paths = [line for line in results["call_glob_2"].splitlines() if not line.startswith("[")]
+    assert glob_paths == ["good.txt"]
+    assert "git-internal" in results["call_grep_3"]
+    assert errors["call_read_file_4"]["error_kind"] == "binary_nul"
+
+
+def test_search_does_not_follow_symlink_directory_cycles(tmp_path, offline_model):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "only.txt").write_text("cycle-marker content\n", encoding="utf-8")
+    symlink_or_skip(work / "loop", work, target_is_directory=True)
+    model = offline_model([[
+        call("grep", 1, description="Search cycle", pattern="cycle-marker"),
+        call("glob", 2, description="Glob cycle", pattern="*"),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Search with symlink loop")[0] == "replied"
+
+    results = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+    assert set(results) == {"call_grep_1", "call_glob_2"}
+    assert not _journal(agent, "tool_error")
+    grep_rows = [line for line in results["call_grep_1"].splitlines() if not line.startswith("[")]
+    glob_rows = [line for line in results["call_glob_2"].splitlines() if not line.startswith("[")]
+    assert grep_rows == ["only.txt:1: cycle-marker content"] and glob_rows == ["only.txt"]
+    for text in results.values():
+        skipped = [line for line in text.splitlines() if line.startswith("[skipped: ")]
+        assert len(skipped) == 1 and re.search(r"=[1-9]\d*", skipped[0]) and skipped[0].endswith("]")
+        assert not any(line.startswith(("loop/", "loop\\", "loop:")) for line in text.splitlines())
+
+
+def test_row_limit_boundary_and_continuation(tmp_path, offline_model):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    exact = "".join(f"row-{i:03d}\n" for i in range(1, 201))
+    over = "".join(f"over-{i:03d}\n" for i in range(1, 202))
+    (work / "exact.txt").write_text(exact, encoding="utf-8")
+    (work / "over.txt").write_text(over, encoding="utf-8")
+    model = offline_model([[
+        call("read_file", 1, description="Exact rows", path="exact.txt"),
+        call("read_file", 2, description="Over rows", path="over.txt"),
+        call("read_file", 3, description="Continue", path="over.txt", start_line=201),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Check row boundary")[0] == "replied"
+
+    texts = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+    assert len(_numbered_lines(texts["call_read_file_1"])) == 200
+    assert "[incomplete:" not in texts["call_read_file_1"]
+    assert len(_numbered_lines(texts["call_read_file_2"])) == 200
+    assert "incomplete" in texts["call_read_file_2"] and "over-201" not in texts["call_read_file_2"]
+    assert _numbered_lines(texts["call_read_file_3"]) == ["201: over-201"]
+
+
+def test_small_budgets_for_files_bytes_depth_entries_and_pattern_length(tmp_path, offline_model, monkeypatch):
+    work = tmp_path / "work"
+    (work / "sub").mkdir(parents=True)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (work / name).write_text("budget-marker here\n", encoding="utf-8")
+    monkeypatch.setattr(fileread, "MAX_FILES", 2)
+    long_pattern = "p" * (filetools.MAX_PATTERN + 1)
+    exact_pattern = "q" * filetools.MAX_PATTERN
+    model = offline_model([[
+        call("grep", 1, description="File budget", pattern="budget-marker"),
+        call("glob", 2, description="Pattern too long", pattern=long_pattern),
+        call("glob", 3, description="Pattern exact max", pattern=exact_pattern),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+    assert agent.submit("Budget files and patterns")[0] == "replied"
+    texts = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result")}
+    errors = {row["call_id"]: row for row in _journal(agent, "tool_error")}
+    assert "a.txt:" in texts["call_grep_1"] and "b.txt:" in texts["call_grep_1"]
+    assert "c.txt" not in texts["call_grep_1"] and "incomplete" in texts["call_grep_1"]
+    assert errors["call_glob_2"]["error_kind"] == "invalid_args"
+    assert "call_glob_3" in {row["call_id"] for row in _journal(agent, "tool_result")}
+
+    monkeypatch.setattr(fileread, "MAX_FILES", 2000)
+    monkeypatch.setattr(fileread, "MAX_FILE_BYTES", 64)
+    (work / "huge.txt").write_text("byte-marker " + "z" * 80 + "\n", encoding="utf-8")
+    monkeypatch.setattr(fileread, "MAX_DEPTH", 1)
+    deep = work / "d1" / "d2"
+    deep.mkdir(parents=True)
+    (deep / "deep.txt").write_text("deep-marker here\n", encoding="utf-8")
+    model.script.extend([[
+        call("grep", 4, description="Byte and depth budget", pattern="marker"),
+        call("read_file", 5, description="Explicit large", path="huge.txt"),
+    ], [say("Done")]])
+    assert agent.submit("Budget bytes and depth")[0] == "replied"
+    results2 = {row["call_id"]: row["text"] for row in _journal(agent, "tool_result") if row["call_id"] in
+                ("call_grep_4", "call_read_file_5")}
+    errors2 = {row["call_id"]: row for row in _journal(agent, "tool_error")}
+    assert "budget-marker" in results2["call_grep_4"]
+    assert "deep-marker" not in results2["call_grep_4"]
+    assert "byte-marker" not in results2["call_grep_4"]
+    assert "incomplete" in results2["call_grep_4"]
+    assert errors2["call_read_file_5"]["error_kind"] == "too_large"
+
+    byte_dir = work / "byte-budget"
+    byte_dir.mkdir()
+    byte_fixtures = [
+        ("01-hit.txt", b"alpha hit-one\r\n"),
+        ("02-nomatch.txt", b"filler without the pattern, plain text\r\n"),
+        ("03-hit.txt", b"beta hit-two\r\n"),
+        ("04-after.txt", b"gamma hit-after\r\n"),
+    ]
+    for filename, payload in byte_fixtures:
+        (byte_dir / filename).write_bytes(payload)
+    # * Exact cumulative size proves non-matching files still consume the shared byte budget.
+    monkeypatch.setattr(fileread, "MAX_BYTES", sum(len(data) for _, data in byte_fixtures[:3]))
+    model.script.extend([[call("grep", 7, description="Aggregate byte budget", pattern="hit-", path="byte-budget")],
+                         [say("Done")]])
+    assert agent.submit("Budget aggregate bytes")[0] == "replied"
+    byte_text, = [row["text"] for row in _journal(agent, "tool_result") if row["call_id"] == "call_grep_7"]
+    assert "01-hit.txt:1: alpha hit-one" in byte_text and "03-hit.txt:1: beta hit-two" in byte_text
+    assert "04-after.txt" not in byte_text and "hit-after" not in byte_text and "incomplete" in byte_text
+
+    monkeypatch.setattr(fileread, "MAX_FILE_BYTES", 4 * 1024 * 1024)
+    monkeypatch.setattr(fileread, "MAX_DEPTH", 64)
+    monkeypatch.setattr(fileread, "MAX_ENTRIES", 3)
+    crowded = work / "crowded"
+    crowded.mkdir()
+    for i in range(4):
+        (crowded / f"f{i}.txt").write_text("entry-crowd-marker\n", encoding="utf-8")
+    model.script.extend([[call("grep", 6, description="Crowded dir", pattern="entry-crowd-marker", path="crowded")],
+                         [say("Done")]])
+    assert agent.submit("Budget entries")[0] == "replied"
+    text3, = [row["text"] for row in _journal(agent, "tool_result") if row["call_id"] == "call_grep_6"]
+    assert "entry limit" in text3 and "incomplete" in text3
+    assert "entry-crowd-marker" not in text3
+
+
+def test_long_line_clipping_is_bounded_and_marked_incomplete(tmp_path, offline_model):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    line = "x" * 3000 + "needle-tail" + "y" * 500
+    (work / "long.txt").write_text(line + "\n", encoding="utf-8")
+    model = offline_model([[call("grep", 1, description="Long line", pattern="needle-tail")], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.submit("Search long line")[0] == "replied"
+
+    text, = [row["text"] for row in _journal(agent, "tool_result")]
+    assert "incomplete" in text and "needle-tail" in text and "…" in text
+    data_rows = [row for row in text.splitlines() if not row.startswith("[")]
+    assert len(data_rows) == 1 and len(data_rows[0]) < 2050
+
+
+def test_small_tool_output_cap_bounds_read_results_and_errors(tmp_path, offline_model):
+    cap = 180
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "big.txt").write_text("".join(f"line-{i:03d} " + "a" * 40 + "\n" for i in range(60)), encoding="utf-8")
+    long_missing = "missing-" + "x" * 240
+    model = offline_model([[
+        call("read_file", 1, description="Big read", path="big.txt"),
+        call("read_file", 2, description="Missing path", path=long_missing),
+        call("read_file", 3, description="Invalid start", path=long_missing, start_line=0),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None, tool_output_max_chars=cap)
+
+    assert agent.submit("Read within small output cap")[0] == "replied"
+
+    outputs = _response_outputs(model.requests[1]["input"])
+    assert set(outputs) == {f"call_read_file_{i}" for i in (1, 2, 3)}
+    assert all(0 < len(value) <= cap for value in outputs.values())
+    assert "incomplete" in outputs["call_read_file_1"]
+    errors = {row["call_id"]: row for row in _journal(agent, "tool_error")}
+    assert errors["call_read_file_2"]["error_kind"] == "not_found"
+    assert errors["call_read_file_3"]["error_kind"] == "invalid_args"
+    for row in errors.values():
+        assert outputs[row["call_id"]] == row["error"] and len(row["error"]) <= cap
+
+
+def test_read_tools_false_root_keeps_write_edit_and_blocks_unsolicited_reads(tmp_path, offline_model):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "existing.txt").write_text("before\n", encoding="utf-8")
+    secret_file = work / "secret.txt"
+    secret_file.write_text("ROOT_READ_SECRET_TOKEN\n", encoding="utf-8")
+    model = offline_model([[
+        call("read_file", 1, description="Unsolicited read", path="secret.txt"),
+        call("grep", 2, description="Unsolicited grep", pattern="ROOT_READ_SECRET_TOKEN"),
+        call("glob", 3, description="Unsolicited glob", pattern="*.txt"),
+        call("write_file", 4, description="Write allowed", path="created.txt", content="written-by-root"),
+        call("edit_file", 5, description="Edit allowed", path="existing.txt",
+             edits=[{"old_text": "before", "new_text": "after"}]),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None,
+                        file_tools={"enabled": True, "read_tools": False})
+
+    assert agent.submit("Try read_tools false root")[0] == "replied"
+
+    assert agent.file_tool_names == ("write_file", "edit_file")
+    names = set(_tool_specs_in(model.requests[0]))
+    assert {"write_file", "edit_file"} <= names
+    assert not {"read_file", "grep", "glob"} & names
+    outputs = _response_outputs(model.requests[1]["input"])
+    read_calls = {1: "call_read_file_1", 2: "call_grep_2", 3: "call_glob_3"}
+    for cid in read_calls.values():
+        assert "ROOT_READ_SECRET_TOKEN" not in outputs[cid]
+    errors = {row["call_id"]: row["error_kind"] for row in _journal(agent, "tool_error")}
+    assert errors == {cid: "disabled" for cid in read_calls.values()}
+    assert (work / "created.txt").read_text(encoding="utf-8") == "written-by-root"
+    assert (work / "existing.txt").read_text(encoding="utf-8") == "after\n"
+
+
+@pytest.mark.parametrize("case", ["read_only_keeps_reads", "read_only_wide_off", "child_keeps_reads"])
+def test_child_read_tool_gating_vs_root_read_tools_flag(tmp_path, offline_model, monkeypatch, case):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "notes.txt").write_text("CHILD_READ_CONTENT\n", encoding="utf-8")
+    if case.startswith("read_only"):
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+        files_cfg = {"enabled": case == "read_only_keeps_reads", "read_tools": False}
+    else:
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_DEPTH, "1")
+        files_cfg = {"enabled": True, "read_tools": False}
+    calls = [call("read_file", 1, description="Child read", path="notes.txt")]
+    if case != "child_keeps_reads":
+        calls.append(call("write_file", 2, description="Child write", path="forbidden.txt", content="nope"))
+    model = offline_model([calls, [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None, file_tools=files_cfg)
+    expected_reads = case != "read_only_wide_off"
+
+    assert agent.submit("Child read check")[0] == "replied"
+
+    names = set(_tool_specs_in(model.requests[0]))
+    assert ({"read_file", "grep", "glob"} <= names) is expected_reads
+    if case == "read_only_wide_off":
+        assert not ({"read_file", "grep", "glob", "write_file", "edit_file"} & names)
+    outputs = _response_outputs(model.requests[1]["input"])
+    if expected_reads:
+        assert "CHILD_READ_CONTENT" in outputs["call_read_file_1"]
+    else:
+        assert "CHILD_READ_CONTENT" not in outputs["call_read_file_1"]
+        errors = {row["call_id"]: row["error_kind"] for row in _journal(agent, "tool_error")}
+        assert errors["call_read_file_1"] == "disabled"
+    if case.startswith("read_only"):
+        assert "write_file" not in names
+        assert not (work / "forbidden.txt").exists()
+        errors = {row["call_id"]: row["error_kind"] for row in _journal(agent, "tool_error")}
+        assert errors["call_write_file_2"] == "disabled"
+
+
+@pytest.mark.parametrize("env_name", [shellenv.ENV_DISABLE_TOOLS, shellenv.ENV_VANILLA])
+def test_wide_process_opt_outs_disable_reads_even_for_read_only_child(
+        tmp_path, offline_model, monkeypatch, env_name):
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "notes.txt").write_text("WIDE_OPT_OUT_SECRET\n", encoding="utf-8")
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_READ_ONLY, "1")
+    monkeypatch.setenv(env_name, "1")
+    model = offline_model([[
+        call("read_file", 1, description="Try read", path="notes.txt"),
+        call("grep", 2, description="Try grep", pattern="WIDE_OPT_OUT_SECRET"),
+        call("glob", 3, description="Try glob", pattern="*.txt"),
+    ], [say("Done")]])
+    agent = _standalone(tmp_path, model, enabled=None)
+
+    assert agent.file_tool_names == ()
+    assert agent.submit("Try wide opt-out")[0] == "replied"
+
+    names = set(_tool_specs_in(model.requests[0]))
+    assert not {"read_file", "grep", "glob", "write_file", "edit_file"} & names
+    outputs = _response_outputs(model.requests[1]["input"])
+    errors = {row["call_id"]: row["error_kind"] for row in _journal(agent, "tool_error")}
+    for cid in ("call_read_file_1", "call_grep_2", "call_glob_3"):
+        assert "WIDE_OPT_OUT_SECRET" not in outputs[cid]
+        assert errors[cid] == "disabled"
+
+
+def test_invalid_read_tools_settings_and_reload_and_cold_keep_tools_disabled(
+        tmp_path, offline_model, isolated_home):
+    for bad in ("false", 1, None, [], 0.0):
+        with pytest.raises(ValueError):
+            filetools.settings({"enabled": True, "read_tools": bad})
+    assert filetools.settings({"read_tools": False}) == {"enabled": True, "read_tools": False}
+
+    session.write_settings({"file_tools": {"enabled": True, "read_tools": False}})
+    assert session.read_settings()["file_tools"] == {"enabled": True, "read_tools": False}
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    home_cfg = isolated_home / "config.json"
+    raw_home = json.loads(home_cfg.read_text(encoding="utf-8"))
+    raw_home["file_tools"] = {"enabled": True, "read_tools": "yes"}
+    home_cfg.write_text(json.dumps(raw_home), encoding="utf-8")
+    with pytest.raises(session.SettingsError):
+        session.read_settings()
+
+    work = tmp_path / "managed-work"
+    work.mkdir()
+    (work / "data.txt").write_text("MANAGED_SECRET_DATA\n", encoding="utf-8")
+    model = offline_model([
+        [say("first")],
+        [call("read_file", 2, description="Read after bad reload", path="data.txt")],
+        [say("second")],
+    ])
+    home_cfg.write_text(json.dumps({"api_base": model.url, "model": "fake", "auth": "none",
+                                    "file_tools": {"enabled": True, "read_tools": True}}), encoding="utf-8")
+    root = session.create(work, interactive=False)
+    agent = _start(root)
+    assert agent.submit("first turn")[0] == "replied"
+    assert "read_file" in _tool_specs_in(model.requests[0])
+
+    raw_home = json.loads(home_cfg.read_text(encoding="utf-8"))
+    raw_home["file_tools"] = {"enabled": False, "read_tools": "broken-bool"}
+    home_cfg.write_text(json.dumps(raw_home), encoding="utf-8")
+    assert agent.submit("second turn")[0] == "replied"
+
+    second_request = model.requests[1]
+    assert not ({"read_file", "grep", "glob", "write_file", "edit_file"} & set(_tool_specs_in(second_request)))
+    assert agent.file_tool_names == () and agent.cfg["file_tools"]["enabled"] is False
+    after_turn = json.dumps(model.requests[-1]["input"], ensure_ascii=False)
+    assert "MANAGED_SECRET_DATA" not in after_turn
+    errors = {row["call_id"]: row["error_kind"] for row in _journal(agent, "tool_error")}
+    assert errors.get("call_read_file_2") == "disabled"
+
+    cold_model = offline_model([[
+        call("read_file", 1, description="Cold read", path="data.txt"),
+        call("grep", 2, description="Cold grep", pattern="MANAGED_SECRET_DATA"),
+    ], [say("Done")]])
+    cold = _standalone(tmp_path / "cold", cold_model, enabled=None,
+                       file_tools={"enabled": False, "read_tools": 123})
+    assert cold.submit("cold invalid read_tools")[0] == "replied"
+    assert cold.file_tool_names == ()
+    assert not ({"read_file", "grep", "glob", "write_file", "edit_file"} & set(_tool_specs_in(cold_model.requests[0])))
+    cold_outputs = _response_outputs(cold_model.requests[1]["input"])
+    assert all("MANAGED_SECRET_DATA" not in text for text in cold_outputs.values())

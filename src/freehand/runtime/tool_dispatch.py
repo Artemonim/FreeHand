@@ -21,6 +21,7 @@ try:
     from . import checkpointtool as _checkpointtool
     from . import compaction as _compaction
     from . import context_updates as _context_updates
+    from . import fileread as _fileread
     from . import filetools as _filetools
     from . import imagetool as _imagetool
     from . import manual_images as _manual_images
@@ -38,6 +39,7 @@ except ImportError:
     import checkpointtool as _checkpointtool
     import compaction as _compaction
     import context_updates as _context_updates
+    import fileread as _fileread
     import filetools as _filetools
     import imagetool as _imagetool
     import manual_images as _manual_images
@@ -79,7 +81,7 @@ class _ToolCall:
             return {"action": "search"} if "query" in self.args else self.args
         if self.name == "view_image" and self.error:
             return {}
-        if self.name in _filetools.NAMES:
+        if self.name in _filetools.ALL_NAMES:
             return _filetools.display_args(self.name, self.args)
         if self.name == "todo":
             # * Only committed items belong in the display. A proposal can be invalid or fail to save.
@@ -141,7 +143,7 @@ def parallel_subagent(agent: Any, call: _ToolCall) -> bool:
 def tool_start(agent: Any, call: _ToolCall) -> None:
     agent.meta["tool_calls"] += 1
     args = call.display_args
-    private = (*_filetools.NAMES, "view_image", "checkpoint", "todo", "session_history", "timer")
+    private = (*_filetools.ALL_NAMES, "view_image", "checkpoint", "todo", "session_history", "timer")
     logged = args if call.name in private else call.args
     # * Keep the original checkpoint proposal available after a later merge or drop, outside display arguments.
     original = {}
@@ -298,32 +300,52 @@ def run_file_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseEx
     started = time.monotonic()
     stop = None
     error = call.error
-    if _subagent.tools_disabled():
-        error = f"{call.name}: tools are disabled for this process; nothing was run"
+    reading = call.name in _filetools.READ_NAMES
+    if call.name not in agent.file_tool_names:
+        if _subagent.tools_disabled():
+            reason = "tools are disabled for this process"
+        elif agent.subagent_read_only and not reading:
+            reason = "write and edit file tools are disabled in a read_only subagent"
+        else:
+            reason = "file reading tools are disabled" if reading else "file tools are disabled"
+        error = f"{call.name}: {reason}; nothing was run"
         call.error_kind = "disabled"
-    elif getattr(agent, "subagent_read_only", False):
-        error = f"{call.name}: write and edit file tools are disabled in a read_only subagent; nothing was run"
-        call.error_kind = "disabled"
-    elif not agent.cfg["file_tools"]["enabled"]:
-        error = f"{call.name}: file tools are disabled; nothing was run"
-        call.error_kind = "disabled"
+    try:
+        limit = int(agent.cfg.get("tool_output_max_chars") or 40000)
+    except (ValueError, TypeError, OverflowError) as exc:
+        limit = 0
+        if not error:
+            error = f"{call.name}: {exc}"
+            call.error_kind = _filetools.error_kind(exc)
     if not error:
         try:
-            limit = int(agent.cfg.get("tool_output_max_chars") or 40000)
-            gate = agent.tools_gate
-            while gate is not None and not gate.wait(0.2):
+            cwd = Path(agent.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app"))
+            if reading:
+                result = _fileread.run(call.name, call.args, cwd, agent._check_cancel, limit)
+            else:
+                # * Only writes can change a pending snapshot or a concurrent workspace audit.
+                gate = agent.tools_gate
+                while gate is not None and not gate.wait(0.2):
+                    agent._check_cancel()
                 agent._check_cancel()
-            agent._check_cancel()
-            cwd = agent.cfg.get("workdir") or (os.getcwd() if os.name == "nt" else "/app")
-            with agent.subagent_activity(Path(cwd) / call.args["path"]):
-                details = _filetools.run(call.name, call.args, Path(cwd), agent._check_cancel,
-                                         written=lambda path, data: _context_updates.written(agent, path, data))
+                with agent.subagent_activity(cwd / call.args["path"]):
+                    details = _filetools.run(call.name, call.args, cwd, agent._check_cancel,
+                                             written=lambda path, data: _context_updates.written(agent, path, data))
         except (deps.cancelled, KeyboardInterrupt) as exc:
             error, stop = f"{call.name}: interrupted", exc
             call.error_kind = "interrupted"
         except (ValueError, OSError, RuntimeError, TypeError, OverflowError) as exc:
             error = f"{call.name}: {exc}"
             call.error_kind = _filetools.error_kind(exc)
+    if reading:
+        if error:
+            result = error[:min(limit, 3000) if limit > 0 else 3000]
+        status = "cancelled" if stop is not None else "error" if error else "ok"
+        fields = {"error": result} if error else {"text": result}
+        _journal_tool(agent, call, bool(error), status=status, **fields,
+                      duration_s=round(time.monotonic() - started, 3))
+        agent._tool_end(call, result, cancelled=stop is not None, ok=not error, status=status)
+        return stop
     if error:
         details = dict(path=call.display_args.get("path", ""), added=0, removed=0, diff="", summary=error,
                        status="cancelled" if stop is not None else "error", error=error)
@@ -566,7 +588,7 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
     if call.name == "view_image":
         agent._run_image_tool(call)
         return None
-    if call.name in _filetools.NAMES:
+    if call.name in _filetools.ALL_NAMES:
         return agent._run_file_tool(call)
     result = error = call.error
     stop = None
@@ -690,9 +712,11 @@ def run_tool_series(agent: Any, calls: list[dict[str, Any]], deps: ToolDependenc
     mixed_checkpoint = len(calls) > 1 and any(call.get("name") == "checkpoint" for call in calls)
     cursor = 0
     barrier = -1
+    rejected: _ToolCall | None = None
     while cursor < len(calls):
         agent._check_cancel()
-        first = agent._read_tool_call(cursor + 1, calls[cursor])
+        first = rejected or agent._read_tool_call(cursor + 1, calls[cursor])
+        rejected = None
         if mixed_checkpoint:
             first.error = _checkpointtool.SOLO_ERROR
             first.error_kind = "invalid_args"
@@ -703,6 +727,9 @@ def run_tool_series(agent: Any, calls: list[dict[str, Any]], deps: ToolDependenc
                 next_call = agent._read_tool_call(cursor + 1, calls[cursor])
                 if not agent._parallel_subagent(next_call):
                     barrier = cursor
+                    # * A failed lookahead must not retry the checkpoint selection against a newer revision.
+                    if next_call.prepared and next_call.args.get("include_checkpoints"):
+                        rejected = next_call
                     break
                 wave.append(next_call)
                 cursor += 1

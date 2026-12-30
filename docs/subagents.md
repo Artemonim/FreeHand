@@ -156,6 +156,19 @@ start there. Synchronous calls inherit the route's `timeout_s` or `default_timeo
 sets a limit. Set `require_status` to ask AgentRelay to require the child to end with
 `STATUS: complete`.
 
+Use `"include_checkpoints": ["b1a2b3c4d5e"]` to send selected active
+[checkpoint blocks](config.md#model-requested-checkpoints) from the parent session's `checkpoints.json`.
+Use `b` followed by ten lowercase hexadecimal digits. A missing block, an invalid ID or a summary card (`c...`)
+rejects the whole call before launch. With checkpoints disabled or `--vanilla`, the option is hidden and a
+nonempty list is rejected. Omitting it or passing `[]` reads and sends no blocks.
+
+Each route receives the same snapshot, taken once per call. Each selected block appears once, in request order,
+with its `id`, `title` and `content` in a JSON array inside `<checkpoint_data>` after any role instructions and
+before the task. JSON escapes `<` as `\u003c` so the text cannot close the section. The blocks are data, not
+instructions. Access rules, mode and workspace audit still take priority. The text goes to each child provider
+and stays in the local prompt artifact. With `resume_id`, pass the IDs again to include their current versions
+in the new message. This does not resend the role or edit the parent's history.
+
 An explicit `timeout_s` on a call is always a hard limit. Progress never extends it. Set
 `subagent.auto_background: false` to make the inherited limit hard too. An optional `idle_timeout_s`
 on any route sets a separate limit of 1–86400 seconds without progress. For example, with
@@ -322,6 +335,11 @@ returns `completed` and `running` arrays. If the condition is unmet at the deadl
 `status: "timed_out"` with `reason: "timeout"` and leaves unfinished work running.
 Omitting `job_ids` selects active jobs and uncollected results for status and wait, or all active
 jobs for cancel. A status query leaves ready results available for collection.
+
+For a child that timed out, `status` and `wait` omit one repeated timeout reason from `summary` only when
+`answer_chars` confirms that the entire nonempty answer follows it. The child's text is unchanged, even if it
+starts with the same reason. `reason` and all other fields remain available. Truncated or ambiguous summaries,
+synchronous results, cancellation, notifications and artifacts keep their original text.
 
 Completed results reach the model on its next step unless already collected by a wait.
 A completion never initiates a paid parent request. The session journal stores each child's

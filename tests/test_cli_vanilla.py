@@ -122,7 +122,7 @@ def test_vanilla_keeps_subagent_routes_and_disables_only_auto_background(
 
         monkeypatch.delenv(shellenv.ENV_VANILLA)
         assert agent.submit("one") == ("replied", "first")
-        assert agent.cfg["file_tools"] == {"enabled": True}
+        assert agent.cfg["file_tools"] == {"enabled": True, "read_tools": True}
         assert agent.cfg["bash_jobs"] == {"enabled": True, "auto_background": True}
         assert agent.cfg["checkpoint_tool"] == {"enabled": True}
         assert agent.cfg["subagent"]["enabled"] is True

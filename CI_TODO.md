@@ -1038,6 +1038,17 @@ listed in the final report with exact test names:
     notifications and let the server join its handlers. Do not suppress tracebacks, change deadlines or replace
     the real browser and shell. Four isolated runs and a Full browser run passed. Two pings do not guarantee a
     fixed teardown time. Revisit on another shutdown crash, a stalled close or a change in server lifetime.
+14. `test_bash_jobs` shell matrix (Fix Now, 2026-12-30): the fixture probed bare `bash` on Windows, which
+    resolved to a WSL launcher even though the runtime and CI selected Git Bash. This skipped five `cwd` cases
+    and three existing job cases. Exercise the required Windows shell through the real command path: neither a
+    missing shell nor a failed probe should silently remove these cases. Keep the POSIX capability check. Revisit
+    if Windows Bash becomes optional in the runtime and local CI.
+15. `test_windows_native_shell_reaps_the_command_tree` (Fix Now, 2026-12-30): a Windows PowerShell timeout case
+    saw the ready file but opening it failed with `PermissionError`. Visibility of a rename need not imply that
+    the publishing handle has closed. The specific source of the denial is unconfirmed. Close the PID file before
+    publishing a separate readiness signal. Require two distinct, positive PIDs and check both process handles
+    for cancellation and timeout without extending the original deadlines. Revisit if the closed file cannot be
+    read or either process survives.
 
 ### Test directory lifetime (2026-12-28)
 

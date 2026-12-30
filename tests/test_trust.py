@@ -24,7 +24,7 @@ def outputs(h):
 # ---- the tool and its commands ------------------------------------------------------------------------------------- #
 def test_the_tool_is_bash_with_a_command_description_and_timeout(tmp_path):
     bash = runtime.tool_specs("root")[0]
-    assert sorted(bash["parameters"]["properties"]) == ["command", "description", "timeout_s"]
+    assert sorted(bash["parameters"]["properties"]) == ["command", "cwd", "description", "timeout_s"]
     assert runtime.tool_specs("root") == runtime.TOOLS
     h = make_session(tmp_path, "http://127.0.0.1:1", sandbox="workspace-write", approval="on-request",
                      **BASE_TOOL_SETTINGS)

@@ -85,6 +85,10 @@ def tool_specs(user: str = "root", command_shell: str = "bash", *,
         ),
     }
     params["required"].append("description")
+    params["properties"]["cwd"] = {
+        "type": "string",
+        "description": "Existing directory for this command only, absolute or relative to the session workdir.",
+    }
     if background_capable:
         params["properties"]["timeout_s"]["description"] = "Foreground timeout in seconds. Ignored in background."
         params["properties"]["background"] = {
@@ -128,6 +132,8 @@ REQUIRED_ARGS["subagent"] = ("description", "prompt")
 REQUIRED_ARGS["bash_jobs"] = ("action",)
 REQUIRED_ARGS["write_file"] = ("description", "path", "content")
 REQUIRED_ARGS["edit_file"] = ("description", "path", "edits")
+REQUIRED_ARGS["read_file"] = ("description", "path")
+REQUIRED_ARGS["grep"] = REQUIRED_ARGS["glob"] = ("description", "pattern")
 REQUIRED_ARGS["checkpoint"] = ()
 REQUIRED_ARGS["todo"] = ("action",)
 REQUIRED_ARGS["timer"] = ("action",)
@@ -147,7 +153,7 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
                if not isinstance(args.get(k), list if k == "edits" else str)]
     if missing:
         if name in ("subagent", "subagent_jobs", "bash_jobs", "view_image", "checkpoint", "todo", "timer",
-                    *_filetools.NAMES):
+                    *_filetools.ALL_NAMES):
             return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run"
         return (f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. "
                 f"Received: {json.dumps(args)[:500]}")
@@ -156,7 +162,7 @@ def invalid_arguments(name: str | None, args: Any, *, subagent_model_required: b
             _imagetool.validate_arguments(args)
         except ValueError as exc:
             return f"{name}: {exc}; nothing was run"
-    if name in _filetools.NAMES:
+    if name in _filetools.ALL_NAMES:
         try:
             _filetools.validate_arguments(name, args)
         except ValueError as exc:
@@ -213,12 +219,11 @@ def compose_session_tools(
     *,
     background_capable: bool,
     subagent_specs: Sequence[dict[str, Any]] | None,
-    file_tools: bool,
+    file_tools: tuple[str, ...],
     checkpoint_tool: bool,
     todo_tool: bool,
     timer_tool: bool,
     session_history: bool,
-    subagent_read_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Compose one session's tool list in wire order from explicit availability."""
     specs = tool_specs(user, command_shell, background_capable=background_capable)
@@ -226,8 +231,8 @@ def compose_session_tools(
         specs.append(_bash_jobs.tool_spec())
     if subagent_specs is not None:
         specs.extend(subagent_specs)
-    if file_tools and not subagent_read_only:
-        specs.extend(_filetools.tool_specs())
+    if file_tools:
+        specs.extend(spec for spec in _filetools.tool_specs() if spec["name"] in file_tools)
     if checkpoint_tool:
         specs.append(_checkpointtool.tool_spec())
     if todo_tool:

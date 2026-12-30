@@ -33,7 +33,6 @@ from test_server import Client
 WINDOWS = os.name == "nt"
 SHELL_CHOICES = ["bash"] + (["powershell", "cmd"] if WINDOWS else [])
 JOB_ID = re.compile(r"bjob_[0-9a-f]{32}")
-_BASH_CHECK = {"checked": False, "ok": False}
 
 WORKER = """import os, subprocess, sys, time
 from pathlib import Path
@@ -70,18 +69,8 @@ time.sleep(120)
 
 
 def bash_usable() -> bool:
-    if not _BASH_CHECK["checked"]:
-        if not WINDOWS:
-            _BASH_CHECK["ok"] = bool(shutil.which("bash"))
-        else:
-            try:
-                command = f"{shlex.quote(Path(sys.executable).as_posix())} -c pass"
-                result = subprocess.run(["bash", "-lc", command], capture_output=True, timeout=15)
-                _BASH_CHECK["ok"] = result.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                _BASH_CHECK["ok"] = False
-        _BASH_CHECK["checked"] = True
-    return _BASH_CHECK["ok"]
+    # * Windows resolves Git Bash inside tool_bash without skipping; POSIX checks PATH for bash.
+    return WINDOWS or bool(shutil.which("bash"))
 
 
 def host_shell() -> str:
@@ -142,7 +131,7 @@ def emit_worker(work: Path) -> Path:
 @pytest.fixture(params=SHELL_CHOICES)
 def shell(request):
     if request.param == "bash" and not bash_usable():
-        pytest.skip("bash is unavailable on this host (WSL stub without /bin/bash)")
+        pytest.skip("bash is unavailable on this host")
     return request.param
 
 
@@ -420,7 +409,7 @@ def test_default_background_and_disabled_parity_keep_schema_prompt_and_foregroun
     request = srv.requests[0]
     assert request["instructions"] == agent.prompt
     assert [tool.get("function", tool)["name"] for tool in request["tools"]] == ["bash", "view_image"]
-    assert "strict" not in request["tools"][0]
+    assert request["tools"][0]["strict"] is False
     assert not (agent.h / "bash_jobs").exists()
 
     shell = host_shell()
@@ -1249,7 +1238,8 @@ def test_enabled_to_disabled_does_not_duplicate_delivered_result(tmp_path, make_
     assert agent.submit("disabled turn") == ("replied", "disabled turn")
     assert agent.cfg["bash_jobs"] == {"enabled": False, "auto_background": False}
     assert [tool_item.get("function", tool_item)["name"] for tool_item in srv.requests[3]["tools"]] == [
-        tool, "view_image", "write_file", "edit_file", "checkpoint", "todo", "session_history", "timer"]
+        tool, "view_image", "write_file", "edit_file", "read_file", "grep", "glob", "checkpoint", "todo",
+        "session_history", "timer"]
     assert "background" not in srv.requests[3]["tools"][0]["parameters"]["properties"]
     assert len(request_note_texts(srv.requests[3])) == 1
     assert agent.submit("again") == ("replied", "again")
@@ -1797,9 +1787,9 @@ def test_rewind_refuses_active_job_and_discards_later_pending_results(web):
         release_job(work, "release-b.txt")
 
         def both_terminal():
-            index = pending_index(controller.agent)
-            return ({earlier, later} <= set(index["pending"])
-                    and not controller.agent.has_background_jobs())
+            # * Publication can overlap index reads until has_background_jobs() releases the jobs.
+            return (not controller.agent.has_background_jobs()
+                    and {earlier, later} <= set(pending_index(controller.agent)["pending"]))
 
         wait_until(both_terminal, 20.0, "both terminal pending results")
         status, rewound = web.request(f"/api/sessions/{sid}/rewind", {"n": 1, "what": "conversation"})
@@ -2453,3 +2443,303 @@ def test_posix_leader_exit_still_reaps_process_group(tmp_path, make_agent):
     terminal = wait_terminal(agent, job_id)
     assert terminal["status"] == "ok" and terminal["exit_code"] == 0
     wait_until(lambda: not pid_alive(child), 5.0, "the descendant process to be reaped with its group")
+
+
+
+def _quoted_py_path(shell: str, script: Path) -> str:
+    if shell == "bash":
+        return py_cmd(shell, shlex.quote(str(script)))
+    if shell == "cmd":
+        return py_cmd(shell, f'"{script}"')
+    return py_cmd(shell, quote_powershell(str(script)))
+
+
+def write_cwd_probe(folder: Path, name: str) -> tuple[Path, Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    marker = folder / f"{name}.cwd.txt"
+    script = folder / f"{name}.py"
+    # * Record the child cwd on disk so assertions never parse shell-specific path formatting.
+    script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text(os.getcwd(), encoding='utf-8')\n"
+        "print('cwd-probe-ran')\n",
+        encoding="utf-8")
+    return script, marker
+
+
+@pytest.mark.parametrize("jobs_cfg", [
+    {"enabled": False},
+    {"enabled": True, "auto_background": False},
+])
+def test_cwd_relative_external_and_default_foreground_without_mutating_workdir(
+        tmp_path, make_agent, shell, jobs_cfg):
+    work = tmp_path / "s" / "work"
+    rel_dir = work / "rel" / "deep"
+    rel_dir.mkdir(parents=True)
+    external = tmp_path / "external-fg-cwd"
+    external.mkdir()
+    (work / "rel" / "a.txt").write_text("keep", encoding="utf-8")
+    p1, m1 = write_cwd_probe(tmp_path / "probes", "rel_case")
+    p2, m2 = write_cwd_probe(tmp_path / "probes", "abs_case")
+    p3, m3 = write_cwd_probe(tmp_path / "probes", "default_case")
+    tool = tool_for(shell)
+    script = [[
+        call(tool, 1, description="Relative cwd", command=_quoted_py_path(shell, p1), cwd="rel/deep"),
+        call(tool, 2, description="External cwd", command=_quoted_py_path(shell, p2), cwd=str(external)),
+        call(tool, 3, description="Default cwd", command=_quoted_py_path(shell, p3)),
+    ], [say("done")]]
+    agent, _ = make_agent(script, bash_jobs=jobs_cfg, command_shell=shell, bash_timeout_s=20)
+    assert Path(agent.cfg["workdir"]).resolve() == work.resolve()
+    process_cwd = os.getcwd()
+    outputs = {}
+
+    assert agent.submit("Run with per-command cwd")[0] == "replied"
+
+    assert os.getcwd() == process_cwd
+    assert Path(agent.cfg["workdir"]).resolve() == work.resolve()
+    for k in (1, 2, 3):
+        outputs[k] = request_output(agent, f"call_{tool}_{k}")
+    for marker, expected in ((m1, rel_dir), (m2, external), (m3, work)):
+        assert marker.is_file()
+        assert Path(marker.read_text(encoding="utf-8")).resolve() == expected.resolve()
+    for k in (1, 2, 3):
+        assert "cwd-probe-ran" in outputs[k]
+    assert not (agent.h / "bash_jobs").exists()
+
+
+@pytest.mark.parametrize("shell", [host_shell()])
+def test_cwd_background_and_auto_handoff_keep_directory_status_and_activity(tmp_path, make_agent, shell):
+    work = tmp_path / "s" / "work"
+    rel_dir = work / "rel-handoff"
+    rel_dir.mkdir(parents=True)
+    external = tmp_path / "external-bg-cwd"
+    external.mkdir()
+    worker = write_worker(tmp_path / "probes")
+    # * Relative ready/release paths inside the shared worker prove the child actually runs in the target cwd.
+    command_a = _quoted_py_path(shell, worker) + " hold ready-a.txt release-a.txt bg-explicit"
+    command_b = _quoted_py_path(shell, worker) + " hold ready-b.txt release-b.txt bg-auto"
+    tool = tool_for(shell)
+    script = [[call(tool, 1, description="Explicit background cwd", command=command_a,
+                    cwd=str(external), background=True)], [say("started")]]
+    agent, srv = make_agent(script, bash_jobs={"enabled": True, "auto_background": True},
+                            command_shell=shell, bash_timeout_s=20)
+    try:
+        assert agent.submit("start background with cwd")[0] == "replied"
+        receipt = json.loads(request_output(agent, f"call_{tool}_1"))
+        assert receipt["status"] == "running_in_background"
+        job_id = receipt["job_id"]
+        wait_ready(external, "ready-a.txt")
+        assert not (work / "ready-a.txt").exists()
+        parents = agent.subagent_jobs.workspace.parents
+        wait_until(lambda: external.resolve() in list(parents.values()), what="parent activity in explicit cwd")
+        assert work.resolve() not in list(parents.values())
+        meta_running = json.loads((agent.h / "bash_jobs" / job_id / "meta.json").read_text(encoding="utf-8"))
+        assert meta_running["cwd"] == str(external.resolve()) and meta_running["state"] == "running"
+        run_events = [e for e in journal(agent, "bash_job")
+                      if e.get("job_id") == job_id and e.get("state") == "running"]
+        assert run_events and all(e["cwd"] == str(external.resolve()) for e in run_events)
+        status_data = json.loads(agent.bash_jobs.tool({"action": "status", "job_ids": [job_id]}))
+        assert [row["job_id"] for row in status_data["running"]] == [job_id]
+
+        release_job(external, "release-a.txt")
+        terminal = wait_terminal(agent, job_id)
+        assert terminal["status"] == "ok" and terminal["exit_code"] == 0
+        assert terminal["cwd"] == str(external.resolve())
+        meta_a = json.loads((agent.h / "bash_jobs" / job_id / "meta.json").read_text(encoding="utf-8"))
+        assert meta_a["cwd"] == str(external.resolve()) and str(worker) in meta_a["command"]
+        wait_until(lambda: external.resolve() not in list(parents.values()), what="activity cleanup after job")
+
+        srv.script.extend([
+            [call(tool, 2, description="Auto handoff cwd", command=command_b,
+                  cwd="rel-handoff", timeout_s=1)],
+            [say("handed off")],
+        ])
+        assert agent.submit("handoff relative cwd")[0] == "replied"
+        receipt_b = json.loads(request_output(agent, f"call_{tool}_2"))
+        assert receipt_b["status"] == "running_in_background"
+        job_id_b = receipt_b["job_id"]
+        expected_b = str(rel_dir.resolve())
+        wait_ready(rel_dir, "ready-b.txt")
+        assert not (work / "ready-b.txt").exists()
+        wait_until(lambda: rel_dir.resolve() in list(parents.values()), what="activity after auto handoff")
+        release_job(rel_dir, "release-b.txt")
+        terminal_b = wait_terminal(agent, job_id_b)
+        assert terminal_b["status"] == "ok" and terminal_b["exit_code"] == 0
+        assert terminal_b["cwd"] == expected_b
+        assert Path(agent.cfg["workdir"]).resolve() == work.resolve()
+    finally:
+        release_job(external, "release-a.txt")
+        release_job(rel_dir, "release-b.txt")
+
+
+@pytest.mark.parametrize("jobs_enabled", [False, True])
+def test_invalid_cwd_rejected_without_launch_mkdir_or_job_artifacts(tmp_path, make_agent, shell, jobs_enabled):
+    work = tmp_path / "s" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    plain_file = work / "file-as-cwd.txt"
+    plain_file.write_text("not a directory", encoding="utf-8")
+    script_path, marker = write_cwd_probe(tmp_path / "probes", "must_not_run")
+    command = _quoted_py_path(shell, script_path)
+    tool = tool_for(shell)
+    bad_cwds = [
+        "",
+        "   ",
+        "typo-missing-subdir",
+        str(tmp_path / "abs-missing-cwd-dir"),
+        "file-as-cwd.txt",
+        123,
+    ]
+    extra = {"background": True} if jobs_enabled else {}
+    calls = [call(tool, i + 1, description=f"Bad cwd {i}", command=command, cwd=value, **extra)
+             for i, value in enumerate(bad_cwds)]
+    jobs_cfg = {"enabled": True, "auto_background": True} if jobs_enabled else {"enabled": False}
+    agent, _ = make_agent([calls, [say("done")]], bash_jobs=jobs_cfg,
+                          command_shell=shell, bash_timeout_s=10)
+
+    assert agent.submit("Try invalid cwd values")[0] == "replied"
+
+    assert not marker.exists()
+    assert not (work / "typo-missing-subdir").exists()
+    assert not (tmp_path / "abs-missing-cwd-dir").exists()
+    assert plain_file.read_text(encoding="utf-8") == "not a directory"
+    assert Path(agent.cfg["workdir"]).resolve() == work.resolve()
+    errors = [row for row in journal(agent, "tool_error") if row.get("tool") == tool]
+    assert len(errors) == len(bad_cwds)
+    assert {row["call_id"] for row in errors} == {f"call_{tool}_{i + 1}" for i in range(len(bad_cwds))}
+    assert all(row.get("error_kind") == "invalid_args" for row in errors)
+    assert not [row for row in journal(agent, "tool_result") if row.get("tool") == tool]
+    assert not (agent.h / "bash_jobs").exists()
+    assert not list(agent.out_dir.glob("t*_c*.txt"))
+
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows CMD UNC and drive-letter rules")
+@pytest.mark.parametrize("jobs_enabled", [False, True])
+def test_windows_cmd_rejects_unc_and_post_resolve_unc_without_network(
+        tmp_path, make_agent, monkeypatch, jobs_enabled):
+    local_src = tmp_path / "isolated-resolve-src"
+    local_src.mkdir(parents=True)
+    resolved_unc = Path(r"\\unc-postresolve-isolated.invalid\share\resolved")
+    pre_paths = [
+        r"\\unc-presolve-isolated.invalid\share\dir",
+        r"\\?\UNC\unc-presolve-isolated.invalid\share\dir",
+    ]
+    fake_unc_prefixes = tuple(
+        prefix.lower() for prefix in (
+            r"\\unc-presolve-isolated.invalid", r"\\?\UNC\unc-presolve-isolated.invalid",
+            r"\\unc-postresolve-isolated.invalid", r"\\?\UNC\unc-postresolve-isolated.invalid",
+        ))
+
+    def is_fake_unc(path):
+        text = str(path).lower()
+        return any(text.startswith(prefix) for prefix in fake_unc_prefixes)
+
+    original_resolve, original_is_dir, original_samefile = Path.resolve, Path.is_dir, Path.samefile
+    local_key = str(original_resolve(local_src, strict=True))
+    local_norm = os.path.normcase(local_key)
+    boundary_calls = []
+
+    def fake_resolve(self, strict=False):
+        if is_fake_unc(self):
+            boundary_calls.append(("resolve", str(self)))
+            return resolved_unc
+        if os.path.normcase(str(self)) == local_norm:
+            return resolved_unc
+        return original_resolve(self, strict=strict)
+
+    def fake_is_dir(self):
+        if is_fake_unc(self):
+            boundary_calls.append(("is_dir", str(self)))
+            return False
+        return original_is_dir(self)
+
+    def fake_samefile(self, other_path):
+        if is_fake_unc(self) or is_fake_unc(other_path):
+            boundary_calls.append(("samefile", str(self)))
+            return False
+        return original_samefile(self, other_path)
+
+    script_path, marker = write_cwd_probe(tmp_path / "probes", "unc_must_not_run")
+    post_script, post_marker = write_cwd_probe(tmp_path / "probes", "post_must_not_run")
+    # * Isolate every fake UNC boundary before the first submit so even a regressed pre-check cannot touch a network.
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "samefile", fake_samefile)
+
+    command = _quoted_py_path("cmd", script_path)
+    jobs_cfg = {"enabled": jobs_enabled, "auto_background": jobs_enabled}
+    calls = [call("cmd", i + 1, description="Pre UNC", command=command, cwd=path)
+             for i, path in enumerate(pre_paths)]
+    agent, _ = make_agent([calls, [say("done")]], bash_jobs=jobs_cfg, command_shell="cmd",
+                          bash_timeout_s=10, name=f"cmdunc{int(jobs_enabled)}")
+    boundary_calls.clear()
+    assert agent.submit("Reject UNC cwd for cmd")[0] == "replied"
+    assert boundary_calls == []
+    assert not marker.exists() and not (agent.h / "bash_jobs").exists()
+    errors = [row for row in journal(agent, "tool_error") if row.get("tool") == "cmd"]
+    assert len(errors) == 2 and all(row.get("error_kind") == "invalid_args" for row in errors)
+
+    post_cmd = _quoted_py_path("cmd", post_script)
+    cmd_only = make_agent([[call("cmd", 1, description="Post resolve UNC cmd", command=post_cmd, cwd=local_key)],
+                           [say("done")]], bash_jobs=jobs_cfg, command_shell="cmd",
+                          bash_timeout_s=10, name=f"postcmd{int(jobs_enabled)}")
+    ps_only = make_agent([[call("powershell", 1, description="PowerShell UNC policy differs", command=post_cmd,
+                                cwd=local_key)], [say("done")]], bash_jobs=jobs_cfg, command_shell="powershell",
+                         bash_timeout_s=10, name=f"postps{int(jobs_enabled)}")
+    boundary_calls.clear()
+    assert cmd_only[0].submit("cmd post resolve")[0] == "replied"
+    cmd_boundary = list(boundary_calls)
+    boundary_calls.clear()
+    assert ps_only[0].submit("ps post resolve")[0] == "replied"
+    ps_boundary = list(boundary_calls)
+
+    # * CMD rejects the resolved UNC before touching its filesystem boundary; PowerShell probes is_dir instead.
+    assert cmd_boundary == []
+    assert ("is_dir", str(resolved_unc)) in ps_boundary
+    assert not post_marker.exists()
+    cmd_errors = [row for row in journal(cmd_only[0], "tool_error") if row.get("tool") == "cmd"]
+    ps_errors = [row for row in journal(ps_only[0], "tool_error") if row.get("tool") == "powershell"]
+    assert len(cmd_errors) == 1 and cmd_errors[0]["error_kind"] == "invalid_args"
+    assert len(ps_errors) == 1 and ps_errors[0]["error_kind"] == "invalid_args"
+    assert not (cmd_only[0].h / "bash_jobs").exists() and not (ps_only[0].h / "bash_jobs").exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows drive-relative path semantics")
+def test_windows_drive_relative_cwd_rejected_for_all_shells(tmp_path, make_agent, shell):
+    work = tmp_path / "s" / "work"
+    rel = work / "valid-rel"
+    rel.mkdir(parents=True)
+    drive = work.drive.upper()[:2]
+    other = "C:" if drive != "C:" else "D:"
+    tool = tool_for(shell)
+    bad_probe, bad_marker = write_cwd_probe(tmp_path / "probes", "drive_rel_bad")
+    ok_probe, ok_marker = write_cwd_probe(tmp_path / "probes", "drive_rel_ok")
+    def_probe, def_marker = write_cwd_probe(tmp_path / "probes", "drive_def_ok")
+    bad_cmd = _quoted_py_path(shell, bad_probe)
+    jobs_cfg = {"enabled": True, "auto_background": True}
+    agent, srv = make_agent([
+        [
+            call(tool, 1, description="Drive colon folder", command=bad_cmd, cwd=drive + "folder", background=True),
+            call(tool, 2, description="Drive colon alone", command=bad_cmd, cwd=drive, background=True),
+            call(tool, 3, description="Other drive relative", command=bad_cmd, cwd=other + "other", background=True),
+        ],
+        [say("after bad")],
+    ], bash_jobs=jobs_cfg, command_shell=shell, bash_timeout_s=10)
+
+    assert agent.submit("Reject drive-relative cwd")[0] == "replied"
+
+    assert not bad_marker.exists() and not (agent.h / "bash_jobs").exists()
+    errors = {row["call_id"]: row for row in journal(agent, "tool_error") if row.get("tool") == tool}
+    assert set(errors) == {f"call_{tool}_1", f"call_{tool}_2", f"call_{tool}_3"}
+    assert all(row.get("error_kind") == "invalid_args" for row in errors.values())
+
+    srv.script.extend([
+        [call(tool, 4, description="Normal relative cwd", command=_quoted_py_path(shell, ok_probe), cwd="valid-rel")],
+        [call(tool, 5, description="Default cwd", command=_quoted_py_path(shell, def_probe))],
+        [say("after ok")],
+    ])
+    assert agent.submit("normal relative cwd still works")[0] == "replied"
+    assert Path(ok_marker.read_text(encoding="utf-8")).resolve() == rel.resolve()
+    assert Path(def_marker.read_text(encoding="utf-8")).resolve() == work.resolve()
+    assert Path(agent.cfg["workdir"]).resolve() == work.resolve()

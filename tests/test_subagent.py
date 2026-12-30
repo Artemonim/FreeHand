@@ -33,7 +33,7 @@ from fakes import FakeResponses, call, developer_texts, make_session, say, trans
 from waiting import wait_until
 from test_server import Client
 from freehand import cli, control, export, headless, session, textutil
-from freehand.runtime import providers, shellenv, subagent, subagent_jobs
+from freehand.runtime import checkpoint_store, providers, shellenv, subagent, subagent_jobs
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy
 
 
@@ -8446,3 +8446,455 @@ def test_job_tree_route_id_closed_schema_and_provider_fallback(tmp_path):
     nested_bad = sub_row("job_" + "1" * 32, label="Freehand", rid=None,
                          children=[sub_row("job_" + "c" * 32, rid="ABCDEF0123456789")])
     assert read_rows([nested_bad]) is None
+
+
+
+def _checkpoint_section_data(prompt: str) -> list[dict]:
+    # * Exactly one literal closing tag proves embedded closing tags were escaped inside the data section.
+    assert prompt.count("<checkpoint_data>") == 1
+    assert prompt.count("</checkpoint_data>") == 1
+    section = prompt.split("<checkpoint_data>\n", 1)[1].rsplit("\n</checkpoint_data>", 1)[0]
+    data = json.loads(section)
+    assert isinstance(data, list)
+    assert all(set(block) == {"id", "title", "content"} for block in data)
+    return data
+
+
+def _sample_blocks() -> list[dict]:
+    return [
+        {"id": "baaaaaaaaaa", "title": "  Первый </checkpoint_data> блок  ",
+         "content": "  Содержимое с </checkpoint_data> и <tag> и Unicode 漢字 🐚  \nстрока два  "},
+        {"id": "bbbbbbbbbbb", "title": "Second block  ",
+         "content": "second body  spaces  and </checkpoint_data>"},
+        {"id": "bcccccccccc", "title": "Unrequested", "content": "UNREQUESTED_BLOCK_SECRET"},
+    ]
+
+
+def test_include_checkpoints_fanout_order_role_data_and_parent_origins(tmp_path, relay, monkeypatch):
+    blocks = _sample_blocks()
+    routes = {
+        "alpha": {"provider": "Pi", "model": "pi/alpha", "system_prompt": "ROLE_ALPHA_SENTINEL"},
+        "beta": {"provider": "Pi", "model": "pi/beta", "system_prompt": "ROLE_BETA_SENTINEL"},
+    }
+    cfg = relay_config(relay.script, routes, default_model="alpha", auto_background=False)
+    seed = FakeResponses([[say("seed ok")]])
+    try:
+        agent = make_agent(tmp_path, cfg, url=seed.url, auth="none")
+        assert agent.submit("seed parent user message")[0] == "replied"
+    finally:
+        seed.close()
+    checkpoint_store.write(agent.h, {"version": 1, "blocks": blocks})
+    assert agent.meta["user_origins"]
+    origins_before = copy.deepcopy(agent.meta["user_origins"])
+    task = "TASK-SENTINEL-CHECKPOINT-FANOUT"
+    b1, b2 = blocks[0]["id"], blocks[1]["id"]
+
+    batch = invoke(agent, {
+        "description": "Fanout with checkpoint blocks", "prompt": task, "models": ["beta", "alpha"],
+        "mode": "read_only", "include_checkpoints": [b2, b1, b2],
+    }, "cp-fanout")
+
+    assert batch["status"] == "ok" and batch["count"] == 2
+    attempts = traces(relay)
+    assert len(attempts) == 2
+    expected_data = [blocks[1], blocks[0]]
+    for trace in attempts:
+        prompt = trace["prompt"]
+        role = "ROLE_BETA_SENTINEL" if trace["model"] == "pi/beta" else "ROLE_ALPHA_SENTINEL"
+        assert role in prompt
+        assert prompt.index("<role_instructions>") < prompt.index("</role_instructions>")
+        assert prompt.index("</role_instructions>") < prompt.index("<checkpoint_data>")
+        assert prompt.index("<checkpoint_data>") < prompt.index(task)
+        assert prompt.rstrip("\n").endswith(task)
+        assert "Mode: read_only" in prompt
+        body = prompt.split("<checkpoint_data>\n", 1)[1].rsplit("\n</checkpoint_data>", 1)[0]
+        assert r"\u003c" in body
+        assert _checkpoint_section_data(prompt) == expected_data
+        assert "UNREQUESTED_BLOCK_SECRET" not in prompt
+
+    agent.save_meta()
+    assert agent.meta["user_origins"] == origins_before
+    meta_disk = json.loads((agent.h / ".state" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_disk["user_origins"] == origins_before
+
+
+def test_include_checkpoints_resume_uses_fresh_slice_without_repeating_role(tmp_path, relay, monkeypatch):
+    block = {"id": "baaaaaaaaaa", "title": "Resume block", "content": "INITIAL_BLOCK_VERSION"}
+    cfg = relay_config(
+        relay.script,
+        {"route": {"provider": "Pi", "model": "pi/resume", "system_prompt": "ROLE_RESUME_SENTINEL"}},
+        default_model="route", auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none")
+    checkpoint_store.write(agent.h, {"version": 1, "blocks": [block]})
+    args = {"description": "First checkpoint call", "prompt": "FIRST_TASK_MARKER",
+            "model": "route", "mode": "read_only", "include_checkpoints": [block["id"]]}
+
+    first = invoke(agent, args, "cp-first")
+
+    assert first["status"] == "ok" and first["resume_id"]
+    first_prompt_path = Path(json.loads(Path(first["metadata"]).read_text(encoding="utf-8"))["logs"]["prompt"])
+    assert "INITIAL_BLOCK_VERSION" in first_prompt_path.read_text(encoding="utf-8")
+    checkpoint_store.edit(agent.h, {"action": "update", "id": block["id"],
+                                    "content": "UPDATED_BLOCK_VERSION_2 🐚  spaces "})
+
+    second = invoke(agent, {**args, "prompt": "SECOND_TASK_MARKER", "resume_id": first["resume_id"]}, "cp-second")
+
+    assert second["status"] == "ok" and second["resume_id"] == first["resume_id"]
+    resumed_trace, = [t for t in traces(relay) if not t["new"]]
+    assert resumed_trace["resume"]
+    prompt = resumed_trace["prompt"]
+    assert "ROLE_RESUME_SENTINEL" not in prompt and "<role_instructions>" not in prompt
+    assert "Mode: read_only" in prompt
+    assert prompt.index("<checkpoint_data>") < prompt.index("SECOND_TASK_MARKER")
+    data = _checkpoint_section_data(prompt)
+    assert [row["content"] for row in data] == ["UPDATED_BLOCK_VERSION_2 🐚  spaces "]
+    assert "INITIAL_BLOCK_VERSION" not in prompt
+    assert "INITIAL_BLOCK_VERSION" in first_prompt_path.read_text(encoding="utf-8")
+
+
+def test_include_checkpoints_snapshot_shared_across_fanout_even_if_store_changes(tmp_path, relay, monkeypatch):
+    block = {"id": "baaaaaaaaaa", "title": "Snapshot", "content": "SNAPSHOT_BEFORE_CHANGE"}
+    cfg = relay_config(
+        relay.script,
+        {"r1": {"provider": "Pi", "model": "pi/one"}, "r2": {"provider": "Pi", "model": "pi/two"}},
+        default_model="r1", auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none")
+    checkpoint_store.write(agent.h, {"version": 1, "blocks": [block]})
+    args = {"description": "Snapshot fanout", "prompt": "SNAPSHOT_TASK",
+            "models": ["r1", "r2"], "include_checkpoints": [block["id"]], "mode": "read_only"}
+
+    prepared = subagent.prepare(agent, args)
+    assert len(prepared) == 2 and all(not state.reason for state in prepared)
+    checkpoint_store.edit(agent.h, {"action": "update", "id": block["id"], "content": "SNAPSHOT_AFTER_CHANGE"})
+    result = json.loads(subagent.run(agent, args, "snapshot-call", Cancelled, prepared=prepared))
+
+    assert result["status"] == "ok"
+    attempts = traces(relay)
+    assert len(attempts) == 2
+    for trace in attempts:
+        data = _checkpoint_section_data(trace["prompt"])
+        assert [row["content"] for row in data] == ["SNAPSHOT_BEFORE_CHANGE"]
+    assert "SNAPSHOT_AFTER_CHANGE" not in json.dumps([t["prompt"] for t in attempts])
+
+
+def test_include_checkpoints_rejects_cards_unknown_and_invalid_ids_before_launch(job_session, relay):
+    blocks = _sample_blocks()
+    card = {"id": "c0123456789", "msg_ids": ["a" * 32], "sha256": "b" * 64, "summary": "Summary card"}
+    routes = {"r1": {"provider": "Pi", "model": "pi/one"}, "r2": {"provider": "Pi", "model": "pi/two"}}
+    b1 = blocks[0]["id"]
+    bad_kwargs = [
+        {"model": "r1", "include_checkpoints": ["c0123456789"]},
+        {"model": "r1", "include_checkpoints": [b1, "b0000000000"]},
+        {"model": "r1", "include_checkpoints": ["b123"]},
+        {"model": "r1", "include_checkpoints": ["BAAAAAAAAA"]},
+        {"model": "r1", "include_checkpoints": b1},
+        {"model": "r1", "include_checkpoints": [b1, 7]},
+        {"models": ["r1", "r2"], "include_checkpoints": ["b0000000000"]},
+    ]
+    calls = [call("subagent", i + 1, description=f"Reject {i}", prompt="must not launch", **kw)
+             for i, kw in enumerate(bad_kwargs)]
+    script = [calls, [say("done")]]
+    agent, server, _ = job_session(script, routes, settings={"auto_background": False})
+    checkpoint_store.write(agent.h, {"version": 2, "blocks": blocks, "cards": [card]})
+    before_bytes = (agent.h / "checkpoints.json").read_bytes()
+
+    assert agent.submit("Run rejected checkpoint selections") == ("replied", "done")
+
+    assert traces(relay) == []
+    if (agent.h / "subagents").exists():
+        assert not [path for path in (agent.h / "subagents").iterdir() if path.is_dir()]
+    assert (agent.h / "checkpoints.json").read_bytes() == before_bytes
+    last_input = server.requests[-1]["input"]
+    for i in range(len(bad_kwargs)):
+        result = job_call_result(last_input, "subagent", i + 1)
+        assert result["status"] == "error"
+        assert blocks[0]["content"] not in json.dumps(result, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("mode", ["checkpoint-off", "vanilla"])
+def test_include_checkpoints_disabled_or_vanilla_rejects_nonempty_but_allows_empty(
+        tmp_path, relay, monkeypatch, mode):
+    if mode == "vanilla":
+        monkeypatch.setenv(shellenv.ENV_VANILLA, "1")
+    extra = {"checkpoint_tool": {"enabled": False}} if mode == "checkpoint-off" else {}
+    cfg = relay_config(relay.script, {"route": {"provider": "Pi", "model": "pi/gate"}},
+                       default_model="route", auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none", **extra)
+    block = {"id": "baaaaaaaaaa", "title": "Keep", "content": "GATED_CHECKPOINT_CONTENT"}
+    checkpoint_store.write(agent.h, {"version": 1, "blocks": [block]})
+
+    rejected = invoke(agent, {"description": "Reject", "prompt": "rejected task",
+                              "model": "route", "include_checkpoints": [block["id"]]}, f"gate-{mode}-bad")
+    assert rejected["status"] == "error" and traces(relay) == []
+    assert subagent.tool_spec(agent)["parameters"]["properties"].get("include_checkpoints") is None
+
+    allowed = invoke(agent, {"description": "Empty ok", "prompt": "empty list task",
+                             "model": "route", "include_checkpoints": []}, f"gate-{mode}-empty")
+    assert allowed["status"] == "ok"
+    trace, = traces(relay)
+    assert "<checkpoint_data>" not in trace["prompt"] and "GATED_CHECKPOINT_CONTENT" not in trace["prompt"]
+
+
+def test_corrupted_checkpoints_file_is_not_read_for_empty_or_omitted_selection(tmp_path, relay, monkeypatch):
+    cfg = relay_config(relay.script, {"route": {"provider": "Pi", "model": "pi/corrupt"}},
+                       default_model="route", auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none")
+    store_path = agent.h / "checkpoints.json"
+    corrupt = b'{"version": 2, "blocks": [broken'
+    store_path.write_bytes(corrupt)
+
+    rejected = invoke(agent, {"description": "Reject", "prompt": "corrupt store read",
+                              "model": "route", "include_checkpoints": ["baaaaaaaaaa"]}, "corrupt-nonempty")
+    assert rejected["status"] == "error" and traces(relay) == []
+    assert store_path.read_bytes() == corrupt
+
+    empty = invoke(agent, {"description": "Empty", "prompt": "empty checkpoint task",
+                           "model": "route", "include_checkpoints": []}, "corrupt-empty")
+    omitted = invoke(agent, {"description": "Omitted", "prompt": "omitted checkpoint task",
+                             "model": "route"}, "corrupt-omitted")
+    assert empty["status"] == "ok" and omitted["status"] == "ok"
+    prompts = [t["prompt"] for t in traces(relay)]
+    assert len(prompts) == 2 and all("<checkpoint_data>" not in prompt for prompt in prompts)
+    assert store_path.read_bytes() == corrupt
+
+
+
+def _all_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _all_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _all_strings(item)
+
+
+def _background_timeout_launch(agent, server, model_name="route", call_number=1):
+    server.script.extend([
+        [call("subagent", call_number, description="Timed out child", prompt="trigger timeout",
+              model=model_name, background=True)],
+        [say(f"launched {call_number}")],
+    ])
+    assert agent.submit(f"launch timeout child {call_number}")[0] == "replied"
+    receipt = job_call_result(server.requests[-1]["input"], "subagent", call_number)
+    job_id = receipt["job_id"]
+
+    def ready_snapshot():
+        return next((row for row in agent.subagent_jobs.snapshot()
+                     if row.get("job_id") == job_id and row.get("state") == "terminal"), None)
+
+    # * The terminal journal row is written just before job.event is published; snapshot readiness is exact.
+    wait_until(lambda: ready_snapshot() is not None, timeout=25, what=f"ready job state for {job_id}")
+    terminal_event = next(row for row in job_journal(agent)
+                          if row.get("kind") == "subagent_job" and row.get("state") == "terminal"
+                          and row.get("job_id") == job_id)
+    return job_id, terminal_event
+
+
+def test_subagent_jobs_status_wait_keep_reason_data_fields_and_artifacts(
+        tmp_path, job_session, monkeypatch):
+    reason = "Таймаут дочернего  Ω ✦"
+    answer = f"{reason}\n\nповтор причины внутри ответа  \n漢字 🐚 хвост  "
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_EXIT", "124")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_JSON", json.dumps(
+        {"status": "failed", "timeout_kind": "wall", "reason": reason, "answer": answer}, ensure_ascii=False))
+    routes = {"route": {"provider": "Pi", "model": "pi/timeout"}}
+    agent, server, _ = job_session(
+        [], routes, settings={"max_output_chars": 20000, "auto_background": False})
+
+    job_id, terminal = _background_timeout_launch(agent, server)
+
+    original = copy.deepcopy(terminal["result"])
+    full_text = reason + "\n\n" + answer
+    assert original["status"] == "timed_out" and original["summary"] == full_text
+    assert original["summary_truncated"] is False and original["answer_chars"] == len(answer)
+    assert original["reason"] == reason
+
+    server.script.extend([
+        [call("subagent_jobs", 2, action="status", job_ids=[job_id])],
+        [say("status done")],
+    ])
+    assert agent.submit("Check background timeout status")[0] == "replied"
+    status_rows = [row for row in job_call_result(server.requests[-1]["input"], "subagent_jobs", 2)["completed"]
+                   if row["job_id"] == job_id]
+    assert len(status_rows) == 1
+
+    # * Delivery of an uncollected result must still use the untouched journal event text.
+    def delivery_rows():
+        found = []
+        for text in _all_strings(transcript(agent.h)):
+            _, _, payload = text.partition("\n")
+            if payload.lstrip().startswith("["):
+                try:
+                    items = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(items, list):
+                    found.extend(row for row in items if isinstance(row, dict) and row.get("job_id") == job_id)
+        return found
+
+    agent.subagent_jobs.deliver(reopen=False)
+    delivered = delivery_rows()
+    assert delivered and all(row["summary"] == full_text for row in delivered)
+    agent.subagent_jobs.deliver(reopen=False)
+    assert len(delivery_rows()) == len(delivered)
+
+    server.script.extend([
+        [call("subagent_jobs", 3, action="wait", job_ids=[job_id], timeout_s=10)],
+        [say("wait done")],
+    ])
+    assert agent.submit("Wait on already ready timeout job")[0] == "replied"
+    wait_rows = [row for row in job_call_result(server.requests[-1]["input"], "subagent_jobs", 3)["completed"]
+                 if row["job_id"] == job_id]
+    assert len(wait_rows) == 1
+
+    for row in (status_rows[0], wait_rows[0]):
+        assert row["summary"] == answer and row["summary"].startswith(reason + "\n\n")
+        assert type(row["answer_chars"]) is int and len(row["summary"]) == row["answer_chars"]
+        assert set(row) == set(original)
+        assert all(row[key] == original[key] for key in original if key != "summary")
+        assert row["status"] == "timed_out" and row["integrity"] == original["integrity"]
+
+    # * Cancel, pending delivery and storage keep the original prefixed result.
+    cancelled = json.loads(agent.subagent_jobs.tool({"action": "cancel", "job_ids": [job_id]}))
+    cancel_rows = [row for row in cancelled["completed"] if row["job_id"] == job_id]
+    assert cancel_rows and cancel_rows[0]["summary"] == full_text
+    remaining = json.loads(agent.subagent_jobs.tool({"action": "status"}))
+    assert all(row["job_id"] != job_id for row in remaining["completed"])
+    for event in job_journal(agent):
+        if event.get("kind") == "subagent_job" and event.get("job_id") == job_id and "result" in event:
+            assert event["result"]["summary"] == full_text
+    terminal_rows = [row for row in job_journal(agent)
+                     if row.get("kind") == "subagent_job" and row.get("state") == "terminal"
+                     and row.get("job_id") == job_id]
+    assert terminal_rows and "usage" in terminal_rows[-1]
+    assert Path(original["artifact"]).read_text(encoding="utf-8") == full_text
+    meta_doc = json.loads(Path(original["metadata"]).read_text(encoding="utf-8"))
+    assert meta_doc["result"]["summary"] == full_text and "usage" in meta_doc
+
+    # * Synchronous subagent results are never projected by status/wait compaction.
+    sync = invoke(agent, {"description": "Sync timeout", "prompt": "sync timeout body", "model": "route"},
+                  "sync-timeout-call")
+    assert sync["status"] == "timed_out" and sync["summary"] == full_text
+
+
+def test_subagent_jobs_timeout_projection_keeps_answer_leading_spaces(tmp_path, job_session, monkeypatch):
+    reason = "Лимит времени Ω"
+    answer = f"  {reason}  \nвнутренний  хвост   "
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_EXIT", "124")
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_JSON", json.dumps(
+        {"status": "failed", "timeout_kind": "wall", "reason": reason, "answer": answer}, ensure_ascii=False))
+    routes = {"route": {"provider": "Pi", "model": "pi/timeout"}}
+    agent, server, _ = job_session([], routes, settings={"max_output_chars": 20000, "auto_background": False})
+    job_id, terminal = _background_timeout_launch(agent, server)
+    full_text = reason + "\n\n" + answer
+    original = terminal["result"]
+    assert original["summary"] == full_text
+
+    status = json.loads(agent.subagent_jobs.tool({"action": "status", "job_ids": [job_id]}))
+    waited = json.loads(agent.subagent_jobs.tool({"action": "wait", "job_ids": [job_id], "timeout_s": 5}))
+    found = [[row for row in data["completed"] if row["job_id"] == job_id] for data in (status, waited)]
+    assert all(len(rows) == 1 for rows in found)
+    for row in (found[0][0], found[1][0]):
+        assert row["summary"] == answer and type(row["answer_chars"]) is int
+        assert row["answer_chars"] == len(answer)
+        assert {key: value for key, value in row.items() if key != "summary"} == {
+            key: value for key, value in original.items() if key != "summary"}
+    assert Path(original["artifact"]).read_text(encoding="utf-8") == full_text
+
+
+@pytest.mark.parametrize("case", ["truncated", "empty-fallback", "acp-no-prefix"])
+def test_subagent_jobs_timeout_compaction_negative_real_paths(
+        tmp_path, job_session, monkeypatch, case):
+    limit = 120 if case == "truncated" else 20000
+    provider = "Dsh" if case == "acp-no-prefix" else "Pi"
+    model_name = "fixture/model" if case == "acp-no-prefix" else "pi/timeout"
+    if case == "truncated":
+        reason, answer = "timeout limit reached", "x" * 400
+        report_extra = {"answer": answer}
+    elif case == "empty-fallback":
+        reason, answer = "timeout with empty answer Ω", ""
+        report_extra = {"answer": answer}
+    else:
+        reason, answer = "ACP wall timeout phase=session/prompt", ""
+        report_extra = {"answer": "", "final_answer": "unused on failure"}
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_EXIT", "124")
+    overrides = {"status": "failed", "timeout_kind": "wall", "reason": reason, **report_extra}
+    monkeypatch.setenv("FREEHAND_TEST_STUB_REPORT_JSON", json.dumps(overrides, ensure_ascii=False))
+    routes = {"route": {"provider": provider, "model": model_name}}
+    agent, server, _ = job_session([], routes, settings={"max_output_chars": limit, "auto_background": False})
+
+    job_id, terminal = _background_timeout_launch(agent, server, call_number=1)
+
+    original = terminal["result"]
+    assert original["status"] == "timed_out"
+    status = json.loads(agent.subagent_jobs.tool({"action": "status", "job_ids": [job_id]}))
+    waited = json.loads(agent.subagent_jobs.tool({"action": "wait", "job_ids": [job_id], "timeout_s": 5}))
+    status_rows = [row for row in status["completed"] if row["job_id"] == job_id]
+    wait_rows = [row for row in waited["completed"] if row["job_id"] == job_id]
+    assert len(status_rows) == len(wait_rows) == 1
+    for row in (status_rows[0], wait_rows[0]):
+        assert row["summary"] == original["summary"]
+        assert row == original
+    if case == "truncated":
+        assert original["summary_truncated"] is True
+    elif case == "empty-fallback":
+        assert original["summary"] == reason and original["answer_chars"] == 0
+    else:
+        assert original["summary"] == reason and "\n\n" not in original["summary"]
+        assert Path(original["artifact"]).read_text(encoding="utf-8") == reason
+
+
+_DELETE = object()
+
+
+@pytest.mark.parametrize(("override", "expect_strip"), [
+    ({}, True),
+    ({"answer_chars": 9}, False),
+    ({"answer_chars": 11}, False),
+    ({"answer_chars": True, "summary": "why Ω\n\nx"}, False),
+    ({"answer_chars": "10"}, False),
+    ({"answer_chars": 0, "summary": "why Ω\n\n"}, False),
+    ({"answer_chars": -2}, False),
+    ({"summary_truncated": True}, False),
+    ({"summary_truncated": 0}, False),
+    ({"summary_truncated": None}, False),
+    ({"summary_truncated": _DELETE}, False),
+    ({"status": "error"}, False),
+    ({"status": "violation"}, False),
+    ({"status": "timed_out", "underlying_status": "error"}, False),
+    ({"status": "violation", "underlying_status": "timed_out"}, True),
+    ({"status": "timed_out", "underlying_status": "violation"}, False),
+    ({"reason": ""}, False),
+    ({"reason": 123}, False),
+    ({"summary": None}, False),
+    ({"summary": "why Ω\n\n 0123456789"}, False),
+], ids=["valid", "short-by-one", "long-by-one", "bool-answer-chars", "str-answer-chars",
+        "zero-chars-empty-remainder", "negative-chars", "truncated", "int-zero-truncated-flag",
+        "none-truncated-flag", "missing-truncated-flag", "status-error", "status-violation",
+        "underlying-error", "outer-violation-underlying-timeout", "outer-timeout-underlying-violation",
+        "empty-reason", "int-reason", "none-summary", "whitespace-extra-char"])
+def test_compact_timeout_narrow_boundary_invariant(override, expect_strip):
+    base = {
+        "job_id": "job_invariant", "status": "timed_out", "reason": "why Ω",
+        "summary": "why Ω\n\n0123456789", "answer_chars": 10, "summary_truncated": False,
+        "integrity": {"status": "clean"}, "resume_id": "resume-1",
+    }
+    row = dict(base)
+    for key, value in override.items():
+        if value is _DELETE:
+            row.pop(key, None)
+        else:
+            row[key] = value
+    before = copy.deepcopy(row)
+
+    result = subagent_jobs._compact_timeout(row)
+
+    assert row == before
+    if expect_strip:
+        assert result is not row and result["summary"] == "0123456789"
+        assert {k: v for k, v in result.items() if k != "summary"} == {
+            k: v for k, v in before.items() if k != "summary"}
+    else:
+        assert result == row

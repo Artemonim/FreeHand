@@ -111,13 +111,14 @@ def test_windows_native_shell_reaps_the_command_tree(tmp_path, kind, stop):
         "import os, subprocess, sys, time\n"
         "from pathlib import Path\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        "Path('ready.tmp').write_text(f'{os.getpid()} {child.pid}')\n"
-        "os.replace('ready.tmp', 'ready')\n"
+        "Path('pids').write_text(f'{os.getpid()} {child.pid}', encoding='utf-8')\n"
+        "Path('ready').touch()\n"
         "time.sleep(60)\n", encoding="utf-8")
     agent = Agent(directory)
     agent.load_config()
     command = (f'"{sys.executable}" worker.py' if kind == "cmd"
                else f"& {quote_powershell(sys.executable)} worker.py")
+    pids_file = tmp_path / "pids"
     ready = tmp_path / "ready"
     handles = []
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -128,8 +129,10 @@ def test_windows_native_shell_reaps_the_command_tree(tmp_path, kind, stop):
             while not ready.is_file() and not run.done() and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert ready.is_file(), "the native command did not start its child processes"
-            for pid in ready.read_text(encoding="utf-8").split():
-                handles.append(_winapi.OpenProcess(0x00100000, False, int(pid)))
+            pids = [int(value) for value in pids_file.read_text(encoding="utf-8").split()]
+            assert len(pids) == 2 and len(set(pids)) == 2 and all(pid > 0 for pid in pids)
+            for pid in pids:
+                handles.append(_winapi.OpenProcess(0x00100000, False, pid))
             if stop == "cancel":
                 agent.cancel()
                 with pytest.raises(Cancelled):

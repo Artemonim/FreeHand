@@ -137,6 +137,12 @@ background when its timeout expires. Set `auto_background` to `false` to termina
 explicit background commands. Set `enabled` to `false` to restore the base command schema and termination on
 timeout, and hide `bash_jobs`. Both settings must be booleans.
 
+With or without `bash_jobs`, `bash`, `powershell` and `cmd` accept an optional `cwd` for one command.
+Use an absolute path or a path relative to the session's `workdir`. The directory must already exist.
+On Windows, drive-relative paths such as `C:folder` and `C:` are not supported. CMD also rejects UNC paths,
+including directories that resolve to UNC, because it can silently switch to the Windows directory.
+The command keeps this directory if it moves to the background. The session's `workdir` does not change.
+
 Ordinary foreground commands with `auto_background: false` use `<session>/log/outputs/tNNN_cK.txt` directly.
 Explicit background commands and foreground commands eligible for automatic handoff write directly to
 `<session>/bash_jobs/<job_id>/output.log`. On natural foreground completion, Freehand atomically moves the log
@@ -352,7 +358,31 @@ Rewind removes access to discarded turns. A branch reads its own files, includin
 File tools are on by default. Turn off **File tools** in **Settings → General** or add
 `"file_tools": {"enabled": false}` to `~/.freehand/config.json`. Sessions inherit this setting on each turn.
 A session's `file_tools` object overrides it until removed. The standalone runtime reads only its local `config.json`.
-`--no-tools` disables both tools even when enabled here.
+`--vanilla`, `--no-tools` and `FREEHAND_DISABLE_TOOLS=1` also disable all five file tools.
+
+Set `"file_tools": {"read_tools": false}` to disable only `read_file`, `grep` and `glob` for the root agent.
+Both `enabled` and `read_tools` are booleans that default to `true`. Freehand subagents keep the read tools
+unless the entire set is disabled. A `read_only` child cannot use `write_file` or `edit_file`.
+
+- `read_file` returns numbered UTF-8 lines from `path`. Optional `start_line` and `end_line` are inclusive,
+  counting from 1. Omit them to start at the beginning and read up to the result limits.
+- `grep` finds lines containing `pattern` literally, case-sensitively and without regular expressions.
+  It returns paths, line numbers and text. Its optional `glob` filter works like `glob`'s `pattern`.
+- `glob` lists matching UTF-8 text files. A pattern without a slash matches basenames at any depth (`*.py`).
+  Otherwise it matches paths relative to the search root (`src/**/*.py`). Matching is case-sensitive:
+  `*`, `?` and character classes match within a component, `**` spans zero or more components.
+
+Both searches take an optional `path` (file or directory, default `.`). Patterns are single-line strings of
+1–512 characters. Searches visit each directory in name order, depth first. During traversal they skip links,
+special files, NUL-containing or invalid UTF-8 files and these directories:
+`.git`, `.hg`, `.svn`, `.ci_cache`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.venv`, `venv`,
+`__pycache__`, `node_modules`. They do not interpret `.gitignore`. An explicit path can select a skipped directory.
+
+Each call handles up to 4 MiB per file. A search has a budget of 20,000 directory entries, 64 directory levels,
+2,000 candidate files and 32 MiB. A directory that cannot be fully enumerated within the entry budget is not
+searched. Results have at most 200 rows, 2,000 text characters per line and 16,000 characters overall (or the
+smaller positive `tool_output_max_chars`). `skipped` reports exclusions. `incomplete` flags a limit, clipped
+text or inaccessible entries: narrow the search or continue reading from a later line. No shell is started.
 
 `write_file` creates parent directories and writes UTF-8 text, replacing the file atomically by default.
 Append mode adds bytes directly. `edit_file` applies a sequence of exact replacements in memory and saves

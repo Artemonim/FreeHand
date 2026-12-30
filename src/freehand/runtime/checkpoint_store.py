@@ -77,6 +77,15 @@ def read(root: Path) -> dict[str, Any]:
     return _parse(_raw(root))
 
 
+def select_blocks(root: Path, ids: list[str]) -> list[dict[str, str]]:
+    """Select each requested block once in request order from a single validated snapshot."""
+    blocks = {block["id"]: block for block in read(root)["blocks"]}
+    try:
+        return [blocks[key] for key in dict.fromkeys(ids)]
+    except KeyError as exc:
+        raise ValueError(f"unknown checkpoint block id {exc.args[0]!r}") from exc
+
+
 def encode(data: dict[str, Any]) -> bytes:
     _validate(data)
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

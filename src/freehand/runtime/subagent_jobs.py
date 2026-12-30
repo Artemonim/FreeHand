@@ -466,6 +466,19 @@ def _aggregate(jobs: list[_Job]) -> str:
                              count=count, succeeded=succeeded, failed=count - succeeded, results=results))
 
 
+def _compact_timeout(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove only the synthetic reason prefix when the full child answer length proves its boundary."""
+    reason, summary, size = result.get("reason"), result.get("summary"), result.get("answer_chars")
+    if (result.get("underlying_status", result.get("status")) != "timed_out"
+            or result.get("summary_truncated") is not False or not isinstance(reason, str) or not reason
+            or not isinstance(summary, str) or type(size) is not int or size <= 0):
+        return result
+    prefix = reason + "\n\n"
+    if summary.startswith(prefix) and len(summary) - len(prefix) == size:
+        return dict(result, summary=summary[len(prefix):])
+    return result
+
+
 class Manager:
     """One FIFO per Agent. Only admitted jobs occupy threads, including foreground parallel waves."""
 
@@ -1000,6 +1013,8 @@ class Manager:
                 result = self._collect(jobs, "status")
         if action == "wait" and result["completed"] and result.get("reason") not in ("timer", "followup"):
             self._acknowledge(result["completed"])
+        # * Only status and wait project summaries; cancellation and pending delivery keep the journal result.
+        result["completed"] = [_compact_timeout(row) for row in result["completed"]]
         return relay._dumps(result)
 
     def rewind_index(self, job_ids: set[str]) -> bytes:

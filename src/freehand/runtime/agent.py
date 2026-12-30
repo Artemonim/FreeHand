@@ -253,7 +253,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "subagent": "optional AgentRelay delegation (enabled false, auto_background true). Unknown keys are kept",
-        "file_tools": "enable write_file and edit_file for UTF-8 text (default true)",
+        "file_tools": "enable UTF-8 file tools; read_tools controls root read_file, grep and glob (both default true)",
         "checkpoint_tool": "enable model-requested checkpoints that retain original user messages (default true)",
         "todo_tool": "enable a persistent plan for this session (default true)",
         "timer_tool": "enable one-shot reminders and deadlines during active turns (default true)",
@@ -582,6 +582,8 @@ class Agent:
         self.read_only = False
         # * Process-scoped subagent policy, independent of legacy transcript-only read_only sessions.
         self.subagent_read_only = os.environ.get(_shellenv.ENV_SUBAGENT_READ_ONLY) == "1"
+        depth = os.environ.get(_shellenv.ENV_SUBAGENT_DEPTH, "").strip()
+        self._subagent_child = bool(re.fullmatch(r"[1-9][0-9]{0,8}", depth))
         self.keepalive = _keepalive.Manager(self.log_dir / "journal.jsonl", self.journal,
                                             lambda: self.observe("keepalive"), clock=keepalive_clock,
                                             on_ledger=self._sync_keepalive)
@@ -608,13 +610,24 @@ class Agent:
                           if _subagent.available(self) else None)
         return _tools_registry.compose_session_tools(
             self.user, self.command_shell, background_capable=background, subagent_specs=subagent_specs,
-            file_tools=self.cfg["file_tools"]["enabled"],
-            subagent_read_only=self.subagent_read_only,
+            file_tools=self.file_tool_names,
             checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
             todo_tool=self.todo_enabled,
             timer_tool=self.timer_enabled,
             session_history=self.history_enabled,
         )
+
+    @property
+    def file_tool_names(self) -> tuple[str, ...]:
+        """Use the same policy for advertised tools and unsolicited calls."""
+        settings = self.cfg["file_tools"]
+        if not settings["enabled"] or _subagent.tools_disabled() or _shellenv.vanilla_enabled():
+            return ()
+        if self.subagent_read_only:
+            return _filetools.READ_NAMES
+        if self._subagent_child or settings["read_tools"]:
+            return _filetools.ALL_NAMES
+        return _filetools.NAMES
 
     @property
     def history_enabled(self) -> bool:
@@ -1217,6 +1230,7 @@ class Agent:
                            validate: Callable[[Any], dict[str, bool]]) -> dict[str, bool]:
         if _shellenv.vanilla_enabled():
             return dict(VANILLA_TOOLS[name])
+        raw = None
         try:
             source = session
             if name not in session:
@@ -1225,8 +1239,12 @@ class Agent:
                     source = read_json(home / "config.json", {})
                     if not isinstance(source, dict):
                         raise ValueError("config.json must be a JSON object")
-            return validate(source.get(name, {}))
+            raw = source.get(name, {})
+            return validate(raw)
         except (OSError, ValueError, RecursionError):
+            if name == "file_tools" and isinstance(raw, dict) and raw.get("enabled") is False:
+                self.notes.append("[harness] Invalid file_tools.read_tools setting. File tools remain disabled.")
+                return {**self.cfg[name], "enabled": False}
             self.notes.append(f"[harness] Invalid or unreadable {name} settings. Previous settings stay in effect.")
             return self.cfg[name]
 
@@ -2835,6 +2853,12 @@ class Agent:
             return self.bash_jobs.reserve()
         return None
 
+    @staticmethod
+    def _check_cmd_directory(directory: Path) -> None:
+        # * CMD can silently fall back to the Windows directory for UNC working directories.
+        if directory.drive.startswith("\\\\") and not re.fullmatch(r"\\\\[?.]\\[A-Za-z]:", directory.drive):
+            raise ValueError("CMD does not support a UNC working directory")
+
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         call = getattr(self._shell_call, "current", None)
         call_id = call.call_id if call else None
@@ -2870,8 +2894,34 @@ class Agent:
                           "the command was not run")
         windows = os.name == "nt"
         cwd = self.cfg.get("workdir") or (os.getcwd() if windows else "/app")
+        explicit_cwd = "cwd" in args
+        if explicit_cwd:
+            requested = args["cwd"]
+            if not isinstance(requested, str) or not requested.strip():
+                return reject(f"{tool_name}: cwd must be a non-empty directory path; nothing was run")
+            try:
+                path = Path(requested)
+                if windows and not path.root and re.fullmatch(r"[A-Za-z]:", path.drive):
+                    raise ValueError("drive-relative paths are not supported")
+                directory = Path(cwd) / path
+                if windows and tool_name == "cmd":
+                    self._check_cmd_directory(directory)
+                directory = directory.resolve(strict=True)
+                if windows and tool_name == "cmd":
+                    self._check_cmd_directory(directory)
+                    if directory.drive.startswith("\\\\"):
+                        local = Path(str(directory)[4:])
+                        if not local.samefile(directory):
+                            raise ValueError("CMD needs an equivalent drive-letter path")
+                        directory = local
+                is_directory = directory.is_dir()
+            except (OSError, ValueError, RuntimeError) as exc:
+                return reject(f"{tool_name}: invalid cwd ({exc}); nothing was run")
+            if not is_directory:
+                return reject(f"{tool_name}: cwd is not a directory; nothing was run")
+            cwd = str(directory)
         job = call.job if call else self._plan_bash(args)
-        if job is None:
+        if job is None and not explicit_cwd:
             Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
@@ -2885,7 +2935,7 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return reject(f"{tool_name}: blocked by hook: {blocked}", "disabled")
-        if job:
+        if job and not explicit_cwd:
             Path(cwd).mkdir(parents=True, exist_ok=True)
         t1 = now()
         with contextlib.ExitStack() as activity, contextlib.ExitStack() as shell_args:
