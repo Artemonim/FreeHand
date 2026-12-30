@@ -38,7 +38,7 @@ SUBAGENT_SETTINGS = ("enabled", "default_model", "relay_script", "shell", "max_d
                      "max_output_chars", "max_parallel", "audit", "audit_timeout_s", "auto_background")
 SUBAGENT_ROUTE_FIELDS = ("provider", "connection", "model", "reasoning", "description", "timeout_s", "idle_timeout_s",
                          "provider_args", "mode_args", "prompt_file", "prompt_files", "system_prompt",
-                         "allow_delegation")
+                         "allow_delegation", "allowed_models", "deny_providers", "allowed_tools")
 TRASHED_AT = _store.TRASHED_AT
 # * The server settings view reads the todo tool validator through this facade.
 todotool = _settings.todotool

@@ -156,6 +156,16 @@ def validate_config(value: Any) -> None:
             raise ValueError(f"subagent.models.{alias}.allow_delegation must be true or false")
         if "provider_args" in entry and entry["provider_args"] is not None:
             _string_list(entry["provider_args"], f"subagent.models.{alias}.provider_args")
+        for policy_key in ("allowed_models", "deny_providers", "allowed_tools"):
+            items = entry.get(policy_key)
+            if items is None:
+                continue
+            label = f"subagent.models.{alias}.{policy_key}"
+            # * Null is neutral; an explicit empty list stays an explicit zero/empty policy, never a default.
+            if not isinstance(items, list) or any(
+                    not isinstance(item, str) or not item.strip() or any(ch in item for ch in "\x00\r\n")
+                    for item in items):
+                raise ValueError(f"{label} must be null or a list of non-empty strings")
         if "timeout_s" in entry and entry["timeout_s"] is not None:
             _int_between(entry["timeout_s"], f"subagent.models.{alias}.timeout_s", 1, 86400)
         if entry.get("idle_timeout_s") is not None:

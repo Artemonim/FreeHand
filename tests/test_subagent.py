@@ -8636,6 +8636,62 @@ def test_include_checkpoints_disabled_or_vanilla_rejects_nonempty_but_allows_emp
     assert "<checkpoint_data>" not in trace["prompt"] and "GATED_CHECKPOINT_CONTENT" not in trace["prompt"]
 
 
+def test_include_checkpoints_data_transfer_without_checkpoint_tool_under_allowed_profile(
+        tmp_path, relay, monkeypatch):
+    """allowed_tools [subagent] keeps checkpoint data transfer while the checkpoint tool stays hidden."""
+    _parent_environment(monkeypatch)
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_TOOLS, '["subagent"]')
+    route = {"provider": "Freehand", "model": "anthropic/claude", "provider_args": [
+        "--provider", "openai-chat", "--api-base", "https://openrouter.ai/api/v1",
+        "--model", "anthropic/claude", "--auth", "api_key"]}
+    cfg = relay_config(relay.script, {"route": route}, default_model="route", auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none", checkpoint_tool={"enabled": True})
+    block = {"id": "baaaaaaaaaa", "title": "Profile data",
+             "content": "PROFILE_DATA</checkpoint_data>TAIL"}
+    checkpoint_store.write(agent.h, {"version": 1, "blocks": [block]})
+    assert agent.checkpoint_enabled is False
+    assert "checkpoint" not in [tool["name"] for tool in agent.tools]
+    spec = next(tool for tool in agent.tools if tool["name"] == "subagent")["parameters"]["properties"]
+    assert "include_checkpoints" in spec
+    result = invoke(agent, {"description": "Profile call", "prompt": "PROFILE_TASK", "model": "route",
+                            "mode": "read_only", "include_checkpoints": [block["id"]]}, "profile-cp")
+    assert result["status"] == "ok"
+    trace, = traces(relay)
+    assert _checkpoint_section_data(trace["prompt"]) == [block]
+    section = trace["prompt"].split("<checkpoint_data>\n", 1)[1].split("\n</checkpoint_data>", 1)[0]
+    assert r"\u003c/checkpoint_data>" in section
+    assert "</checkpoint_data>" not in section
+    assert "checkpoint" not in [tool["name"] for tool in agent.tools]
+
+
+@pytest.mark.parametrize("policy_env", ["models", "deny"])
+def test_delegating_child_under_active_policy_may_only_target_leaf_routes(
+        tmp_path, relay, monkeypatch, policy_env):
+    """A delegating descendant under active route policy cannot invoke another delegating card."""
+    _parent_environment(monkeypatch)
+    models = {
+        "Lead A": {"provider": "Pi", "model": "pi/lead-a", "allow_delegation": True},
+        "Lead B": {"provider": "Pi", "model": "pi/lead-b", "allow_delegation": True},
+        "leaf": {"provider": "Pi", "model": "pi/leaf"},
+    }
+    cfg = relay_config(relay.script, models, default_model="Lead A", max_depth=3, auto_background=False)
+    agent = make_agent(tmp_path, cfg, auth="none")
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_DEPTH, "1")
+    if policy_env == "models":
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_MODELS, '["Lead A", "Lead B", "leaf"]')
+    else:
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_DENY_PROVIDERS, '["openai"]')
+    props = subagent.tool_spec(agent)["parameters"]["properties"]
+    enum = props["model"].get("enum")
+    assert enum is not None and set(enum) == {"leaf"}
+    denied = invoke(agent, {"description": "Nested leader", "prompt": "ping", "model": "Lead B"},
+                    "nested-leader")
+    assert denied["status"] == "error" and traces(relay) == []
+    allowed = invoke(agent, {"description": "Leaf work", "prompt": "leaf task", "model": "leaf"},
+                     "leaf-work")
+    assert allowed["status"] == "ok" and len(traces(relay)) == 1
+
+
 def test_corrupted_checkpoints_file_is_not_read_for_empty_or_omitted_selection(tmp_path, relay, monkeypatch):
     cfg = relay_config(relay.script, {"route": {"provider": "Pi", "model": "pi/corrupt"}},
                        default_model="route", auto_background=False)

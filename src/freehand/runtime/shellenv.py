@@ -24,8 +24,15 @@ ENV_SUBAGENT_MAX_DEPTH = "FREEHAND_SUBAGENT_MAX_DEPTH"
 ENV_SUBAGENT_READ_ONLY = "FREEHAND_SUBAGENT_READ_ONLY"
 ENV_DISABLE_TOOLS = "FREEHAND_DISABLE_TOOLS"
 ENV_VANILLA = "FREEHAND_VANILLA"
+ENV_SUBAGENT_ALLOWED_MODELS = "FREEHAND_SUBAGENT_ALLOWED_MODELS"
+ENV_SUBAGENT_DENY_PROVIDERS = "FREEHAND_SUBAGENT_DENY_PROVIDERS"
+ENV_SUBAGENT_ALLOWED_TOOLS = "FREEHAND_SUBAGENT_ALLOWED_TOOLS"
 GUARD_ENV = (ENV_DISABLE_SUBAGENT, ENV_SUBAGENT_DEPTH, ENV_SUBAGENT_MAX_DEPTH, ENV_SUBAGENT_READ_ONLY,
-             ENV_DISABLE_TOOLS, ENV_VANILLA)
+             ENV_DISABLE_TOOLS, ENV_VANILLA, ENV_SUBAGENT_ALLOWED_MODELS, ENV_SUBAGENT_DENY_PROVIDERS,
+             ENV_SUBAGENT_ALLOWED_TOOLS)
+# * An empty guard value is still a present guard value (corrupt JSON fails closed in the child, never widens).
+_EMPTY_OK_GUARD_ENV = frozenset({ENV_SUBAGENT_MAX_DEPTH, ENV_SUBAGENT_ALLOWED_MODELS, ENV_SUBAGENT_DENY_PROVIDERS,
+                                 ENV_SUBAGENT_ALLOWED_TOOLS})
 
 
 def vanilla_enabled() -> bool:
@@ -185,6 +192,6 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     # * The policy keeps secrets out of command output. It does not drop recursion guards; a command can
     # * still unset them itself, and that is not a sandbox.
     for key in GUARD_ENV:
-        if key in env and (env[key] != "" or key == ENV_SUBAGENT_MAX_DEPTH):
+        if key in env and (env[key] != "" or key in _EMPTY_OK_GUARD_ENV):
             out[key] = env[key]
     return out

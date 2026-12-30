@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple
 
 if __package__:
-    from . import atomicfile, subagent, timers
+    from . import atomicfile, route_policy, subagent, timers
 else:
     import atomicfile
+    import route_policy
     import subagent
     import timers
 
@@ -645,7 +646,8 @@ class Manager:
 
     def restore(self, *, confirm: bool = False) -> None:
         """Reconcile indexed results. Only the lease holder can retire receipts or recover abandoned entries."""
-        if not self.agent.cfg["bash_jobs"]["enabled"] or subagent.tools_disabled():
+        if (not self.agent.cfg["bash_jobs"]["enabled"] or subagent.tools_disabled()
+                or not route_policy.tool_allowed(route_policy.env_allowed_tools(), "bash_jobs")):
             return
         if not self.jobs and not self.pending.path.exists():
             return
@@ -991,6 +993,9 @@ class Manager:
 
     def deliver(self, *, reopen: bool) -> None:
         """Persist the note in both possible transcripts before acknowledging its results."""
+        # * An excluded bash_jobs tool keeps completed results uncollected and off the model wire.
+        if not route_policy.tool_allowed(route_policy.env_allowed_tools(), "bash_jobs"):
+            return
         enabled = self.agent.cfg["bash_jobs"]["enabled"]
         if not enabled and not self.jobs:
             return

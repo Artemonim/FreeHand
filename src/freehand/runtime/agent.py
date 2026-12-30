@@ -63,6 +63,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import keepalive as _keepalive
     from . import keepalive_request as _keepalive_request
     from . import prompt_cache as _prompt_cache
+    from . import route_policy as _route_policy
     from . import legacy as _legacy
     from . import loop as _loop
     from . import manual_images as _manual_images
@@ -106,6 +107,7 @@ except ImportError:                    # run as a script (container mode): its o
     import keepalive as _keepalive  # noqa: E402
     import keepalive_request as _keepalive_request  # noqa: E402
     import prompt_cache as _prompt_cache  # noqa: E402
+    import route_policy as _route_policy
     import legacy as _legacy
     import loop as _loop
     import manual_images as _manual_images
@@ -620,20 +622,26 @@ class Agent:
     def command_tool(self) -> str:
         return "powershell" if self.command_shell in _winshell.POWERSHELLS else self.command_shell
 
+    def _tool_allowed(self, name: str) -> bool:
+        return _route_policy.tool_allowed(_route_policy.env_allowed_tools(), name, _tools_registry.COMMAND_TOOLS)
+
     @property
     def tools(self) -> list[dict[str, Any]]:
         if _subagent.tools_disabled():
             return []
-        background = self.cfg["bash_jobs"]["enabled"]
-        subagent_specs = ([_subagent.tool_spec(self), _subagent.jobs_spec()]
+        allow = _route_policy.env_allowed_tools()
+        background = self.cfg["bash_jobs"]["enabled"] and self._tool_allowed("bash_jobs")
+        subagent_specs = ([spec for spec in (_subagent.tool_spec(self), _subagent.jobs_spec())
+                           if _route_policy.tool_allowed(allow, spec["name"])]
                           if _subagent.available(self) else None)
         return _tools_registry.compose_session_tools(
             self.user, self.command_shell, background_capable=background, subagent_specs=subagent_specs,
             file_tools=self.file_tool_names,
-            checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"],
+            checkpoint_tool=self.cfg["checkpoint_tool"]["enabled"] and self._tool_allowed("checkpoint"),
             todo_tool=self.todo_enabled,
             timer_tool=self.timer_enabled,
             session_history=self.history_enabled,
+            allowed_tools=allow,
         )
 
     @property
@@ -641,30 +649,38 @@ class Agent:
         """Use the same policy for advertised tools and unsolicited calls."""
         settings = self.cfg["file_tools"]
         if not settings["enabled"] or _subagent.tools_disabled() or _shellenv.vanilla_enabled():
-            return ()
-        if self.subagent_read_only:
-            return _filetools.READ_NAMES
-        if self._subagent_child or settings["read_tools"]:
-            return _filetools.ALL_NAMES
-        return _filetools.NAMES
+            names: tuple[str, ...] = ()
+        elif self.subagent_read_only:
+            names = _filetools.READ_NAMES
+        elif self._subagent_child or settings["read_tools"]:
+            names = _filetools.ALL_NAMES
+        else:
+            names = _filetools.NAMES
+        allow = _route_policy.env_allowed_tools()
+        if allow is None:
+            return names
+        return tuple(name for name in names
+                     if _route_policy.tool_allowed(allow, name, _tools_registry.COMMAND_TOOLS))
 
     @property
     def checkpoint_enabled(self) -> bool:
         return (self.cfg["checkpoint_tool"]["enabled"] and not _subagent.tools_disabled()
-                and not _shellenv.vanilla_enabled())
+                and not _shellenv.vanilla_enabled() and self._tool_allowed("checkpoint"))
 
     @property
     def history_enabled(self) -> bool:
         return (self.cfg["session_history"]["enabled"] and not _subagent.tools_disabled()
-                and not _shellenv.vanilla_enabled())
+                and not _shellenv.vanilla_enabled() and self._tool_allowed("session_history"))
 
     @property
     def todo_enabled(self) -> bool:
-        return self.cfg["todo_tool"]["enabled"] and not _subagent.tools_disabled() and not _shellenv.vanilla_enabled()
+        return (self.cfg["todo_tool"]["enabled"] and not _subagent.tools_disabled()
+                and not _shellenv.vanilla_enabled() and self._tool_allowed("todo"))
 
     @property
     def timer_enabled(self) -> bool:
-        return self.cfg["timer_tool"]["enabled"] and not _subagent.tools_disabled() and not _shellenv.vanilla_enabled()
+        return (self.cfg["timer_tool"]["enabled"] and not _subagent.tools_disabled()
+                and not _shellenv.vanilla_enabled() and self._tool_allowed("timer"))
 
     def todo_state(self, *, committed: list[dict[str, str]] | None = None) -> dict[str, Any]:
         """The saved plan can change between leases, independently of the transcript."""
@@ -1424,22 +1440,36 @@ class Agent:
     def _apply_prompt_notes(self) -> None:
         self.prompt = self._base_prompt
         disabled = _subagent.tools_disabled()
-        tools = "Tools are disabled for this process." if disabled else f"Tools: {self.command_tool}, view_image."
-        self.prompt = self.prompt.replace("Tools: bash, view_image.", tools, 1).replace("Tool: bash.", tools, 1)
+        allow = _route_policy.env_allowed_tools()
+        specs = self.tools if not disabled and allow is not None else None
+        advertised = {spec["name"] for spec in specs} if specs is not None else set()
         if disabled:
+            tools = "Tools are disabled for this process."
+        elif allow is None:
+            tools = f"Tools: {self.command_tool}, view_image."
+        else:
+            names = [spec["name"] for spec in specs]
+            tools = f"Tools: {', '.join(names)}." if names else "Tools: none."
+        self.prompt = self.prompt.replace("Tools: bash, view_image.", tools, 1).replace("Tool: bash.", tools, 1)
+        if disabled or (allow is not None and not self._tool_allowed("view_image")):
             self.prompt = self.prompt.replace("Using view_image or adding", "Adding")
             self.prompt = "".join(line for line in self.prompt.splitlines(keepends=True)
                                   if not line.startswith("Use view_image("))
         self._timer_prompt = self.timer_enabled
         if self._timer_prompt:
-            self.prompt += _timers.PROMPT_NOTE
+            bash_jobs_ok = "bash_jobs" in advertised if specs is not None else self._tool_allowed("bash_jobs")
+            jobs_ok = ("subagent_jobs" in advertised if specs is not None
+                       else self._tool_allowed("subagent_jobs"))
+            self.prompt += _timers.prompt_note(bash_jobs_ok, jobs_ok)
         if _subagent.available(self):
-            self.prompt += _subagent.PROMPT_NOTE
-        if not disabled and self.cfg["file_tools"]["enabled"] and not self.subagent_read_only:
+            allow_jobs = "subagent_jobs" in advertised if specs is not None else self._tool_allowed("subagent_jobs")
+            self.prompt += _subagent.prompt_note(allow_jobs=allow_jobs)
+        if (not disabled and self.cfg["file_tools"]["enabled"] and not self.subagent_read_only
+                and self._tool_allowed("write_file") and self._tool_allowed("edit_file")):
             self.prompt += _filetools.PROMPT_NOTE
-        if not disabled and self.cfg["bash_jobs"]["enabled"]:
+        if not disabled and self.cfg["bash_jobs"]["enabled"] and self._tool_allowed("bash_jobs"):
             self.prompt += _bash_jobs.prompt_note(self.cfg["bash_jobs"]["auto_background"])
-        if not disabled and self.cfg["checkpoint_tool"]["enabled"]:
+        if not disabled and self.cfg["checkpoint_tool"]["enabled"] and self._tool_allowed("checkpoint"):
             self.prompt += _checkpointtool.PROMPT_NOTE
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
@@ -2005,7 +2035,8 @@ class Agent:
             raise SessionConfigError("Cannot read the saved conversation. Check the session files.") from exc
 
     def _restore_bash_jobs(self) -> None:
-        if self.cfg["bash_jobs"]["enabled"] and not _subagent.tools_disabled():
+        if (self.cfg["bash_jobs"]["enabled"] and not _subagent.tools_disabled()
+                and self._tool_allowed("bash_jobs")):
             self.bash_jobs.restore()
 
     def _saved_session_id(self, meta: Any) -> str:
@@ -2253,8 +2284,16 @@ class Agent:
         return True
 
     # * Model
+    def ensure_route_policy(self) -> None:
+        """Fail fast with SessionConfigError before startup I/O when child deny_providers blocks this route."""
+        try:
+            _providers.child_policy_guard(self.cfg)
+        except _providers.HTTPStatusError as exc:
+            raise SessionConfigError(error_detail(exc.body)) from None
+
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and its credential type."""
+        _providers.child_policy_guard(self.cfg)
         if _legacy.unsupported(self.cfg):
             raise _auth.NeedLogin(_legacy.CONTINUE)
         mode = str(self.cfg.get("auth") or "auto")
@@ -2533,6 +2572,9 @@ class Agent:
             self._req = None
             try:
                 token, kind = self.credentials(force_refresh)
+            except _providers.HTTPStatusError as exc:
+                # * Policy guard denials from credentials() are non-retryable ModelErrors (HTTP 403).
+                raise ModelError(exc.status, exc.body) from None
             except _auth.NeedLogin:
                 raise
             except _auth.AuthError as exc:
@@ -3002,7 +3044,8 @@ class Agent:
 
     def _plan_bash(self, args: dict[str, Any]) -> _bash_jobs._Job | None:
         options = self.cfg["bash_jobs"]
-        if options["enabled"] and (args.get("background") or options.get("auto_background")):
+        if (options["enabled"] and self._tool_allowed("bash_jobs")
+                and (args.get("background") or options.get("auto_background"))):
             return self.bash_jobs.reserve()
         return None
 
@@ -3416,6 +3459,7 @@ class Agent:
             with self._session_lock():
                 return self.start()
         self.load_config()
+        self.ensure_route_policy()
         meta = read_json(self.state_dir / "meta.json", {}) or {}
         name = meta.get("transcript_provider") or self.cfg.get("provider") or _providers.RESPONSES
         self.read_only = _legacy.unsupported(self.cfg) or name in (_legacy.ANTHROPIC, _legacy.COPILOT)

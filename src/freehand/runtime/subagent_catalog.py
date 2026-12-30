@@ -59,7 +59,8 @@ def _plain(value: Any, label: str, limit: int) -> str:
 
 
 def resume_binding(state: Any, *, allow_empty_hint: bool = False,
-                   session_id: str | None = None) -> dict[str, Any] | None:
+                   session_id: str | None = None,
+                   policy: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Catalog fields for a new id, or None when the relay did not provide a real continuation."""
     if not (allow_empty_hint and state.report is None and session_id is not None):
         report = state.report or {}
@@ -77,6 +78,8 @@ def resume_binding(state: Any, *, allow_empty_hint: bool = False,
     }
     if state.role_parts:
         binding["has_role"] = True
+    if isinstance(policy, dict):
+        binding["policy"] = policy
     return binding
 
 
@@ -123,9 +126,9 @@ def update_resume_usage(agent: Any, state: Any, *, before: dict[str, Any] | None
 
 
 def remember(agent: Any, state: Any, *, allow_empty_hint: bool = False,
-             session_id: str | None = None) -> str | None:
+             session_id: str | None = None, policy: dict[str, Any] | None = None) -> str | None:
     """Publish a new continuation only after its artifacts exist."""
-    binding = resume_binding(state, allow_empty_hint=allow_empty_hint, session_id=session_id)
+    binding = resume_binding(state, allow_empty_hint=allow_empty_hint, session_id=session_id, policy=policy)
     if binding is None:
         return None
     if state.provider == "Freehand" and (state.report is not None or state.usage.get("source") == "freehand.meta"):

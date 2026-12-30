@@ -28,9 +28,11 @@ try:
     from . import imagetool as _imagetool
     from . import manual_images as _manual_images
     from . import rolling as _rolling
+    from . import route_policy as _route_policy
     from . import session_history as _session_history
     from . import subagent as _subagent
     from . import todotool as _todotool
+    from . import tools_registry as _tools_registry
     from . import user_origins as _user_origins
 except ImportError:
     import attachments as _attachments
@@ -47,9 +49,11 @@ except ImportError:
     import imagetool as _imagetool
     import manual_images as _manual_images
     import rolling as _rolling
+    import route_policy as _route_policy
     import session_history as _session_history
     import subagent as _subagent
     import todotool as _todotool
+    import tools_registry as _tools_registry
     import user_origins as _user_origins
 
 
@@ -114,8 +118,16 @@ class _Checkpoint:
     block_edit: bool
 
 
+def _tool_allowed(name: Any) -> bool:
+    return _route_policy.tool_allowed(_route_policy.env_allowed_tools(), name)
+
+
 def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDependencies) -> _ToolCall:
     name = call.get("name")
+    allow = _route_policy.env_allowed_tools()
+    policy_allowed = _route_policy.tool_allowed(allow, name)
+    bash_jobs_allowed = _route_policy.tool_allowed(allow, "bash_jobs")
+    background_capable = agent.cfg["bash_jobs"]["enabled"] and bash_jobs_allowed
     try:
         reject_duplicates = name in ("todo", "checkpoint", "session_history", "timer")
         args = json.loads(call.get("arguments") or "{}",
@@ -124,11 +136,30 @@ def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDepe
         args, error = {}, f"{name}: arguments are not valid JSON ({exc})"
         error_kind = "invalid_json"
     else:
-        needs_model = _subagent.model_required(agent) if name == "subagent" else True
-        error = call.get("invalid") or deps.invalid_arguments(
-            name, args, subagent_model_required=needs_model,
-            background_capable=agent.cfg["bash_jobs"]["enabled"])
-        error_kind = "invalid_args" if error else None
+        if policy_allowed:
+            needs_model = _subagent.validation_model_required(agent, args) if name == "subagent" else True
+            error = call.get("invalid") or deps.invalid_arguments(
+                name, args, subagent_model_required=needs_model,
+                background_capable=background_capable)
+            error_kind = "invalid_args" if error else None
+        else:
+            args, error, error_kind = {}, None, None
+    if not policy_allowed:
+        args = {}
+        error = f"{name}: tool is not allowed by allowed_tools policy; nothing was run"
+        error_kind = "disabled"
+    elif (allow is not None and name in _tools_registry.COMMAND_TOOLS and not bash_jobs_allowed
+          and isinstance(args, dict)):
+        if "background" in args and type(args["background"]) is not bool:
+            error, error_kind = f"{name}: background must be true or false; nothing was run", "invalid_args"
+        elif args.get("background") is True:
+            error = f"{name}: background requires bash_jobs which is not allowed by policy; nothing was run"
+            error_kind = "invalid_args"
+    elif (allow is not None and name == "subagent" and isinstance(args, dict)
+          and args.get("background") is True
+          and not _route_policy.tool_allowed(allow, "subagent_jobs")):
+        error = "subagent: background requires subagent_jobs which is not allowed by policy; nothing was run"
+        error_kind = "invalid_args"
     parsed = _ToolCall(number, call.get("call_id"), name, args, error, error_kind=error_kind)
     if name == agent.command_tool and error is None and not _subagent.tools_disabled():
         parsed.job = agent._plan_bash(args)
@@ -136,7 +167,7 @@ def read_tool_call(agent: Any, number: int, call: dict[str, Any], deps: ToolDepe
 
 
 def parallel_subagent(agent: Any, call: _ToolCall) -> bool:
-    if (call.name != "subagent" or call.error or call.args.get("background")
+    if (not _tool_allowed(call.name) or call.name != "subagent" or call.error or call.args.get("background")
             or call.args.get("execution") != "parallel"):
         return False
     agent._check_cancel()
@@ -695,22 +726,26 @@ def run_todo_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> None:
 
 def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseException | _Checkpoint | None:
     agent._tool_start(call)
-    if call.name == "session_history":
+    policy_blocked = not _tool_allowed(call.name)
+    if policy_blocked:
+        call.error = f"{call.name}: tool is not allowed by allowed_tools policy; nothing was run"
+        call.error_kind = "disabled"
+    elif call.name == "session_history":
         run_history_tool(agent, call)
         return None
-    if call.name == "todo":
+    elif call.name == "todo":
         agent._run_todo_tool(call)
         return None
-    if call.name == "checkpoint":
+    elif call.name == "checkpoint":
         return agent._run_checkpoint_tool(call)
-    if call.name == "view_image":
+    elif call.name == "view_image":
         agent._run_image_tool(call)
         return None
-    if call.name in _filetools.ALL_NAMES:
+    elif call.name in _filetools.ALL_NAMES:
         return agent._run_file_tool(call)
     result = error = call.error
     stop = None
-    if result is None:
+    if not policy_blocked and result is None:
         warming = None
         try:
             if _subagent.tools_disabled() and call.name not in ("subagent", "subagent_jobs"):
@@ -724,11 +759,16 @@ def run_tool(agent: Any, call: _ToolCall, deps: ToolDependencies) -> BaseExcepti
                 finally:
                     agent._shell_call.current = None
             elif call.name == "subagent":
-                if not call.args.get("background"):
-                    warming = agent.keepalive.start_tools()
-                if call.prepared is None:
-                    call.prepared = _subagent.prepare(agent, call.args)
-                result = _subagent.run(agent, call.args, call.call_id, deps.cancelled, prepared=call.prepared)
+                if (call.args.get("background") is True
+                        and not _route_policy.tool_allowed(_route_policy.env_allowed_tools(), "subagent_jobs")):
+                    result = error = "subagent: background requires subagent_jobs which is not allowed by policy"
+                    call.error_kind = "invalid_args"
+                else:
+                    if not call.args.get("background"):
+                        warming = agent.keepalive.start_tools()
+                    if call.prepared is None:
+                        call.prepared = _subagent.prepare(agent, call.args)
+                    result = _subagent.run(agent, call.args, call.call_id, deps.cancelled, prepared=call.prepared)
             elif call.name == "subagent_jobs":
                 if call.args["action"] == "wait" and call.args.get("timeout_s") != 0:
                     warming = agent.keepalive.start_tools()

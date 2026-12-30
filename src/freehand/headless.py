@@ -435,6 +435,7 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
             renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                            "version": __version__, "resumed": message is not None})
         agent.load_config(require_snapshot=True)
+        agent.ensure_route_policy()
         if (os.name == "nt" and agent.cfg["bash_jobs"]["enabled"]
                 and threading.current_thread() is threading.main_thread()):
             from freehand.runtime import winprocess
@@ -450,6 +451,7 @@ def run_headless(session_dir: Path, *, stderr: TextIO, json_out: TextIO | None =
                 if overrides:
                     agent.cfg.update(overrides)
                     session.apply_chat_overrides(agent.cfg, overrides)
+                agent.ensure_route_policy()
                 if problem := session.credentials_problem(agent.cfg):
                     raise SessionConfigError(problem)
                 trusted = agent.cfg.get("project_instructions", True) is not False

@@ -10,6 +10,7 @@ try:
     from . import checkpointtool as _checkpointtool
     from . import filetools as _filetools
     from . import imagetool as _imagetool
+    from . import route_policy as _route_policy
     from . import session_history as _session_history
     from . import shellenv as _shellenv
     from . import subagent as _subagent
@@ -21,6 +22,7 @@ except ImportError:
     import checkpointtool as _checkpointtool
     import filetools as _filetools
     import imagetool as _imagetool
+    import route_policy as _route_policy
     import session_history as _session_history
     import shellenv as _shellenv
     import subagent as _subagent
@@ -224,6 +226,7 @@ def compose_session_tools(
     todo_tool: bool,
     timer_tool: bool,
     session_history: bool,
+    allowed_tools: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Compose one session's tool list in wire order from explicit availability."""
     specs = tool_specs(user, command_shell, background_capable=background_capable)
@@ -241,4 +244,6 @@ def compose_session_tools(
         specs.append(_session_history.tool_spec())
     if timer_tool:
         specs.append(_timers.tool_spec())
+    if allowed_tools is not None:
+        specs = [spec for spec in specs if _route_policy.tool_allowed(allowed_tools, spec["name"], COMMAND_TOOLS)]
     return specs

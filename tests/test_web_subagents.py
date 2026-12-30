@@ -848,6 +848,71 @@ def test_subagent_role_fields_api_round_trip_partial_edit_clear_and_validation(c
             assert "ud800" not in response["error"].casefold()
 
 
+def test_subagent_settings_round_trip_policy_fields(tmp_path):
+    """Backend settings preserve explicit null, [], non-empty lists and omit fields on legacy routes."""
+    session.write_settings({"subagent": {"enabled": True}})
+    route = {"provider": "Pi", "model": "pi/model", "allowed_models": None,
+             "deny_providers": [], "allowed_tools": ["read_file", "shell"]}
+    saved = session.save_subagent_settings({"action": "add", "alias": "role", "route": route})
+    view = saved["models"]["role"]
+    assert view["allowed_models"] is None
+    assert view["deny_providers"] == []
+    assert view["allowed_tools"] == ["read_file", "shell"]
+    edited = session.save_subagent_settings({
+        "action": "edit", "alias": "role", "previous_alias": "role",
+        "route": {"description": "Changed"},
+    })
+    assert edited["models"]["role"]["allowed_models"] is None
+    assert edited["models"]["role"]["deny_providers"] == []
+    assert edited["models"]["role"]["allowed_tools"] == ["read_file", "shell"]
+    cleared = session.save_subagent_settings({
+        "action": "edit", "alias": "role", "previous_alias": "role",
+        "route": {"allowed_models": None, "deny_providers": None, "allowed_tools": None},
+    })
+    for field in ("allowed_models", "deny_providers", "allowed_tools"):
+        assert field in cleared["models"]["role"] and cleared["models"]["role"][field] is None
+    session.save_subagent_settings({"action": "add", "alias": "legacy",
+                                    "route": {"provider": "Pi", "model": "pi/old"}})
+    legacy = session.subagent_settings(session.read_settings()["subagent"])["models"]["legacy"]
+    assert not {"allowed_models", "deny_providers", "allowed_tools"} & set(legacy)
+    path = session.settings_path()
+    before = path.read_bytes()
+    with pytest.raises(ValueError) as caught:
+        session.save_subagent_settings({
+            "action": "edit", "alias": "role", "previous_alias": "role",
+            "route": {"allowed_tools": [" "]},
+        })
+    assert "subagent.models.role.allowed_tools" in str(caught.value)
+    assert path.read_bytes() == before
+
+
+def test_subagent_settings_api_policy_round_trip_and_invalid_400(client):
+    """The Web Settings API round-trips policy fields and rejects invalid values without touching config bytes."""
+    endpoint = "/api/settings/subagent"
+    route = {"provider": "Pi", "model": "pi/model", "allowed_models": ["a", "b"],
+             "deny_providers": ["openai"], "allowed_tools": []}
+    status, response = client.request(endpoint, {"action": "add", "alias": "role", "route": route})
+    assert status == 200, response
+    stored = session.read_settings()["subagent"]["models"]["role"]
+    assert stored["allowed_models"] == ["a", "b"] and stored["deny_providers"] == ["openai"]
+    assert stored["allowed_tools"] == []
+    status, response = client.request(endpoint, {"action": "edit", "alias": "role",
+                                                 "previous_alias": "role",
+                                                 "route": {"allowed_models": None}})
+    assert status == 200, response
+    stored = session.read_settings()["subagent"]["models"]["role"]
+    assert stored["allowed_models"] is None and stored["deny_providers"] == ["openai"]
+    assert stored["allowed_tools"] == []
+    path = session.settings_path()
+    before = path.read_bytes()
+    for bad in ({"allowed_models": "x"}, {"deny_providers": [1]}, {"allowed_tools": [""]},
+                {"allowed_tools": ["a\nb"]}):
+        status, response = client.request(endpoint, {"action": "edit", "alias": "role",
+                                                     "previous_alias": "role", "route": bad})
+        assert status == 400 and response.get("error"), (bad, response)
+        assert path.read_bytes() == before
+
+
 def test_chrome_role_route_editor_saves_reloads_partial_edits_clears_and_validates(client, chrome_page):
     """The Advanced editor must round-trip role fields, preserve them on other edits, clear and validate them."""
     sid = wb.create(client)

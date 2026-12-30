@@ -40,6 +40,7 @@ from typing import Any, Callable, Iterator
 if __package__:
     from . import auth as _auth
     from . import chat_dialects, filetools, model_caps, timers
+    from . import route_policy as _route_policy
     from .shellenv import ENV_DISABLE_TOOLS
 else:
     import auth as _auth
@@ -47,6 +48,7 @@ else:
     import filetools
     import model_caps
     import timers
+    import route_policy as _route_policy
     from shellenv import ENV_DISABLE_TOOLS
 
 
@@ -213,6 +215,42 @@ class HTTPStatusError(Exception):
     def __init__(self, status: int, body: str, retry_after: float | None = None) -> None:
         super().__init__(f"HTTP {status}")
         self.status, self.body, self.retry_after = status, body, retry_after
+
+
+def _child_plan_signs(cfg: dict[str, Any]) -> bool:
+    """Compute ChatGPT plan sign-in locally (never refreshes tokens) for an active policy check."""
+    try:
+        from . import agent as _agent
+    except ImportError:
+        try:
+            import agent as _agent
+        except ImportError:
+            return cfg.get("auth") == "chatgpt"
+    try:
+        return bool(_agent.plan_signs(cfg))
+    except Exception:
+        return cfg.get("auth") == "chatgpt"
+
+
+def child_policy_guard(cfg: Any, url: str | None = None,
+                       body: dict[str, Any] | None = None) -> None:
+    """Fail closed before credentials, WebSocket or HTTP I/O when child ``deny_providers`` forbids the target.
+
+    Absent or ``[]`` deny env is a complete no-op. Raises non-retryable HTTP 403 with code ``permission_error``.
+    """
+    if os.environ.get(_route_policy.ENV_SUBAGENT_DENY_PROVIDERS) is None:
+        return
+    deny = _route_policy.resolve_env_policies(os.environ)["deny_providers"]
+    if not deny:
+        return
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    problem = _route_policy.check_child_provider_policy(
+        cfg_map, url, body, plan_signs=_child_plan_signs(cfg_map), deny_set=deny)
+    if problem is not None:
+        payload = json.dumps({"error": {"message": problem, "type": "permission_error", "code": "permission_error"}})
+        exc = HTTPStatusError(403, payload)
+        exc.policy_message = problem
+        raise exc
 
 
 def _adapter_retry(agent: Any, exc: Exception) -> bool:
@@ -501,6 +539,7 @@ class Responses:
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         cfg = agent.cfg
+        child_policy_guard(cfg, str(cfg.get("api_base") or self.api_base).rstrip("/") + "/responses")
         if kind == "chatgpt" and not official_responses(cfg):
             raise HTTPStatusError(400, CHATGPT_ENDPOINT_ERROR)
         body = self.body(agent, kind == "chatgpt")
@@ -900,6 +939,7 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
 
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
+    child_policy_guard(getattr(agent, "cfg", None), url, body)
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST")
     # * A service redirect cannot authorize another endpoint to receive the original credential.
     for name, value in headers.items():
@@ -1426,6 +1466,34 @@ def _chat_call_ids(calls: list[dict[str, Any]], agent: Any) -> None:
             n += 1
 
 
+def _override_tool_names(raw: Any) -> set[str]:
+    if not isinstance(raw, list):
+        return set()
+    names: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        target = fn if isinstance(fn, dict) else item
+        name = target.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _compatible_tool_choice(choice: Any, tools: list[dict[str, Any]]) -> bool:
+    if choice is None:
+        return True
+    if isinstance(choice, str):
+        return choice in ("auto", "none", "required")
+    if isinstance(choice, dict):
+        fn = choice.get("function")
+        target = fn if isinstance(fn, dict) else choice
+        name = target.get("name")
+        return isinstance(name, str) and any(item["function"]["name"] == name for item in tools)
+    return False
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1609,8 +1677,9 @@ class Chat:
         if "openrouter.ai" in host and ("anthropic/" in raw or slug.startswith("claude-")):
             messages = _chat_mark_anthropic_cache(messages)
         stream = bool(cfg.get("stream", True))
+        canonical_tools = self.tools(agent.tools)
         body: dict[str, Any] = {"model": cfg["model"], "messages": messages,
-                                "tools": self.tools(agent.tools), "stream": stream}
+                                "tools": canonical_tools, "stream": stream}
         if stream and not getattr(agent, "_no_stream_options", False):
             body["stream_options"] = {"include_usage": True}
         if cfg.get("max_output_tokens"):
@@ -1642,6 +1711,23 @@ class Chat:
         if getattr(agent, "cliff", False):
             # * Thinking gateways can reject a named tool; auto also permits the native DSML decoder.
             body["tool_choice"] = "auto"
+        if _route_policy.env_allowed_tools() is not None:
+            # * Active allowlists never widen request_extra narrowing or send stale/legacy tool schemas.
+            extra = cfg.get("request_extra") or {}
+            if getattr(agent, "cliff", False) or not isinstance(extra, dict) or "tools" not in extra:
+                selected = list(canonical_tools)
+            else:
+                override_names = _override_tool_names(extra.get("tools"))
+                selected = [item for item in canonical_tools if item["function"]["name"] in override_names]
+            if selected:
+                body["tools"] = selected
+                if "tool_choice" in body and not _compatible_tool_choice(body["tool_choice"], selected):
+                    body.pop("tool_choice", None)
+            else:
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
+            body.pop("functions", None)
+            body.pop("function_call", None)
         if getattr(agent, "title_only", False) or os.environ.get(ENV_DISABLE_TOOLS) == "1":
             # * Strict chat gateways reject an explicit empty tools array. Drop the keys after request_extra.
             for key in ("tools", "tool_choice", "functions", "function_call"):
@@ -1649,6 +1735,8 @@ class Chat:
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        child_policy_guard(agent.cfg,
+                           str(agent.cfg.get("api_base") or self.api_base).rstrip("/") + "/chat/completions")
         if kind == "chatgpt":
             raise HTTPStatusError(400, CHATGPT_ENDPOINT_ERROR)
         if not agent.cfg.get("api_base"):

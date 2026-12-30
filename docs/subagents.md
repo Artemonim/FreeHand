@@ -81,6 +81,341 @@ calls and foreground calls share the same slots. Excess jobs queue until a slot 
 deadline in seconds (1–3600) and defaults to `30`; an explicit value applies to both snapshots and
 background checkpoints.
 
+### Route policies and tool allowlists
+
+A route entry in `subagent.models.<alias>` accepts three optional policy fields. All three accept JSON `null`
+or a list of non-empty strings (no blank/whitespace-only items and no NUL/newline characters). Any other value
+raises a field-specific validation error such as
+`subagent.models.<alias>.allowed_models must be null or a list of non-empty strings` (and returns HTTP 400
+from Web Settings without modifying `config.json`).
+
+- `allowed_models` (`list[str] | null`): route aliases this card's subagent tool may target. `null` (or omitted)
+  is neutral — no extra route restriction. `[]` means **zero** allowed delegation routes.
+- `deny_providers` (`list[str] | null`): provider/service tokens or saved connection IDs this card must not use,
+  enforced both on selecting/resuming this route's own target and (unioned into child env) on its descendants.
+  `null` (or omitted) and `[]` both deny nothing (`[]` is an explicit empty deny set, kept distinct from `null`
+  when round-tripped through settings). An effective `deny_providers` of `[]` (or env `"[]"`) is non-restrictive:
+  callers do not require destination proof (`known: true`) on account of an empty deny set alone.
+- `allowed_tools` (`list[str] | null`): strict tool allowlist for a **Freehand** child's own model tools.
+  `null` (or omitted) keeps the normal mode toolset, preserving compatibility with existing configs. `[]` allows
+  no tools. Names are exact runtime tool names (`read_file`, `grep`, `glob`, `write_file`, `edit_file`,
+  `view_image`, `bash_jobs`, `todo`, `checkpoint`, `session_history`, `timer`, `subagent`, `subagent_jobs`, …)
+  plus the logical alias `"shell"`.
+
+`"shell"` in `allowed_tools` matches the session's active command tool from `tools_registry.COMMAND_TOOLS`
+(`bash`, `powershell` or `cmd`, chosen by the session's `command_shell` on Windows). Specific names such as
+`"bash"`, `"powershell"` or `"cmd"` may also be listed; `"shell"` only allows the shell tool actually selected
+for the child session, never all three shells at once during tool filtering. Dispatch in `tool_dispatch.py`
+fails closed on any tool outside the effective allowlist, `Agent.tools` / `compose_session_tools` omit disallowed
+tools, and their prompt notes (`PROMPT_NOTE` / `_apply_prompt_notes`) are not added.
+
+`allowed_tools` intersects with the access mode, never widening it. With `mode="read_only"`, `write_file` and
+`edit_file` are already removed and `bash_jobs` should be omitted for minimal leaf profiles; with
+`mode="no_tools"` all model tools remain disabled regardless of `allowed_tools`. The effective allowlist
+never adds tools that config, mode, vanilla or `tools_disabled` already removed, and unknown names in the list
+are inert. Specific shell names (`bash`, `powershell`, `cmd`) are accepted alongside `"shell"`, but only the
+session's active `agent.command_tool` is composed and executed on the shell branch. `allowed_tools: []` (or a
+present but corrupt/empty `FREEHAND_SUBAGENT_ALLOWED_TOOLS` env value) yields `Agent.tools == []` and
+`file_tool_names == ()`, with all optional tool gates false.
+
+At runtime a child process reads its effective allowlist dynamically from `FREEHAND_SUBAGENT_ALLOWED_TOOLS`
+via `route_policy.env_allowed_tools()` (`None` when the key is absent, otherwise a `list[str]` resolving corrupt
+values to `[]`), and checks concrete tool names with `route_policy.tool_allowed` (`"shell"` matches `COMMAND_TOOLS`):
+
+- **Schemas and `file_tool_names`:** `Agent.tools` intersects config/mode availability with the allowlist and also
+  passes `allowed_tools` as a final post-filter to `tools_registry.compose_session_tools` (which leaves its legacy
+  output untouched when `allowed_tools=None`). `Agent.file_tool_names` is filtered by the same predicate.
+  `checkpoint_enabled`, `todo_enabled`, `history_enabled` (`session_history`) and `timer_enabled` each AND with
+  `tool_allowed`. `subagent.available` is false when `subagent` is disallowed, which omits both `subagent` and
+  `subagent_jobs` schemas and `subagent.PROMPT_NOTE` (a `subagent_jobs`-only profile without `subagent` is not
+  advertised). When `subagent` is allowed but `subagent_jobs` is omitted, `subagent` is advertised and
+  `subagent_jobs` is omitted, and `subagent` schema omits its `background` property and `auto_background` handoff
+  wording in `timeout_s` (matching rejected `background=True` and disabled handoff at execution).
+- **Prompt notes and `Tools:` line:** with an active tool allowlist, the header lists the available tools from
+  `Agent.tools`. It says `Tools: none.` only for an empty set. Disabled tools lose their notes. The shared file
+  editing note requires both `write_file` and `edit_file`. The timer note names only available wait tools and
+  suggests background commands only with `bash_jobs`. If route filtering removes every delegation target, both
+  delegation tools and the entire subagent note disappear. If `subagent` remains available but `subagent_jobs`
+  does not, the note still explains delegation but omits background launches and handoffs.
+  Without route or tool restrictions, the default schemas and prompt text stay unchanged.
+- **Chat Completions wire (`Chat.body`):** only when `env_allowed_tools()` is non-`None` (including `[]` and
+  corrupt values), the final wire body after `request_extra` and dialect finalization advertises only canonical
+  runtime tool schemas. An explicit `request_extra.tools` narrows by intersecting names with the canonical list
+  (an empty or unparseable override yields no tools and never widens), and override descriptions, parameters and
+  extra fields are discarded in favor of canonical schemas. Legacy `functions` and `function_call` keys are
+  always removed; `tool_choice` survives only when compatible with the final tool list (`"none"` is kept as-is,
+  forbidden or unknown tool names are dropped), and an allowed `cliff` call keeps its single narrow schema with
+  `tool_choice="auto"`. When the final tool list is empty — including empty, corrupt or mode-intersected empty
+  allowlists and isolated summaries without tools — `tools`, `tool_choice`, `functions` and `function_call` are
+  all omitted rather than sending `tools: []`. `title_only` and disabled-tool modes keep stripping all four keys.
+  Non-tool fields and settings (such as `temperature`) are untouched and `cfg` is not mutated. Without an active
+  `allowed_tools` allowlist (`None`), `allowed_models` alone never triggers this rewriting and user wire overrides
+  stay unchanged.
+- **Cliff and fallback:** `apply_cliff`, `loop` cliff attempts and narrow `cliff.Request` construction inside
+  them, and `cliff.notify` all gate on `checkpoint_enabled`, so excluding `checkpoint` suppresses the narrow
+  checkpoint schema, `cliff.DIRECTIVE` and size reminders suggesting `checkpoint`. Emergency
+  `compact_context(force=True)` is not gated by `checkpoint_enabled` and remains the independent last-resort fallback.
+- **Dispatch fail-closed before side effects:** `tool_dispatch.read_tool_call` checks the predicate before
+  `invalid_arguments` and before `_plan_bash` reservation, marks disallowed calls with a policy error
+  (`error_kind="disabled"`), and `parallel_subagent` refuses them so no lookahead `prepare` runs.
+  `tool_dispatch.run_tool` re-checks immediately after `_tool_start` before every early branch
+  (`session_history`, `todo`, `checkpoint`, `view_image`, file tools), `keepalive.start_tools`, shell, subagent
+  and job-manager branches, routing denials to the normal error-result completion (`_tool_end` inserts exactly
+  one matching provider tool result). This also covers manually constructed `run_tool` calls, cached tool lists
+  and returned sessions. `subagent.prepare`, `_parse_request` and `subagent.run` additionally refuse disallowed
+  `subagent` directly.
+- **Background and auto-background:** when `bash_jobs` is disallowed, the shell schema omits `background`, the
+  `bash_jobs` spec and prompt note are absent, and `Agent._plan_bash` never reserves a job (so `auto_background`
+  runs foreground). Explicit `background=True` on a shell tool is rejected in `read_tool_call` with
+  `<name>: background requires bash_jobs which is not allowed by policy; nothing was run` and never reaches
+  `bash_jobs.reserve()`. When `subagent` is allowed without `subagent_jobs`, explicit `subagent` `background=True`
+  is rejected pre-launch (`read_tool_call`/`prepare`) and before execution (`run_tool`/`subagent.run`), and
+  `state.can_handoff` is forced false so config `auto_background` cannot leave an unmanaged background job.
+
+#### Chain inheritance and environment variables
+
+Restrictions propagate to descendant Freehand processes through three guard environment variables containing
+compact JSON lists of strings:
+
+- `FREEHAND_SUBAGENT_ALLOWED_MODELS` (from `shellenv.ENV_SUBAGENT_ALLOWED_MODELS`)
+- `FREEHAND_SUBAGENT_DENY_PROVIDERS` (from `shellenv.ENV_SUBAGENT_DENY_PROVIDERS`)
+- `FREEHAND_SUBAGENT_ALLOWED_TOOLS` (from `shellenv.ENV_SUBAGENT_ALLOWED_TOOLS`)
+
+A variable that is **absent** from the environment is neutral (`null`). Otherwise the child's effective policy
+combines the inherited value and the route's value:
+
+- `allowed_models`: set intersection (`null` neutral, `[]` zero). Effective child env is removed when both sides
+  are `null`; otherwise it is written as a JSON list, including `"[]"`.
+- `allowed_tools`: intersection after expanding `"shell"` on both sides to `COMMAND_TOOLS` when both sides are
+  non-null. This means an intersection never widens and matches the concrete shell names in the child even if
+  parent and child use different logical shells. Effective child env is removed only when both sides are `null`.
+- `deny_providers`: monotonic union (`null` neutral, `[]` empty set; union with `[]` adds nothing). A non-null
+  but empty effective deny list (`[]` in config or `"[]"` in env) denies nothing and needs no destination proof.
+
+**Fail-closed corrupt env:** a variable that is *present* but empty (`""`), whitespace-only, invalid JSON,
+JSON `null` or any non-list JSON, or contains non-string, blank or NUL/CR/LF-containing items is corrupt. A corrupt
+allowlist resolves to `[]` (zero routes/tools — for `allowed_models` this disables delegation routes); a corrupt
+`deny_providers` resolves to `["*"]` (deny every provider). Corrupt env never widens or clears a restriction.
+
+All three variables belong to `shellenv.GUARD_ENV`: `shellenv.filter_env` restores them from the source
+environment after `shell_environment_policy` (`inherit`, `exclude`, `include_only`) filtering, even when their
+value is `""`, just like `FREEHAND_SUBAGENT_MAX_DEPTH`. `_launch_env` passes the resolved values to both the
+primary launch and the legacy retry (which strips unsupported `--no-subagent`/`--no-tools` flags). Existing
+`FREEHAND_DISABLE_SUBAGENT`, `FREEHAND_SUBAGENT_READ_ONLY` and `FREEHAND_DISABLE_TOOLS` guards are unchanged.
+
+Route selection applies one effective allowed-route set when building the subagent `tool_spec`, checking
+`available`, choosing `default_model` (`model_required`), single `model`, fan-out `models` (any disallowed route
+rejects the whole `models` batch before any child launches) and `resume_id`. Schema listings classify routes in
+the omitted-call default mode `read_only`, while `model_required(agent, mode=...)`, `validation_model_required`,
+`prepare` and `_parse_request` classify with the call's actual `mode` (so `mode_args` that deny `read_only` but
+allow `read_write` do not block an explicit `mode="read_write"` default call). Aliases excluded by inherited
+`allowed_models` (exact, case-sensitive match), an entry's effective `deny_providers` (monotonic union of inherited
+env `deny_providers` and that route entry's `deny_providers`) or non-null effective `allowed_tools` on an external
+route are omitted from `model`/`models` schema enums and help and refused before launch. Thus a `Leader safe`
+entry with `deny_providers: ["openai", "chatgpt", "codex"]` is refused early (and never advertised) if that route
+itself is reassigned to Codex or an OpenAI endpoint, while still launching normally on its allowed Kimi route.
+Whenever `deny_providers` is non-empty for a route (entry or inherited union), unknown/unprovable destinations
+(`known: false`) are also refused; with effective `deny_providers` empty (`None` or `[]`), no destination proof is
+required. Local ChatGPT plan sign-in (`agent.plan_signs` via `plan_signs_check`) is evaluated on the effective
+`api_base`/`protocol`, `auth` and `api_key_env` (mirroring `session.new_config` reset/default rules, so a custom
+`--api-key-env` holding a key suppresses a false `chatgpt` tag), and the same computed tags are stored in new
+resume bindings' `policy` descriptor.
+
+An `allowed_models` or effective-deny filter that excludes `default_model` in the call's mode never substitutes
+another route: `model_required` becomes true and an explicit allowed `model` is required. Whenever `models` is
+non-empty and filtering leaves zero effective routes (or active env policy leaves zero routes), delegation and its
+prompt hints (`subagent`/`subagent_jobs` and `PROMPT_NOTE`) are hidden, and `tool_spec` never emits an empty `enum`
+even when called directly. Without policy and with `models: {}`, legacy `available` and schema are unchanged.
+Separate parallel `subagent` tool calls each fail closed before their own launch on policy denial; a single fan-out
+`models` call is atomic.
+
+On `resume_id` the saved binding's route/provider/model governs (new selectors and dropped Freehand route
+arguments are not reapplied), `allowed_models` / external `allowed_tools` / child leaf rules must still allow the
+alias, and under a non-empty effective `deny_providers` for the saved route (inherited env union the route entry's
+`deny_providers`) the real continuation destination is checked against that union: the verified child session's
+`config.json` on disk (`classify_config`) plus surviving resume `--model` overrides is primary because resume reloads
+it (unverifiable retained flags refuse under non-empty deny), with the binding's compact `policy`
+descriptor (`known`, `provider`, `protocol`, `host`, `connection`, `auth`, `model`, optional `mode`, `tags` — never
+keys, query strings, userinfo or raw args) as fallback when disk config is unavailable (and cross-checked on
+external resumes). Legacy bindings without a stored descriptor resume under non-empty `deny_providers` only when
+that disk config is provable and allowed; when both inherited and entry effective `deny_providers` are empty no
+provider proof is required.
+
+A Freehand child process with a non-empty effective `deny_providers` env checks its **effective runtime
+destination** before credentials/OAuth refresh, WebSocket or HTTP `_post`, and again at startup and after headless
+route overrides (`Agent.start` / `headless.run_headless`, `Agent.credentials`, `Responses.send` / `Chat.send`,
+`_post`). Checking `Responses.send` before transport covers the WebSocket steerable path as well as SSE; `_post`
+also covers keep-alive `Transport` and direct service posts using the concrete request URL host/path plus body
+`model`. Because `titles.TextRequest` carries the resolved service destination in its own `cfg` and calls
+`provider.send`, `current` / `fixed` / `title_model` summarizer and title requests are checked against that
+destination too. Identity covers protocol, `api_base`/request URL host, `auth` / active ChatGPT plan sign-in
+(`agent.plan_signs(cfg)`, local check only), `model` and `request_extra.model` overrides and connection ID. Denial
+raises non-retryable HTTP 403 with error code `permission_error` (or `SessionConfigError` at headless/startup
+checks, exiting `2` cleanly without a model call); unknown/unprovable endpoints fail closed. Absent `deny_providers`
+or `deny_providers: []` makes the child network guard a complete no-op.
+
+**External (non-Freehand) routes and `allowed_tools`:** Freehand does not fabricate per-CLI tool flags for the
+six external CLIs. A route whose `provider` is not `"Freehand"` is rejected before launch (before a batch starts)
+when its effective `allowed_tools` is non-`null` (including `[]`). External routes without an `allowed_tools`
+profile keep their existing compatibility and normal route/provider checks. Under active route policy
+(`allowed_models` non-null or non-empty `deny_providers`) inside a subagent child process (`FREEHAND_SUBAGENT_DEPTH`
+>= 1), delegation targets are structurally restricted to non-delegating leaf routes (`allow_delegation` falsy),
+so `Leader*` cards cannot delegate to `Leader*` cards under any alias even if `allowed_models` lists one. At the
+root process without a child depth, `allowed_models` naming a delegating route still permits calling it, and with
+no active inherited env route policy legacy recursive `allow_delegation` chains are unchanged (an entry's own
+`deny_providers` filters its own destination regardless of that leaf-gating trigger).
+
+#### `deny_providers` canonical tokens
+
+Tokens are matched case-insensitively after `.strip().lower()` against the target's tag set (see
+`runtime/route_policy.py`, which exposes `classify_route`, `classify_config` and `denied_by`):
+
+- `"openai"` — endpoint host `api.openai.com` (including the default Responses base `https://api.openai.com/v1`
+  when `provider` is `"openai-responses"` and `api_base` is empty), `auth == "chatgpt"`, an active ChatGPT plan
+  sign-in, AgentRelay `provider: "Codex"`, or an explicit `openai/...` model (`model`, `--model` override or
+  `request_extra.model`). Setting `deny_providers: ["openai"]` reliably blocks Codex, ChatGPT sign-in and the
+  OpenAI API even when a route alias is renamed or reassigned to another provider/connection.
+- `"chatgpt"` — ChatGPT sign-in (`auth == "chatgpt"` or active plan sign-in) and AgentRelay `provider: "Codex"`.
+- `"codex"` — AgentRelay `provider: "Codex"` (also its lowercase provider token).
+- `"openrouter"` — endpoint hostname `openrouter.ai` or a subdomain (`*.openrouter.ai`).
+- `"kimi-coding"` — Kimi Coding HTTP endpoint host `api.kimi.ai` with path under `/coding`
+  (for example `https://api.kimi.ai/coding/v1`).
+- Lowercase AgentRelay provider names: `"freehand"`, `"codex"`, `"claude"`, `"cursor"`, `"dsh"`, `"kimi"`, `"pi"`.
+  Note `"kimi"` denotes the external Kimi CLI relay provider, whereas `"kimi-coding"` denotes the HTTP endpoint.
+- Saved connection ID — the canonical connection ID (resolved by exact ID first, then unique display name) is
+  included in the target's tags in lowercase, so a connection ID can be listed directly in `deny_providers`.
+  Endpoint hostnames (lowercase, with trailing DNS dots stripped, e.g. `api.openai.com.` matches `api.openai.com`)
+  are also tags; host matching never retains URL credentials, queries or userinfo.
+- `"*"` — deny-all token (produced automatically for corrupt `FREEHAND_SUBAGENT_DENY_PROVIDERS` env; explicit
+  `"*"` in config also denies everything).
+
+For Freehand routes, the classifier assembles arguments in exact launch order via
+`subagent_config._route_args(route, mode)`: `provider_args`, then `mode_args[mode]` (with `mode` defaulting to
+`"read_only"`, the omitted-mode default in `subagent.py`), then `--connection <route.connection>` when `connection`
+is set. Only **exact** Freehand headless CLI options are recognized — Freehand's parser in `cli.py` does not set
+`allow_abbrev=False`, so unambiguous long-option abbreviations would otherwise resolve to real options:
+
+- Tracked routing options: `--connection`, `--provider` (`openai-responses` or `openai-chat`), `--api-base`,
+  `--auth` (`auto`, `chatgpt` or `api_key`), `--model` and `--api-key-env`. Values may be separate tokens or
+  `--flag=value` (except `--connection` and `--auth`, which require separate values per `subagent_config`).
+  Freehand has **no `-m` short flag**; `-m` is rejected like any unknown option.
+- Known-safe pass-through options that cannot change provider, endpoint, model, connection or session target:
+  `--json`, `--no-subagent`, `--no-tools`, `--vanilla` (no value) and `--command-shell`, `--effort`, `-p`/`--print`
+  (one non-flag value).
+- **Any other `-`-prefixed token** yields `known: false`: abbreviations (`--provi`, `--api-b`, `--mo`, `--conne`,
+  `--au`, `--api-k`), `-m`, unknown flags, bare positional/subcommand tokens, and session-switching flags
+  (`--resume`, `--continue`, `-c`, `--fork`, `--fork-session`) that would override the route destination from a
+  saved session. Missing values or values starting with `-` (including `--model=--x`), duplicate tracked flags,
+  or route `connection` combined with `--connection` also yield `known: false`.
+
+The classifier mirrors `session.new_config` and `cli._prepare_new_print` for base changes (`switched` when
+protocol differs from the base profile or normalized `api_base` differs from the base endpoint): when switched,
+base `auth` resets to `"auto"` (unless `--auth` is given) and base `request_extra`/`model_options` are dropped;
+when `--api-key-env` is present without `--auth`, effective `auth` is `"api_key"`. When not switched,
+`model_options[model].request_extra.model` is also included in model tag candidates. The descriptor stores only
+`known`, `provider`, `protocol`, `host`, `connection`, `auth`, `model` and `tags` — never API keys, URL query
+strings, URL userinfo or raw `provider_args`.
+
+#### Example route profiles (documentation samples only)
+
+These examples are not applied automatically. Adapt aliases and connection IDs to your own config. With
+`max_depth: 2` and a `Leader` at depth 1, leaves run at depth 2 and cannot delegate further. Never narrow a
+delegating card's `allowed_tools` so far that its intended leaf descendants lose tools they need: every child
+intersects its route `allowed_tools` with the parent's inherited list. For the same reason, a delegating card
+with **non-null** `allowed_tools` can only have **Freehand** descendants: external non-Freehand routes are
+rejected before launch whenever effective `allowed_tools` is non-null (including `[]`), and inherited intersection
+passes that non-null list to every child.
+
+- **`Leader`** (delegating card, Standard zone): a `provider: "Freehand"` route with `allow_delegation: true`
+  and an explicit `allowed_models` listing only leaf route aliases. Delegating routes can target only leaf
+  routes structurally, so a `Leader` cannot call another `Leader` regardless of what aliases are named:
+
+  ```json
+  "Leader": {
+    "provider": "Freehand", "model": "YOUR_MODEL_ID", "allow_delegation": true,
+    "allowed_models": ["Explorer", "Verifier", "Middle SWE", "Test Engineer", "Advisor"],
+    "allowed_tools": null
+  }
+  ```
+
+- **`Leader safe`** (delegating card, `[route: no-openai]` zone): blocks OpenAI/ChatGPT/Codex by service
+  identity (`deny_providers`), restricts delegation to non-OpenAI leaf aliases, and sets a broad upper-bound
+  `allowed_tools` that still includes `"shell"`, write tools and `"subagent"`/`"subagent_jobs"` so leaf authors
+  and test authors at depth 2 still receive their tools:
+
+  ```json
+  "Leader safe": {
+    "provider": "Freehand", "model": "deepseek/deepseek-v4.1", "connection": "YOUR_DEEPSEEK_CONNECTION_ID",
+    "allow_delegation": true,
+    "deny_providers": ["openai", "chatgpt", "codex"],
+    "allowed_models": ["Explorer safe", "Verifier safe", "Middle SWE safe", "Test Engineer safe",
+                       "Advisor (DeepSeek)", "Advisor (Kimi)"],
+    "allowed_tools": ["shell", "read_file", "grep", "glob", "write_file", "edit_file", "view_image",
+                      "bash_jobs", "subagent", "subagent_jobs"]
+  }
+  ```
+
+  Every leaf named in this `Leader safe` `allowed_models` (including `Advisor (DeepSeek)` and `Advisor (Kimi)`
+  when listed here) must be a `provider: "Freehand"` route, as in the Freehand Advisor profile below — they
+  inherit its non-null `allowed_tools` upper bound.
+
+- **`Advisor`** (including non-OpenAI `Advisor (DeepSeek)` / `Advisor (Kimi)` and Standard `Advisor (Astra)`):
+  give Advisors direct minimal read-only tools rather than stripping them down to delegating through one
+  `Explorer` (indirection conflicts with `max_depth=2`, creates intermediary blind spots, and multiplies 429s
+  and latency). On a **Freehand** Advisor route, use `mode="read_only"` (the call's mode also intersects) with
+  direct read tools and no `shell`:
+
+  ```json
+  "Advisor": {
+    "provider": "Freehand", "model": "deepseek/deepseek-v4.1", "connection": "YOUR_DEEPSEEK_CONNECTION_ID",
+    "allowed_tools": ["read_file", "grep", "glob", "view_image"]
+  }
+  ```
+
+  For an **external** Advisor variant such as `{"provider": "Codex", ...}` (or when the context passed in the
+  prompt is fully self-contained), set `allowed_tools: null` (or omit it) and use `mode="read_only"` or
+  `mode="no_tools"` respectively: non-Freehand external routes are rejected before launch whenever effective
+  `allowed_tools` is non-null, even `[]`. When the context is self-contained on a Freehand Advisor too,
+  `mode="no_tools"` works with `allowed_tools: null` or a list. A future Tier-2B profile on Freehand routes may
+  add `web_search`/`web_fetch` to the list without adding `shell`.
+
+- **`Explorer` and `Verifier*` (`Verifier`, `Verifier safe`, `Verifier Pro`)**: minimal read-only profile.
+  `mode="read_only"` already removes `write_file`/`edit_file`; omitting `bash_jobs` keeps background shell
+  jobs out too. Add `"shell"` to the list only where shell-based read-only verification is needed:
+
+  ```json
+  "Explorer": {
+    "provider": "Freehand", "model": "YOUR_MODEL_ID",
+    "allowed_tools": ["read_file", "grep", "glob", "view_image"]
+  }
+  ```
+
+- **Authors (`Middle SWE`, `Middle SWE safe`, `Senior SWE`, `Senior SWE safe`)**: omit `todo`, `checkpoint`,
+  `session_history`, `timer`, `subagent` and `subagent_jobs` from the harness surface. `bash_jobs` is optional
+  (include it if background commands are wanted):
+
+  ```json
+  "Middle SWE": {
+    "provider": "Freehand", "model": "YOUR_MODEL_ID",
+    "allowed_tools": ["shell", "read_file", "grep", "glob", "write_file", "edit_file", "view_image", "bash_jobs"]
+  }
+  ```
+
+- **Test authors (`Test Engineer`, `Test Engineer safe`)**: can edit tests and run them in the foreground, with
+  no orchestration or metadata tools:
+
+  ```json
+  "Test Engineer": {
+    "provider": "Freehand", "model": "YOUR_MODEL_ID",
+    "allowed_tools": ["shell", "read_file", "grep", "glob", "write_file", "edit_file", "view_image"]
+  }
+  ```
+
+**Web Settings:** the backend (`SUBAGENT_ROUTE_FIELDS`, `subagent_settings`, `save_subagent_settings`,
+`/api/settings/subagent`) accepts, validates and round-trips `allowed_models`, `deny_providers` and
+`allowed_tools` now, preserving explicit `null` and `[]` distinctly. Dedicated form fields for editing them in
+the browser UI will be added in the R.6 TypeScript UI; legacy `workbench.js` is intentionally unchanged.
+
 ### Role instructions
 
 In **Settings → Subagents**, add or edit a route and open **Advanced**. A route can supply a common
@@ -157,10 +492,14 @@ sets a limit. Set `require_status` to ask AgentRelay to require the child to end
 `STATUS: complete`.
 
 Use `"include_checkpoints": ["b1a2b3c4d5e"]` to send selected active
-[checkpoint blocks](config.md#model-requested-checkpoints) from the parent session's `checkpoints.json`.
+[checkpoint blocks](config.md#model-requested-checkpoints) from the parent session's `checkpoints.json` as
+data to the child. This parameter on `subagent` transfers existing block data and does not invoke the
+`checkpoint` model tool: it stays available whenever `subagent` itself is allowed, even if `checkpoint` is
+excluded from `allowed_tools` (`checkpoint_enabled` false, with the `checkpoint` schema and prompt note hidden).
 Use `b` followed by ten lowercase hexadecimal digits. A missing block, an invalid ID or a summary card (`c...`)
-rejects the whole call before launch. With checkpoints disabled or `--vanilla`, the option is hidden and a
-nonempty list is rejected. Omitting it or passing `[]` reads and sends no blocks.
+rejects the whole call before launch. With checkpoint storage disabled in config (`checkpoint_tool.enabled`
+false) or `--vanilla`, the option is hidden and a nonempty list is rejected — this storage gate is separate
+from `allowed_tools` membership of the `checkpoint` tool. Omitting it or passing `[]` reads and sends no blocks.
 
 Each route receives the same snapshot, taken once per call. Each selected block appears once, in request order,
 with its `id`, `title` and `content` in a JSON array inside `<checkpoint_data>` after any role instructions and

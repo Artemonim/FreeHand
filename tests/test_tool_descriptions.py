@@ -517,3 +517,192 @@ def test_subagent_include_checkpoints_wire_gating(tmp_path, monkeypatch, provide
             assert "include_checkpoints" not in subagent_params["properties"]
     finally:
         srv.close()
+
+
+def _clear_policy_env(monkeypatch):
+    for key in shellenv.GUARD_ENV:
+        monkeypatch.delenv(key, raising=False)
+
+
+def _system_text(request):
+    parts = [message.get("content") for message in request.get("messages", [])
+             if message.get("role") in ("system", "developer")]
+    return "\n".join(part if isinstance(part, str) else json.dumps(part) for part in parts)
+
+
+def _tools_header_names(prompt):
+    line = next(line for line in prompt.splitlines() if line.startswith("Tools:"))
+    body = line[len("Tools:"):].strip().rstrip(".")
+    return {item.strip() for item in body.split(",") if item.strip()}
+
+
+def _wire_tool_names(request):
+    return {spec.get("function", spec)["name"] for spec in request.get("tools") or []}
+
+
+def test_active_allowed_tools_sanitizes_request_extra_tool_fields(tmp_path, monkeypatch):
+    """An active allowlist keeps only canonical allowed schemas and drops legacy tool fields."""
+    _clear_policy_env(monkeypatch)
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_TOOLS, '["read_file", "grep"]')
+    stale = {"type": "function", "function": {
+        "name": "read_file", "description": "STALE_SCHEMA_DESCRIPTION",
+        "parameters": {"type": "object", "properties": {}}}}
+    extra_tool = {"type": "function", "function": {
+        "name": "write_file", "description": "EXTRA_TOOL_DESCRIPTION",
+        "parameters": {"type": "object", "properties": {}}}}
+    extra = {
+        "tools": [stale, extra_tool],
+        "tool_choice": {"type": "function", "function": {"name": "write_file"}},
+        "functions": [{"name": "bash", "parameters": {"type": "object"}}],
+        "function_call": "auto",
+        "temperature": 0.25,
+    }
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", request_extra=extra,
+                  **{**BASE_TOOL_SETTINGS, "file_tools": {"enabled": True}})
+        assert a.submit("inspect") == ("replied", "Done")
+        body = srv.requests[0]
+        assert body["temperature"] == 0.25
+        assert "functions" not in body and "function_call" not in body
+        names = _wire_tool_names(body)
+        assert "read_file" in names and names <= {"read_file", "grep"}
+        canonical = {spec["name"]: spec for spec in a.tools}
+        for item in body["tools"]:
+            function = item["function"]
+            expected = canonical[function["name"]]
+            assert function["parameters"] == expected["parameters"]
+            assert function["description"] == expected["description"]
+            assert function["description"] != "STALE_SCHEMA_DESCRIPTION"
+        choice = body.get("tool_choice")
+        if isinstance(choice, dict):
+            assert choice.get("function", choice).get("name") in {"read_file", "grep"}
+        else:
+            assert choice in (None, "auto", "none", "required")
+        assert "write_file" not in json.dumps(body.get("tool_choice"))
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("env", [
+    pytest.param({"FREEHAND_SUBAGENT_ALLOWED_TOOLS": "[]"}, id="empty-list"),
+    pytest.param({"FREEHAND_SUBAGENT_READ_ONLY": "1",
+                  "FREEHAND_SUBAGENT_ALLOWED_TOOLS": '["write_file"]'}, id="mode-intersection"),
+    pytest.param({"FREEHAND_SUBAGENT_ALLOWED_TOOLS": "{"}, id="corrupt"),
+])
+def test_empty_or_corrupt_allowed_tools_send_no_tool_fields(tmp_path, monkeypatch, env):
+    """An empty, mode-intersected or corrupt allowlist omits tools and legacy fields entirely."""
+    _clear_policy_env(monkeypatch)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    extra = {"tools": [{"type": "function", "function": {"name": "bash"}}], "tool_choice": "auto",
+             "functions": [{"name": "bash"}], "function_call": "auto", "temperature": 0.25}
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", request_extra=extra,
+                  **{**BASE_TOOL_SETTINGS, "file_tools": {"enabled": True}})
+        assert a.submit("inspect") == ("replied", "Done")
+        body = srv.requests[0]
+        assert a.tools == []
+        for key in ("tools", "tool_choice", "functions", "function_call"):
+            assert key not in body
+        assert body["temperature"] == 0.25
+    finally:
+        srv.close()
+
+
+def test_request_extra_tool_fields_stay_unchanged_without_policy(tmp_path, monkeypatch):
+    """Without an active allowed_tools profile, configured request_extra overrides stay unchanged."""
+    _clear_policy_env(monkeypatch)
+    extra = {"tools": [{"type": "function", "function": {"name": "legacy_extra"}}],
+             "tool_choice": {"type": "function", "function": {"name": "legacy_extra"}},
+             "functions": [{"name": "legacy_fn"}], "function_call": "auto", "temperature": 0.25}
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", request_extra=extra,
+                  **{**BASE_TOOL_SETTINGS, "file_tools": {"enabled": True}})
+        assert a.submit("inspect") == ("replied", "Done")
+        body = srv.requests[0]
+        for key, value in extra.items():
+            assert body[key] == value
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param({"tool_choice": "none"}, id="choice-none"),
+    pytest.param({"tools": []}, id="empty-tools"),
+])
+def test_active_allowed_tools_does_not_widen_explicit_request_narrowing(tmp_path, monkeypatch, extra):
+    """Explicit request_extra narrowing stays narrowed under an active allowed_tools profile."""
+    _clear_policy_env(monkeypatch)
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_TOOLS, '["read_file", "grep"]')
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", request_extra=extra,
+                  **{**BASE_TOOL_SETTINGS, "file_tools": {"enabled": True}})
+        assert a.submit("inspect") == ("replied", "Done")
+        body = srv.requests[0]
+        if "tools" in extra:
+            assert not body.get("tools")
+        else:
+            assert body.get("tool_choice") == "none"
+        assert _wire_tool_names(body) <= {"read_file", "grep"}
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("allow,config,expected", [
+    (["read_file", "grep"], {"file_tools": {"enabled": True}}, {"read_file", "grep"}),
+    (["timer"], {"timer_tool": {"enabled": True}}, {"timer"}),
+])
+def test_tools_header_lists_available_allowed_schemas(tmp_path, monkeypatch, allow, config, expected):
+    """The Tools header names the actual available schemas under an active allowlist, never an empty set."""
+    _clear_policy_env(monkeypatch)
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_TOOLS, json.dumps(allow))
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", **{**BASE_TOOL_SETTINGS, **config})
+        assert a.submit("inspect") == ("replied", "Done")
+        body = srv.requests[0]
+        assert _wire_tool_names(body) == expected
+        assert _tools_header_names(_system_text(body)) == expected
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("case,allow,models_env,config,expect_bash,expect_subagent", [
+    ("config-disabled", ["timer", "bash_jobs", "subagent_jobs"], None,
+     {"timer_tool": {"enabled": True}}, False, False),
+    ("zero-routes", ["timer", "bash_jobs", "subagent_jobs", "subagent"], "[]",
+     {"timer_tool": {"enabled": True}, "bash_jobs": {"enabled": True, "auto_background": True},
+      "subagent": {"enabled": True, "default_model": "route",
+                   "models": {"route": {"provider": "Pi", "model": "pi/model"}}}},
+     True, False),
+])
+def test_timer_note_mentions_only_available_wake_tools(tmp_path, monkeypatch, case, allow, models_env,
+                                                      config, expect_bash, expect_subagent):
+    """Timer wake names follow actual tool availability, not only the allowlist (R-ACC-11)."""
+    _clear_policy_env(monkeypatch)
+    monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_TOOLS, json.dumps(allow))
+    if models_env is not None:
+        monkeypatch.setenv(shellenv.ENV_SUBAGENT_ALLOWED_MODELS, models_env)
+    if "subagent" in config:
+        config = {**config, "subagent": {**config["subagent"],
+                                          "relay_script": str(tmp_path / "relay.ps1")}}
+    srv = FakeChat([{"content": "Done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", **{**BASE_TOOL_SETTINGS, **config})
+        assert a.submit("inspect") == ("replied", "Done")
+        prompt = _system_text(srv.requests[0])
+        assert "timer(wait)" in prompt
+        assert ("bash_jobs(wait)" in prompt) is expect_bash
+        assert ("subagent_jobs(wait)" in prompt) is expect_subagent
+        if not expect_bash:
+            assert "bash_jobs" not in prompt
+        if not expect_subagent:
+            assert "subagent_jobs" not in prompt
+        if models_env is not None:
+            assert "subagent" not in _wire_tool_names(srv.requests[0])
+    finally:
+        srv.close()

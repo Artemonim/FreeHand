@@ -14,12 +14,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 if __package__:
-    from . import diagnostics, job_tree, message_ids, subagent_progress, subagent_usage, timers
+    from . import diagnostics, job_tree, message_ids, route_policy, subagent_progress, subagent_usage, timers
     from . import subagent as relay
 else:
     import diagnostics
     import job_tree
     import message_ids
+    import route_policy
     import subagent as relay
     import subagent_progress
     import subagent_usage
@@ -1270,6 +1271,9 @@ class Manager:
 
     def deliver(self, *, reopen: bool) -> None:
         """Acknowledge completed jobs only after the session has saved their notification."""
+        # * Excluded subagent_jobs never inject results or acknowledge the durable pending index.
+        if not route_policy.tool_allowed(route_policy.env_allowed_tools(), "subagent_jobs"):
+            return
         with self.changed:
             jobs = [j for j in self.jobs.values() if j.background and j.ready and not j.delivered]
             known = set(self.jobs) if reopen else set()
