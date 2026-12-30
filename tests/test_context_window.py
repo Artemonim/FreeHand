@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
+import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 
 import pytest
 
+from fake_providers import FakeChat
+from fake_ws import FakeResponsesWS
 from fakes import (FakeAuth, FakeResponses, call, developer_texts, load_runtime, make_session, say, send_json,
                    transcript)
-from edit_helpers import edit_transcript, expected_edit_estimate, read_transcript, user_item
+from edit_helpers import edit_transcript, expected_edit_estimate, journal_records, read_transcript, user_item
 from freehand import cli, model_catalog, session, textutil
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, compaction as c, providers
+from freehand.runtime.agent import Agent
 from test_runtime import serve
 
 
@@ -648,3 +653,439 @@ def test_refresh_models_drops_non_string_ids_and_window_lookup_ignores_non_strin
     assert session.context_window(42) is None
     assert session.context_window(42, provider="openai-chat", api_base="https://a.example/v1") is None
     assert session._undated_model(42) is None
+
+
+def _r5d_is_cliff_body(body: dict) -> bool:
+    tools = body.get("tools") or []
+    if len(tools) != 1:
+        return False
+    spec = tools[0].get("function", tools[0])
+    return spec.get("name") == "checkpoint" and spec.get("parameters", {}).get("additionalProperties") is False
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
+def test_r5d_small_window_32768_cliff_output_is_bounded_and_succeeds(tmp_path, provider):
+    calls = {"n": 0}
+
+    def usage(*_args):
+        calls["n"] += 1
+        inp = 1_000 if calls["n"] == 1 else 18_000
+        if provider == providers.CHAT:
+            return {"prompt_tokens": inp, "completion_tokens": 30,
+                    "prompt_tokens_details": {"cached_tokens": 0}}
+        return {"input_tokens": inp, "output_tokens": 30, "input_tokens_details": {"cached_tokens": 0}}
+
+    srv = (FakeResponses if provider == providers.RESPONSES else FakeChat)([], usage=usage)
+    try:
+        srv.script = ([[say("a1 " + "z" * 12000)], [say("a2 short")],
+                       [call("checkpoint", 5, action="compact", summary="small window summary")],
+                       [say("main after 32k cliff")]] if provider == providers.RESPONSES else
+                      [{"content": "a1 " + "z" * 12000}, {"content": "a2 short"},
+                       {"tool_calls": [("checkpoint", {"action": "compact", "summary": "small window summary"})]},
+                       {"content": "main after 32k cliff"}])
+        h = make_session(tmp_path / f"w32_{provider}", srv.url, provider=provider,
+                         model="fake-model" if provider == providers.RESPONSES else "chat-model",
+                         auth="none", status_line=False, context_window=32_768,
+                         checkpoint_tool={"enabled": True},
+                         compaction={"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16_384})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        assert a.submit("w1")[0] == "replied"
+        assert a.submit("w2")[0] == "replied"
+        # * Real usage from w2 sets the wire baseline above the 16384 small-window cliff threshold.
+        assert a.meta["last_context_tokens"] == 18_000
+        assert a.meta["compaction_usage"]["tokens"] == 18_000
+        before = len(srv.requests)
+
+        assert a.submit("edge on 32768 window")[0] == "replied"
+        edge_bodies = srv.requests[before:]
+        cliffs = [b for b in edge_bodies if _r5d_is_cliff_body(b)]
+        assert len(cliffs) == 1 and len(edge_bodies) == 2
+        cliff_body = cliffs[0]
+        if provider == providers.RESPONSES:
+            cap = cliff_body.get("max_output_tokens")
+            assert cliff_body.get("tool_choice") == {"type": "function", "name": "checkpoint"}
+            assert cliff_body.get("parallel_tool_calls") is False
+        else:
+            cap = cliff_body.get("max_tokens") or cliff_body.get("max_completion_tokens")
+            assert cliff_body.get("tool_choice") == "auto"
+        assert cap is not None and 0 < cap <= 4096
+        assert not journal_records(h, "compaction")
+        assert a.provider.open_calls(read_transcript(h)) == []
+        assert "edge on 32768 window" in json.dumps(read_transcript(h), ensure_ascii=False)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("send_reasoning", ["off", "auto"])
+def test_r5d_chat_hidden_reasoning_does_not_trigger_premature_cliff_or_rewrite_transcript(tmp_path, send_reasoning):
+    marker = "PRIVATE_REASONING_CHUNK_" + "H" * 90_000
+    srv = FakeChat([
+        {"content": "visible one", "reasoning": marker},
+        {"content": "visible two"},
+    ])
+    try:
+        h = make_session(tmp_path / "hidden-r", srv.url, provider="openai-chat", model="test/generic-model",
+                         auth="none", status_line=False, send_reasoning=send_reasoning, context_window=32_768,
+                         checkpoint_tool={"enabled": True}, compaction={"enabled": False})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        assert a.submit("q1") == ("replied", "visible one")
+        assert a.submit("q2") == ("replied", "visible two")
+
+        assert len(srv.requests) == 2
+        assert not any(_r5d_is_cliff_body(b) for b in srv.requests)
+        second_wire = json.dumps(srv.requests[1]["messages"], ensure_ascii=False)
+        assert "PRIVATE_REASONING_CHUNK_" not in second_wire
+        assert marker in json.dumps(read_transcript(h), ensure_ascii=False)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("vanilla", [False, True])
+def test_r5d_compact_replacement_requires_wire_shrink_on_chat_and_keeps_vanilla_raw(tmp_path, monkeypatch, vanilla):
+    monkeypatch.setenv("FREEHAND_VANILLA", "1" if vanilla else "0")
+    srv = FakeChat([
+        {"content": "v" * 1200, "reasoning": "R" * 60_000},
+        {"content": "second tiny visible"},
+        {"content": "M" * 4000},
+        {"content": "brief summary"},
+    ])
+    try:
+        h = make_session(tmp_path / "b7", srv.url, provider="openai-chat", model="test/model", auth="none",
+                         status_line=False, send_reasoning="off",
+                         compaction={"enabled": False, "keep_recent_tokens": 300})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        a.submit("first question")
+        a.submit("second question padded " + "u" * 1500)
+        original_items = copy.deepcopy(a.items)
+        raw_before = c.estimate(original_items)
+        wire_before = c.estimate_history(a, original_items)
+        reqs_before = len(srv.requests)
+
+        first_ok = a.compact_context(force=True)
+        if vanilla:
+            assert first_ok is True
+            assert c.estimate(a.items) < raw_before
+            return
+
+        assert first_ok is False
+        assert a.items == original_items
+        assert read_transcript(h) == original_items
+        # * Exactly one summary attempt is rejected before commit.
+        assert len(srv.requests) - reqs_before == 1
+        assert not list(a.out_dir.glob("compaction-*.json"))
+
+        assert a.compact_context(force=True) is True
+        assert c.estimate_history(a, a.items) < wire_before
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("override_messages", [
+    pytest.param([{"role": "user", "content": "STATIC_OVERRIDE_QUESTION"}], id="one-message"),
+    pytest.param([], id="empty-list"),
+])
+def test_r5d_static_messages_override_bypasses_predictive_compaction_and_restores(tmp_path, override_messages):
+    override = copy.deepcopy(override_messages)
+    extra = {"messages": copy.deepcopy(override_messages)}
+    srv = FakeChat([
+        {"content": "first static ok"},
+        {"content": "second static ok"},
+        {"content": "summary of restored local history"},
+        {"content": "after override removed"},
+    ])
+    try:
+        h = make_session(tmp_path / "b8pred", srv.url, provider="openai-chat", model="test/model", auth="none",
+                         status_line=False, context_window=32_768, request_extra=extra,
+                         compaction={"enabled": True, "threshold_tokens": 1, "keep_recent_tokens": 10},
+                         checkpoint_tool={"enabled": True})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        local_marker = "LOCAL_TRANSCRIPT_ONLY_MARKER_" + "z" * 40_000
+        assert a.submit(local_marker)[0] == "replied"
+        assert a.submit("second local turn")[0] == "replied"
+
+        assert len(srv.requests) == 2
+        for body in srv.requests:
+            assert body["messages"] == override
+        assert a.cfg["request_extra"]["messages"] == override
+        assert local_marker in json.dumps(a.items, ensure_ascii=False)
+        assert not journal_records(h, "compaction") and not journal_records(h, "compaction_failed")
+
+        # * Removing the override restores ordinary local-history requests and predictive compaction.
+        a.cfg["request_extra"] = {}
+        assert a.submit("prompt after override removal") == ("replied", "after override removed")
+        assert len(srv.requests) == 4
+        compactions = journal_records(h, "compaction")
+        assert len(compactions) == 1 and compactions[0]["reason"] == "threshold"
+        assert "prompt after override removal" in json.dumps(srv.requests[-1]["messages"], ensure_ascii=False)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("override_messages", [
+    pytest.param([{"role": "user", "content": "STATIC_REACTIVE"}], id="non-empty"),
+    pytest.param([], id="empty"),
+])
+@pytest.mark.parametrize("failure", [
+    ("error", 400, {"error": {"code": "context_length_exceeded", "message": "context length exceeded"}}),
+    ("error", 413, {"error": {"message": "request body exceeds 32 MB"}}),
+])
+def test_r5d_static_messages_override_reactive_context_full_vs_payload_priority(tmp_path, override_messages, failure):
+    extra = {"messages": copy.deepcopy(override_messages)}
+    srv = FakeChat([failure])
+    try:
+        h = make_session(tmp_path / "b8react", srv.url, provider="openai-chat", model="test/model", auth="none",
+                         status_line=False, context_window=32_768, request_extra=extra,
+                         compaction={"enabled": True, "threshold_tokens": 1}, checkpoint_tool={"enabled": True})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        before_items = copy.deepcopy(a.items)
+        status, _ = a.submit("reactive failure with static override")
+
+        assert status == ("context_full" if failure[1] == 400 else "payload_too_large")
+        assert len(srv.requests) == 1
+        assert srv.requests[0]["messages"] == override_messages
+        assert a.cfg["request_extra"]["messages"] == override_messages
+        failed = journal_records(h, "compaction_failed")
+        assert len(failed) == (1 if failure[1] == 400 else 0)
+        assert not journal_records(h, "compaction")
+        after_items = read_transcript(h)
+        assert after_items[:len(before_items)] == before_items
+    finally:
+        srv.close()
+
+
+def test_r5d_chat_window_resolution_follows_effective_request_extra_model(tmp_path):
+    cache = {
+        "base-model": {"context_window": 128_000},
+        "route/big": {"context_window": 256_000},
+        "route/small": {"context_window": 32_768},
+    }
+    session._atomic_write_json(auth.home() / "models.json", {"models": cache})
+    srv = FakeChat([{"content": "r1"}, {"content": "r2"}])
+    try:
+        cfg = session.new_config(tmp_path, interactive=True, overrides={
+            "provider": "openai-chat", "api_base": srv.url, "auth": "none", "model": "base-model",
+            "request_extra": {"model": "route/big"}, "status_line": False,
+        })
+        assert cfg["context_window"] == 256_000
+
+        opts = {k: cfg[k] for k in ("provider", "model", "api_base", "auth", "context_window", "request_extra",
+                                    "model_defaults", "status_line") if k in cfg}
+        h = make_session(tmp_path / "win-chat", srv.url, **opts)
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        assert a.submit("first with route override") == ("replied", "r1")
+        assert srv.requests[0]["model"] == "route/big"
+        assert a.cfg["context_window"] == 256_000
+
+        # * An explicit model switch drops inherited request_extra.model and re-resolves the window.
+        a.cfg["model"] = "route/small"
+        session.apply_chat_overrides(a.cfg, {"model": "route/small"})
+        assert a.cfg["request_extra"].get("model") is None
+        assert a.cfg["context_window"] == 32_768
+        assert a.submit("second after override removal") == ("replied", "r2")
+        assert srv.requests[1]["model"] == "route/small"
+
+        # * An explicit user context_window override survives later model changes.
+        a.cfg["context_window"] = 77_777
+        session.apply_chat_overrides(a.cfg, {"model": "route/small", "context_window": 77_777})
+        assert a.cfg["context_window"] == 77_777
+    finally:
+        srv.close()
+
+
+def _r5d_checkpoint_notes(body: dict, provider: str) -> list[str]:
+    from edit_helpers import request_notes
+
+    return [n for n in request_notes(body, provider)
+            if n.startswith("[harness]") and "checkpoint" in n]
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT])
+def test_r5d_soft_notice_60_percent_window_below_cliff(tmp_path, provider):
+    # * Independent spec numbers for W=200_000: 0.6*W = 120_000, next milestone = 120_000 + 100_000.
+    usage_cursor = {"n": 0}
+
+    def usage(*_args):
+        seq = (117_000, 121_000, 121_000)
+        inp = seq[min(usage_cursor["n"], len(seq) - 1)]
+        usage_cursor["n"] += 1
+        if provider == providers.CHAT:
+            return {"prompt_tokens": inp, "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 0}}
+        return {"input_tokens": inp, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 0}}
+
+    reply = (lambda text: [say(text)]) if provider == providers.RESPONSES else (lambda text: {"content": text})
+    srv = (FakeResponses if provider == providers.RESPONSES else FakeChat)(
+        [reply("ok one"), reply("ok two"), reply("ok three")], usage=usage)
+    try:
+        h = make_session(tmp_path / f"notice60_{provider}", srv.url, provider=provider,
+                         model="fake-model" if provider == providers.RESPONSES else "chat-model",
+                         auth="none", status_line=False, context_window=200_000,
+                         checkpoint_tool={"enabled": True},
+                         compaction={"enabled": False, "keep_recent_tokens": 400, "reserve_tokens": 16_384})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+
+        assert a.submit("q1")[0] == "replied"
+        assert c.context_tokens(a) < 120_000
+        assert a.submit("q2")[0] == "replied"
+        for body in srv.requests[:2]:
+            assert not _r5d_checkpoint_notes(body, provider) and not _r5d_is_cliff_body(body)
+        assert "context_notice" not in a.meta
+        # * The real reported baseline crossed 120k below the cliff zone, with ample margin for estimation slack.
+        assert 120_000 <= c.context_tokens(a) < 140_000
+
+        assert a.submit("q3")[0] == "replied"
+        assert len(srv.requests) == 3 and not any(_r5d_is_cliff_body(b) for b in srv.requests)
+        assert len(_r5d_checkpoint_notes(srv.requests[2], provider)) == 1
+        assert a.meta["context_notice"]["first"] == 120_000
+        assert a.meta["context_notice"]["next"] == 220_000
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("bad_part", ["input_tokens", "input_tokens_details"])
+def test_r5d_ws_malformed_intermediate_usage_with_confirmed_steer_is_terminal_without_retry(tmp_path, bad_part):
+    bad_usage = {"input_tokens": 9999, "output_tokens": 9}
+    if bad_part == "input_tokens":
+        bad_usage["input_tokens"] = "N/A"
+    else:
+        bad_usage["input_tokens_details"] = [1]
+    srv = FakeResponsesWS([
+        [say("warm usage answer")],
+        {
+            "output": [say("First part before steer")], "hold": True,
+            "continue": [say("Continuation after steer")],
+            "usage": bad_usage,
+            "continue_usage": {"input_tokens": 222, "output_tokens": 7,
+                               "input_tokens_details": {"cached_tokens": 0}},
+        },
+    ])
+    try:
+        h = make_session(tmp_path / "ws-usage", srv.url, mid_turn_steering=True, auth="none",
+                         status_line=False, pricing_per_token={"input": 0.001, "cached_input": 0.0001,
+                                                               "output": 0.002})
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        a.steerable = True
+        assert a.submit("warm request")[0] == "replied"
+        counter_keys = ("input_tokens", "output_tokens", "model_calls")
+        before = {k: a.meta[k] for k in counter_keys}
+        cost_before = a.meta["cost_usd"]
+        req_errors_before = len(journal_records(h, "model_error"))
+
+        def send_steer():
+            if srv.holding.wait(10):
+                a.queue_message("STEERED_INPUT_MUST_BE_PRESERVED")
+
+        worker = threading.Thread(target=send_steer, daemon=True)
+        worker.start()
+        status, summary = a.submit("start held response")
+        worker.join(timeout=10)
+
+        assert status == "error" and isinstance(summary, str)
+        # * One warm response.create plus one held chain: the malformed continuation is never resent.
+        assert len(srv.creates) == 2
+        assert len(srv.steers) == 1 and len(srv.http) == 0
+        assert a.meta["input_tokens"] - before["input_tokens"] == 222
+        assert a.meta["output_tokens"] - before["output_tokens"] == 7
+        assert a.meta["model_calls"] - before["model_calls"] == 1
+        assert a.meta["cost_usd"] - cost_before == pytest.approx(round(222 * 0.001 + 7 * 0.002, 6), abs=1e-6)
+        assert "STEERED_INPUT_MUST_BE_PRESERVED" in json.dumps(transcript(h), ensure_ascii=False)
+        assert not a.has_pending_input()
+        assert not a.meta.get("model_retry") and not journal_records(h, "model_retry_wait")
+        errs = journal_records(h, "model_error")
+        new_errs = errs[req_errors_before:]
+        assert len(new_errs) == 1 and new_errs[0]["terminal"] is True
+        assert new_errs[0]["error_type"] == "InvalidUsage"
+        saved_meta = json.loads((h / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert saved_meta["status"] == "error"
+    finally:
+        srv.close()
+
+
+def test_r5d_ws_steer_continuation_does_not_reuse_baseline_or_double_count_tail(tmp_path):
+    # * Window 65_536 has a 32_768 cliff threshold; continuation usage sits below it without tail double-counting.
+    big_output = "LARGE_PRE_STEER_OUTPUT_" + "x" * 23_980
+    steer_text = "confirmed steer beside the cliff"
+    next_prompt = "normal main request after steered continuation"
+    pricing = {"input": 0.001, "cached_input": 0.0001, "output": 0.002}
+    srv = FakeResponsesWS([
+        {
+            "output": [say(big_output)], "hold": True,
+            "continue": [say("Continuation after confirmed steer")],
+            "usage": {"input_tokens": 18_000, "output_tokens": 6_000,
+                      "input_tokens_details": {"cached_tokens": 0}},
+            "continue_usage": {"input_tokens": 30_000, "output_tokens": 400,
+                               "input_tokens_details": {"cached_tokens": 0}},
+        },
+        {"output": [say("Normal main answer")],
+         "usage": {"input_tokens": 30_200, "output_tokens": 25,
+                   "input_tokens_details": {"cached_tokens": 0}}},
+    ])
+    try:
+        h = make_session(tmp_path / "ws-b4", srv.url, model="fake-model", mid_turn_steering=True,
+                         context_window=65_536, checkpoint_tool={"enabled": True},
+                         compaction={"enabled": False, "keep_recent_tokens": 100, "reserve_tokens": 16_384},
+                         auth="none", status_line=False, pricing_per_token=pricing)
+        a = Agent(h)
+        a.log_to_stderr = False
+        a.start()
+        a.steerable = True
+
+        def send_steer():
+            if srv.holding.wait(10):
+                a.queue_message(steer_text)
+
+        worker = threading.Thread(target=send_steer, daemon=True)
+        worker.start()
+        first = a.submit("initial request before held steer")
+        worker.join(timeout=10)
+
+        assert not worker.is_alive() and first[0] == "replied"
+        assert first[1].endswith("Continuation after confirmed steer")
+        assert len(srv.creates) == 1 and len(srv.steers) == 1 and not srv.http
+        input_after_chain, output_after_chain = a.meta["input_tokens"], a.meta["output_tokens"]
+        cost_after_chain = a.meta["cost_usd"]
+        calls_after_chain = a.meta["model_calls"]
+
+        assert a.submit(next_prompt) == ("replied", "Normal main answer")
+
+        # * One response.create per submit: no predictive cliff and no summary fallback on the WS wire.
+        assert len(srv.creates) == 2 and not srv.http and len(srv.steers) == 1
+        assert not any(_r5d_is_cliff_body(body) for body in srv.creates)
+        second_wire = json.dumps(srv.creates[1]["input"], ensure_ascii=False)
+        assert big_output in second_wire and steer_text in second_wire and next_prompt in second_wire
+        assert not journal_records(h, "compaction") and not journal_records(h, "compaction_failed")
+
+        # * Chain accounts segment 1 plus final continuation, then exactly one ordinary main request.
+        assert a.meta["input_tokens"] - input_after_chain == 30_200
+        assert a.meta["output_tokens"] - output_after_chain == 25
+        assert a.meta["model_calls"] - calls_after_chain == 1
+        expected_chain_cost = round((18_000 + 30_000) * 0.001 + (6_000 + 400) * 0.002, 6)
+        expected_next_cost = round(30_200 * 0.001 + 25 * 0.002, 6)
+        assert cost_after_chain == pytest.approx(expected_chain_cost, abs=1e-6)
+        assert a.meta["cost_usd"] - cost_after_chain == pytest.approx(expected_next_cost, abs=1e-6)
+        assert a.meta["last_context_tokens"] == 30_200
+
+        saved = read_transcript(h)
+        user_texts = [c.text(item.get("content")) for item in saved if item.get("role") == "user"]
+        expected_users = ["initial request before held steer", steer_text, next_prompt]
+        positions = [user_texts.index(text) for text in expected_users if text in user_texts]
+        assert len(positions) == len(expected_users) and positions == sorted(positions)
+        assert big_output in json.dumps(saved, ensure_ascii=False)
+    finally:
+        srv.close()

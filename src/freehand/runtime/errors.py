@@ -12,7 +12,7 @@ import re
 import socket
 import ssl
 import urllib.error
-from typing import Any
+from typing import Any, Literal
 
 try:
     from . import providers as _providers
@@ -34,7 +34,7 @@ USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 LOCAL_REFUSED_TRIES = 3          # * attempts at an address on this machine that refuses, before the turn says so
 OVERLOAD_SIGNALS = {"server_is_overloaded", "server_overloaded", "service_unavailable_error", "overloaded_error"}
 JOURNAL_CODES = NON_RETRYABLE_CODES | OVERLOAD_SIGNALS | {
-    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_usage_unavailable", "payload_too_large",
     "policy_capacity", "policy_capacity_unavailable", "validation_error", "rate_limit_error", "rate_limit_exceeded",
     "server_error", "service_unavailable", "invalid_image", "invalid_image_url", "unknown_error",
 }
@@ -43,7 +43,53 @@ _ERROR_TYPES = {
     "Closed", "AuthError", "NeedLogin", "JSONDecodeError", "ImageLimitError", "URLError", "TimeoutError",
     "ConnectionError", "ConnectionRefusedError", "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
     "SSLError", "SSLEOFError", "SSLCertVerificationError", "HTTPException", "RemoteDisconnected", "OSError",
+    "InvalidUsage",
 }
+
+
+_CONTEXT = re.compile(
+    r"\bcontext (?:length|window|size)\b.{0,160}?(?:exceed|limit|overflow|too (?:long|large))|"
+    r"\bexceed(?:s|ed|ing)?\b.{0,120}?\bcontext (?:window|length|size)\b|maximum context|prompt (?:is )?too long|"
+    r"(?:input|prompt|model) token (?:count|limit).{0,100}?exceed|maximum prompt length|exceeded model token limit|"
+    r"reduce the length of the messages|\bcontext overflow\b|\btoo many (?:input |prompt )?tokens\b")
+_BYTES = r"\b\d[\d.,]{0,24} ?(?:[kmgt]i?b|(?:kilo|mega|giga)?bytes?)\b"
+_BYTE_LIMIT = re.compile(
+    r"\b(?:exceed\w*|limit\w*|maximum|max|more than|at most|up to|less than)\b.{0,100}?" + _BYTES
+    + "|" + _BYTES + r" (?:size )?limit\b")
+_SIZE = (r"\b(?:too (?:large|big)|(?:larger|bigger) than|size exceed\w*|(?:size|byte) limit|"
+         r"max(?:imum)? (?:allowed )?size)\b")
+_MEDIA = r"\b(?:images?|media|multimodal|attachments?)\b"
+_BODY = r"\b(?:payload|request (?:body|entity|content)|body|content length)\b"
+_MEDIA_SIZE = re.compile(_MEDIA + r"(?: (?:input|url|content|file|data|size|payload|is|are|was|were)){0,4} "
+                         + r"(?:exceed(?:s|ed)? (?:the )?)?" + _SIZE
+                         + r"|\bmax(?:imum)? (?:total )?" + _MEDIA + r" size|" + _MEDIA + r" (?:content|data) exceed")
+
+
+def request_size(exc: Any) -> Literal["media", "payload", "context"] | None:
+    """Classify transport and stream errors alike. A byte limit outranks even a conflicting context code."""
+    status = getattr(exc, "status", None)
+    if status == 0:
+        return None
+    code = getattr(exc, "code", None)
+    stream_code = getattr(exc, "stream_code", None)
+    raw = " ".join(str(value) for value in (code, stream_code, getattr(exc, "body", "")) if value)
+    text = re.sub(r"[_\s-]+", " ", raw.lower())
+    byte_limit = _BYTE_LIMIT.search(text)
+    if (_MEDIA_SIZE.search(text) or byte_limit and re.search(_MEDIA, text)
+            or status == 413 and re.search(_MEDIA + r" (?:content|size)\b", text)):
+        return "media"
+    if (byte_limit or re.search(_SIZE, text) and re.search(_BODY, text)
+            or re.search(_BODY + r" (?:size )?exceed", text)):
+        return "payload"
+    # * A token rate limit is not evidence that the prompt exceeds the context window.
+    quota = re.search(r"rate limit|too many requests|throttl|\btpm\b|"
+                      r"\btokens? *(?:per |/) *(?:min|minute|sec|second|hour|day)s?\b", text)
+    if not quota and (_CONTEXT.search(text) or "context_length" in (code, stream_code, raw.strip().lower())):
+        return "context"
+    # * Generic request size can refer to tokens rather than transport bytes.
+    if re.search(r"\brequest size\b", text) and re.search(_SIZE, text):
+        return "payload"
+    return "payload" if status == 413 or code in (413, "413") or stream_code in (413, "413") else None
 
 
 def _journal_code(exc: BaseException) -> str | None:
@@ -75,7 +121,7 @@ def failure_fields(exc: BaseException) -> dict[str, Any]:
     status = getattr(exc, "status", None)
     if isinstance(exc, _providers.StreamFailure):
         status = 429 if code == USAGE_LIMIT_CODE else 200
-    elif isinstance(exc, json.JSONDecodeError):
+    elif isinstance(exc, (json.JSONDecodeError, _providers.InvalidUsage)):
         status = 200
     elif type(status) is not int or not 100 <= status <= 599:
         status = 0

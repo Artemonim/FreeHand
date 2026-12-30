@@ -9,7 +9,7 @@ from typing import Any
 
 if __package__:
     from . import attachments, checkpoint_eviction, checkpoint_store, checkpointtool, compaction, content
-    from . import context_updates, history_reports, session_history, shellenv, user_origins
+    from . import context_updates, history_reports, providers, session_history, shellenv, user_origins
 else:
     import attachments
     import checkpoint_eviction
@@ -19,6 +19,7 @@ else:
     import content
     import context_updates
     import history_reports
+    import providers
     import session_history
     import shellenv
     import user_origins
@@ -160,13 +161,36 @@ def _images(agent: Any, entry: dict[str, Any], item: dict[str, Any]) -> list[dic
     external = [p for p in content._image_parts(item, agent.provider.name)
                 if content._classify_image(p, agent.provider.name)[2] == "unconfirmed"]
     order = entry.get("image_order", ["bytes:" + value for value in entry["images"]])
-    if len(external) + len(refs) != len(order):
+    missing = len(order) - len(refs) - len(external)
+    blocks = item.get("content")
+    if missing < 0 or missing and (not isinstance(blocks, list) or len(blocks) < len(order)):
         raise ValueError("cannot verify every user image")
+    # * CheckpointImages can replace local bytes in place. Only the oldest external slots can be missing.
+    slots = blocks[-len(order):] if missing else None
     local_files = iter(refs)
     remote = iter(external)
-    return [{"type": "input_text", "text": attachments.reference(next(local_files))}
-            if key.startswith("bytes:") else {"type": "input_image", "image_url": content.image_payload(next(remote))}
-            for key in order]
+    result = []
+    for index, key in enumerate(order):
+        slot = slots[index] if slots else None
+        text = providers._plain([slot])
+        if key.startswith("bytes:"):
+            label = attachments.reference(next(local_files))
+            if slots and text not in (label, attachments.OMITTED):
+                if not isinstance(slot, dict) or content._classify_image(slot, agent.provider.name)[0] != key:
+                    raise ValueError("cannot verify local image slot")
+            result.append({"type": "input_text", "text": label})
+        elif missing:
+            if text != attachments.OMITTED:
+                raise ValueError("cannot verify omitted external image")
+            missing -= 1
+            result.append({"type": "input_text", "text": attachments.OMITTED})
+        else:
+            part = next(remote)
+            identity = content._classify_image(part, agent.provider.name)[0]
+            if (slots and slot != part) or "external:" + content.sha(identity.encode("utf-8", "surrogatepass")) != key:
+                raise ValueError("cannot verify external image slot")
+            result.append({"type": "input_image", "image_url": content.image_payload(part)})
+    return result
 
 
 def _user(event: dict[str, Any], entry: dict[str, Any], active: str) -> tuple[str, str]:

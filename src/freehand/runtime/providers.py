@@ -91,6 +91,28 @@ def kimi_problem(cfg: dict[str, Any], token: str | None) -> str | None:
     return None
 
 
+class CliffUnavailable(Exception):
+    """The resolved route cannot enforce the checkpoint output budget."""
+
+
+class InvalidUsage(ValueError):
+    """A provider returned unreadable token counts."""
+
+
+def token_counts(usage: dict[str, Any], *, chat: bool = False) -> tuple[int, int, int, int, int]:
+    """Decode all counters before publishing any of them."""
+    incoming, outgoing = ("prompt_tokens", "completion_tokens") if chat else ("input_tokens", "output_tokens")
+    try:
+        details = usage.get(incoming + "_details") or {}
+        output = usage.get(outgoing + "_details") or {}
+        hit = usage.get("prompt_cache_hit_tokens") if chat else None
+        return (int(usage.get(incoming) or 0), int(details.get("cached_tokens") or hit or 0),
+                int(details.get("cache_write_tokens") or 0), int(usage.get(outgoing) or 0),
+                int(output.get("reasoning_tokens") or 0))
+    except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+        raise InvalidUsage("invalid model usage counters") from exc
+
+
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
 
@@ -190,6 +212,15 @@ class HTTPStatusError(Exception):
     def __init__(self, status: int, body: str, retry_after: float | None = None) -> None:
         super().__init__(f"HTTP {status}")
         self.status, self.body, self.retry_after = status, body, retry_after
+
+
+def _adapter_retry(agent: Any, exc: Exception) -> bool:
+    """Adapter fallbacks are extra sends too, outside the agent's transport retry loops."""
+    if __package__:
+        from . import errors
+    else:
+        import errors
+    return not (getattr(agent, "_payload_retry", False) or getattr(agent, "cliff", False) or errors.request_size(exc))
 
 
 def _retry_after(headers: Any) -> float | None:
@@ -430,6 +461,9 @@ class Responses:
                                            and not it.get("encrypted_content"))]
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
+        cliff = getattr(agent, "cliff", False)
+        if plan and cliff:
+            raise CliffUnavailable("ChatGPT sign-in does not support max_output_tokens")
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
@@ -460,7 +494,9 @@ class Responses:
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
             body["prompt_cache_key"] = agent.meta["session_id"]
-        if cfg.get("max_output_tokens") and not plan:            # rejected with a ChatGPT sign-in
+        if cliff:
+            body.update(tool_choice={"type": "function", "name": "checkpoint"}, parallel_tool_calls=False)
+        if cfg.get("max_output_tokens") and not plan:
             body["max_output_tokens"] = int(cfg["max_output_tokens"])
         return body
 
@@ -486,11 +522,13 @@ class Responses:
             try:
                 return _checked_reply(self.send_ws(agent, url, headers, body))
             except ws.HandshakeError as exc:
-                if exc.status in (401, 429) or exc.status >= 500:
+                if exc.status in (401, 429) or exc.status >= 500 or not _adapter_retry(agent, exc):
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
                 agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", error=exc)
             except (ws.Closed, OSError, TimeoutError) as exc:
                 agent._check_cancel()
+                if not _adapter_retry(agent, exc):
+                    raise StreamInterrupted("the WebSocket connection failed") from exc
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).", error=exc)
         agent._last_transport = "http"
@@ -578,6 +616,7 @@ class Responses:
             output: list[dict[str, Any]] = []
             items: list[tuple[int, dict[str, Any]]] = []
             last: dict[str, Any] | None = None
+            usage_error: InvalidUsage | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
@@ -633,7 +672,11 @@ class Responses:
                                 final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
                             output.extend(final.get("output") or [])
                             if last is not None:
-                                agent.account(last)               # an earlier response of the chain
+                                try:
+                                    agent.account(last)
+                                except InvalidUsage as exc:
+                                    # * Return the completed continuation for accounting and durable steer delivery.
+                                    usage_error = InvalidUsage(str(exc))
                                 # * The continuation uses its predecessor's ID. Keep its own count because
                                 # * the final result exposes the concatenated output of the entire chain.
                                 agent._continuation_reasoning = reasoning_items(final.get("output"))
@@ -647,7 +690,7 @@ class Responses:
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
-                            if calls or not state["pending"]:
+                            if usage_error or calls or not state["pending"]:
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
@@ -662,6 +705,8 @@ class Responses:
         result["output"] = output
         result["_steered"] = [text for text, _ in consumed]
         result["_steer_context"] = [preview for _, preview in consumed]
+        if usage_error:
+            result["_usage_error"] = usage_error
         return result
 
 
@@ -890,7 +935,14 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:
-        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except (OSError, http.client.HTTPException):
+            if exc.code != 413:
+                raise
+            # * A truncated diagnostic must not turn a known 413 into a retryable connection failure.
+            detail = ""
+        raise HTTPStatusError(exc.code, detail, _retry_after(exc.headers)) from None
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -1511,15 +1563,23 @@ class Chat:
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [it for it in items if it.get("role") != "user" or it.get("content") is not None]
 
-    def history(self, cfg: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Prepare the transcript using the request's reasoning policy."""
+    @staticmethod
+    def reasoning_policy(cfg: dict[str, Any], items: list[dict[str, Any]]) -> tuple[bool, bool]:
         host, _, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
-        send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, items)
+        return _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, items)
+
+    def history(self, cfg: dict[str, Any], items: list[dict[str, Any]], *,
+                estimate_from: int | None = None) -> list[dict[str, Any]]:
+        """Prepare the transcript using the full request's reasoning policy, even for a tail estimate."""
+        host, _, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
+        send_reasoning, fill_empty = self.reasoning_policy(cfg, items)
         coding = kimi_coding(cfg)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = []
-        for it in _fit_images(self.normalize_parts(self.sendable(items)), cfg):
+        # * Estimates charge a fixed amount per image and must not run the image encoder.
+        parts = self.normalize_parts(self.sendable(items if estimate_from is None else items[estimate_from:]))
+        for it in _fit_images(parts, cfg) if estimate_from is None else parts:
             role = it.get("role")
             if role == "assistant":
                 m = dict(it)
@@ -1580,6 +1640,9 @@ class Chat:
         for key, value in (fields or {}).items():
             body.setdefault(key, value)
         chat_dialects.finalize_body(body, host, slug, api_base=api_base, capabilities=capabilities)
+        if getattr(agent, "cliff", False):
+            # * Thinking gateways can reject a named tool; auto also permits the native DSML decoder.
+            body["tool_choice"] = "auto"
         if getattr(agent, "title_only", False) or os.environ.get(ENV_DISABLE_TOOLS) == "1":
             # * Strict chat gateways reject an explicit empty tools array. Drop the keys after request_extra.
             for key in ("tools", "tool_choice", "functions", "function_call"):
@@ -1620,7 +1683,7 @@ class Chat:
             return post(body)
         except HTTPStatusError as exc:
             if (exc.status == 400 and "stream_options" in exc.body and body.get("stream_options")
-                    and not getattr(agent, "cache_probe", False)):
+                    and not getattr(agent, "cache_probe", False) and _adapter_retry(agent, exc)):
                 if not getattr(agent, "title_only", False):
                     agent._intercept_model_error(exc)
                 agent._no_stream_options = True
@@ -1665,15 +1728,12 @@ class Chat:
 
     @staticmethod
     def usage(u: dict[str, Any], *, reported: bool = False, coding: bool = False) -> dict[str, Any]:
-        details = u.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
-        written = int(details.get("cache_write_tokens") or 0)
+        inp, cached, written, generated, reasoning = token_counts(u, chat=True)
         out: dict[str, Any] = {
-            "input_tokens": int(u.get("prompt_tokens") or 0),
+            "input_tokens": inp,
             "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
-            "output_tokens": int(u.get("completion_tokens") or 0),
-            "output_tokens_details": {"reasoning_tokens": int(
-                (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
+            "output_tokens": generated,
+            "output_tokens_details": {"reasoning_tokens": reasoning},
         }
         amount = reported_cost(u) if coding else usd_amount(u.get("cost"))
         if amount is None and reported:

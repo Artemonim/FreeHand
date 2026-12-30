@@ -97,6 +97,21 @@ def tool_spec() -> dict[str, Any]:
     }
 
 
+def cliff_spec() -> dict[str, Any]:
+    """The edge request cannot edit memory or start any nested service calls."""
+    return {
+        "type": "function", "name": "checkpoint",
+        "description": "Compact history with a concise summary for the next step.",
+        "parameters": {
+            "type": "object", "required": ["action", "summary"], "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["compact"]},
+                "summary": {"type": "string", "minLength": 1},
+            },
+        },
+    }
+
+
 def validate_arguments(args: dict[str, Any]) -> None:
     action = args.get("action", "compact" if "summary" in args else None)
     if action not in ACTIONS:
@@ -295,6 +310,19 @@ def bound_replies(history: list[dict[str, Any]], hints: Any) -> dict[str, Any] |
     return None
 
 
+def rebind_replies(history: list[dict[str, Any]], updated: list[dict[str, Any]], hints: Any,
+                   index: int, rollback: dict[str, Any] | None) -> Any:
+    """An image omission preserves item offsets, but changes the proof of a prefix containing that slot."""
+    current = bound_replies(history, hints)
+    if not current or index >= current["size"]:
+        return hints
+    rebound = dict(current, sha256=_binding(updated[:current["size"]], current["starts"]))
+    if rollback is not None and (not isinstance(rollback, dict) or not isinstance(rollback.get("items"), list)):
+        raise ValueError("cannot verify rollback reply boundaries")
+    previous = bound_replies(rollback["items"], hints) if rollback else None
+    return [rebound, previous] if previous else [rebound]
+
+
 def reply_hints(history: list[dict[str, Any]], selected: dict[int, dict[str, Any]], continuations: set[int],
                 previous: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Remember only splits that disappear when checkpoint pairs or intervening notes are removed."""
@@ -336,7 +364,8 @@ def _recent_cut(items: list[dict[str, Any]], keep: int, continuations: set[int],
 def build_prefix(items: list[dict[str, Any]], keep_recent_turns: int, *, complete: bool,
                  originals: set[int], continuations: set[int],
                  images: Any = None, summary_index: int | None = None,
-                 boundaries: frozenset[int] = frozenset()) -> dict[int, dict[str, Any]]:
+                 boundaries: frozenset[int] = frozenset(),
+                 pending_from: int | None = None) -> dict[int, dict[str, Any]]:
     """Separate real input from role-dependent notes before applying the recent-turn boundary."""
     users = validate_pairs(items)
     if images:
@@ -363,6 +392,10 @@ def build_prefix(items: list[dict[str, Any]], keep_recent_turns: int, *, complet
             edits[index] = None
     kept = {}
     for index, item in enumerate(items):
+        # * An emergency checkpoint precedes the main request. Its unseen deliveries are still owed verbatim.
+        if pending_from is not None and index >= pending_from:
+            kept[index] = item
+            continue
         if index < cut and index not in protected and not (images and index in images.manual):
             continue
         if images and (index in images.views or index in images.users or index in images.manual):

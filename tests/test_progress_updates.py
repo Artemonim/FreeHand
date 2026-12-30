@@ -65,7 +65,7 @@ def fake(provider, steps):
     script = []
     for i, update in enumerate(steps):
         final = i == len(steps) - 1
-        args = {"command": "printf tool-output"}
+        args = {"command": f"printf tool-output-{i}"}
         if provider == providers.RESPONSES:
             script.append(([say(update)] if update else []) + ([] if final else [call("bash", i, **args)]))
         else:
@@ -275,7 +275,7 @@ def test_progress_cooldown_cap_and_short_updates_per_run(tmp_path, monkeypatch):
         def respond(_body):
             turn_clock.now += advance
             items = [say(short)] if short else []
-            return items + [call("bash", number, command="noop")]
+            return items + [call("bash", number, command=f"check part-{number}")]
         return respond
 
     first_run = [

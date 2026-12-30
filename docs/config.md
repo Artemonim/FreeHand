@@ -834,18 +834,42 @@ tools and cannot receive live steering; messages typed during it remain queued f
 Responses and Chat Completions. It does not use a provider's
 native compact endpoint or automatically select a different model.
 
-**Fallback.** While `enabled` is `false`, Freehand still summarizes the same way as a last resort, but only when
-the context exceeds the model's window less `reserve_tokens` (`threshold_tokens` is ignored; without a known window,
-only an overflow error triggers it), or when the service reports an overflow. A turn that reaches that point would
-otherwise end as *context full*; a model that keeps its own context short never reaches it. Small models with short
-windows are the case it is for.
+**Context reminders.** With `checkpoint` available, a short `[harness]` note suggests using it at 250,000 tokens
+(or 60% of the model window, if earlier), then every 100,000 more. Crossing several milestones at once adds one
+note. A compaction resets the next reminder based on the new size. These notes do not start compaction or change
+the window. The catalog or connection supplies that window unless you explicitly override `context_window`.
+The window-edge check takes priority and suppresses the reminder if the request would reach the edge with it.
+
+**Window edge.** Independently of scheduled summaries, Freehand checks the main request including arrivals,
+the edit report, instructions and tools. At the known window minus emergency headroom it tries one model checkpoint
+if the tool is available and the request fits. This separate request allows only `checkpoint` with `action: compact`
+and a nonempty `summary`. Its directive is not added to the transcript. Chat uses automatic tool choice; Responses
+requests the named tool. Until ChatGPT sign-in supports a hard cap on output including reasoning, Freehand skips
+this checkpoint locally for sign-in and goes directly to the emergency fallback. The checkpoint must preserve user
+bindings and active memory and leave the next main input smaller and below the edge. A rejected candidate does not
+replace the transcript.
+
+Headroom on windows of 65,536 tokens or larger is at least `max(reserve_tokens, 32768)`. On smaller windows the
+32,768 floor scales to half the window. The checkpoint output cap includes reasoning and is at most 16,384 tokens
+(4,096 for a 32,768 window), subject to a lower configured output limit. The request must also fit its extra input
+and a safety margin. Without a known window there is no predictive edge check.
+
+**Fallback.** An unavailable, non-fitting, failed or ineffective edge checkpoint goes directly to one emergency
+rolling compaction. A service context overflow skips the checkpoint and uses the same one-attempt recovery, even
+with `enabled: false`. If recovery fails or the retry still overflows, the turn ends as `context_full`.
+`--vanilla` keeps the previous fallback above `context_window - reserve_tokens`, without an edge checkpoint.
+Payload-size errors, including ambiguous HTTP 413 responses, never trigger text compaction. An explicit media-size
+413 may omit one verified older image and retry once; an unresolved size rejection ends as `payload_too_large`.
+
+Outside `--vanilla`, setting `request_extra.messages` for Chat Completions replaces the local history, so Freehand
+skips scheduled compaction, context notices and edge checkpoints. If the provider reports context overflow, the turn
+ends as `context_full` without sending the local history for summarization.
 
 Summaries are **lossy** and incur additional model usage, included in normal totals and marked as `compaction`
 in the model-call journal. Thinking blocks are excluded from summary input; each older tool result is limited
 to its first 2,000 characters. File paths and operations are retained through the summary, not inferred from
 arbitrary shell commands. Unsuccessful, refused, incomplete, non-shrinking or cancelled summaries do not replace
-the original context. With compaction enabled, a context-overflow error can trigger one compaction and retry;
-a sole oversized message or history with no safe removable prefix can still overflow.
+the original context. A sole oversized message or history with no safe removable prefix can still overflow.
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active

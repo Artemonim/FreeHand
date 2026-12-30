@@ -661,8 +661,8 @@ class Controller:
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "usage":
             self.emit({"type": "usage", "usage": self.usage()})
-        elif kind == "todos":
-            self.emit({"type": "todos", **data})
+        elif kind in ("todos", "repetition_loop"):
+            self.emit({"type": kind, **data})
         elif kind == "keepalive":
             self.publish_keepalive()
         elif kind == "stream":
@@ -1406,7 +1406,7 @@ class Controller:
             self._bind_retry_snapshot(snap, retry["id"])
             retry = self.agent.meta.get("model_retry")
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s, **({"retry_id": retry["id"]} if retry else {})})
+                   "elapsed_s": elapsed_s, **self.agent._turn_error, **({"retry_id": retry["id"]} if retry else {})})
         if text is not None:
             hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                           "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)

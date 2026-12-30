@@ -30,6 +30,7 @@ try:
     from . import atomicfile as _atomicfile
     from . import auth as _auth
     from . import diagnostics as _diag
+    from . import repetition as _repetition
     from . import shellenv as _shellenv
     from . import subagent_audit as _audit
     from . import subagent_catalog as _catalog
@@ -40,6 +41,7 @@ except ImportError:
     import atomicfile as _atomicfile
     import auth as _auth
     import diagnostics as _diag
+    import repetition as _repetition
     import shellenv as _shellenv
     import subagent_audit as _audit
     import subagent_catalog as _catalog
@@ -546,6 +548,7 @@ class _Call:
         self.status = "error"
         self.attempts: list[dict[str, Any]] = []
         self.report: dict[str, Any] | None = None
+        self.verified_loop = False
         self.reason = ""
         self.route: str | None = None
         self.provider: str | None = None
@@ -1292,31 +1295,37 @@ def _powershell_refusal(attempt: dict[str, Any]) -> str:
     return ""
 
 
-def _freehand_interrupted(attempt: dict[str, Any], report: dict[str, Any]) -> bool:
-    """Read only the owned attempt's JSONL stream because saved sessions span multiple turns."""
+def _freehand_stop(state: _Call, attempt: dict[str, Any], report: dict[str, Any]) -> str | None:
+    """Only the owned attempt's last JSONL result can disambiguate the relay's generic failure."""
     stdout = attempt.get("relay_stdout")
     sid = report.get("session_id")
     if not stdout or not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
-        return False
-    home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
-    expected = str((home / "sessions" / sid).absolute())
+        return None
+    sessions = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand") / "sessions"
+    expected = str((sessions / sid).absolute())
     try:
         with Path(stdout).open(encoding="utf-8") as stream:
             header = json.loads(stream.readline())
             if (not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != sid
                     or not isinstance(header.get("path"), str) or not _same_dir(header["path"], expected)):
-                return False
+                return None
             for line in stream:
                 event = json.loads(line)
                 if not isinstance(event, dict) or not isinstance(event.get("type"), str) or event["type"] == "session":
-                    return False
+                    return None
                 if event["type"] == "result":
                     path = event.get("session", expected)
-                    return (event.get("status") == "interrupted" and isinstance(path, str)
-                            and _same_dir(path, expected) and not stream.readline())
+                    if not isinstance(path, str) or not _same_dir(path, expected) or stream.readline():
+                        return None
+                    if event.get("status") == "interrupted":
+                        return "interrupted"
+                    if (event.get("status") == "error" and event.get("reason") == _repetition.REASON
+                            and "session" in event and event.get("model") == state.model
+                            and _owned_freehand_session(state, attempt, sessions) == sid):
+                        return _repetition.REASON
     except (OSError, ValueError, RecursionError):
-        return False
-    return False
+        return None
+    return None
 
 
 def _run_child(agent: Any, state: _Call) -> str:
@@ -1355,11 +1364,17 @@ def _run_child(agent: Any, state: _Call) -> str:
         state.reason = refused or "the relay exited without a valid report"
         return "error"
     problem = _identity_error(report, state)
-    if state.provider == "Freehand" and not problem and (
-            report["status"] == "interrupted" or (report["status"] == "failed" and (
-                state.exit_code == 130 or (state.exit_code == 1 and _freehand_interrupted(attempt, report))))):
-        state.reason = _report_reason(report) or "Freehand child interrupted"
-        return "interrupted"
+    if state.provider == "Freehand" and not problem:
+        failed = report["status"] == "failed"
+        stop = _freehand_stop(state, attempt, report) if failed and state.exit_code == 1 else None
+        if report["status"] == "interrupted" or (failed and state.exit_code == 130) or stop == "interrupted":
+            state.reason = _report_reason(report) or "Freehand child interrupted"
+            return "interrupted"
+        if stop == _repetition.REASON:
+            # * Unverified relay prose, even an exact copy of this code, never authorizes a continuation.
+            state.verified_loop = True
+            state.reason = stop
+            return "error"
     if problem or report["status"] != "ok" or state.exit_code != 0:
         state.reason = problem or _report_reason(report) or f"relay status {report['status']}, exit {state.exit_code}"
         return "error"
@@ -1572,10 +1587,15 @@ def _freehand_meta(directory: Path, state: _Call, sid: str) -> dict[str, Any] | 
     return meta
 
 
+def _freehand_stop_candidate(state: _Call, status: str) -> bool:
+    return state.provider == "Freehand" and (status in ("timed_out", "interrupted") or (
+        status == "error" and state.verified_loop and state.reason == _repetition.REASON))
+
+
 def _freehand_resumable_session(agent: Any, state: _Call, integrity: dict[str, Any]) -> str | None:
     """Require matching saved child state for both relay reports and local timeout headers."""
     report = state.report
-    if (state.provider != "Freehand" or state.status not in ("timed_out", "interrupted")
+    if (not _freehand_stop_candidate(state, state.status)
             or state.cleanup_error or not state.attempts or state.attempts[-1].get("cleanup_error")
             or state.attempts[-1].get("exit_code") is None or not _integrity_confirmed(integrity)):
         return None
@@ -1974,7 +1994,7 @@ def _compose(agent: Any, state: _Call, status: str) -> str:
 
     # * Resume keeps the saved id. A new id is written only after output and metadata exist.
     freehand_sid = None
-    if result["artifact"] and result["status"] in ("timed_out", "interrupted") and state.provider == "Freehand":
+    if result["artifact"] and _freehand_stop_candidate(state, result["status"]):
         freehand_sid = _freehand_resumable_session(agent, state, full)
     resumable = result["status"] == "ok" or (result["artifact"] and (
         freehand_sid is not None or (result["status"] == "timed_out" and _resumable_timeout(state, full))))

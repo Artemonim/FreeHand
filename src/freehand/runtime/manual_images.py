@@ -124,12 +124,21 @@ def check_cut(root: Path, meta: dict[str, Any], original: list[dict[str, Any]], 
         _, protected, _ = user_origins.protected(user_origins.user_origins(meta), original, provider, path)
         if recalled:
             # * A moved tool image must keep both the delivery receipt and its source on the selected branch.
-            captions = {text for i, text in recalled.items() if i not in protected}
+            records = message_ids.visible_records(
+                path, ("user", "manual_image", "tool_result"),
+                select=lambda e: "attachments" in e or e.get("tool") == "session_history")
+            events = {e["msg_id"]: e for e in records}
+            captions = attachments.replay_captions(events)
             replayed = set()
-            for event in message_ids.visible_records(path, ("tool_result",),
-                                                     select=lambda e: e.get("tool") == "session_history"):
+            for i in recalled.keys() - protected:
+                if receipt := attachments.replay_receipt(kept[i], provider, captions):
+                    replayed.update((events[receipt]["anchor"], receipt))
+            # * Full captions still constrain the cut even for legacy receipts without attachment metadata.
+            full = {text for i, text in recalled.items() if i not in protected}
+            for event in records:
                 anchor = event.get("anchor")
-                if message_ids.valid(anchor) and attachments.replay_caption(anchor, event["msg_id"]) in captions:
+                if (event.get("tool") == "session_history" and message_ids.valid(anchor)
+                        and attachments.replay_caption(anchor, event["msg_id"]) in full):
                     replayed.update((anchor, event["msg_id"]))
             retained = message_ids.visible_records(path, select=lambda e: e["msg_id"] in replayed, rewind_users=users)
             if len(retained) != len(replayed):

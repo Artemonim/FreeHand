@@ -214,14 +214,26 @@ The status remains `timed_out`. Check for partial effects before continuing. Fre
 repeats a timed-out prompt. If the watchdog interrupts the relay before a report, a session ID recovered
 from the matching run's ACP log is diagnostic only and cannot create a resume binding.
 
-A Freehand child can return a `resume_id` with terminal status `timed_out` or `interrupted`. The process tree
-must be stopped and the audit complete with `clean` or `observed`. Freehand checks the relay's provider, model,
-working directory and session ID against the saved child, including a user message in its transcript.
-New delegated headless sessions use the same UUID in the directory name and runtime metadata.
+A Freehand child can return a `resume_id` with terminal status `timed_out`, `interrupted`, or `error` with
+`reason: "repetition_loop"`. The process tree must be stopped and the audit complete with `clean` or `observed`.
+Freehand checks the relay's provider, model, working directory and session ID against the saved child,
+including a user message in its transcript. New delegated headless sessions use the same UUID in the
+directory name and runtime metadata.
 For these verified stops the relay may omit the resume hint or send an empty string. Whitespace-only and
 non-string hints remain invalid. If the relay maps an interrupt to a generic failure, Freehand checks the
 current attempt's session header and terminal JSONL result. No session is inferred after a parent
 crash or from a live `no_progress` warning. Check for partial changes before resuming.
+
+After three identical steps or three cycles of two or three steps without progress, Freehand publishes a
+`repetition_loop` event and asks the model once to change strategy or return `BLOCKED`. The nudge is not saved
+in the transcript. Two more steps continuing the cycle stop the turn. Polling a live background job resets
+the repetition window for the entire step, even when the model calls other tools alongside the poll.
+Headless exits with code 1. Only the current relay run's matching terminal JSONL result can confirm this reason,
+not the relay's error text. Resume with new instructions to start with an empty repetition window.
+
+The detector does not scan the workspace, so it can miss silent shell edits or changes confined to the middle
+of same-size output over 4,000,000 bytes. Have repeated commands print a brief progress marker such as the last
+processed item number, not a timestamp.
 
 Freehand records the dispatched prompt, tool result and process logs under `<session>/subagents/<call_id>/`.
 The result includes the status, model and mode, a summary, and paths to the full answer and `meta.json`.

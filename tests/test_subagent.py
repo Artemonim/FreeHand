@@ -28,12 +28,13 @@ from types import SimpleNamespace
 import pytest
 from markdown_it import MarkdownIt
 
+from edit_helpers import journal_records
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, developer_texts, make_session, say, transcript
 from waiting import wait_until
 from test_server import Client
 from freehand import cli, control, export, headless, session, textutil
-from freehand.runtime import providers, shellenv, subagent, subagent_jobs
+from freehand.runtime import providers, repetition, shellenv, subagent, subagent_jobs
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy
 
 
@@ -8446,3 +8447,176 @@ def test_job_tree_route_id_closed_schema_and_provider_fallback(tmp_path):
     nested_bad = sub_row("job_" + "1" * 32, label="Freehand", rid=None,
                          children=[sub_row("job_" + "c" * 32, rid="ABCDEF0123456789")])
     assert read_rows([nested_bad]) is None
+
+
+@pytest.mark.parametrize("mode", ["message", "task"])
+def test_r5d_headless_repetition_loop_jsonl_rc_artifact_and_clean_resume(tmp_path, mode):
+    task_text = "repeat the same headless step"
+    if mode == "task":
+        task_body = task_text + "\n"
+    srv = FakeResponses([[call("bash", i, command="echo headless-repeat-same")] for i in range(5)]
+                        + [[say("resumed after loop cleanly")]])
+    root = make_session(tmp_path / "hl", srv.url, auth="none", status_line=True)
+    (root / "task.md").write_text(task_body if mode == "task" else task_text, encoding="utf-8")
+    try:
+        out1, err1 = io.StringIO(), io.StringIO()
+        rc1, summary1 = headless.run_headless(
+            root, stderr=err1, json_out=out1,
+            message=None if mode == "task" else task_text,
+        )
+        rows1 = [json.loads(line) for line in out1.getvalue().splitlines() if line.strip()]
+        assert rc1 == 1 and summary1 == ""
+        results1 = [r for r in rows1 if r["type"] == "result"]
+        assert len(results1) == 1 and rows1[-1] is results1[0]
+        result1 = results1[0]
+        assert result1["status"] == "error" and result1["reason"] == "repetition_loop"
+        assert result1["session"] == str(root)
+        nudge_events = [r for r in rows1 if r["type"] == "repetition_loop"]
+        assert len(nudge_events) == 1 and rows1.index(nudge_events[0]) < len(rows1) - 1
+
+        saved_meta = json.loads((root / ".state" / "meta.json").read_text(encoding="utf-8"))
+        assert result1["usage"]["model_calls"] == 5
+        assert result1["usage"]["input_tokens"] == saved_meta["input_tokens"]
+        assert result1["usage"]["cost_usd"] == saved_meta["cost_usd"]
+        result_doc = (root / "log" / "result.md").read_text(encoding="utf-8")
+        assert result_doc.startswith("# error\n")
+        saved_items = json.loads((root / "transcript.json").read_text(encoding="utf-8"))["items"]
+        assert providers.get(providers.RESPONSES).open_calls(saved_items) == []
+        assert repetition.NUDGE not in json.dumps(saved_items, ensure_ascii=False)
+
+        # * Resuming the same session directory must not leak the loop counter or terminal reason.
+        n = len(srv.requests)
+        del srv.script[n:]
+        srv.script.append([say("resumed after loop cleanly")])
+        out2 = io.StringIO()
+        rc2, summary2 = headless.run_headless(root, stderr=io.StringIO(), json_out=out2,
+                                             message="fresh human direction")
+        rows2 = [json.loads(line) for line in out2.getvalue().splitlines() if line.strip()]
+        result2 = rows2[-1]
+        assert rc2 == 0 and result2["type"] == "result" and result2["status"] == "replied"
+        assert result2["summary"] == "resumed after loop cleanly" and "reason" not in result2
+        assert result2["usage"]["model_calls"] == saved_meta["model_calls"] + 1
+        last_wire = json.dumps(srv.requests[-1], ensure_ascii=False)
+        assert repetition.NUDGE not in last_wire
+    finally:
+        srv.close()
+
+
+def _r5d_loop_terminal(sid: str, directory: Path, *, status: str = "error", reason: str | None = "repetition_loop"):
+    record = freehand_terminal_result(sid, directory, status=status)
+    if reason is not None:
+        record["reason"] = reason
+    return record
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "unconfirmed_report_status", "foreign_result_session", "foreign_header_id",
+    "prose_only_match", "result_model_mismatch", "non_error_result_status", "dirty_integrity",
+])
+def test_r5d_subagent_relay_repetition_loop_resume_boundary(tmp_path, relay, monkeypatch, isolated_home, case):
+    sid = uuid.uuid4().hex
+    agent = make_freehand_timeout_agent(tmp_path / case, relay)
+    work = Path(agent.cfg["workdir"]).resolve()
+    directory = write_child_session_tree(isolated_home, sid, work)
+
+    _stub_env(monkeypatch, SCENARIO="none", RUN_DIR="1")
+    header = freehand_session_header(sid, directory)
+    terminal = _r5d_loop_terminal(sid, directory)
+    report_fields: dict = {"status": "failed", "session_id": sid, "resume_hint": "",
+                           "reason": "the provider exited with code 1; generic relay failure"}
+    exit_code = 1
+    prompt = "loop task prompt"
+
+    if case == "unconfirmed_report_status":
+        report_fields["status"] = "ok"
+        set_freehand_stream(monkeypatch, header, terminal)
+    elif case == "foreign_result_session":
+        bad_terminal = {**terminal, "session": str(directory.parent / (sid + "-other"))}
+        set_freehand_stream(monkeypatch, header, bad_terminal)
+    elif case == "foreign_header_id":
+        other_sid = uuid.uuid4().hex
+        other_dir = isolated_home / "sessions" / other_sid
+        set_freehand_stream(monkeypatch, freehand_session_header(other_sid, other_dir), terminal)
+    elif case == "prose_only_match":
+        # * Machine code in relay stderr/prose alone cannot substitute for the JSONL result field.
+        set_freehand_stream(monkeypatch, header, _r5d_loop_terminal(sid, directory, reason=None))
+        report_fields["reason"] = "relay saw repetition_loop in provider prose output"
+        report_fields["answer"] = "repetition_loop"
+    elif case == "result_model_mismatch":
+        set_freehand_stream(monkeypatch, header, {**terminal, "model": "different/model"})
+    elif case == "non_error_result_status":
+        set_freehand_stream(monkeypatch, header, _r5d_loop_terminal(sid, directory, status="completed"))
+    elif case == "dirty_integrity":
+        set_freehand_stream(monkeypatch, header, terminal)
+        monkeypatch.setenv("FREEHAND_TEST_STUB_WRITE_FILE", "child-loop-mutation.txt")
+        prompt = "writer"
+    else:
+        set_freehand_stream(monkeypatch, header, {"type": "text", "delta": "step"}, terminal)
+
+    set_freehand_report(monkeypatch, exit_code=exit_code, **report_fields)
+    args = {"description": "Loop child", "prompt": prompt, "model": "route", "mode": "read_only"}
+    result = invoke(agent, args, "r5d-loop-call")
+
+    if case != "valid":
+        assert result["status"] in ("error", "violation")
+        assert result.get("resume_id") is None
+        catalog_path = agent.h / "subagents" / "sessions.json"
+        if catalog_path.exists():
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            assert all(binding.get("relay_session_id") != sid for binding in catalog.values())
+        return
+
+    assert result["status"] == "error" and result["reason"] == "repetition_loop"
+    assert result["exit_code"] == 1
+    resume_id = result["resume_id"]
+    assert isinstance(resume_id, str) and resume_id
+    assert Path(result["artifact"]).is_file() and Path(result["metadata"]).is_file()
+    metadata = json.loads(Path(result["metadata"]).read_text(encoding="utf-8"))
+    assert metadata["integrity"]["status"] in ("clean", "observed") and not metadata["integrity"]["incomplete"]
+    assert metadata["reason"] == "repetition_loop" and metadata["resume_id"] == resume_id
+
+    catalog = json.loads((agent.h / "subagents" / "sessions.json").read_text(encoding="utf-8"))
+    binding = catalog[resume_id]
+    assert binding["relay_session_id"] == sid and binding["provider"] == "Freehand"
+    assert binding["model"] == "fh/model" and binding["route"] == "route"
+
+    # * An issued resume_id must resume the owned relay session on the next call.
+    _stub_env(monkeypatch, SCENARIO="none")
+    resumed = invoke(agent, {**args, "prompt": "continue after loop", "resume_id": resume_id}, "r5d-resume-call")
+    assert resumed["status"] == "ok" and resumed["resume_id"] == resume_id
+    resume_trace = next(t for t in traces(relay) if t["prompt"].endswith("continue after loop\n"))
+    assert resume_trace["resume"] == sid and resume_trace["new"] is False
+
+
+def test_r5d_repetition_exempts_active_subagent_jobs_polling_even_mixed_with_timer(
+        job_session, relay_gate, monkeypatch):
+    agent, server, _pool = job_session(
+        [
+            [call("subagent", 1, description="Hold bg child", prompt="hold child", model="route",
+                  background=True)],
+            [say("subagent job started")],
+        ],
+        settings={"audit": "off"},
+        timer_tool={"enabled": True},
+        bash_jobs={"enabled": False},
+    )
+    assert agent.submit("launch held background child") == ("replied", "subagent job started")
+    # * Deterministic gate confirmation proves the child relay is alive and holding.
+    ready = relay_gate.next()
+
+    def mixed_poll(_body):
+        return [call("subagent_jobs", 10, action="status"), call("timer", 11, action="list")]
+
+    server.script.extend([mixed_poll for _ in range(6)] + [[say("subagent polls completed cleanly")]])
+    req_before = len(server.requests)
+    status, text = agent.submit("poll active subagent job")
+
+    assert (status, text) == ("replied", "subagent polls completed cleanly")
+    # * Six exempt active-poll steps run to completion, followed by one final reply.
+    assert len(server.requests) - req_before == 7
+    assert ready["pid"] > 0
+    assert not [r for r in journal_records(agent.h) if r.get("kind") == "repetition_loop"]
+    # * Prove the polls really observed a live running job rather than an empty result.
+    poll_results = [r.get("result") for r in journal_records(agent.h, "tool_result")
+                    if r.get("tool") == "subagent_jobs" and isinstance(r.get("result"), dict)]
+    assert poll_results and any(r.get("running") for r in poll_results)

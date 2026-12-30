@@ -54,6 +54,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import checkpoint_store as _checkpoint_store
     from . import checkpoint_summaries as _checkpoint_summaries
     from . import checkpointtool as _checkpointtool
+    from . import cliff as _cliff
     from . import content as _content
     from . import context_updates as _context_updates
     from . import errors as _errors
@@ -67,7 +68,9 @@ try:                                   # imported as freehand.runtime.agent
     from . import manual_images as _manual_images
     from . import message_ids as _message_ids
     from . import model_pricing as _model_pricing
+    from . import payload as _payload
     from . import providers as _providers
+    from . import repetition as _repetition
     from . import rolling as _rolling
     from . import routes as _routes
     from . import compaction as _compaction
@@ -94,6 +97,7 @@ except ImportError:                    # run as a script (container mode): its o
     import checkpoint_store as _checkpoint_store
     import checkpoint_summaries as _checkpoint_summaries
     import checkpointtool as _checkpointtool
+    import cliff as _cliff
     import content as _content
     import context_updates as _context_updates
     import errors as _errors
@@ -107,7 +111,9 @@ except ImportError:                    # run as a script (container mode): its o
     import manual_images as _manual_images
     import message_ids as _message_ids
     import model_pricing as _model_pricing
+    import payload as _payload
     import providers as _providers  # noqa: E402
+    import repetition as _repetition
     import rolling as _rolling
     import routes as _routes
     import compaction as _compaction  # noqa: E402
@@ -161,6 +167,7 @@ NETWORK_ERRORS = _errors.NETWORK_ERRORS
 _ABORT_ERRORS = (OSError, StreamInterrupted, http.client.IncompleteRead)
 NON_RETRYABLE_CODES = _errors.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = _errors.USAGE_LIMIT_CODE
+HEADLESS_FAILURES = ("error", "stopped_usage_limit", "payload_too_large")
 # * Pricing tables and model-name lookup live in model_pricing; names stay on this facade.
 _per_million = _model_pricing._per_million
 LONG_CONTEXT_ABOVE = _model_pricing.LONG_CONTEXT_ABOVE
@@ -366,14 +373,22 @@ class ModelError(Exception):
         self.status = status
         self.body = body
         self.code = _auth.error_code(body)
+        self.stream_code = stream_code
+        self.size_error = _errors.request_size(self)
+        self.after_payload_retry = False
         signals = _error_signals(body)
         if isinstance(stream_code, str):
             signals.add(stream_code)
-        self.terminal = _non_retryable_code(self.code) or bool(signals & NON_RETRYABLE_CODES)
+        self.terminal = self.payload_too_large or _non_retryable_code(self.code) or bool(signals & NON_RETRYABLE_CODES)
         self.policy_capacity = bool(signals & {"policy_capacity", "policy_capacity_unavailable"})
         self.overloaded = (not self.terminal and not self.policy_capacity and (status in (200, 429) or status >= 500)
                            and bool(signals & OVERLOAD_SIGNALS))
         self.retried_s = 0.0
+
+    @property
+    def payload_too_large(self) -> bool:
+        # * A second 413 ends the media recovery even if the service changes its explanation.
+        return self.size_error in ("payload", "media") or self.after_payload_retry and self.status == 413
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
@@ -543,6 +558,8 @@ class Agent:
         self._prepared_retry: dict[str, Any] | None = None
         self._unreported_origins: str | None = None
         self._failed_request = False
+        self._repetition = _loop.Repetition()
+        self._turn_error: dict[str, str] = {}
         self._session_guard = threading.Lock()
         self._session_refs = 0
         self._session_stack = contextlib.ExitStack()
@@ -558,6 +575,7 @@ class Agent:
         self._continuation_reasoning: int | None = None
         self._retry_waited = 0.0
         self._pending_model_error: dict[str, Any] | None = None
+        self._payload_retry = False
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_meta: list[dict[str, Any]] = []
         self._returned_inbox: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
@@ -568,6 +586,7 @@ class Agent:
         self._compacting = False
         self._overload_waits: list[float] | None = None
         self._summary_request: Any = None
+        self._main_usage: dict[str, Any] | None = None
         self.request_ends: list[int] = []
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
@@ -615,6 +634,11 @@ class Agent:
             timer_tool=self.timer_enabled,
             session_history=self.history_enabled,
         )
+
+    @property
+    def checkpoint_enabled(self) -> bool:
+        return (self.cfg["checkpoint_tool"]["enabled"] and not _subagent.tools_disabled()
+                and not _shellenv.vanilla_enabled())
 
     @property
     def history_enabled(self) -> bool:
@@ -862,6 +886,7 @@ class Agent:
         if self._checkpoint_id and not fields.get("queued") and not fields.get("context_only"):
             fields["checkpoint_id"] = self._checkpoint_id
         item = self._deliver_user(text, images, steering=steering, updates=rollback, **fields)
+        self._repetition.reset()
         target = self.items if steering is None else steering
         target.append(item)
         target.extend(updates)
@@ -1025,6 +1050,59 @@ class Agent:
             # * An unused backup has no authority after the committed metadata drops its binding.
             self.log("Cannot remove the previous checkpoint card backup.")
 
+    def _omit_old_image(self, through: str | None, exc: ModelError) -> bool:
+        """Publish one omission against the failed revision, never a concurrent edit or the rollback draft."""
+        path = self.h / "transcript.json"
+        try:
+            with self._journal_lock:
+                plan = _payload.prepare(self, through)
+            if plan is None:
+                return False
+            self._check_cancel()
+            if not self.transcript_sha and not path.exists():
+                # * Direct run_turn callers can have journaled deliveries without a first transcript save.
+                self.save_transcript()
+            raw = path.read_bytes()
+            if sha(raw) != self.transcript_sha:
+                return False
+            hints = self.meta.get("checkpoint_replies")
+            if hints:
+                hints = _checkpointtool.rebind_replies(self.items, plan.items, hints, plan.index,
+                                                        self._pending_rollback())
+        except (OSError, ValueError, RecursionError, TypeError):
+            self.observe("log", message="Cannot verify an older image in this request. No image was omitted.")
+            return False
+        self._check_cancel()
+        previous = self.items, self.transcript_sha, self.saved_bytes, self.saved_len
+        meta = self.meta.copy()
+        if self.edited_pending:
+            self._snapshot_origins()
+        if hints:
+            self.meta["checkpoint_replies"] = hints
+        self.items = plan.items
+        self.meta["user_origins"] = plan.origins
+        _manual_images.install(self.meta, plan.manual)
+        self.meta.pop("compaction_usage", None)
+        try:
+            self.save_transcript(good=False, checkpoint=True)
+            self._save_checkpoint_meta()
+        except (OSError, ValueError, RecursionError):
+            # * Only restore our own replacement, not an edit the person made during recovery.
+            if self.transcript_sha != previous[1] and sha(path.read_bytes()) == self.transcript_sha:
+                _atomicfile.write_bytes(path, raw)
+            self.items, self.transcript_sha, self.saved_bytes, self.saved_len = previous
+            self.meta.clear()
+            self.meta.update(meta)
+            self.observe("log", message="Cannot save the image omission. The request was not retried.")
+            return False
+        if not self.edited_pending:
+            write_json(self._last_good, {"items": self.items})
+        self.context_est = None
+        self._intercept_model_error(exc)
+        self._journal_diagnostic("image_eviction", reason="payload_too_large", removed=1,
+                                 item_index=plan.index, part_index=plan.slot)
+        return True
+
     def _strip_images(self) -> int:
         """Rekey only occurrences that actually lost a rejected attachment."""
         provider = self.provider.name
@@ -1144,7 +1222,8 @@ class Agent:
                     offset = f.tell()
                     f.write(row + "\n")
             except OSError:
-                if offset == boundary and kind in ("model_error", "model_retry_wait", "transport_fallback"):
+                if offset == boundary and kind in ("model_error", "model_retry_wait", "transport_fallback",
+                                                    "image_eviction", _repetition.REASON):
                     # * A complete JSON object is readable even without LF. Only remove our own incomplete prefix.
                     expected = row.encode("utf-8")
                     with path.open("r+b") as stream:
@@ -1351,6 +1430,8 @@ class Agent:
 
     def _refresh_todo_prompt(self, *, committed: list[dict[str, str]] | None = None, publish: bool = False) -> None:
         state = self.todo_state(committed=committed)
+        if self._in_turn:
+            self._repetition.plan(state["todos"])
         note = _todotool.prompt_note(state["todos"], preserved=state["todos_preserved"])
         prompt = self._prompt_prefix + note
         if prompt != self.prompt:
@@ -1591,7 +1672,7 @@ class Agent:
         self.meta["user_origins"] = copy.deepcopy(origins)
         self.items = original.copy()
         try:
-            self._deliver_edit_report(self.meta["pending_edit_report"])
+            self.append_note(self._edit_report(self.items, self.meta))
             yield
         except BaseException:
             self.items = original
@@ -1599,12 +1680,39 @@ class Agent:
             raise
         self.meta.pop("pending_edit_report", None)
 
-    def _deliver_edit_report(self, reports: list[dict[str, Any]]) -> None:
+    def _request_items(self, items: list[dict[str, Any]] | None = None,
+                       meta: dict[str, Any] | None = None, *, main: bool = True) -> list[dict[str, Any]]:
+        """Preview a request without consuming the pending edit report or one-shot nudge."""
+        if items is None:
+            items = self.items
+        if meta is None:
+            meta = self.meta
+        if "pending_edit_report" in meta:
+            items = [*items, self.provider.note(self._edit_report(items, meta))]
+        if main and self._repetition.pending:
+            items = [*items, self.provider.note(_repetition.NUDGE)]
+        return items
+
+    def _nudged_request(self) -> _compaction.SummaryRequest:
+        """Use the normal provider projection and steering, but never install this suffix on the Agent."""
+        request = _compaction.SummaryRequest(self)
+        request.prompt, request.tools = self.prompt, self.tools
+        note = self.provider.note(_repetition.NUDGE)
+        request.items = [*self.items, note]
+        if _compaction.has_messages_override(self):
+            # * A static Chat replacement must not receive any local history or mutate the configured list.
+            extra = request.cfg["request_extra"]
+            if isinstance(extra["messages"], list):
+                request.cfg["request_extra"] = {**extra, "messages": [*extra["messages"], note]}
+        return request
+
+    def _edit_report(self, items: list[dict[str, Any]], meta: dict[str, Any]) -> str:
         """Check the final main request after summaries, provider switches and further edits."""
+        reports = meta["pending_edit_report"]
         lines = []
         images = {}
         if any(report["images"] for report in reports):
-            for key, _, state in _images(self.items, self.provider.name):
+            for key, _, state in _images(items, self.provider.name):
                 fingerprint = sha(key.encode("utf-8", "surrogatepass"))
                 images.setdefault(fingerprint, []).append(state)
         for report in reports:
@@ -1614,14 +1722,19 @@ class Agent:
                 state = images[key].pop() if images.get(key) else "excluded"
                 added.append({**info, "status": state})
             lines.extend(_image_report(added, report["total"]))
-        status, _ = self._edit_origin_status(self.provider.name)
+        status, _ = self._edit_origin_status(self.provider.name, items=items, meta=meta)
         lines.append(status if lines else "[harness] " + status)
-        self.append_note("\n".join(lines))
+        return "\n".join(lines)
 
-    def _edit_origin_status(self, provider: str) -> tuple[str, dict[str, Any]]:
+    def _edit_origin_status(self, provider: str, *, items: list[dict[str, Any]] | None = None,
+                            meta: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         # * A newly encoded replacement cannot prove a human delivery, even if it encodes identically.
-        edited = _manual_images.owners(self.meta.get("manual_images", []), self.items, provider)
-        return _origin_status(self.meta["user_origins"], self.items, provider, edited_images=edited)
+        if items is None:
+            items = self.items
+        if meta is None:
+            meta = self.meta
+        edited = _manual_images.owners(meta.get("manual_images", []), items, provider)
+        return _origin_status(meta["user_origins"], items, provider, edited_images=edited)
 
     def repair_tool_pairs(self) -> int:
         """Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid."""
@@ -1797,6 +1910,8 @@ class Agent:
         report = {"lines": lines, "images": added[:4], "keys": keys[:4], "total": len(added)}
         bytes_before = self.saved_bytes
         self._install_edit(raw, items, tail, report, bindings, new_images, proven)
+        if old != items:
+            self._repetition.reset()
         self.context_est = t1
         self.trace.edit(self.meta["turn"], when, old, items)
         _, fields = self._edit_origin_status(provider)
@@ -2050,6 +2165,9 @@ class Agent:
             self.meta.update(self.keepalive.snapshot(None))
             return False
         self._saved_origins = meta.get("user_origins")
+        self._main_usage = None
+        self.meta.pop("context_notice", None)
+        self.meta.pop("compaction_usage", None)
         self.meta.pop("pending_edit_report", None)
         self.meta.pop("model_retry", None)
         for key in ("manual_images", "pending_manual_images", "rollback_manual_images", "rollback_cards"):
@@ -2164,6 +2282,10 @@ class Agent:
                 return {}
             fields = _errors.failure_fields(exc)
         fields.update(self._model_error_context())
+        if isinstance(exc, ModelError) and exc.payload_too_large:
+            # * Keep the original transport and exception kind but not a conflicting gateway code or message.
+            message = f"{fields['error_type']} HTTP {fields['status']} (payload_too_large)"
+            fields.update(code="payload_too_large", message=message)
         if fields["error_type"] in ("AuthError", "NeedLogin"):
             fields.update(transport="http", auth_kind="chatgpt")
         return fields
@@ -2226,11 +2348,19 @@ class Agent:
         self._keepalive_reply = self._keepalive_wire = None
         self._keepalive_policy = None
         generation = self.keepalive.invalidate()
-        if self._in_turn and not self._compacting and not self.keepalive.closed:
-            self._keepalive_policy = self.keepalive_policy()
+        request = self._summary_request or self
+        if self._in_turn and not self._compacting:
+            if self._repetition.pending:
+                # * Warming this exact prefix would replay a one-shot instruction.
+                request = self._nudged_request()
+            elif not self.keepalive.closed:
+                self._keepalive_policy = self.keepalive_policy()
         t1 = now()
         try:
-            out = self.provider.send(self._summary_request or self, token, kind)
+            out = self.provider.send(request, token, kind)
+        except _providers.CliffUnavailable:
+            # * No request went out, so there is no transport outcome to record.
+            raise
         except BaseException as exc:
             aborted = self._cancel.is_set() and isinstance(exc, _ABORT_ERRORS)
             if isinstance(exc, Exception) and not isinstance(exc, Cancelled) and not aborted:
@@ -2262,7 +2392,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if (exc.status < 500 or err.terminal or _compaction.overflow(err) or attempt == limit
+                if (exc.status < 500 or err.terminal or err.size_error or attempt == limit
                         or err.policy_capacity and exc.retry_after is None):
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
@@ -2310,6 +2440,10 @@ class Agent:
         message, and what to do; the raw body stays in the call trace."""
         from urllib.parse import urlparse
         host = urlparse(str(self.cfg.get("api_base") or "")).hostname or "the service"
+        if exc.payload_too_large:
+            # * This summary is also journaled. Gateways can echo private input or whole data URLs.
+            return (f"The request is too large for {host} (HTTP {exc.status}). Reduce the size of the request "
+                    "or its attachments. The text history was not shortened to address this error.")
         detail = error_detail(exc.body) if exc.status else exc.body
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
@@ -2367,9 +2501,11 @@ class Agent:
 
     def _call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
-        delayed = False
+        # * A media recovery or cliff call has one send and no nested retry budget.
+        cliff = getattr(self._summary_request, "cliff", False)
+        delayed = self._payload_retry or cliff
         waits = self._overload_waits if self._overload_waits is not None else []
-        overload_limit = 0 if self._compacting else self._retry_limit("overload_max_retries")
+        overload_limit = 0 if self._compacting or self._payload_retry else self._retry_limit("overload_max_retries")
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
         last: Exception | None = None
@@ -2405,11 +2541,13 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
+                if last.size_error or cliff:
+                    raise last from None
                 if exc.status == 401 and kind == "chatgpt" and not refreshed and not delayed:
                     self._intercept_model_error()
                     refreshed = force_refresh = True
                     continue
-                if last.terminal or _compaction.overflow(last) or (last.policy_capacity and exc.retry_after is None):
+                if last.terminal or (last.policy_capacity and exc.retry_after is None):
                     raise last from None
                 # * HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 if not (exc.status in (408, 409, 429) or exc.status >= 500 and exc.retry_after is not None):
@@ -2421,7 +2559,7 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, stream_code=exc.code)
-                if (last.terminal or image_input_error(exc.body) or _compaction.overflow(last)
+                if (cliff or last.terminal or image_input_error(exc.body) or last.size_error
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -2609,12 +2747,10 @@ class Agent:
 
     def account(self, resp: dict[str, Any]) -> None:
         u = resp.get("usage") or {}
-        inp = int(u.get("input_tokens") or 0)
-        cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
-        written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
-        out = int(u.get("output_tokens") or 0)
-        reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
+        inp, cached, written, out, reasoning = _providers.token_counts(u)
         priced, coding = self._pricing_route()
+        if getattr(self._summary_request, "cliff", False):
+            priced = str(self._summary_request.cfg["model"])
         pr = self.cfg.get("pricing_per_token")
         reported_cost = _providers.reported_cost(u) if coding else _providers.usd_amount(u.get("cost_usd"))
         if not pr and reported_cost is None:
@@ -2678,8 +2814,12 @@ class Agent:
         self.observe(kind, **fields)
 
     def compact_context(self, *, force: bool = False) -> bool:
+        if _compaction.has_messages_override(self):
+            self.compaction_event("compaction_failed", error="request_extra.messages replaces the local history")
+            return False
         opts = _compaction.settings(self.cfg)
-        before = _compaction.context_tokens(self)
+        view = self.items if _shellenv.vanilla_enabled() else self._request_items()
+        before = _compaction.context_tokens(self, view)
         # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
         # model that keeps its own context short never gets there. The person's start point is for opting in.
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
@@ -2725,6 +2865,10 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
+                self._check_cancel()
+                limit = original_cfg.get("max_cost_usd")
+                if parts and limit and self.meta["cost_usd"] >= float(limit):
+                    raise ValueError("the cost limit prevents finishing the summary")
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -2756,6 +2900,11 @@ class Agent:
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
+            self._check_cancel()
+            if isinstance(exc, ModelError) and exc.payload_too_large:
+                # * The summary request contains no images. Do not evict unrelated attachments or send a main call.
+                self.compaction_event("compaction_failed", error=self.failure_text(exc))
+                raise
             # Keep the error out of model context; the person's original history remains authoritative.
             if isinstance(exc, (ModelError, _auth.NeedLogin)):
                 self._intercept_model_error(exc)
@@ -2774,7 +2923,8 @@ class Agent:
         wrapped = _compaction.PREFIX + summary + _compaction.SUFFIX
         wrapper = self.provider.user([{"type": "input_text", "text": wrapped}])
         replacement = [wrapper, *(original[i] for i in sorted(anchors)), *prepared["kept"]]
-        if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
+        if (not summary or
+                _compaction.estimate_history(self, replacement) >= _compaction.estimate_history(self, original)):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
         # * A concurrent transcript edit must win over the summary of the old version.
@@ -2789,6 +2939,7 @@ class Agent:
         except (OSError, ValueError, RecursionError) as exc:
             self.compaction_event("compaction_failed", error=str(exc))
             return False
+        self._check_cancel()
         archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
         write_json(archive, {"items": original})
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
@@ -2806,9 +2957,11 @@ class Agent:
             _user_origins.rebind_copies(updated, replacement, self.provider.name, shifted)
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
+        self._main_usage = None
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
         self.compact_anchor()
+        _cliff.reset_notice(self, _compaction.context_tokens(self, self._request_items()))
         self.save_transcript()
         self.save_meta()
         chars, images = text_size(original)
@@ -2946,6 +3099,8 @@ class Agent:
                         self.journal("tool_result", call_id=call_id or str(k), background=True,
                                      output=receipt["output_log"], **receipt)
                         self._check_cancel()
+                        if call is not None:
+                            call.outcome = (receipt["status"], receipt["bytes_written"], receipt["tail"])
                         return json.dumps(receipt, ensure_ascii=False)
                 else:
                     rc = p.wait(timeout=timeout)
@@ -2999,15 +3154,21 @@ class Agent:
             if size <= 4_000_000:
                 raw = f.read()
             else:
-                raw = f.read(2_000_000) + (
-                    f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode())
+                head = f.read(2_000_000)
                 f.seek(size - 2_000_000)
-                raw += f.read()
+                end = f.read()
+                marker = f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
+                raw = head + marker + end
+                if call is not None:
+                    call.outcome = (rc, killed, size, sha(head), sha(end))
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        if call is not None and shown != text and call.outcome is None:
+            # * Changes in omitted text count, the generated log path does not.
+            call.outcome = (rc, killed, sha(raw))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         result = (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
         self.journal("tool_result", tool=tool_name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
@@ -3147,10 +3308,13 @@ class Agent:
         return f"{_timers.local(wall)} | run {_timers.duration(run)} (session {_timers.duration(session)})"
 
     def compact_anchor(self) -> None:
+        self.append_note(self._compact_anchor_text(self.context_est))
+
+    def _compact_anchor_text(self, estimate: int) -> str:
         """A new tail anchor replaces the clocks discarded with the compacted history."""
         wall = now()
-        self.append_note(f"[harness] compacted | est. ~{self.context_est:,} tokens | "
-                         + self._clock_line(wall, monotonic()) + self.timers.summary(wall))
+        return (f"[harness] compacted | est. ~{estimate:,} tokens | "
+                + self._clock_line(wall, monotonic()) + self.timers.summary(wall))
 
     def status_line(self) -> str:
         m = self.meta
@@ -3173,12 +3337,25 @@ class Agent:
             line += f" | subagents {count} ({duration_min:.1f}m, {price})"
         return line
 
+    def _save_stopped_tail(self) -> None:
+        # * A noop checkpoint can leave a completed tool pair outside the last save. There is no retry receipt.
+        # * Otherwise leave the rejected revision intact, including a newer on-disk edit awaiting adoption.
+        if len(self.items) > self.saved_len or self.transcript_sha != self.meta["transcript_sha"]:
+            self.load_transcript_if_edited(when="mid-turn")
+            self.save_transcript(checkpoint=bool(self.transcript_sha))
+
+    def _write_result(self, status: str, summary: str) -> None:
+        (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
+
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
         self.meta["finish_summary"] = summary
-        (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
-        self.journal("finish", status=status, summary=summary[:2000])
-        self.save_transcript()
+        self._write_result(status, summary)
+        self.journal("finish", status=status, summary=summary[:2000], **self._turn_error)
+        if status == "payload_too_large" or self._turn_error:
+            self._save_stopped_tail()
+        else:
+            self.save_transcript()
         self.save_meta()
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
         self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
@@ -3303,7 +3480,7 @@ class Agent:
                     on_cancel()
                 raise
             self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            return 1 if status in HEADLESS_FAILURES else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -3393,14 +3570,18 @@ class Agent:
                 raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-            if status == "error":
+            if status == "payload_too_large" or self._turn_error:
+                self._save_stopped_tail()
+            if self._turn_error and not interactive:
+                self._write_result(status, summary)
+            if status in ("error", "payload_too_large"):
                 retry = self._retry_receipt() if self._failed_request and self._req is not None else None
                 # * A Web continuation of a headless turn still has no message checkpoint of its own.
                 previous = self._prepared_retry
                 headless = not interactive if previous is None else previous.get("headless") is True
                 if retry and headless:
                     retry["headless"] = True
-                offset = self.journal("turn_end", status=status, summary=summary,
+                offset = self.journal("turn_end", status=status, summary=summary, **self._turn_error,
                                       **({"retry_id": retry["id"]} if retry else {}))
                 if retry:
                     self.meta["model_retry"] = {**retry, "offset": offset}
@@ -3427,6 +3608,7 @@ class Agent:
         if self.bash_jobs.staged or self.timers.pending:
             self.load_transcript_if_edited(when="mid-turn")
         self._close_interrupted_calls()
+        self._turn_error = {}
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
@@ -3469,8 +3651,8 @@ class Agent:
     def _run_checkpoint_tool(self, call: _ToolCall) -> _Checkpoint | None:
         return _tool_dispatch.run_checkpoint_tool(self, call, self._tool_deps())
 
-    def _turn_notes(self, *, checkpoint: bool = False) -> None:
-        _tool_dispatch.turn_notes(self, checkpoint=checkpoint)
+    def _turn_notes(self) -> None:
+        _tool_dispatch.turn_notes(self)
 
     def _checkpoint_sizes(self, original: list[dict[str, Any]], before: int, after: int) -> dict[str, int]:
         try:
@@ -3485,6 +3667,9 @@ class Agent:
 
     def _apply_checkpoint(self, plan: _Checkpoint, before: int) -> bool:
         return _tool_dispatch.apply_checkpoint(self, plan, before, self._tool_deps())
+
+    def _apply_cliff(self, response: dict[str, Any], threshold: int) -> bool:
+        return _tool_dispatch.apply_cliff(self, response, threshold, self._tool_deps())
 
     def _run_todo_tool(self, call: _ToolCall) -> None:
         _tool_dispatch.run_todo_tool(self, call, self._tool_deps())
